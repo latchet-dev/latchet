@@ -3,7 +3,10 @@
 <!--
      launchd job for the Latchet daemon on macOS.
 
-     Install (system wide, runs as root):
+     Install (system wide, runs as root). The binary goes to a folder only root
+     can write, because /usr/local/bin may belong to a user account:
+       sudo install -d -o root -g wheel -m 0755 /Library/Latchet
+       sudo install -o root -g wheel -m 0755 latchet /Library/Latchet/latchet
        sudo install -m 0644 packaging/launchd/com.latchet.daemon.plist \
            /Library/LaunchDaemons/com.latchet.daemon.plist
        sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist
@@ -20,7 +23,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>set -a; if [ -r /etc/latchet/join.env ]; then . /etc/latchet/join.env; fi; exec /usr/local/bin/latchet up --state-dir /var/lib/latchet --json</string>
+        <string>set -a; if [ -r /etc/latchet/join.env ]; then . /etc/latchet/join.env; fi; exec /Library/Latchet/latchet up --state-dir /var/lib/latchet --json</string>
     </array>
 
     <key>RunAtLoad</key>

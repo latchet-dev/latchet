@@ -1060,6 +1060,12 @@ case "$mode" in
         fi ;;
     launchd)
         plist=/Library/LaunchDaemons/com.latchet.daemon.plist
+        # On Intel Macs Homebrew gives /usr/local/bin to a user account, and
+        # root must not run a file that account can replace. The service runs
+        # its own copy from a folder only root can write.
+        as_root install -d -o root -g wheel -m 0755 /Library/Latchet
+        as_root install -o root -g wheel -m 0755 "$work/latchet" /Library/Latchet/.latchet.new
+        as_root mv -f /Library/Latchet/.latchet.new /Library/Latchet/latchet
         as_root install -m 0644 "$work/launchd/com.latchet.daemon.plist" "$plist"
         if [ "$configured" = true ]; then
             write_bootstrap

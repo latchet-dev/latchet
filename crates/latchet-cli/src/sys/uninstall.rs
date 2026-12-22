@@ -99,6 +99,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Exact header comment written by `scripts/get.sh` into `installer.conf`.
 #[cfg(target_os = "linux")]
 const INSTALLER_DROPIN_MARK: &str = "# Written by the Latchet install script";
+/// Where the installer puts the binary the macOS system service runs. Homebrew
+/// gives `/usr/local/bin` to a user account on Intel Macs, and root must not
+/// run a file that account can replace.
+#[cfg(target_os = "macos")]
+const SYSTEM_DAEMON_FOLDER: &str = "/Library/Latchet";
+
 /// LaunchDaemon label written by `packaging/launchd/com.latchet.daemon.plist`.
 #[cfg(target_os = "macos")]
 const SYSTEM_LAUNCHD_LABEL: &str = "com.latchet.daemon";
@@ -1652,8 +1658,45 @@ fn remove_macos_launchd_service(
             }),
             VerifyStatus::Absent => {}
         }
+        // A service file that stays still needs its program.
+        if layout.scope == InstallScope::System && !path_exists_no_follow(plist) {
+            changed |= remove_macos_daemon_copy(layout, removed, skipped, warnings);
+        }
     }
     changed
+}
+
+/// Removes the copy of the binary the system service runs, and its folder.
+#[cfg(target_os = "macos")]
+fn remove_macos_daemon_copy(
+    layout: &InstallLayout,
+    removed: &mut Vec<String>,
+    skipped: &mut Vec<SkippedItem>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let folder = Path::new(SYSTEM_DAEMON_FOLDER);
+    let copy = folder.join("latchet");
+    if !path_exists_no_follow(&copy) {
+        return false;
+    }
+    if verify_dir_chain(Path::new("/"), folder, layout.expected_uid, true).is_err()
+        || !path_is_owned_non_symlink(&copy, layout.expected_uid)
+        || !is_latchet_binary_file(&copy)
+    {
+        skipped.push(SkippedItem {
+            path: copy.display().to_string(),
+            reason: String::from("not created by the Latchet installer"),
+        });
+        return false;
+    }
+    if let Err(err) = std::fs::remove_file(&copy) {
+        warnings.push(format!("Could not remove {}: {err}.", copy.display()));
+        return false;
+    }
+    removed.push(copy.display().to_string());
+    // Fails when something else is in it, which then stays.
+    let _ = std::fs::remove_dir(folder);
+    true
 }
 
 #[cfg(any(windows, test))]

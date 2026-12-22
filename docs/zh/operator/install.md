@@ -1,4 +1,4 @@
-<!-- source-sha256: ee119c33318cc43a1370c240683bfea22aae5ffd0ea013de37921afa10bc42f9 -->
+<!-- source-sha256: c2bfe1f064d06248dd8a68cb1a120ecfc4a6d539809080f51e47c2c1b9b92251 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -386,7 +386,7 @@ latchet uninstall --purge --yes --json
 
 * **Linux（系统安装）**：运行 `sudo systemctl disable --now latchet.service 2>/dev/null || true`，删掉 `/etc/systemd/system/latchet.service`、`/etc/systemd/system/latchet.service.d`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet` 和 `/etc/latchet`，最后运行 `sudo systemctl daemon-reload`。
 * **Linux（`--user`）**：运行 `systemctl --user disable --now latchet.service 2>/dev/null || true`，删掉 `~/.config/systemd/user/latchet.service`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
-* **macOS（系统安装）**：运行 `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`，删掉 `/Library/LaunchDaemons/com.latchet.daemon.plist`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet`、`/etc/latchet` 和 `/var/log/latchet.log`。
+* **macOS（系统安装）**：运行 `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`，删掉 `/Library/LaunchDaemons/com.latchet.daemon.plist`、`/Library/Latchet`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet`、`/etc/latchet` 和 `/var/log/latchet.log`。
 * **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
 * **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
 * **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
