@@ -235,7 +235,8 @@ impl NetworkSnapshot {
 struct RelayHandle {
     /// The map entry the client was started from. A client pins the key and
     /// dials the addresses it was given, so a changed entry needs a new one.
-    entry: latchet_proto::netmap::Relay,
+    /// Shared, because the handle is cloned for every relayed datagram.
+    entry: Arc<latchet_proto::netmap::Relay>,
     wire_id: latchet_proto::relay::RelayWireId,
     actions: mpsc::Sender<relay_client::Action>,
     state: watch::Receiver<relay_client::State>,
@@ -1387,7 +1388,7 @@ impl PathLayer {
             relays.insert(
                 relay.id.clone(),
                 RelayHandle {
-                    entry: relay.clone(),
+                    entry: Arc::new(relay.clone()),
                     wire_id: latchet_proto::relay::relay_wire_id(relay.key),
                     actions: actions_tx,
                     state: state_rx.clone(),
