@@ -21,10 +21,10 @@ use std::{fs, io};
 
 use latchet_core::sys::write_atomic_private;
 use latchet_proto::control::{
-    AccessRequestUpdate, ConnectionEvent, EventDirection, EventResult, ListAccessRequestsResult,
-    MintChildKeyParams, MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams,
-    RegisterResult, ReportEventsParams, ReportPathsParams, RequestAccessParams,
-    RequestAccessResult, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    AccessRequestUpdate, EventDirection, EventResult, ListAccessRequestsResult, MintChildKeyParams,
+    MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult,
+    ReportEventsParams, ReportPathsParams, RequestAccessParams, RequestAccessResult,
+    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -52,6 +52,7 @@ use latchet_control::peer_relay::{
 use latchet_proto::limits::DEFAULT_PEER_RELAY_TICKET_TTL_SECS as PEER_TICKET_TTL;
 
 mod access_requests;
+mod events;
 
 pub use access_requests::{
     AccessRequestAuditRecord, AccessRequestStored, AdminAccessRequestView,
@@ -106,6 +107,8 @@ const SNAPSHOT_REBUILD_SPACING: Duration = Duration::from_millis(200);
 pub const EVENT_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 /// Largest number of aggregated connection events kept.
 pub const MAX_EVENT_SUMMARIES: usize = 100_000;
+/// Most event summaries one reporting node may hold.
+pub const MAX_EVENT_SUMMARIES_PER_NODE: usize = 5_000;
 /// Largest number of remembered removals.
 pub const MAX_TOMBSTONES: usize = 4096;
 /// How long a removal is remembered, so a returning node gets a precise error.
@@ -1184,6 +1187,8 @@ pub struct Server {
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
+    /// Who holds which event summary; only used with the state locked.
+    event_index: Mutex<events::EventIndex>,
     /// Incremented on every state mutation; snapshots carry the value they
     /// were encoded from.
     write_generation: std::sync::atomic::AtomicU64,
@@ -1378,6 +1383,7 @@ impl Server {
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
+            event_index: Mutex::default(),
             write_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
@@ -4067,7 +4073,10 @@ impl Server {
                 {
                     continue;
                 }
-                note_event(&mut state.events, source, event, now);
+                self.event_index
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .note(&mut state.events, source, event, now);
             }
             Ok(())
         })
@@ -6675,93 +6684,6 @@ fn sanitize_name(hostname: &str) -> String {
     }
 }
 
-fn event_key_order(left: &EventSummary, right: &EventSummary) -> std::cmp::Ordering {
-    (
-        left.source.as_bytes(),
-        left.destination.as_bytes(),
-        proto_rank(left.proto),
-        left.port,
-        result_rank(left.result),
-    )
-        .cmp(&(
-            right.source.as_bytes(),
-            right.destination.as_bytes(),
-            proto_rank(right.proto),
-            right.port,
-            result_rank(right.result),
-        ))
-}
-
-fn proto_rank(proto: latchet_proto::policy::Proto) -> u8 {
-    match proto {
-        latchet_proto::policy::Proto::Tcp => 0,
-        latchet_proto::policy::Proto::Udp => 1,
-    }
-}
-
-fn result_rank(result: EventResult) -> u8 {
-    match result {
-        EventResult::Allowed => 0,
-        EventResult::Denied => 1,
-        EventResult::NotPublished => 2,
-    }
-}
-
-/// Aggregates one event into the sorted summary list.
-fn note_event(
-    state_events: &mut Vec<EventSummary>,
-    source: NodeId,
-    event: &ConnectionEvent,
-    now: u64,
-) {
-    // Both ends of a connection report it; the summary reads from the node
-    // that opened it, so an inbound report swaps the two.
-    let (source, destination) = match event.dir {
-        EventDirection::Outbound => (source, event.peer),
-        EventDirection::Inbound => (event.peer, source),
-    };
-    let probe = EventSummary {
-        source,
-        destination,
-        proto: event.proto,
-        port: event.port,
-        result: event.result,
-        count: 0,
-        last_ts: 0,
-    };
-    match state_events.binary_search_by(|entry| event_key_order(entry, &probe)) {
-        Ok(index) => {
-            let entry = &mut state_events[index];
-            entry.count = entry.count.saturating_add(1);
-            entry.last_ts = entry.last_ts.max(event.ts);
-        }
-        Err(index) => {
-            let entry = EventSummary {
-                source,
-                destination,
-                proto: event.proto,
-                port: event.port,
-                result: event.result,
-                count: 1,
-                last_ts: event.ts,
-            };
-            state_events.insert(index, entry);
-            if state_events.len() > MAX_EVENT_SUMMARIES {
-                // Drop the entry that was seen longest ago; the list is small
-                // enough that a linear scan per new entry stays cheap.
-                if let Some((oldest, _)) = state_events
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, entry)| entry.last_ts)
-                {
-                    state_events.remove(oldest);
-                }
-            }
-        }
-    }
-    let _ = now;
-}
-
 fn trim_proposals(state: &mut ServerState) {
     let decided: Vec<usize> = state
         .proposals
@@ -6883,7 +6805,7 @@ mod tests {
     mod relay_load;
     use super::*;
     use latchet_control::netmap::{encode_map_event, push_map, NetmapChange};
-    use latchet_proto::control::PushEvent;
+    use latchet_proto::control::{ConnectionEvent, PushEvent};
     use latchet_proto::ip::EndpointAddr;
     use latchet_proto::netmap::NetmapPart;
 
@@ -7409,6 +7331,95 @@ mod tests {
             )
             .expect("join");
         assert!(!again.name.as_str().is_empty());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A server with two joined nodes, the one whose events sort first first.
+    fn two_reporters(name: &str) -> (PathBuf, Arc<Server>, [u8; 32], [u8; 32]) {
+        let (directory, report) = initialized(name);
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let mut keys = [key(22), key(23)];
+        keys.sort_by_key(|key| *NodeId::from_bytes(*key).as_bytes());
+        for (key, node) in keys.iter().zip(["a", "b"]) {
+            server
+                .register(
+                    *key,
+                    registration(Some(node), Some(secret.as_str()), "host"),
+                    "127.0.0.1:1000".parse().expect("address"),
+                )
+                .expect("join");
+        }
+        (directory, server, keys[0], keys[1])
+    }
+
+    /// Reports `count` events with distinct shapes, all seen at `ts`.
+    fn report_distinct(server: &Server, from: [u8; 32], to: [u8; 32], count: u32, ts: u64) {
+        let events: Vec<ConnectionEvent> = (0..count)
+            .map(|n| ConnectionEvent {
+                peer: NodeId::from_bytes(to),
+                dir: Default::default(),
+                proto: if n < 60_000 {
+                    latchet_proto::policy::Proto::Tcp
+                } else {
+                    latchet_proto::policy::Proto::Udp
+                },
+                port: (n % 60_000 + 1) as u16,
+                result: EventResult::Denied,
+                ts,
+            })
+            .collect();
+        for batch in events.chunks(500) {
+            server
+                .report_events(
+                    from,
+                    ReportEventsParams {
+                        events: batch.to_vec(),
+                    },
+                )
+                .expect("report");
+        }
+    }
+
+    #[test]
+    fn one_node_cannot_push_out_the_events_of_others() {
+        let (directory, server, a, b) = two_reporters("event-share");
+        report_distinct(&server, a, b, 1, unix_now() - 100);
+        report_distinct(&server, b, a, MAX_EVENT_SUMMARIES as u32 + 1, unix_now());
+        let events = server.event_summaries();
+        let from = |key| {
+            let source = NodeId::from_bytes(key);
+            events.iter().filter(|event| event.source == source).count()
+        };
+        assert_eq!(from(a), 1, "the other node's event is gone");
+        assert_eq!(from(b), MAX_EVENT_SUMMARIES_PER_NODE);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_node_at_its_share_loses_its_own_oldest_event() {
+        let (directory, server, a, b) = two_reporters("event-oldest");
+        let now = unix_now();
+        let share = MAX_EVENT_SUMMARIES_PER_NODE as u32;
+        report_distinct(&server, a, b, share, now - 100);
+        // Seen again, so no longer the oldest.
+        report_distinct(&server, a, b, 1, now - 10);
+        // One new shape beyond the share.
+        report_distinct(&server, a, b, share + 1, now - 50);
+        let events = server.event_summaries();
+        assert_eq!(events.len(), MAX_EVENT_SUMMARIES_PER_NODE);
+        assert!(events.iter().any(|e| e.port == 1), "the recent one is kept");
+        assert!(!events.iter().any(|e| e.port == 2), "the oldest goes first");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_reported_time_in_the_future_is_recorded_as_now() {
+        let (directory, server, a, b) = two_reporters("event-clock");
+        report_distinct(&server, a, b, 1, unix_now() + 50);
+        assert!(server.event_summaries()[0].last_ts <= unix_now());
+        report_distinct(&server, a, b, 1, unix_now() + 50);
+        assert!(server.event_summaries()[0].last_ts <= unix_now());
         let _ = fs::remove_dir_all(&directory);
     }
 

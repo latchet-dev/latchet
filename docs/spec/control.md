@@ -328,6 +328,10 @@ event whose `peer` is not another node of the network.
 Events older than 7 days or more than 60 seconds in the future are dropped
 silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
 
+A `ts` ahead of the server's clock is recorded as the server's time. The server
+keeps at most 100000 records, and at most 5000 first reported by one node; a
+node at that bound loses its own longest unseen record first.
+
 Errors: `invalid_params`, `rate_limited`, `internal`.
 
 ### 6.7 `logout`
