@@ -1559,6 +1559,16 @@ answered and the time it took, or lists the probes that failed.
 **What to do.** Start the relay, or allow outbound UDP to it. A network without a
 reachable relay still works for peers that have a direct path.
 
+### relay-route
+
+**When it appears.** Only as a `warn`, when the node uses TUN and the user
+running doctor may not mark sockets. The relay probe then goes through the
+tunnel, so its result may differ from what the daemon sees.
+
+**How to confirm.** Run `sudo latchet doctor --json`; the check is gone.
+
+**What to do.** Go by the result of the run with `sudo`.
+
 ### path
 
 **When it appears.** Every run once the node has joined. It reports how

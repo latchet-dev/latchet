@@ -8,6 +8,10 @@
 #
 # Usage:
 #   LATCHET_JOIN='JOIN_KEY' docker compose -f packaging/docker/compose-sidecar.yml up -d
+#
+# Files from 0.2.3 and earlier had no project name, so Compose used the name of
+# the directory, normally `docker`. To keep that node and its state, add
+# `-p docker` (or your directory's name) to every command.
 name: latchet-sidecar
 
 services:

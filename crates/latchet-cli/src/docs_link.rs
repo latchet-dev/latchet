@@ -38,6 +38,7 @@ const DOCTOR_SECTIONS: &[&str] = &[
     "control",
     "proxy",
     "relay",
+    "relay-route",
     "path",
     "policy",
     "services",
