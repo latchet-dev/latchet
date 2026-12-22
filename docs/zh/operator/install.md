@@ -1,4 +1,4 @@
-<!-- source-sha256: 5363de7928e7aba2c5544f17cfbc80ae644bf2b40fe1296ace1014ca31862cc2 -->
+<!-- source-sha256: fe57bf12900112161b31d4d148c45c7a56d222eac08bed59a92cb9c62e16e288 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -33,7 +33,9 @@ sudo latchet status
 
 安装脚本已经托管了后台服务，装完后不需要再运行 `latchet up`。检测到已有系统安装或 `--user` 安装时，不带 `--state-dir` 运行 `latchet up` 会直接拒绝启动第二个守护进程，而 `latchet status`、`latchet login` 等客户端命令会自动使用对应服务的状态目录（`/var/lib/latchet` 或 `~/.latchet`）；确实需要额外起一个前台守护进程时，请显式传入 `--state-dir <dir>`。
 
-支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行。
+支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行，重启机器后不会自己再启动；安装脚本会打印启动它的命令。
+
+RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这些系统上，本页写 `sudo latchet` 的地方要写成 `sudo /usr/local/bin/latchet`。
 
 ### 选项
 
@@ -48,6 +50,8 @@ sudo latchet status
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
+| `--version <version>` | 安装指定版本（如 `0.2.3` 或 `v0.2.3`），不装最新版。 |
+| `-h`, `--help` | 列出所有选项。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
 
@@ -79,6 +83,10 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ## 再运行一次安装命令
 
 升级时，去掉 `LATCHET_JOIN`，再运行安装命令。节点会保留原来的身份和设置。
+
+退出网络（logout）之后，或者管理员移除节点之后，把新的加入密钥放进 `LATCHET_JOIN`，再运行一次安装脚本就能重新加入。退出网络会清掉保存的设置；在用 systemd 的 Linux 上，如果节点之前开着 TUN，安装脚本会重新打开它。
+
+首次加入失败时，安装脚本会停掉节点，保留已装好的 `latchet`，并打印卸载它的命令。
 
 `--tun`、`--local-proxy`、`--gateway`、`--router` 会打开节点的一项设置，和 `latchet set tun on` 等命令效果一样。重跑时带上其中某一个，只会打开这一项，其他的不受影响。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。
 

@@ -42,7 +42,7 @@ pub struct NodeInfo {
 impl NodeInfo {
     /// Builds the matching view of one node.
     pub fn new(id: NodeId, name: NodeName, mut tags: Vec<Tag>) -> Self {
-        tags.sort();
+        tags.sort_unstable();
         tags.dedup();
         Self { id, name, tags }
     }
@@ -326,7 +326,7 @@ impl CompiledPolicy {
         ingress: BTreeMap<NodeId, Vec<CompiledIngress>>,
         mut routes: Vec<CompiledRoute>,
     ) -> Self {
-        routes.sort_by(|left, right| left.name.cmp(&right.name));
+        routes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         let mut node_groups: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
         for (position, group) in groups.iter().enumerate() {
             let mut members: BTreeSet<NodeId> = BTreeSet::new();

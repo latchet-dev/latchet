@@ -206,7 +206,7 @@ pub fn compile_routes(
             )));
         }
         let mut targets: Vec<RouteTarget> = spec.targets.clone();
-        targets.sort();
+        targets.sort_unstable();
         targets.dedup();
         let ports = AllowList::canonicalise(spec.ports.clone());
         if ports.is_empty() {
@@ -221,7 +221,7 @@ pub fn compile_routes(
             ports,
         });
     }
-    routes.sort_by(|left, right| left.name.cmp(&right.name));
+    routes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     Ok(routes)
 }
 
@@ -312,7 +312,7 @@ pub fn compile_ingress(
                 entries.len()
             )));
         }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     }
     Ok(per_gateway)
 }

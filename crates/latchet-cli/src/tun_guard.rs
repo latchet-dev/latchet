@@ -424,7 +424,7 @@ impl TunGuard {
             .unwrap_or_default();
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
-        addresses.sort();
+        addresses.sort_unstable();
         addresses.dedup();
         addresses
     }
