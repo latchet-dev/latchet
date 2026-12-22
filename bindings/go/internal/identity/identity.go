@@ -87,7 +87,8 @@ func base(alpn string, accept func(wire.NodeID) error) *tls.Config {
 		// every time.
 		SessionTicketsDisabled: true,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
+			// A peer has one self-signed certificate and nothing to chain it to.
+			if len(raw) != 1 {
 				return errCertificate
 			}
 			key, err := PeerKey(raw[0])

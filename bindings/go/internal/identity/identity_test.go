@@ -68,6 +68,13 @@ func TestOnlyTheExpectedKeyConnects(t *testing.T) {
 	if _, s := handshake(stolen, server); s == nil {
 		t.Error("a stolen certificate connected")
 	}
+	// The certificate is self-signed, so nothing may come after it.
+	chain := [][]byte{alice.certificate.Certificate[0], mallory.certificate.Certificate[0]}
+	longer := alice.Client("test/1", "node", Only(bob.ID))
+	longer.Certificates = []tls.Certificate{{Certificate: chain, PrivateKey: alice.key}}
+	if _, s := handshake(longer, server); s == nil {
+		t.Error("a client with two certificates connected")
+	}
 	if _, s := handshake(alice.Client("other/1", "node", Only(bob.ID)), server); s == nil {
 		t.Error("another protocol connected")
 	}
