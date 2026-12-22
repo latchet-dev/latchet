@@ -48,7 +48,11 @@ foreground daemon.
 
 It supports x64 and ARM64. On Linux it also supports RISC-V 64-bit, which needs
 glibc 2.34 or newer (Ubuntu 22.04, Debian 12 or newer). Without systemd, the
-daemon runs in the background.
+daemon runs in the background and does not start again after a reboot; the
+installer prints the command that starts it.
+
+RHEL and related systems leave `/usr/local/bin` out of the `sudo` search path.
+There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 
 ### Options
 
@@ -63,6 +67,8 @@ daemon runs in the background.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
+| `--version <version>` | Install that release, such as `0.2.3` or `v0.2.3`, instead of the latest. |
+| `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
 Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
@@ -109,6 +115,14 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ## Running the installer again
 
 Run the installer again without `LATCHET_JOIN` to upgrade. The node keeps its identity and settings.
+
+After a logout, or after an administrator removed the node, run the installer
+with a new join key in `LATCHET_JOIN` to join again. A logout forgets the saved
+settings; on Linux with systemd the installer still turns TUN back on if the
+node used it.
+
+If a first join fails, the installer stops the node, leaves `latchet` installed
+and prints the command that removes it.
 
 `--tun`, `--local-proxy`, `--gateway` and `--router` turn on a node setting,
 the same as `latchet set tun on` and the others. Passing one to a re-run turns

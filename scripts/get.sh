@@ -1,6 +1,7 @@
 #!/bin/sh
 # Download, verify and install the Latchet node for Linux or macOS.
 # Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--no-tun] [--local-proxy] [--router] [--gateway] [--network ID]
+# --version takes a release number with or without a leading v. --help lists the options.
 # Running it again on a machine that already has Latchet keeps the previous --router and, when
 # none of --tun, --local-proxy and --gateway is given, those three as well.
 # For unattended installs, pass the join key in LATCHET_JOIN instead of KEY.
@@ -53,6 +54,40 @@ network_id_ok() {
     [ "${#1}" -le 64 ]
 }
 
+usage() {
+    printf '%s\n' 'Usage: sh -s -- [KEY] [options]' '' \
+        '    --name NAME        name this node' \
+        '    --version VERSION  install this release instead of the latest' \
+        '    --user             install for this user only, without sudo' \
+        '    --tun              reach other nodes through a network device' \
+        '    --no-tun           do not create a network device' \
+        '    --local-proxy      serve a local proxy for applications' \
+        '    --ephemeral        join as a temporary node that saves nothing' \
+        '    --router           forward traffic for routes' \
+        '    --gateway          serve public ingress' \
+        '    --network ID       preselect a network when signing in' \
+        '    -h, --help         show this help' '' \
+        'Pass the join key as KEY or in LATCHET_JOIN. Without one, you sign in with a browser.'
+}
+
+# Whether the first version is an earlier release than the second. A
+# pre-release comes before the release with the same number.
+version_before() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        pre_a = index(a, "-") ? substr(a, index(a, "-") + 1) : ""
+        pre_b = index(b, "-") ? substr(b, index(b, "-") + 1) : ""
+        sub(/-.*/, "", a); sub(/-.*/, "", b)
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) {
+            if (x[i] + 0 < y[i] + 0) exit 0
+            if (x[i] + 0 > y[i] + 0) exit 1
+        }
+        if (pre_a != "" && pre_b == "") exit 0
+        if (pre_a == "" || pre_b == "") exit 1
+        exit !(pre_a < pre_b)
+    }'
+}
+
 # The whole script is read before any of it runs, so that an early exit does not
 # leave the download pipe broken ("curl: (23)") and a cut-off download runs nothing.
 main() {
@@ -71,6 +106,7 @@ version=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --) shift ;;
+        -h|--help) usage; exit 0 ;;
         --user) user_mode=true; shift ;;
         --tun) tun=true; shift ;;
         --no-tun) no_tun=true; shift ;;
@@ -98,7 +134,7 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || fail 'Pass a version after --version.'
             version=$2
             shift 2 ;;
-        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --no-tun, --local-proxy, --router, --gateway, or --network.' ;;
+        -*) fail "Unknown option '$1'. Run the installer with --help to list the options." ;;
         *)
             [ -z "$join_key" ] || fail 'Pass only one join key.'
             join_key=$1
@@ -118,6 +154,7 @@ join_key=${join_key:-${LATCHET_JOIN:-}}
 had_initial_join_key=false
 if [ -n "$join_key" ]; then had_initial_join_key=true; fi
 version=${version:-${LATCHET_VERSION:-}}
+version=${version#v}
 unset LATCHET_JOIN
 case "$join_key" in
     ''|latchet1.*|latchet1_*) ;;
@@ -242,6 +279,16 @@ uid=$(id -u)
 state_run() {
     if [ "$user_mode" = true ] || [ "$ephemeral" = true ]; then "$@"; else as_root "$@"; fi
 }
+# The word that runs latchet in a printed command: the full path when sudo
+# would not find it, because its search path leaves out /usr/local/bin.
+latchet_word() {
+    if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ] &&
+        ! sudo -n sh -c 'command -v latchet' >/dev/null 2>&1; then
+        printf '%s' "$system_bin"
+    else
+        printf 'latchet'
+    fi
+}
 registered=false
 network_name=
 # What the options turn on is a setting of the node, saved in its state
@@ -255,7 +302,7 @@ if [ "$ephemeral" = false ] && state_run test -f "$state_dir/state.json"; then
     if [ -n "$join_key" ]; then
         # state.json stores the assigned identity even when the daemon is stopped.
         name=$(state_run sed -nE 's/^  "name": "([^"]*)",?$/\1/p' "$state_dir/state.json")
-        logout='sudo latchet logout --state-dir /var/lib/latchet'
+        logout="sudo $(latchet_word) logout --state-dir /var/lib/latchet"
         if [ "$user_mode" = true ]; then
             logout="$(quoted "$bin_dir/latchet") logout --state-dir $(quoted "$state_dir")"
         fi
@@ -269,6 +316,15 @@ fi
 if [ "$registered" = false ] && [ "$ephemeral" = false ] && [ "$user_mode" = false ] &&
     [ ! -f "$system_bin" ] && ! state_run test -f "$state_dir/node-config.json" &&
     [ "$tun" = false ] && [ "$no_tun" = false ] && [ "$local_proxy" = false ]; then
+    tun=true
+    set_tun=true
+fi
+# A logout forgets the saved settings, but the service file still shows that
+# this node used TUN.
+if [ "$registered" = false ] && [ "$ephemeral" = false ] && [ "$user_mode" = false ] &&
+    [ "$tun" = false ] && [ "$no_tun" = false ] && [ "$local_proxy" = false ] &&
+    ! state_run test -f "$state_dir/node-config.json" &&
+    grep -q '^DeviceAllow=/dev/net/tun' "$system_unit.d/installer.conf" 2>/dev/null; then
     tun=true
     set_tun=true
 fi
@@ -336,8 +392,18 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-curl -fsSL "$download_base/$archive" -o "$work/$archive"
-curl -fsSL "$download_base/SHA256SUMS" -o "$work/SHA256SUMS"
+download() {
+    status=0
+    curl -fsSL "$download_base/$1" -o "$work/$1" || status=$?
+    [ "$status" -ne 0 ] || return 0
+    if [ "$status" -eq 22 ] && [ -n "$version" ]; then
+        fail "There is no Latchet $version to download." \
+            'Check the version number, or leave --version out to install the latest release.'
+    fi
+    fail "Could not download $download_base/$1." 'Check the network connection, then run the installer again.'
+}
+download "$archive"
+download SHA256SUMS
 # ssh-keygen 8.2 or newer can check the release signature; older ones do not
 # know `-Y verify` and answer with an option error.
 can_verify_signature() {
@@ -431,7 +497,12 @@ run_device_login() {
     if [ "$login_context" = rejoin ]; then
         "$@" || fail 'Sign-in did not finish. Run the installer again to retry.'
     else
-        "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+        if ! "$@"; then
+            if [ -x "$bin_dir/latchet" ]; then
+                fail 'Sign-in did not finish, so nothing was changed. Run the installer again to retry.'
+            fi
+            fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+        fi
     fi
     join_key=$(sed -n 's/^LATCHET_JOIN=//p' "$work/login.env")
     node_name=$(sed -n 's/^LATCHET_NAME=//p' "$work/login.env")
@@ -888,7 +959,9 @@ check_other_daemon_dir() {
     if state_run test -S "$_alt/daemon.sock" 2>/dev/null &&
         state_run "$binary" --state-dir "$_alt" status --json >/dev/null 2>&1; then
         para "Another Latchet daemon is running in $_alt. Stop it so this machine runs only one node:"
-        indented "${_prefix}latchet --state-dir $(quoted "$_alt") down"
+        _word=latchet
+        if [ -n "$_prefix" ]; then _word=$(latchet_word); fi
+        indented "$_prefix$_word --state-dir $(quoted "$_alt") down"
     fi
 }
 warn_other_running_daemon() {
@@ -1182,7 +1255,33 @@ redact_log() {
         -e 's/lct_[A-Za-z0-9._-]+/[REDACTED_TOKEN]/g'
 }
 
+# A first join that failed leaves nothing running: the key is deleted with this
+# script, so a restarted node could only fail again.
+stop_unjoined_node() {
+    stopped_note=
+    [ "$registered" = false ] || return 0
+    ! state_run test -f "$state_dir/state.json" || return 0
+    stop_service_for_login
+    if [ "$mode" = background ]; then stop_old_daemon; fi
+    case "$mode" in
+        systemd) as_root systemctl disable latchet.service >/dev/null 2>&1 || true ;;
+        usersystemd) systemctl --user disable latchet.service >/dev/null 2>&1 || true ;;
+    esac
+    [ "$ephemeral" = false ] || return 0
+    uninstall="$(latchet_word) uninstall"
+    if [ "$user_mode" = true ]; then
+        uninstall="$(quoted "$binary") uninstall --user"
+    elif [ "$root" = false ]; then
+        uninstall="sudo $uninstall"
+    fi
+    stopped_note="Latchet is installed at $binary, but this machine did not join and the node is stopped. To retry, run the installer again with a working join key. To remove it:"
+}
+
 report_connect_failure() {
+    stop_unjoined_node
+    if [ -n "$stopped_note" ]; then
+        note "$stopped_note" '' "    $uninstall"
+    fi
     case "$mode" in
         systemd)
             log_hint='journalctl -u latchet.service -n 50 --no-pager'
@@ -1273,7 +1372,13 @@ if [ -n "$new_version" ]; then
     if [ -z "$old_version" ]; then
         para "Installed Latchet $new_version."
     elif [ "$old_version" = "$new_version" ]; then
-        para "Latchet $new_version is already installed."
+        if [ "$registered" = true ]; then
+            para "Latchet $new_version is already installed."
+        else
+            para "Installed Latchet $new_version."
+        fi
+    elif version_before "$new_version" "$old_version"; then
+        para "Downgraded Latchet from $old_version to $new_version."
     else
         para "Upgraded Latchet from $old_version to $new_version."
     fi
@@ -1290,7 +1395,7 @@ fi
 if [ "$registered" = false ] && [ -n "$node_name" ] && [ "$node_name" != "$actual_name" ]; then
     printf 'The name %s was taken, so this node got %s.\n' "$node_name" "$actual_name"
 fi
-latchet_cmd=latchet
+latchet_cmd=$(latchet_word)
 if [ "$user_mode" = true ]; then
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
@@ -1318,9 +1423,14 @@ if [ "$ephemeral" = false ]; then
     warn_other_running_daemon
 fi
 tun_reason=$(status_field reason)
+tun_hint=$(sed -n '/"access"[[:space:]]*:/,/}/s/.*"hint"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/status" | head -n 1)
 if [ "$tun" = true ] && [ -n "$tun_reason" ]; then
     tun=false
-    para "TUN is off. $tun_reason"
+    if [ -n "$tun_hint" ]; then
+        para "TUN is off: $tun_reason." "$tun_hint"
+    else
+        para "TUN is off: $tun_reason."
+    fi
     if [ "$(status_field mode)" = local-proxy ]; then local_proxy=true; fi
 fi
 proxy_note=
@@ -1362,12 +1472,18 @@ case "$mode" in
         if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ]; then
             stop_prefix='sudo '
         fi
-        if [ "$user_mode" = true ] && [ "$ephemeral" = false ]; then
+        stop="$stop_prefix$(quoted "$binary") --state-dir $(quoted "$state_dir") down"
+        if [ "$ephemeral" = false ]; then
             para 'This node runs in the background and will not start again after a reboot. To stop it:'
+            indented "$stop"
+            start="nohup $(quoted "$binary") up --state-dir $(quoted "$state_dir") >>$(quoted "$state_dir/latchet.log") 2>&1 &"
+            if [ -n "$stop_prefix" ]; then start="sudo sh -c '$start'"; fi
+            para 'To start it again:'
+            indented "$start"
         else
             para 'This node runs in the background. To stop it:'
-        fi
-        indented "$stop_prefix$(quoted "$binary") --state-dir $(quoted "$state_dir") down" ;;
+            indented "$stop"
+        fi ;;
     systemd)
         para 'The node starts at boot. To stop it:'
         indented "${sudo_prefix}systemctl disable --now latchet.service" ;;
