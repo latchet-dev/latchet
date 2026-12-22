@@ -124,7 +124,10 @@ async fn forward_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let Ok((mut local, _address)) = accepted else { return };
+                let (mut local, _address) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => { crate::services::accept_failed(error).await; continue }
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     debug!("unix forward connection limit reached");
                     continue;
@@ -198,6 +201,78 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert!(!error.hint.is_empty());
         assert_eq!(fs::read(&path).expect("file kept"), b"not a socket");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug)]
+    struct NoNode;
+
+    impl ServiceHost for NoNode {
+        fn session(&self) -> Result<Arc<crate::session::SessionLayer>, ErrorObject> {
+            Err(ErrorObject::from_code(ErrorCode::Internal))
+        }
+        fn resolve(&self, _: &Target) -> Result<latchet_proto::identity::NodeId, ErrorObject> {
+            Err(ErrorObject::from_code(ErrorCode::Internal))
+        }
+        fn publish(&self, _: latchet_proto::policy::Proto, _: u16) {}
+        fn withdraw(&self, _: latchet_proto::policy::Proto, _: u16) {}
+        fn report_service_health(&self, _: latchet_proto::policy::Proto, _: u16, _: bool) {}
+    }
+
+    /// The test starts itself again with a low limit on open files, so that it
+    /// can reach the limit without disturbing the tests beside it.
+    #[test]
+    fn a_forward_outlives_running_out_of_file_descriptors() {
+        use tokio::io::AsyncReadExt;
+        const CHILD: &str = "LATCHET_TEST_NOFILE_CHILD";
+        const NAME: &str =
+            "sys::forward::unix::tests::a_forward_outlives_running_out_of_file_descriptors";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("ulimit -n 64 && exec \"$0\" --exact \"$1\" --test-threads=1")
+                .arg(std::env::current_exe().expect("test binary"))
+                .arg(NAME)
+                .env(CHILD, "1")
+                .status()
+                .expect("run the test with few file descriptors");
+            assert!(
+                status.success(),
+                "the test failed with few file descriptors"
+            );
+            return;
+        }
+        let dir = scratch_dir("nofile");
+        let path = dir.join("f.sock");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (_stop, shutdown) = watch::channel(false);
+            let peer = Target::Key(latchet_proto::identity::NodeId::from_bytes([1; 32]));
+            forward_unix(Arc::new(NoNode), path.clone(), peer, 80, shutdown)
+                .await
+                .expect("forward");
+            let mut held = Vec::new();
+            while let Ok(file) = fs::File::open("/dev/null") {
+                held.push(file);
+            }
+            // The one left goes to this side of the connection.
+            held.pop();
+            let _unserved = connect_local_forward(&path).await.expect("queued");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(held);
+            let mut served = connect_local_forward(&path)
+                .await
+                .expect("the forward still listens");
+            let mut buffer = [0u8; 1];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), served.read(&mut buffer));
+            // There is no node behind this forward, so being served is being
+            // closed.
+            assert_eq!(read.await.expect("served").expect("read"), 0);
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }

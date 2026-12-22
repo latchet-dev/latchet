@@ -69,6 +69,7 @@ pub async fn serve(
             }
             Err(error) => {
                 debug!(%error, "daemon accept failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
     }

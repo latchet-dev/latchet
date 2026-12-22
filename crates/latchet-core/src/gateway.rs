@@ -551,7 +551,8 @@ async fn serve_ingress(
                 let (public, source) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
-                        debug!(%error, ingress = %entry.name, "public ingress accept failed");
+                        debug!(ingress = %entry.name, "public ingress accept failed");
+                        crate::services::accept_failed(error).await;
                         continue;
                     }
                 };

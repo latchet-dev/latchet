@@ -996,6 +996,14 @@ pub(crate) async fn open_target(
         .map_err(ErrorObject::from)
 }
 
+/// Waits a little after a listener failed to accept. Being out of file
+/// descriptors is temporary, so the listener must outlive it, and it fails at
+/// once every time, so trying again right away would only burn the processor.
+pub(crate) async fn accept_failed(error: std::io::Error) {
+    debug!(%error, "a local listener could not accept a connection");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 async fn forward_loop(
     host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
@@ -1008,7 +1016,10 @@ async fn forward_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let Ok((local, _addr)) = accepted else { return };
+                let (local, _addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => { accept_failed(error).await; continue }
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     debug!(%target, "forward connection limit reached");
                     continue;
@@ -1048,7 +1059,10 @@ async fn forward_loop_via(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let Ok((local, _addr)) = accepted else { return };
+                let (local, _addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => { accept_failed(error).await; continue }
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     debug!(router = %router.short(), "forward via connection limit reached");
                     continue;
@@ -1119,7 +1133,10 @@ pub(crate) async fn proxy_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let Ok((client, _addr)) = accepted else { return };
+                let (client, _addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => { accept_failed(error).await; continue }
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     debug!("proxy connection limit reached");
                     continue;
