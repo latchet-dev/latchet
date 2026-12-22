@@ -391,6 +391,9 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the network assigned, once registered.
     pub name: Option<String>,
+    /// The name this node asked for, when the network assigned another one
+    /// because it was taken: peers reach this node under [Status::name].
+    pub renamed_from: Option<String>,
     /// This node's network address, once registered.
     pub ip6: Option<Ipv6Addr>,
     /// The network this node joined, once registered.
@@ -410,6 +413,7 @@ impl Status {
             state: ConnectionState::from_core(status.state),
             node_id: NodeId::from_core(status.node_id),
             name: status.name.map(|name| name.as_str().to_owned()),
+            renamed_from: status.renamed_from.map(|name| name.as_str().to_owned()),
             ip6: status.ip6,
             network: status.network.map(NetworkInfo::from_core),
             map_version: status.map_version,

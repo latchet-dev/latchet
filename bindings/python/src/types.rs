@@ -157,6 +157,7 @@ pub struct Status {
     state: String,
     node_id: String,
     name: Option<String>,
+    renamed_from: Option<String>,
     ip6: Option<String>,
     network_id: Option<String>,
     network_suffix: Option<String>,
@@ -171,6 +172,7 @@ impl Status {
             state: state_text(&status.state),
             node_id: status.node_id.to_hex(),
             name: status.name.as_ref().map(|name| name.as_str().to_owned()),
+            renamed_from: status.renamed_from.clone(),
             ip6: status.ip6.map(|ip| ip.to_string()),
             network_id: status.network.as_ref().map(|network| network.id.clone()),
             network_suffix: status
@@ -212,6 +214,13 @@ impl Status {
     #[getter]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// The name asked for, when the network assigned another one because it
+    /// was taken. Peers reach this node under `name`.
+    #[getter]
+    pub fn renamed_from(&self) -> Option<&str> {
+        self.renamed_from.as_deref()
     }
 
     /// This node's network address (IPv6), once the node is registered.

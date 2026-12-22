@@ -102,6 +102,17 @@ async def wait_for_peer(node: latchet.Node, name: str, timeout: float = TIMEOUT)
     raise AssertionError(f"peer {name!r} never appeared in the network map")
 
 
+def peer_online(node: latchet.Node, name: str) -> bool:
+    return any(p.peer.name == name and p.online for p in node.status().peers)
+
+
+async def wait_until(condition, timeout: float = TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        await asyncio.sleep(0.1)
+
+
 async def dial_udp_published(
     node, name: str, port: int, timeout: float = DIAL_TIMEOUT
 ):
@@ -1014,5 +1025,37 @@ def test_duplicate_name_assigns_numbered_suffix():
         async with joined(base) as first, joined(base) as second:
             assert first.name == base
             assert second.name == f"{base}-2"
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_dialing_an_offline_node_says_so_and_names_its_replacement(tmp_path):
+    """A node left offline is named as such, with the node that took its name."""
+
+    async def scenario():
+        base = unique("pygone")
+        async with joined(unique("pycaller")) as caller:
+            old = await latchet.up(name=base, state_dir=str(tmp_path / "old"))
+            await wait_for_peer(caller, base)
+            await old.shutdown()
+            await wait_until(lambda: not peer_online(caller, base))
+
+            with pytest.raises(latchet.LatchetError) as raised:
+                await asyncio.wait_for(caller.dial(base, 80), TIMEOUT)
+            assert raised.value.code == "peer_unreachable"
+            assert f"{base} is offline" in raised.value.message
+
+            new = await latchet.up(name=base, state_dir=str(tmp_path / "new"))
+            try:
+                assert new.name == f"{base}-2"
+                assert new.status().renamed_from == base
+                assert new.status().name == f"{base}-2"
+                await wait_until(lambda: peer_online(caller, f"{base}-2"))
+                with pytest.raises(latchet.LatchetError) as raised:
+                    await asyncio.wait_for(caller.dial(base, 80), TIMEOUT)
+                assert f"{base}-2 is online" in raised.value.message
+            finally:
+                await new.shutdown()
 
     asyncio.run(scenario())
