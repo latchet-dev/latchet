@@ -126,6 +126,7 @@ impl PrivateNames {
                 }
             }
         }
+        names.exact.retain(|name| name != LOCALHOST);
         for list in [
             &mut names.suffixes,
             &mut names.exact,
@@ -154,6 +155,10 @@ impl PrivateNames {
     }
 }
 
+/// Always this machine, also when a node on the network has that name. The node
+/// is reached by its full name.
+const LOCALHOST: &str = "localhost";
+
 /// True when `host` belongs to the private network of this network map and goes
 /// through Latchet; the proxy connects every other host directly.
 ///
@@ -165,7 +170,7 @@ impl PrivateNames {
 /// are not part of it.
 pub fn is_private(map: &Netmap, host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 {
+    if host.is_empty() || host.len() > 253 || host == LOCALHOST {
         return false;
     }
     if let Ok(ip) = host.parse::<Ipv4Addr>() {

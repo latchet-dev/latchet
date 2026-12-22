@@ -219,6 +219,8 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
         let mut entries = Vec::with_capacity(4 * names.len());
         for (full, short, address, address6) in names {
             let address6 = address6.filter(|_| ip6);
+            // That name is this machine for every program on it.
+            let short = short.filter(|name| name != "localhost");
             for name in std::iter::once(full).chain(short) {
                 entries.push((IpAddr::V4(address), name.clone()));
                 if let Some(address6) = address6 {
@@ -1226,6 +1228,17 @@ mod tests {
         assert!(!entries
             .iter()
             .any(|(_, name)| name.split('.').next() == Some("wpad")));
+    }
+
+    #[test]
+    fn a_node_called_localhost_keeps_only_its_full_name() {
+        let mut map = map();
+        map.peers[0].name = NodeName::parse("localhost").expect("name");
+        let full = map.peers[0].name.with_suffix(&map.network.suffix);
+        let names = names_for(&map);
+        let entries = hosts_entries(&map, block(), &names.pinned(), false);
+        assert!(entries.iter().any(|(_, name)| *name == full));
+        assert!(!entries.iter().any(|(_, name)| name == "localhost"));
     }
 
     #[test]

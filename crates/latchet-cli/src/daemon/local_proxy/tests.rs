@@ -201,6 +201,18 @@ fn everything_else_is_public() {
 }
 
 #[test]
+fn localhost_stays_this_machine_when_a_node_has_that_name() {
+    let mut map = map();
+    map.peers[0].name = latchet_proto::identity::NodeName::parse("localhost").expect("name");
+    let full = map.peers[0].name.with_suffix(&map.network.suffix);
+    assert!(!is_private(&map, "localhost"));
+    assert!(!is_private(&map, "LocalHost."));
+    assert!(is_private(&map, &full));
+    let names = PrivateNames::from_netmap(&map);
+    assert!(!names.exact.iter().any(|name| name == "localhost"));
+}
+
+#[test]
 fn a_map_without_routes_or_names_names_only_nodes() {
     let mut map = map();
     map.self_node.routes_out = None;
