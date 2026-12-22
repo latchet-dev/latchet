@@ -18,6 +18,10 @@ on:
         description: Rebuild and push the container images of this release tag (for example v0.2.2) from its source; needs dry_run off
         type: string
         default: ""
+      go_from_tag:
+        description: Publish the Go module that the run of this release tag built (for example v0.2.4) when its own publish-go could not; needs dry_run off
+        type: string
+        default: ""
       publish_missing:
         description: Upload to PyPI and crates.io what the current version is missing there (needs dry_run off; what is already published is skipped)
         type: boolean
@@ -33,13 +37,17 @@ env:
   RUSTUP_TOOLCHAIN: "1.89.0"
 
 jobs:
+  # Publishing the Go module of an earlier tag builds nothing: without these
+  # two jobs everything it would otherwise wait for is skipped.
   pick-mac:
+    if: inputs.go_from_tag == ''
     uses: ./.github/workflows/pick-mac.yml
     permissions:
       contents: read
       actions: read
 
   audit-crates:
+    if: inputs.go_from_tag == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -485,6 +493,13 @@ jobs:
           python3 scripts/go-module-proxy.py dist/mirrors/latchet-go v0.0.0-ci dist/proxy
           ls -l dist/proxy/latchet.dev/latchet/@v
           tar -C dist/mirrors -czf latchet-go-module.tar.gz latchet-go
+      # publish-go repeats this on the tagged tree; here a dry run finds it too.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+      - name: Build a program against the module
+        run: scripts/go-module-link-check.sh dist/mirrors/latchet-go
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: go-module
@@ -498,27 +513,41 @@ jobs:
   # commit's archive (what `go get` will download), before anything is pushed.
   publish-go:
     needs: [audit-crates, assemble-go-module]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') &&
+        needs.audit-crates.result == 'success' && needs.assemble-go-module.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.go_from_tag != '' && !inputs.dry_run))
     runs-on: ubuntu-latest
     environment: release-go
     permissions:
       contents: read
+      actions: read
+    env:
+      RELEASE: ${{ inputs.go_from_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Select the Go module tag
         run: |
-          version="$(sh scripts/go-module-version.sh "$GITHUB_REF_NAME")"
+          version="$(sh scripts/go-module-version.sh "$RELEASE")"
           echo "TAG=v$version" >> "$GITHUB_ENV"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.23"
+          go-version-file: bindings/go/go.mod
           cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.go_from_tag == ''
         with:
           name: go-module
           path: dist
+      - name: Fetch the module that the run of the tag built
+        if: inputs.go_from_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-go-module.sh "$RELEASE" dist
       # GitHub lets one key be a deploy key or an account key, not both, so
       # pushing and signing use two keys.
       - name: Load the keys that push to and sign for latchet-go
@@ -565,17 +594,9 @@ jobs:
       - name: Build a program against exactly what the tag holds
         run: |
           set -euo pipefail
-          mkdir -p check/module check/app
-          git -C repo archive "$TAG" | tar -x -C check/module
-          for platform in linux_amd64 linux_arm64 linux_riscv64 darwin_amd64 darwin_arm64; do
-            test -s "check/module/lib/$platform/liblatchet_ffi.a" || { echo "the tag holds no library for $platform"; exit 1; }
-          done
-          cd check/app
-          go mod init check >/dev/null 2>&1
-          printf 'package main\n\nimport (\n\t"fmt"\n\n\t_ "latchet.dev/latchet"\n)\n\nfunc main() { fmt.Println("linked") }\n' > main.go
-          go mod edit -require=latchet.dev/latchet@v0.0.0 -replace=latchet.dev/latchet=../module
-          go build -o app .
-          ./app
+          mkdir -p check
+          git -C repo archive --prefix=module/ "$TAG" | tar -x -C check
+          scripts/go-module-link-check.sh check/module
       - name: Push the commit and the tag
         run: |
           set -euo pipefail

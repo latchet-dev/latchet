@@ -55,7 +55,7 @@ done
 # Go: the proxy's latest is this release, and a program links against it the way a user builds.
 [ "$(json_field https://proxy.golang.org/latchet.dev/latchet/@latest 'd["Version"]')" = "v$GO_VERSION" ] \
     && ok "Go proxy latest is v$GO_VERSION" || bad "Go proxy latest is v$GO_VERSION"
-check "go get latchet.dev/latchet@v$GO_VERSION builds and links" docker run --rm golang:1.23 sh -c "
+check "go get latchet.dev/latchet@v$GO_VERSION builds and links" docker run --rm golang:1.24 sh -c "
     mkdir /t && cd /t && go mod init t >/dev/null 2>&1 &&
     printf 'package main\nimport (\"fmt\"; _ \"latchet.dev/latchet\")\nfunc main(){fmt.Println(1)}\n' > main.go &&
     go get latchet.dev/latchet@v$GO_VERSION && go build -o x . && ./x"
