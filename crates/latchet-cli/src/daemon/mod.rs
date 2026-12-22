@@ -224,9 +224,17 @@ fn bypass_mark_error(mark: u32, error: &std::io::Error) -> ErrorObject {
 enum SessionEnd {
     /// The daemon stops.
     Stopped,
-    /// `latchet set` saved a change that needs a new start; the preferences
-    /// from before the change, to go back to if the new start fails.
-    Restart(latchet_core::state::NodePreferences),
+    /// `latchet set` saved a change that needs a new start.
+    Restart(Restart),
+}
+
+/// What a restart for a changed setting must remember.
+struct Restart {
+    /// The preferences from before the change, to go back to if the new start
+    /// fails.
+    previous: latchet_core::state::NodePreferences,
+    /// The change asked for TUN mode, so a start without the device fails.
+    require_tun: bool,
 }
 
 /// Runs the daemon until it is stopped.
@@ -241,10 +249,15 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let mut secret_sync = None;
     let mut fallback = None;
     let mut failed_change = None;
+    let mut require_tun = false;
     loop {
-        match run_session(options, failed_change.take(), &mut secret_sync).await {
+        let required = std::mem::take(&mut require_tun);
+        match run_session(options, failed_change.take(), required, &mut secret_sync).await {
             Ok(SessionEnd::Stopped) => return Ok(()),
-            Ok(SessionEnd::Restart(previous)) => fallback = Some(previous),
+            Ok(SessionEnd::Restart(restart)) => {
+                require_tun = restart.require_tun;
+                fallback = Some(restart.previous);
+            }
             Err(error) => {
                 let Some(previous) = fallback.take() else {
                     return Err(error);
@@ -278,11 +291,38 @@ fn permission_hint(
     error.with_hint(hint.trim_end().to_owned())
 }
 
+/// Why `latchet set tun on` did not take, when the node started without the
+/// device.
+fn tun_not_started(access: &view::AccessView) -> Option<ErrorObject> {
+    if access.mode == "tun" {
+        return None;
+    }
+    let reason = access
+        .reason
+        .as_deref()
+        .unwrap_or("the TUN device did not start")
+        .trim_end_matches('.');
+    let code = if access.reason_code.as_deref() == Some("no_permission") {
+        ErrorCode::PermissionDenied
+    } else {
+        ErrorCode::Unsupported
+    };
+    let error = ErrorObject::new(
+        code,
+        format!("TUN mode could not start: {reason}. The settings are unchanged."),
+    );
+    Some(match &access.hint {
+        Some(hint) => error.with_hint(hint.clone()),
+        None => error,
+    })
+}
+
 type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
 
 async fn run_session(
     options: &UpOptions,
     failed_change: Option<ErrorObject>,
+    require_tun: bool,
     secret_sync: &mut Option<SecretSync>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
@@ -660,6 +700,14 @@ async fn run_session(
             return Err(error);
         }
     };
+    if require_tun {
+        if let Some(error) = tun_not_started(&access.view()) {
+            stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+            access_task.stop().await;
+            let _ = node.shutdown().await;
+            return Err(error);
+        }
+    }
 
     // Free heap memory goes back to the system when traffic stops, so a daemon
     // that just moved a large transfer does not stay that big.
@@ -798,7 +846,7 @@ async fn run_session(
     };
     print_stopped(options.json);
     Ok(match restart {
-        Some(previous) => SessionEnd::Restart(previous),
+        Some(restart) => SessionEnd::Restart(restart),
         None => SessionEnd::Stopped,
     })
 }
@@ -1787,7 +1835,7 @@ struct StateInner {
     declared: Mutex<Vec<String>>,
     /// Set when `latchet set` saved a change that needs a new start: the
     /// preferences from before it.
-    restart: Mutex<Option<latchet_core::state::NodePreferences>>,
+    restart: Mutex<Option<Restart>>,
     /// Why the last change could not be applied.
     setting_error: Mutex<Option<ErrorObject>>,
 }
@@ -2969,13 +3017,19 @@ impl DaemonState {
         }
         let before = self.saved_preferences()?;
         let after = change.applied_to(before);
-        if after == before {
+        // Saved as on but not running: start again to try the device once more.
+        let require_tun =
+            change == settings::Change::Tun(true) && self.inner.access.view().mode != "tun";
+        if after == before && !require_tun {
             *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
-        *self.inner.restart.lock().expect("restart") = Some(before);
+        *self.inner.restart.lock().expect("restart") = Some(Restart {
+            previous: before,
+            require_tun,
+        });
         *self.inner.setting_error.lock().expect("setting error") = None;
         let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
@@ -3896,5 +3950,28 @@ mod tests {
         .expect("local_proxy view");
         assert_eq!(local_proxy["enabled"], false);
         drop(shutdown_rx);
+    }
+
+    #[test]
+    fn set_tun_on_fails_when_the_node_started_without_the_device() {
+        let mut access = view::AccessView {
+            mode: String::from("local-proxy"),
+            wanted: String::from("tun"),
+            reason_code: Some(String::from("no_permission")),
+            reason: Some(String::from("this process may not create a TUN device")),
+            hint: Some(String::from("Start the daemon as root.")),
+            ..view::AccessView::default()
+        };
+        let error = tun_not_started(&access).expect("TUN is off");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(
+            error.message.contains("may not create a TUN device")
+                && error.message.contains("unchanged"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.hint, "Start the daemon as root.");
+        access.mode = String::from("tun");
+        assert!(tun_not_started(&access).is_none());
     }
 }

@@ -3486,6 +3486,9 @@ fn print_status(json: bool, status: &StatusView) {
     }
     if let Some(line) = status.access.fallback_line() {
         println!("tun      {line}");
+        if let Some(hint) = &status.access.hint {
+            println!("tun      {hint}");
+        }
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
