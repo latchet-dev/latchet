@@ -267,6 +267,14 @@ impl CrossOrgGate {
         let state_path = dir.join(STATE_FILE);
         let state = GateInner::load_watermarks(&state_path)?;
         let entries = state.revocations.unwrap_or_default();
+        // Inserted, not collected: collecting a set compiles in a stable sort.
+        let mut revocations = Revocations::default();
+        for id in entries.ids {
+            revocations.ids.insert(id);
+        }
+        for subject in entries.subjects {
+            revocations.subjects.insert(subject);
+        }
         let inner = GateInner {
             customer_key,
             vendor_key,
@@ -275,10 +283,7 @@ impl CrossOrgGate {
             authorization_digests: state.authorization_digests,
             customer_revocation_version: state.customer_revocation_version,
             vendor_revocation_version: state.vendor_revocation_version,
-            revocations: Revocations {
-                ids: entries.ids.into_iter().collect(),
-                subjects: entries.subjects.into_iter().collect(),
-            },
+            revocations,
             revocation_overflow: false,
             pending_save: false,
             live: Vec::new(),

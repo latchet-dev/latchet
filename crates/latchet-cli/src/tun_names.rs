@@ -191,7 +191,10 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     names.retain(|(full, _, _, _)| {
         !latchet_proto::identity::is_reserved_label(full.split('.').next().unwrap_or(""))
     });
-    names.sort_by(|left, right| left.0.cmp(&right.0));
+    // A node keeps its name when a custom name says the same.
+    names.sort_unstable_by(|left, right| {
+        (&left.0, left.1.is_none()).cmp(&(&right.0, right.1.is_none()))
+    });
     names.dedup_by(|left, right| left.0 == right.0);
     let over_limit = names.len() > MAX_HOSTS_NAMES;
     let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
@@ -208,7 +211,10 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     // A custom name shares its target's address, and a reverse lookup through
     // the hosts file answers with the first name on an address: node names go
     // first so that answer is the node's full name, as the answerer's is.
-    names.sort_by_key(|(_, short, _, _)| short.is_none());
+    let (mut names, custom): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|(_, short, _, _)| short.is_some());
+    names.extend(custom);
     let lines = |names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)>| {
         let mut entries = Vec::with_capacity(4 * names.len());
         for (full, short, address, address6) in names {

@@ -461,10 +461,14 @@ impl NetworkLock {
     }
 
     pub(crate) fn peer_session_deadlines(&self) -> BTreeMap<NodeId, u64> {
-        self.verified
-            .iter()
-            .filter_map(|(&key, peer)| peer.not_after.map(|deadline| (key, deadline)))
-            .collect()
+        // Inserted, not collected: collecting a map compiles in a stable sort.
+        let mut deadlines = BTreeMap::new();
+        for (&key, peer) in &self.verified {
+            if let Some(deadline) = peer.not_after {
+                deadlines.insert(key, deadline);
+            }
+        }
+        deadlines
     }
 
     /// The proof this node sends with its first registration.
