@@ -807,13 +807,10 @@ async fn run_udp_forward(
             Some(Ok(source)) = tasks.join_next() => {
                 associations.remove(&source);
             }
-            received = socket.recv_from(&mut buffer) => {
-                let (len, source) = match received {
-                    Ok(datagram) => datagram,
-                    Err(error) => {
-                        debug!(%error, "the UDP forward stopped");
-                        return;
-                    }
+            received = crate::sys::local_dns::receive(&socket, &mut buffer) => {
+                let Some((len, source)) = received else {
+                    debug!("the UDP forward stopped: its socket failed");
+                    return;
                 };
                 if len > latchet_core::udp::MAX_PAYLOAD {
                     node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));

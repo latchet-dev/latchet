@@ -49,7 +49,7 @@ pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>,
 pub(super) const RECEIVE_BUFFER: usize = 4096;
 
 /// Receives the next datagram; `None` once the socket is unusable.
-pub(super) async fn receive(
+pub(crate) async fn receive(
     socket: &tokio::net::UdpSocket,
     buffer: &mut [u8],
 ) -> Option<(usize, std::net::SocketAddr)> {
