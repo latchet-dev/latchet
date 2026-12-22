@@ -14,6 +14,9 @@ import (
 const (
 	// defaultTimeout is the deadline of a control call that does not carry one.
 	defaultTimeout = 30 * time.Second
+	// upTimeout is the same for joining. It is longer than the node's own limit
+	// of 30 seconds, whose error says what went wrong.
+	upTimeout = 2 * time.Minute
 	// maxTimeout is the longest deadline the C ABI accepts.
 	maxTimeout = 10 * time.Minute
 
@@ -163,11 +166,15 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	limit := options.Timeout
+	if limit <= 0 {
+		limit = upTimeout
+	}
 	native := upOptions{
 		joinToken: options.JoinToken,
 		stateDir:  options.StateDir,
 		name:      options.Name,
-		timeoutMS: timeoutMilliseconds(ctx, options.Timeout),
+		timeoutMS: timeoutMilliseconds(ctx, limit),
 	}
 	if options.Ephemeral {
 		native.flags |= flagEphemeral

@@ -28,7 +28,6 @@ import (
 )
 
 const (
-	upTimeout         = 2 * time.Minute
 	closeTimeout      = 10 * time.Second
 	waitClosedTimeout = time.Minute
 
