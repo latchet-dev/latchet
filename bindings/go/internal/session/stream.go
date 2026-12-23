@@ -120,13 +120,18 @@ func isTimeout(err error) bool {
 	return ok && timeout.Timeout()
 }
 
-// Read implements net.Conn.
+// Read implements net.Conn. The engine can return the last bytes together with
+// the end; a TCP connection never does, and callers that look at the error
+// first would lose them. The next read reports the error again.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.read(p)
 	if err != nil {
 		if err = s.explain(err); !isTimeout(err) {
 			s.end(readOver)
 		}
+	}
+	if n > 0 {
+		return n, nil
 	}
 	return n, err
 }

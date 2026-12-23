@@ -258,6 +258,41 @@ func TestStreamCarriesBothDirectionsAndItsEnd(t *testing.T) {
 	}
 }
 
+// Callers written for TCP give up on any error, so the last bytes must not
+// come together with the end.
+func TestLastBytesComeBeforeTheEnd(t *testing.T) {
+	service, client := pair(t)
+	listener, failed := service.ListenTCP(80, nil)
+	if failed != nil {
+		t.Fatal(failed)
+	}
+	go func() {
+		for {
+			in, err := listener.Accept(nil)
+			if err != nil {
+				return
+			}
+			_, _ = in.Stream.Write([]byte("hello"))
+			_ = in.Stream.Close()
+		}
+	}()
+	for range 20 {
+		stream, failed := client.DialTCP(context.Background(), service.id.ID, 80, true)
+		if failed != nil {
+			t.Fatal(failed)
+		}
+		time.Sleep(20 * time.Millisecond)
+		buffer := make([]byte, 64)
+		if n, err := stream.Read(buffer); string(buffer[:n]) != "hello" || err != nil {
+			t.Fatalf("the data: %q, %v", buffer[:n], err)
+		}
+		if n, err := stream.Read(buffer); n != 0 || err != io.EOF {
+			t.Fatalf("the end: %d, %v", n, err)
+		}
+		_ = stream.Close()
+	}
+}
+
 // The peer decides, whatever the dialler's own map says, and what it answers
 // must not tell a peer without access which ports exist.
 func TestInboundChecks(t *testing.T) {
