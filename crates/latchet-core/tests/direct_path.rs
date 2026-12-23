@@ -916,6 +916,29 @@ fn a_new_source_port_does_not_buy_more_signature_checks() {
 }
 
 #[test]
+fn many_peers_behind_one_address_do_not_use_up_each_others_allowance() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let now = Instant::now();
+    let peers: Vec<Node> = (0..250u16)
+        .map(|index| Node::new(2 + index as u8, &format!("198.51.100.20:{}", 5000 + index)))
+        .collect();
+    let entries = peers
+        .iter()
+        .enumerate()
+        .map(|(index, peer)| peer_entry(index, peer, &[], None))
+        .collect();
+    me.state.on_netmap(now, &netmap(&me, entries));
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+    for peer in &peers {
+        let message = ping(peer, me.id, [5; 12], unix_now(), me.addr);
+        let _ = me.state.on_path_datagram(now, peer.addr, &message);
+    }
+    // The probes sent back have a limit of their own, so only answers count.
+    assert_eq!(me.state.stats().pongs_sent, 250);
+}
+
+#[test]
 fn an_answer_to_no_probe_costs_no_signature_check() {
     let mut me = Node::new(1, "192.0.2.10:4000");
     let peer = Node::new(2, "198.51.100.20:5000");

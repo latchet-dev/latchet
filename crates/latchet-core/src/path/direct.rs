@@ -287,6 +287,11 @@ impl Bucket {
         self.tokens = (self.tokens - 1.0).max(0.0);
     }
 
+    /// Puts one token back.
+    fn refund(&mut self) {
+        self.tokens = (self.tokens + 1.0).min(self.capacity);
+    }
+
     /// Takes one token if one is available.
     fn allow(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
@@ -374,6 +379,15 @@ impl SourceLimiter {
         self.entries
             .get_mut(&source)
             .is_some_and(|entry| entry.bucket.allow(now))
+    }
+
+    /// Gives back the token of a message that proved to be genuine. What the
+    /// bucket bounds is the work spent on forged ones; the peers behind one
+    /// address would otherwise use up each other's allowance.
+    fn refund(&mut self, source: RateSource) {
+        if let Some(entry) = self.entries.get_mut(&source) {
+            entry.bucket.refund();
+        }
     }
 }
 
@@ -2048,10 +2062,8 @@ impl DirectPath {
             self.stats.dropped_unexpected += 1;
             return;
         }
-        if !self
-            .source_limiter
-            .allow(now, RateSource::of(source, relayed_from))
-        {
+        let rate_source = RateSource::of(source, relayed_from);
+        if !self.source_limiter.allow(now, rate_source) {
             self.stats.dropped_rate_limited += 1;
             return;
         }
@@ -2117,6 +2129,7 @@ impl DirectPath {
             self.stats.dropped_replayed_ping += 1;
             return;
         }
+        self.source_limiter.refund(rate_source);
 
         // The answer goes back the way the question came, so a relayed PING is
         // answered through the relay and a direct one straight to its source.
@@ -2146,10 +2159,6 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, RateSource::of(source, None)) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if pong.from == self.local || !self.map.contains_key(&pong.from) {
             self.stats.dropped_not_in_map += 1;
             return;
@@ -2170,10 +2179,16 @@ impl DirectPath {
             self.stats.dropped_unexpected += 1;
             return;
         };
+        let rate_source = RateSource::of(source, None);
+        if !self.source_limiter.allow(now, rate_source) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
         if !verify(pong.from, &pong.signing_bytes(), &pong.sig) {
             self.stats.dropped_bad_signature += 1;
             return;
         }
+        self.source_limiter.refund(rate_source);
         let Some(mut state) = self.peers.remove(&pong.from) else {
             return;
         };
