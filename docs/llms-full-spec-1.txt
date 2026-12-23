@@ -28,6 +28,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](spec/lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](spec/approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](spec/cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [Sharing a node](spec/sharing.md) | Sharing one node into another network: the share, policy, network maps, names, relays, security |
 | [Multi-replica services](spec/multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](spec/errors.md) | Complete wire error code table and numeric code mappings |
 
@@ -47,7 +48,7 @@ literally in the fields that use them.
 | relay | Forwards opaque packets between nodes that cannot reach each other directly |
 | peer relay | An eligible daemon node that forwards opaque packets for its own network over its existing data-plane UDP socket |
 | node | A process that joined the network through the SDK or the daemon |
-| peer | Another node in the same network, as seen by a node |
+| peer | Another node, as seen by a node. It is of the same network unless one of the two is shared ([Sharing a node](spec/sharing.md)) |
 | NodeId | A node's identity: its ed25519 public key |
 | control channel | The mTLS/TCP connection from a node to the server |
 | session | The QUIC connection between two nodes |
@@ -1117,6 +1118,23 @@ the maps of this connection. Parameters: `{}`. Result: `{}`.
 
 Errors: `invalid_params`, `unknown_method` (from older servers).
 
+### 6.15 `accept_shared_peers`
+
+Tells the control plane that this node understands peers of other networks
+([Sharing a node](spec/sharing.md)). Parameters: `{}`. Result: `{}`.
+
+* A node calls it once per connection, before `watch_netmap`, and does not wait
+  for the answer.
+* Only a connection that called it receives a peer or relay marked `shared`, or
+  a relay ticket with `xn`.
+* The control plane remembers the declaration for the node. `watch_netmap` on a
+  connection that did not call it clears it.
+* The declaration shares nothing. Only an administrator can share a node.
+* A control plane that serves one network, like `latchet-server`, and an older
+  one answer `unknown_method` and keep the connection open.
+
+Errors: `invalid_params`, `unknown_method`.
+
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
 create public ingress.
@@ -1424,6 +1442,7 @@ even when both `allow_in` and `allow_out` are empty.
 | `allow_in` | array of string | `0..256` | Ports this peer may reach on this node |
 | `allow_out` | array of string | `0..256` | Ports this node may reach on this peer |
 | `offers` | array of string | optional, sorted, unique | Peer-advertised consented roles; the only role is `router` |
+| `shared` | bool | optional | `true` for a node of another network that this node is shared with (absent = `false`); see [Sharing a node](spec/sharing.md) section 4 |
 
 Endpoint kinds rank as `host` (0), `reflexive` (1), `manual` (2); duplicate or
 unsorted endpoints are invalid.
@@ -1446,6 +1465,10 @@ unsorted endpoints are invalid.
 | `udp` | array of string | `0..2` | UDP endpoints (`<ip>:<port>` or `[<ipv6>]:<port>` with `ipv6`) |
 | `tcp` | array of string | `0..2` | TCP/TLS fallback endpoints |
 | `region` | string | `1..32` chars `[a-z0-9-]` | Operator region label |
+| `shared` | bool | optional | `true` for a relay that is only there to reach nodes of other networks (absent = `false`). A node MUST NOT choose it as its home relay |
+
+`shared` appears in either list only on a connection that called
+`accept_shared_peers` ([Control channel](spec/control.md) section 6.15).
 
 At least one of `udp` or `tcp` is non-empty.
 
@@ -1564,7 +1587,9 @@ Sorted strictly ascending by `(entry, exit)`, unique, at most 1024 entries:
 Servers push new maps within 1 second of state changes (registration, disconnect,
 endpoint/service/policy/relay/ingress changes, or ticket refresh). Nodes MUST
 ignore updates with `version <= applied_version` (unless sent in response to
-`netmap_resync`) and enforce newly applied maps within 5 seconds.
+`netmap_resync`) and enforce newly applied maps within 5 seconds. A node that
+dropped the peers of other networks on its own applies a map of the same version
+again ([Sharing a node](spec/sharing.md) section 7.1).
 
 ## 6. Validation by the node
 
@@ -1599,6 +1624,10 @@ higher-version map is applied ([Network lock (experimental)](spec/lock.md) secti
 10. Present `multihop_offers` lists have <= 1024 entries sorted by
     `(entry, exit)` naming distinct relays from `relays[]` with `share` in
     `0..=1000`.
+11. A peer with `shared` has no tags and no `offers` and is not named by a
+    route, a custom name or a public ingress entry, and the network is not
+    locked ([Sharing a node](spec/sharing.md) section 4.3). This holds for a full map
+    and for the result of every delta.
 
 ## 7. Incremental delivery
 
@@ -1664,13 +1693,19 @@ At most 4096 rules per document. Policy is the unordered union of all rules
 
 | Form | Matches |
 |---|---|
-| `*` | every node |
+| `*` | every node of this network |
 | `tag:<t>` | every node carrying tag `<t>` |
 | `node:<name>` | node with assigned name `<name>` |
+| `shared:<name>` | the node of another network that is shared into this one under `<name>` |
 
 `<t>` and `<name>` follow node-name grammar (`1..63` chars `[a-z0-9-]`, no
 leading or trailing `-`, [Identity and credentials](spec/identity.md)). Invalid syntax produces
 `invalid_policy`.
+
+`shared:` is allowed only in `rules[].dst` and `tests[].dst`, and is the only
+selector that matches a node of another network ([Sharing a node](spec/sharing.md)
+section 3). A control plane without sharing, like `latchet-server`, refuses a
+document that uses it.
 
 ### 2.2 Port specifications
 

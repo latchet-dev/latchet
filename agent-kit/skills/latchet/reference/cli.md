@@ -217,6 +217,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   "control_kx": "X25519MLKEM768",
   "ready": true,
   "peers": 2,
+  "shared_peers": 0,
   "published": 1,
   "router": false,
   "routes_waiting": ["crm-db"],
@@ -262,6 +263,7 @@ Output of `latchet peers --json`, one peer shown:
       "name": "db",
       "ip6": "fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
       "tun_addr": "100.127.86.240",
+      "shared": false,
       "online": true,
       "path": "direct",
       "rtt_ms": 3,
@@ -279,6 +281,9 @@ Output of `latchet peers --json`, one peer shown:
 connection and of the live session with that peer: `X25519MLKEM768` is the
 post-quantum hybrid, `X25519` is the classical group a node or peer without
 the hybrid falls back to. `kx` is absent while there is no session.
+A peer with `shared` set is a node of another network that this node is shared
+with. `shared_peers` counts them. `latchet peers` marks them `(from another
+network)`.
 `notice` is a message for the person running the node, for example that the
 node's protocol version will stop being supported. `latchet status` prints it as
 a `notice` line. It is absent when there is nothing to say.

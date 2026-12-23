@@ -109,6 +109,7 @@ even when both `allow_in` and `allow_out` are empty.
 | `allow_in` | array of string | `0..256` | Ports this peer may reach on this node |
 | `allow_out` | array of string | `0..256` | Ports this node may reach on this peer |
 | `offers` | array of string | optional, sorted, unique | Peer-advertised consented roles; the only role is `router` |
+| `shared` | bool | optional | `true` for a node of another network that this node is shared with (absent = `false`); see [Sharing a node](sharing.md) section 4 |
 
 Endpoint kinds rank as `host` (0), `reflexive` (1), `manual` (2); duplicate or
 unsorted endpoints are invalid.
@@ -131,6 +132,10 @@ unsorted endpoints are invalid.
 | `udp` | array of string | `0..2` | UDP endpoints (`<ip>:<port>` or `[<ipv6>]:<port>` with `ipv6`) |
 | `tcp` | array of string | `0..2` | TCP/TLS fallback endpoints |
 | `region` | string | `1..32` chars `[a-z0-9-]` | Operator region label |
+| `shared` | bool | optional | `true` for a relay that is only there to reach nodes of other networks (absent = `false`). A node MUST NOT choose it as its home relay |
+
+`shared` appears in either list only on a connection that called
+`accept_shared_peers` ([Control channel](control.md) section 6.15).
 
 At least one of `udp` or `tcp` is non-empty.
 
@@ -249,7 +254,9 @@ Sorted strictly ascending by `(entry, exit)`, unique, at most 1024 entries:
 Servers push new maps within 1 second of state changes (registration, disconnect,
 endpoint/service/policy/relay/ingress changes, or ticket refresh). Nodes MUST
 ignore updates with `version <= applied_version` (unless sent in response to
-`netmap_resync`) and enforce newly applied maps within 5 seconds.
+`netmap_resync`) and enforce newly applied maps within 5 seconds. A node that
+dropped the peers of other networks on its own applies a map of the same version
+again ([Sharing a node](sharing.md) section 7.1).
 
 ## 6. Validation by the node
 
@@ -284,6 +291,10 @@ higher-version map is applied ([Network lock (experimental)](lock.md) section 5)
 10. Present `multihop_offers` lists have <= 1024 entries sorted by
     `(entry, exit)` naming distinct relays from `relays[]` with `share` in
     `0..=1000`.
+11. A peer with `shared` has no tags and no `offers` and is not named by a
+    route, a custom name or a public ingress entry, and the network is not
+    locked ([Sharing a node](sharing.md) section 4.3). This holds for a full map
+    and for the result of every delta.
 
 ## 7. Incremental delivery
 

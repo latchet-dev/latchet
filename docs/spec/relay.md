@@ -88,7 +88,8 @@ UDP or TLS fallback from an authenticated session whose ticket grants `mh: true`
 when `(u64_be(SHA-256(sender_network[8] || entry[8] || exit[8])[0..8]) % 1000) < share`.
 Intermediate relays decrement `remaining_hops` (`2 -> 1`) and forward along
 pinned neighbor links; exit relays (`exit == local_relay`) verify an active
-destination session for `dst` matching `sender_network`, dropping silently if
+destination session for `dst` whose network, or a network in its `xn`, matches
+`sender_network`, dropping silently if
 absent (never sending `PEER_GONE` across inter-relay links) and delivering `0x27
 RECV` on match.
 
@@ -183,6 +184,7 @@ Strict JSON `<= 512` bytes requiring `node`, `net`, `exp`, plus optional:
 | `aud` | `1..4` pool names (`1..32` chars `[a-z0-9-]`); unpooled relays reject `aud`, pooled relays require matching pool name |
 | `mh` | boolean; `true` enables multihop forwarding |
 | `cp` | integer `0..255` constraint profile (valid only with `mh: true`) |
+| `xn` | `1..8` network ids, sorted by their text, unique and different from `net`: the networks this node is shared into ([Sharing a node](sharing.md) section 6) |
 
 `ticket_sig` covers `relay-ticket/1 || 0x00 || payload_bytes`
 ([signing purposes](README.md#ed25519-signing-purposes)). Platform relays MUST
@@ -202,7 +204,11 @@ default `5`) sets the relay's announced keepalive cadence.
   same `net` receive opaque `RECV` (`0x27`); absent peers trigger `PEER_GONE`
   with the `SEND` nonce and `dst` (at most 1/s per `(src, dst)` and 10/s per
   `src`).
-* Cross-network forwarding (`src.net != dst.net`) is strictly forbidden.
+* Between two networks a relay forwards only when one of the two sessions names
+  the other's network in the `xn` of its ticket ([Sharing a
+  node](sharing.md) section 6). The session of the same network comes first.
+  In every other case the answer is the same as for an absent peer.
+* Traffic counts against the network of the sender.
 * Relays MUST NOT inspect, alter, cache, or queue `SEND` payloads.
 * Peer-relay chaining ([Peer relay](peer-relay.md) section 6) carries
   encapsulated peer-relay messages inside standard platform `SEND` / `RECV`

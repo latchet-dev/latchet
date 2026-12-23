@@ -25,6 +25,7 @@ is this node's `ip6`. The header also carries:
 |---|---|
 | `0xE0` | the peer's node name, UTF-8, 1..=63 bytes |
 | `0xE1` | one peer tag, UTF-8, one TLV per tag, at most 16 |
+| `0xE2` | `0x01` when the peer is a node of another network that this node is shared with, otherwise absent |
 
 See the [local services specification](<DOCS_URL>/spec/local-services.md) for
 the wire format.

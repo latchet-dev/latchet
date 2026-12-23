@@ -99,7 +99,7 @@ Payloads above `latchet::MAX_UDP_PAYLOAD` (65,507 bytes) fail with
 node.node_id();               // NodeId
 node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
-node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6 }
+node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
@@ -314,8 +314,8 @@ async with await httpx_client(node) as client:
 ```
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
-`{"key", "name", "tags", "ip6"}` or `None` when the request did not come through
-the exposed service.
+`{"key", "name", "tags", "ip6", "shared"}` or `None` when the request did not
+come through the exposed service.
 
 ## UDP
 
@@ -758,6 +758,8 @@ A build without cgo has these differences:
 - It refuses a [locked network](spec/lock.md): `Up` fails with `unsupported`,
   for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
+- It cannot be [shared into another network](spec/sharing.md). It can
+  reach a node that another network shares with its own.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or
   `unknown` when the build did not record one.
 
@@ -1337,6 +1339,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   "control_kx": "X25519MLKEM768",
   "ready": true,
   "peers": 2,
+  "shared_peers": 0,
   "published": 1,
   "router": false,
   "routes_waiting": ["crm-db"],
@@ -1382,6 +1385,7 @@ Output of `latchet peers --json`, one peer shown:
       "name": "db",
       "ip6": "fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
       "tun_addr": "100.127.86.240",
+      "shared": false,
       "online": true,
       "path": "direct",
       "rtt_ms": 3,
@@ -1399,6 +1403,9 @@ Output of `latchet peers --json`, one peer shown:
 connection and of the live session with that peer: `X25519MLKEM768` is the
 post-quantum hybrid, `X25519` is the classical group a node or peer without
 the hybrid falls back to. `kx` is absent while there is no session.
+A peer with `shared` set is a node of another network that this node is shared
+with. `shared_peers` counts them. `latchet peers` marks them `(from another
+network)`.
 `notice` is a message for the person running the node, for example that the
 node's protocol version will stop being supported. `latchet status` prints it as
 a `notice` line. It is absent when there is nothing to say.

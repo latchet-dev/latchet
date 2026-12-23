@@ -189,6 +189,7 @@ When not, neither does.
 
 `home_relay` is the viewer's entry for the peer's home relay, or, when the
 viewer does not have that relay, the relay with the lowest id that both have.
+The relays added to `S`'s list below count as relays of `S`.
 
 Two networks may be served by different relays. When the lists of `S` and `Y`
 have no relay in common, the control plane adds to `relays[]` of `S` the relay of
@@ -264,7 +265,7 @@ a name gets it, and the foreign node is numbered instead.
 ## 6. Relays
 
 The ticket of `S` gains the optional claim `xn`: `1..8` network ids in text
-form, sorted, unique and different from `net`. They are the networks `S` is
+form, sorted by that text, unique and different from `net`. They are the networks `S` is
 shared into. No other node's ticket changes, and the payload stays within 512
 bytes. A relay rejects a malformed `xn` with `ticket_invalid`.
 
@@ -295,8 +296,8 @@ accepts a session only from a key in its applied map, on ports that map allows.
 
 ### 7.1 Ending access
 
-After a share is ended or its ports are narrowed, the control plane sends the
-new maps within 1 second and a connected `S` enforces them within 5 seconds:
+After a share is ended or its ports are narrowed, the control plane sends `S` its
+new map within 1 second and a connected `S` enforces it within 5 seconds:
 connections on ports no longer shared are reset, and connections of a removed
 peer are closed. `S` enforces this alone; nothing depends on the receiver's
 nodes.
@@ -306,8 +307,9 @@ foreign peer when the relay ticket of its applied map expires, checked by a
 timer as well as on wake from sleep, before it accepts another stream. The time
 left is `exp - server_time` of the map, counted from its arrival; elapsed time is
 the larger of the monotonic and the wall clock difference, so sleep counts and a
-wrong clock does not matter. This is a local change that keeps the applied
-version; the next map brings the peers back. A ticket lives at most 1 hour, so
+wrong clock does not matter. A map that carries the same ticket again does not
+extend the time. This is a local change that keeps the applied version, so `S`
+applies the next map even when it has that version, and the peers are back. A ticket lives at most 1 hour, so
 ending a share takes effect within about an hour in the worst case. Peers of
 `S`'s own network are not affected.
 

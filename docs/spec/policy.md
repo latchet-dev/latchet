@@ -49,13 +49,19 @@ At most 4096 rules per document. Policy is the unordered union of all rules
 
 | Form | Matches |
 |---|---|
-| `*` | every node |
+| `*` | every node of this network |
 | `tag:<t>` | every node carrying tag `<t>` |
 | `node:<name>` | node with assigned name `<name>` |
+| `shared:<name>` | the node of another network that is shared into this one under `<name>` |
 
 `<t>` and `<name>` follow node-name grammar (`1..63` chars `[a-z0-9-]`, no
 leading or trailing `-`, [Identity and credentials](identity.md)). Invalid syntax produces
 `invalid_policy`.
+
+`shared:` is allowed only in `rules[].dst` and `tests[].dst`, and is the only
+selector that matches a node of another network ([Sharing a node](sharing.md)
+section 3). A control plane without sharing, like `latchet-server`, refuses a
+document that uses it.
 
 ### 2.2 Port specifications
 
