@@ -3030,7 +3030,7 @@ impl PathLayer {
                 .iter()
                 .map(|(_, addr)| *addr)
                 .collect();
-            relays.sort_unstable();
+            latchet_proto::sort::sort(&mut relays);
             relays.dedup();
             relays.truncate(MAX_ROUTE_CHECKS);
             relays
@@ -3697,7 +3697,7 @@ fn build_local_candidates(
         }
     }
     let mut hosts: Vec<EndpointAddr> = candidates.iter().map(|endpoint| endpoint.addr).collect();
-    hosts.sort_unstable();
+    latchet_proto::sort::sort(&mut hosts);
     for addr in observed {
         // A relay that saw this node over IPv6 cannot report the source
         // address in its IPv4 field; that placeholder is not a candidate.

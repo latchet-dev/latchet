@@ -22,6 +22,7 @@ use latchet_proto::lock::{self, ChainCheck, ChainStatus, MemberDeclaration, Sign
 use latchet_proto::netmap::{IngressEndpoint, Netmap};
 use latchet_proto::policy::{AllowList, NodeIdent, PolicyDocument, PortSpec, Selector};
 use latchet_proto::routes::{RouteIn, RouteOut};
+use latchet_proto::sort::{sort, sort_by};
 
 /// File the pinned lock material and the highest accepted policy version are
 /// persisted to.
@@ -900,7 +901,7 @@ impl NetworkLock {
             if map.self_node.tags.contains(tag) {
                 keys.push(map.self_node.key)
             }
-            keys.sort_unstable();
+            sort(&mut keys);
             if !keys.is_empty() {
                 names.push(NameEntry {
                     name,
@@ -927,7 +928,7 @@ impl NetworkLock {
                 names.push(entry);
             }
         }
-        names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        sort_by(&mut names, |a, b| a.name.cmp(&b.name));
         map.names = (!names.is_empty()).then_some(names);
         map.validate().map_err(|_| LockReject::UnusableMap)?;
         self.commit_policy(&policy, &digest)?;
@@ -1082,7 +1083,7 @@ fn load_proof(saved: &LockStateFile) -> Result<(lock::Grant, MemberDeclaration),
 /// Sorted, deduplicated tags, the form a map carries.
 fn sorted_tags(tags: &[Tag]) -> Vec<Tag> {
     let mut out = tags.to_vec();
-    out.sort_unstable();
+    sort(&mut out);
     out.dedup();
     out
 }
@@ -1153,7 +1154,7 @@ fn local_routes(
             continue;
         }
         let mut targets = route.targets.clone();
-        targets.sort_unstable();
+        sort(&mut targets);
         targets.dedup();
         if route
             .src
@@ -1200,8 +1201,8 @@ fn local_routes(
             }
         }
     }
-    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    incoming.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    sort_by(&mut out, |left, right| left.name.cmp(&right.name));
+    sort_by(&mut incoming, |left, right| left.name.cmp(&right.name));
     (out, incoming)
 }
 
@@ -1249,7 +1250,7 @@ fn local_ingress(
             expires_at,
         });
     }
-    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    sort_by(&mut out, |left, right| left.name.cmp(&right.name));
     out
 }
 

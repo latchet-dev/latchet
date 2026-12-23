@@ -1062,7 +1062,7 @@ impl DirectPath {
             .values()
             .filter_map(|state| state.selected)
             .collect();
-        paths.sort_unstable();
+        latchet_proto::sort::sort(&mut paths);
         paths.dedup();
         paths
     }
@@ -2809,7 +2809,9 @@ pub(crate) fn select_bounded_candidates(
             unique.push(endpoint.clone());
         }
     }
-    unique.sort_unstable_by_key(|endpoint| publish_sort_key_with(endpoint, hints));
+    latchet_proto::sort::sort_by(&mut unique, |left, right| {
+        publish_sort_key_with(left, hints).cmp(&publish_sort_key_with(right, hints))
+    });
     if unique.len() <= MAX_CANDIDATES {
         return unique;
     }
