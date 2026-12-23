@@ -503,8 +503,12 @@ pub enum ExposeAction {
     /// number and forwarded to the same port of the local host; either every
     /// port is published or none is. A list takes no --as, and --target is then
     /// only HOST.
+    ///
+    /// The word all publishes every TCP port of this machine, including services
+    /// that listen only on 127.0.0.1 and services started later. The network
+    /// policy still decides who may connect. Stop it with expose del all.
     Add {
-        /// Local port of the service, or a list or range of ports.
+        /// Local port of the service, a list or range of ports, or all.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// Local service as HOST:PORT, the same as --target. Without it the
@@ -530,6 +534,9 @@ pub enum ExposeAction {
         /// tags. A local service that does not read the header will fail on it.
         #[arg(long)]
         proxy_protocol: bool,
+        /// What an unquoted * turns into: the shell passes file names.
+        #[arg(hide = true)]
+        extra: Vec<String>,
     },
     /// List the ports this node publishes; the same as expose with no subcommand.
     #[command(visible_alias = "ls")]
@@ -539,15 +546,19 @@ pub enum ExposeAction {
     /// PORTS is the published port, or a list or range such as 47984,47989 or
     /// 47998-48000. The port is also removed from the saved set, so it does not
     /// come back at the next start. A port declared with --expose or a config
-    /// file is changed there instead.
+    /// file is changed there instead. The word all undoes expose add all and
+    /// leaves ports published on their own as they are.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Published port, or a list or range of ports.
+        /// Published port, a list or range of ports, or all.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// The ports are UDP ports.
         #[arg(long)]
         udp: bool,
+        /// What an unquoted * turns into: the shell passes file names.
+        #[arg(hide = true)]
+        extra: Vec<String>,
     },
 }
 
@@ -1384,8 +1395,23 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     target,
                     udp,
                     proxy_protocol,
+                    extra,
                 }),
         } => {
+            // More than PORTS and TARGET, or a first word that is neither a port
+            // nor a list, is a * the shell expanded.
+            refuse_file_names(&ports, &extra)?;
+            if is_all(&ports) {
+                all_takes_no_options(
+                    udp,
+                    as_port.is_some() || target.is_some() || target_arg.is_some() || proxy_protocol,
+                )?;
+                let answer: Value =
+                    protocol::call_typed_once(&state_dir, Method::ExposeAll, json!({ "on": true }))
+                        .await?;
+                print_expose_all(json, &answer);
+                return Ok(ExitCode::SUCCESS);
+            }
             let target = target.or(target_arg);
             if udp && proxy_protocol {
                 return Err(ErrorObject::new(
@@ -1507,8 +1533,28 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
-            action: Some(ExposeAction::Del { ports, udp }),
+            action: Some(ExposeAction::Del { ports, udp, extra }),
         } => {
+            refuse_file_names(&ports, &extra)?;
+            if is_all(&ports) {
+                all_takes_no_options(udp, false)?;
+                let answer: Value = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExposeAll,
+                    json!({ "on": false }),
+                )
+                .await?;
+                if json {
+                    print_json(&answer);
+                } else if answer["changed"] == json!(true) {
+                    println!(
+                        "stopped    all TCP ports; ports published on their own stay published"
+                    );
+                } else {
+                    println!("nothing to stop; expose add all was not active");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let ports = parse_port_list(&ports)?;
             let views: Vec<ExposeView> = protocol::call_typed_once(
                 &state_dir,
@@ -2815,6 +2861,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             routes_waiting: Vec::new(),
             peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: state_dir.display().to_string(),
             socket: String::new(),
             started_unix: 0,
@@ -3045,6 +3092,51 @@ fn forward_plan(
 /// A plain number keeps the single-port path, so its behavior does not change.
 fn is_port_list(text: &str) -> bool {
     text.contains(',') || text.contains('-')
+}
+
+/// Whether the ports argument of `latchet expose` means every TCP port.
+fn is_all(ports: &str) -> bool {
+    ports == "all" || ports == "*"
+}
+
+/// Catches `latchet expose add *` without quotes: the shell replaced the star
+/// with the names of the files in the current directory.
+fn refuse_file_names(ports: &str, extra: &[String]) -> Result<(), ErrorObject> {
+    let looks_like_ports = ports
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == '-');
+    if extra.is_empty() && (is_all(ports) || looks_like_ports) {
+        return Ok(());
+    }
+    let message = if extra.is_empty() {
+        format!("\"{ports}\" is not a port number.")
+    } else {
+        String::from("Too many arguments; a * without quotes becomes a list of file names.")
+    };
+    Err(
+        ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+            "Write ports as 47984, 47984,47989 or 47998-48000, or the word all for every TCP port.",
+        ),
+    )
+}
+
+/// `all` is TCP only and always means the same port of 127.0.0.1.
+fn all_takes_no_options(udp: bool, others: bool) -> Result<(), ErrorObject> {
+    if udp {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "all covers TCP ports only: without a connection there is no way to tell whether a UDP port has a service.",
+        )
+        .with_hint("Name the UDP ports, for example latchet expose add 9000 --udp."));
+    }
+    if others {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "all takes no other options: every port goes to the same port of 127.0.0.1.",
+        )
+        .with_hint("Publish a port that needs another target or a header on its own; it takes precedence over all."));
+    }
+    Ok(())
 }
 
 /// Reads `47984`, `47984,47989`, `47998-48000` and mixes of them.
@@ -3445,10 +3537,16 @@ fn set_saved(
 
 fn print_expose_list(json: bool, services: &ServicesView) {
     if json {
-        print_json(&services.expose);
+        let mut entries: Vec<Value> = services.expose.iter().map(|view| json!(view)).collect();
+        if services.all_tcp {
+            entries.push(json!({ "proto": "tcp", "all": true, "local": "127.0.0.1" }));
+        }
+        print_json(&entries);
         return;
     }
-    if services.published.is_empty() {
+    if services.all_tcp {
+        println!("{ALL_TCP_LINE}");
+    } else if services.published.is_empty() {
         println!("no ports are published");
     }
     for published in &services.published {
@@ -3513,6 +3611,9 @@ fn print_status(json: bool, status: &StatusView) {
     println!("map      version {}", status.map_version);
     println!("peers    {}", status.peers);
     println!("ports    {} published", status.published);
+    if status.all_tcp {
+        println!("ports    {ALL_TCP_LINE}");
+    }
     match &status.settings {
         Some(settings) => println!("settings {}", settings_text(settings)),
         None => println!("router   {}", if status.router { "on" } else { "off" }),
@@ -3728,8 +3829,13 @@ fn print_services(json: bool, services: &ServicesView) {
         print_json(services);
         return;
     }
+    if services.all_tcp {
+        println!("published  {ALL_TCP_LINE}");
+    }
     if services.published.is_empty() {
-        println!("published  no ports");
+        if !services.all_tcp {
+            println!("published  no ports");
+        }
     } else {
         for published in &services.published {
             let target = services
@@ -3806,6 +3912,27 @@ fn print_expose(json: bool, added: &Added<ExposeView>) {
         "published  {}:{} -> {}{header}{already}",
         view.proto, view.overlay_port, view.local
     );
+}
+
+/// How the lists show `expose add all`.
+const ALL_TCP_LINE: &str = "all TCP ports -> 127.0.0.1";
+
+fn print_expose_all(json: bool, answer: &Value) {
+    if json {
+        print_json(answer);
+        return;
+    }
+    let already = if answer["changed"] == json!(true) {
+        ""
+    } else {
+        " (already active)"
+    };
+    println!("published  {ALL_TCP_LINE}{already}");
+    println!(
+        "Every node your network policy allows can now reach every TCP service on this machine,"
+    );
+    println!("including services that listen only on 127.0.0.1 and services you start later.");
+    println!("Stop it with: latchet expose del all");
 }
 
 fn print_expose_many(json: bool, views: &[Added<ExposeView>]) {
@@ -4343,6 +4470,39 @@ mod tests {
         );
         assert!(!is_port_list("47984"));
         assert!(is_port_list("47984,47989") && is_port_list("1-2"));
+    }
+
+    #[test]
+    fn a_star_the_shell_expanded_is_explained() {
+        let parse = |args: &[&str]| {
+            let all = [&["latchet", "expose", "add"], args].concat();
+            match Cli::try_parse_from(all).expect("parses").command {
+                Command::Expose {
+                    action: Some(ExposeAction::Add { ports, extra, .. }),
+                } => refuse_file_names(&ports, &extra),
+                other => panic!("unexpected command {other:?}"),
+            }
+        };
+        for good in [
+            &["all"][..],
+            &["*"],
+            &["80"],
+            &["80,443"],
+            &["80", "127.0.0.1:8080"],
+        ] {
+            parse(good).expect("accepted");
+        }
+        for bad in [
+            &["Cargo.toml"][..],
+            &["a", "b"],
+            &["a", "b", "c"],
+            &["80", "b", "c"],
+        ] {
+            let error = parse(bad).expect_err("refused");
+            assert!(error.hint.contains("the word all"), "{}", error.hint);
+        }
+        assert!(all_takes_no_options(true, false).is_err());
+        assert!(all_takes_no_options(false, true).is_err());
     }
 
     #[test]

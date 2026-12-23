@@ -199,6 +199,9 @@ pub struct StatusView {
     pub peers: usize,
     /// Number of ports this daemon publishes.
     pub published: usize,
+    /// Whether every TCP port is published, besides the ports counted above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_tcp: bool,
     /// The state directory the daemon serves.
     pub state_dir: String,
     /// The local control endpoint.
@@ -587,6 +590,9 @@ pub struct ServicesView {
     pub published: Vec<ServiceView>,
     /// Expose helpers.
     pub expose: Vec<ExposeView>,
+    /// Whether every TCP port is published, besides the ports listed here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_tcp: bool,
     /// Forward helpers.
     pub forward: Vec<ForwardView>,
     /// The loopback proxy, when it runs.
@@ -864,6 +870,7 @@ pub fn status_view(
         map_version: status.map_version,
         peers: status.peers.len(),
         published: publications.published_ports().len(),
+        all_tcp: publications.all_tcp().is_some(),
         state_dir: state_dir.display().to_string(),
         socket: socket.to_owned(),
         started_unix,
@@ -955,6 +962,7 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
     ServicesView {
         published: publications.published_ports(),
         expose: publications.expose_views(),
+        all_tcp: publications.all_tcp().is_some(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view().map(without_credentials),
         peers,

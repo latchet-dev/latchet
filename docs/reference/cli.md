@@ -395,6 +395,34 @@ has the same entries under `saved`. A saved forward whose peer is not visible
 yet is retried until it starts; a saved port or forward that cannot
 start for another reason is logged and kept.
 
+### Every TCP port at once
+
+```sh
+latchet expose add all
+latchet expose del all
+```
+
+`expose add all` publishes every TCP port of the machine, each forwarded to the
+same port of `127.0.0.1`. That includes services started later and services that
+listen only on `127.0.0.1` because they trust local users, such as a database
+without a password. The network policy still decides who may connect, and a new
+network's policy allows every node, so check the policy first.
+
+- Nothing is published until you run it. It is saved like any other port and
+  comes back at the next start; `expose del all` ends it.
+- A port published on its own keeps its own target, and stays published after
+  `expose del all`.
+- A port nothing listens on is refused as `port_not_published`. So are the ports
+  that this node's own `forward`, `proxy` and local proxy listen on.
+- Other nodes connect by port number. `latchet peers` and the dashboard list only
+  ports published on their own, and only those can be opened to the internet.
+- UDP ports, `--target`, `--as` and `--proxy-protocol` are not available with
+  `all`; publish those ports one by one.
+
+`'*'` in quotes means the same as `all`. In `expose list --json` it is the entry
+`{"proto": "tcp", "all": true, "local": "127.0.0.1"}`, and `services --json` and
+`status --json` have `"all_tcp": true`.
+
 ### Several ports at once
 
 `expose add` and `forward add` accept comma-separated ports and ascending ranges (up to

@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::node::{unix_now, NetmapSink, NodeEvent, WeakNode};
+use crate::own_ports::OwnPort;
 
 /// Most public connections one ingress carries at the same time.
 ///
@@ -171,6 +172,20 @@ impl IngressHost for NodeHost {
                 ErrorObject::new(ErrorCode::Cancelled, "The node has already stopped.")
             })?;
             let stream = node.dial_tcp(target, port).await?;
+            // The target may answer for ports it never listed (every port
+            // published at once). Opening one to the public takes a port the
+            // target published by name. Checked after the dial, so a target that
+            // is offline is still reported as unreachable.
+            let listed = node.netmap().is_some_and(|map| {
+                map.peers
+                    .iter()
+                    .filter(|peer| peer.key == target)
+                    .flat_map(|peer| &peer.services)
+                    .any(|service| service.proto == Proto::Tcp && service.port == port)
+            });
+            if !listed {
+                return Err(ErrorObject::from_code(ErrorCode::PortNotPublished));
+            }
             Ok(Box::new(stream) as Box<dyn BridgeIo>)
         })
     }
@@ -528,6 +543,7 @@ async fn serve_ingress(
         return;
     };
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let _own = OwnPort::claim(port);
     let listener = match TcpListener::bind(bind).await {
         Ok(listener) => listener,
         Err(error) => {

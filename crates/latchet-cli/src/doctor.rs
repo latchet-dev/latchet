@@ -2492,6 +2492,7 @@ mod tests {
             map_version: 3,
             peers,
             published: 0,
+            all_tcp: false,
             state_dir: String::from("/tmp/state"),
             socket: String::from("/tmp/state/daemon.sock"),
             started_unix: 0,

@@ -1410,6 +1410,7 @@ impl WaitingStatus {
             map_version: 0,
             peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: self.state_dir.display().to_string(),
             socket: self.socket_address.clone(),
             started_unix: self.started_unix,
@@ -2202,6 +2203,10 @@ impl DaemonState {
                 }
                 value(answer)
             }
+            Method::ExposeAll => {
+                let params: ExposeAllParams = decode(params)?;
+                self.expose_all(params.on)
+            }
             Method::Unexpose => {
                 let params: UnexposeParams = decode(params)?;
                 self.unexpose(params)
@@ -2306,16 +2311,14 @@ impl DaemonState {
             }
             Method::PolicyExplain => {
                 let params: PolicyExplainParams = decode(params)?;
-                let local_ports = {
-                    let publications = self.inner.publications.lock().expect("publications");
-                    publications.published_ports()
-                };
+                let publications = self.inner.publications.lock().expect("publications");
                 crate::policy::explain(
                     &self.inner.node,
                     &params.src,
                     &params.dst,
                     &params.port,
-                    &local_ports,
+                    &publications.published_ports(),
+                    |port| publications.all_tcp().is_some_and(|all| all.covers(port)),
                 )
             }
             Method::PolicyDraftCheck => {
@@ -2385,6 +2388,36 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Publishes every TCP port, or stops doing so, and saves the choice.
+    ///
+    /// The answer says whether anything changed. Ports published on their own
+    /// are left alone either way.
+    fn expose_all(&self, on: bool) -> Result<Value, ErrorObject> {
+        let mut publications = self.inner.publications.lock().expect("publications");
+        let running = publications.all_tcp().is_some();
+        let mut next = publications.saved().clone();
+        next.all_tcp = on && self.inner.persist;
+        let changed = running != on || publications.saved().all_tcp != next.all_tcp;
+        let started = if on && !running {
+            Some(self.inner.node.expose_all_tcp()?)
+        } else {
+            None
+        };
+        // Closing comes before the write: a state directory that cannot be
+        // written must not keep the ports open.
+        if !on {
+            publications.set_all_tcp(None);
+        }
+        if self.inner.persist {
+            next.store(&self.inner.state_dir)?;
+        }
+        if started.is_some() {
+            publications.set_all_tcp(started);
+        }
+        *publications.saved_mut() = next;
+        Ok(json!({ "all_tcp": on, "changed": changed }))
+    }
+
     /// Stops publishing ports that commands published, all or none, and forgets
     /// them so the next start does not bring them back.
     fn unexpose(&self, params: UnexposeParams) -> Result<Value, ErrorObject> {
@@ -2396,6 +2429,16 @@ impl DaemonState {
             // running, but it can still be forgotten.
             if let Err(error) = publications.check_expose_removable(proto, port) {
                 if !publications.saved().has_expose(proto.as_str(), port) {
+                    if error.code == ErrorCode::PortNotPublished
+                        && proto == Proto::Tcp
+                        && publications.all_tcp().is_some()
+                    {
+                        return Err(ErrorObject::new(
+                            ErrorCode::PortNotPublished,
+                            format!("Port {port}/tcp is not published on its own; this node publishes all its TCP ports."),
+                        )
+                        .with_hint("Run latchet expose del all, then publish the ports you want one by one."));
+                    }
                     return Err(error);
                 }
             }
@@ -2521,6 +2564,9 @@ impl DaemonState {
         {
             let mut publications = self.inner.publications.lock().expect("publications");
             *publications.saved_mut() = saved.clone();
+            if saved.all_tcp {
+                publications.set_all_tcp(Some(self.inner.node.expose_all_tcp()?));
+            }
         }
         for view in &saved.expose {
             let params = ExposeParams {
@@ -3422,6 +3468,13 @@ struct ExposeParams {
     proxy_protocol: bool,
 }
 
+/// Parameters of `expose_all`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposeAllParams {
+    on: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnexposeParams {
@@ -4012,6 +4065,7 @@ mod tests {
             map_version: 0,
             peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: String::from("/tmp/state"),
             socket: String::from("/tmp/state/daemon.sock"),
             started_unix: 1,

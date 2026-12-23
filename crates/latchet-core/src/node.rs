@@ -2694,6 +2694,20 @@ impl Node {
         Ok(services.expose_tcp_options(listener, port, local, options))
     }
 
+    /// Publishes every TCP port of this machine that is not published on its own,
+    /// each forwarded to the same port of 127.0.0.1.
+    ///
+    /// The network policy still applies. A port nothing listens on is refused
+    /// like an unpublished one, and so are the ports this node's own forwards and
+    /// proxies listen on. The ports do not appear in the network map: a peer has
+    /// to know the port it wants.
+    #[cfg(feature = "daemon")]
+    pub fn expose_all_tcp(&self) -> Result<crate::services::ExposeAllHandle, ErrorObject> {
+        let services = self.services()?;
+        let listener = self.session()?.listen_any_tcp().map_err(session_error)?;
+        Ok(services.expose_all_tcp(listener))
+    }
+
     /// Listens on a local address and forwards every connection into the network.
     ///
     /// The target is resolved once, so a typo fails here instead of on the first

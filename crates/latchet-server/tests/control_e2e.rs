@@ -145,15 +145,18 @@ impl Harness {
                 }
             }
         });
-        // The admin client connects to the socket file, so wait until it exists.
+        // The socket file exists a moment before the server listens on it, so wait
+        // for a connection, not for the file.
         let socket = admin::socket_path(&directory);
+        let mut listening = false;
         for _ in 0..500 {
-            if socket.exists() {
+            listening = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+            if listening {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(socket.exists(), "the admin socket must appear");
+        assert!(listening, "the admin socket must accept connections");
         Self {
             directory,
             server,

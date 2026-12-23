@@ -123,6 +123,7 @@ pub fn explain(
     dst: &str,
     port: &str,
     local_ports: &[ServiceView],
+    in_all_tcp: impl Fn(u16) -> bool,
 ) -> Result<serde_json::Value, ErrorObject> {
     let query_port = parse_explain_port(port)?;
     let map = node.netmap().ok_or_else(no_netmap)?;
@@ -149,9 +150,10 @@ pub fn explain(
             ),
             ExplainPort::Port(proto, number) => {
                 let allows = peer.allow_in.allows(proto, number);
-                let published = local_ports
+                let listed = local_ports
                     .iter()
                     .any(|service| service.proto == proto.as_str() && service.port == number);
+                let published = listed || (proto == Proto::Tcp && in_all_tcp(number));
                 let mut reason = if allows {
                     format!(
                         "The network policy lets {} reach this node on {port}.",
@@ -167,6 +169,11 @@ pub fn explain(
                     reason.push_str(
                         " This node does not publish that port, so the connection would still be refused.",
                     );
+                }
+                if allows && published && !listed {
+                    reason.push_str(&format!(
+                        " This node publishes all its TCP ports, so the connection works while a service answers on 127.0.0.1:{number}."
+                    ));
                 }
                 (Some(allows), Some(String::from("in")), Some(published), reason)
             }

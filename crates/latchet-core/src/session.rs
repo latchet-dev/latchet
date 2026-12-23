@@ -1297,6 +1297,11 @@ struct ConnEntry {
     keepalive: JoinHandle<()>,
 }
 
+/// The listener table key of the listener that serves every port without its own.
+/// No peer can ask for port 0: the stream header does not decode.
+#[cfg(feature = "daemon")]
+const ANY_PORT: u16 = 0;
+
 #[derive(Debug)]
 struct TcpSlot {
     backend: Option<(crate::services::LocalTarget, Arc<Semaphore>)>,
@@ -1311,6 +1316,8 @@ struct UdpSlot {
 }
 
 struct IncomingTcp {
+    /// The port the peer asked for.
+    port: u16,
     backend: Option<(tokio::net::TcpStream, OwnedSemaphorePermit)>,
     stream: TcpStream,
     peer: PeerInfo,
@@ -1910,6 +1917,13 @@ impl SessionLayer {
         target: crate::services::LocalTarget,
     ) -> Result<TcpListener, SessionError> {
         self.inner.listen_tcp(port, Some(target))
+    }
+
+    /// Publish every TCP port of the loopback interface that has no listener of
+    /// its own. The policy still decides who may reach which port.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn listen_any_tcp(&self) -> Result<TcpListener, SessionError> {
+        self.inner.listen_any_tcp()
     }
 
     /// Publish a UDP port on this node.
@@ -2577,6 +2591,44 @@ impl Inner {
 
     // ------------------------------------------------------------- listening
 
+    /// The listener that serves a port: its own one, or else the one that
+    /// publishes every port. The first member is its key in the table.
+    #[allow(clippy::type_complexity)]
+    fn tcp_slot(
+        &self,
+        port: u16,
+    ) -> Option<(
+        u16,
+        mpsc::Sender<IncomingTcp>,
+        Option<(crate::services::LocalTarget, Arc<Semaphore>)>,
+    )> {
+        let listeners = lock(&self.tcp_listeners);
+        if let Some(slot) = listeners.get(&port) {
+            return Some((port, slot.tx.clone(), slot.backend.clone()));
+        }
+        #[cfg(feature = "daemon")]
+        if let Some(slot) = listeners.get(&ANY_PORT) {
+            if crate::own_ports::is_own(port) {
+                return None;
+            }
+            let (_, permits) = slot.backend.as_ref()?;
+            let target = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into();
+            return Some((
+                ANY_PORT,
+                slot.tx.clone(),
+                Some((target, Arc::clone(permits))),
+            ));
+        }
+        None
+    }
+
+    /// Publishes every TCP port that has no listener of its own.
+    #[cfg(feature = "daemon")]
+    fn listen_any_tcp(self: &Arc<Self>) -> Result<TcpListener, SessionError> {
+        let target = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, ANY_PORT));
+        self.register_tcp(ANY_PORT, Some(target.into()))
+    }
+
     fn listen_tcp(
         self: &Arc<Self>,
         port: u16,
@@ -2585,6 +2637,14 @@ impl Inner {
         if port == 0 {
             return Err(SessionError::InvalidPort);
         }
+        self.register_tcp(port, target)
+    }
+
+    fn register_tcp(
+        self: &Arc<Self>,
+        port: u16,
+        target: Option<crate::services::LocalTarget>,
+    ) -> Result<TcpListener, SessionError> {
         let (tx, incoming) = mpsc::channel(LISTENER_QUEUE);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         {
@@ -4174,10 +4234,7 @@ impl Inner {
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
-        let slot = lock(&self.tcp_listeners)
-            .get(&port)
-            .map(|slot| (slot.tx.clone(), slot.backend.clone()));
-        let Some((tx, backend)) = slot else {
+        let Some((slot_port, tx, backend)) = self.tcp_slot(port) else {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
@@ -4227,9 +4284,16 @@ impl Inner {
         }
         // The publication may have been withdrawn or replaced while connecting.
         let published = lock(&self.tcp_listeners)
-            .get(&port)
+            .get(&slot_port)
             .is_some_and(|slot| slot.tx.same_channel(&tx));
+        // With every port published, a port nothing listens on is answered like
+        // any unpublished port, and so is one this process took for itself while
+        // the connection was being made.
+        #[cfg(feature = "daemon")]
+        let published = published
+            && (slot_port != ANY_PORT || (backend.is_some() && !crate::own_ports::is_own(port)));
         if !published || tx.is_closed() {
+            self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
         }
@@ -4248,6 +4312,7 @@ impl Inner {
         }
         self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
         permit.send(IncomingTcp {
+            port,
             backend,
             stream: TcpStream::new(shared, send, recv, self.spawner()),
             peer: peer_info,
@@ -4837,6 +4902,11 @@ async fn connect_backend(
         .await
         .ok()?
         .ok()?;
+    // A loopback connection to a free port can pick that port as its own source
+    // and reach itself, which looks like a service that echoes.
+    if socket.local_addr().ok()? == socket.peer_addr().ok()? {
+        return None;
+    }
     Some((socket, capacity))
 }
 
@@ -4858,6 +4928,7 @@ impl TcpListener {
         (
             TcpStream,
             PeerInfo,
+            u16,
             (tokio::net::TcpStream, OwnedSemaphorePermit),
         ),
         SessionError,
@@ -4879,7 +4950,7 @@ impl TcpListener {
                     backend
                 }
             };
-            return Ok((incoming.stream, incoming.peer, backend));
+            return Ok((incoming.stream, incoming.peer, incoming.port, backend));
         }
     }
 

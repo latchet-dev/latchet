@@ -1219,6 +1219,13 @@ child it created.
   no authority: a program that copies one to another machine reaches nothing or a
   different peer. Each machine picks its block of addresses from a fixed list and
   moves to another block when other software takes it.
+- **Publishing every TCP port.** `latchet expose add all` opens each TCP service on
+  the machine to the nodes the policy allows, including services that listen only on
+  `127.0.0.1` and skip authentication for that reason (a database without a
+  password, a container engine's API). It is off until someone who controls the node
+  runs it. The ports of the node's own forwards and proxies are left out, so a peer
+  cannot connect through them under this node's identity. A program that other
+  software runs as a proxy on `127.0.0.1` is an ordinary service and is not left out.
 - **When TUN mode cannot start.** Without permission, a free block of addresses
   or a TUN device, the node does not exit: it opens the local proxy on a loopback
   address and stays online. Policy applies the same way, the proxy accepts only
@@ -1239,7 +1246,9 @@ A public client is outside every trust boundary above. It gets exactly one TCP
 port on the gateway, restricted to the source ranges in the policy entry, until
 the entry expires. It cannot address other in-network ports through the
 gateway, and its connection reaches the target as a normal network connection
-subject to the target's policy and publish check. The target sees the
+subject to the target's policy and publish check. The gateway forwards only to a
+port the target published by name; a port open only through
+`latchet expose add all` is refused. The target sees the
 connection as coming from the gateway node, and the gateway records the public
 source address in its connection events.
 

@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::node::{Target, UdpDropReason};
+use crate::own_ports::OwnPort;
 use crate::session::{self, PeerInfo, SessionLayer};
 
 /// Largest proxy handshake this proxy reads before answering.
@@ -246,7 +247,6 @@ impl Services {
         let task = tokio::spawn(expose_loop(
             services,
             listener,
-            port,
             options,
             shutdown_rx.clone(),
         ));
@@ -271,6 +271,23 @@ impl Services {
         }
     }
 
+    /// Forwards every port without a listener of its own to the same port of the
+    /// loopback interface, for a listener from [`SessionLayer::listen_any_tcp`].
+    #[cfg(feature = "daemon")]
+    pub(crate) fn expose_all_tcp(
+        self: &Arc<Self>,
+        listener: session::TcpListener,
+    ) -> ExposeAllHandle {
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(expose_loop(
+            self.clone(),
+            listener,
+            ExposeOptions::default(),
+            shutdown_rx,
+        ));
+        ExposeAllHandle { shutdown, task }
+    }
+
     /// Listens on a local address and forwards every connection into the network.
     ///
     /// The returned handle stops new connections when it is dropped; connections
@@ -287,17 +304,23 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
+        let named = OwnPort::claim(listen.port());
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
+        let own = (named, OwnPort::claim(local.port()));
         self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop(
+        let accepting = forward_loop(
             self.host.clone(),
             listener,
             target.into(),
             port,
             shutdown_rx,
-        ));
+        );
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -324,18 +347,17 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
+        let named = OwnPort::claim(listen.port());
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
+        let own = (named, OwnPort::claim(local.port()));
         let session = self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop_via(
-            session,
-            listener,
-            router,
-            target,
-            port,
-            shutdown_rx,
-        ));
+        let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -404,6 +426,7 @@ impl Services {
                 "The proxy token is not one this node generated.",
             ));
         }
+        let named = OwnPort::claim(port);
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| {
@@ -419,6 +442,7 @@ impl Services {
             .local_addr()
             .map_err(|error| local_io_error("read the loopback proxy address", error))?
             .port();
+        let own = (named, OwnPort::claim(port));
         let token = Arc::new(match token {
             Some(token) => token,
             None => random_token()?,
@@ -426,13 +450,11 @@ impl Services {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let services = self.clone();
         let access = Arc::new(ProxyAccess::Token(token.clone()));
-        let task = tokio::spawn(proxy_loop(
-            services,
-            listener,
-            access,
-            PROXY_TUNNELS,
-            shutdown_rx,
-        ));
+        let accepting = proxy_loop(services, listener, access, PROXY_TUNNELS, shutdown_rx);
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         // The token appears as both the user name and the password because that
         // is the form every HTTP and SOCKS5 client forwards as credentials. A
         // token in the path would never reach the proxy: clients drop it.
@@ -637,6 +659,34 @@ impl Drop for ExposeHandle {
             probe.abort();
         }
         self.services.host.withdraw(Proto::Tcp, self.port);
+    }
+}
+
+/// Every local TCP port of this node, published to the peers its policy allows.
+///
+/// Dropping the handle stops new connections; established ones continue until
+/// either side closes them.
+#[cfg(feature = "daemon")]
+#[derive(Debug)]
+pub struct ExposeAllHandle {
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+#[cfg(feature = "daemon")]
+impl ExposeAllHandle {
+    /// Whether peers may reach this port through the handle: not the ports this
+    /// node's own forwards and proxies listen on.
+    pub fn covers(&self, port: u16) -> bool {
+        !crate::own_ports::is_own(port)
+    }
+}
+
+#[cfg(feature = "daemon")]
+impl Drop for ExposeAllHandle {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+        self.task.abort();
     }
 }
 
@@ -912,8 +962,6 @@ async fn probe_loop(
 async fn expose_loop(
     services: Arc<Services>,
     mut listener: session::TcpListener,
-    port: u16,
-
     options: ExposeOptions,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -921,7 +969,7 @@ async fn expose_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept_backend() => {
-                let (stream, peer, (backend, permit)) = match accepted {
+                let (stream, peer, port, (backend, permit)) = match accepted {
                     Ok(accepted) => accepted,
                     Err(_) => return,
                 };

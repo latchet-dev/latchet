@@ -26,6 +26,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::own_ports::OwnPort;
 use crate::services::{
     http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, Services,
     PROXY_HEADER_LIMIT, SOCKS5_VERSION,
@@ -172,6 +173,7 @@ impl Services {
             )
             .with_hint("Use 127.0.0.1:7378 or another loopback address."));
         }
+        let own = OwnPort::claim(addr.port());
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -183,13 +185,17 @@ impl Services {
         })?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let access = Arc::new(ProxyAccess::Local(LocalAccess { host, bound: addr }));
-        let task = tokio::spawn(proxy_loop(
+        let accepting = proxy_loop(
             self.clone(),
             listener,
             access,
             LOCAL_PROXY_TUNNELS,
             shutdown_rx,
-        ));
+        );
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         Ok(LocalProxy {
             addr,
             shutdown,

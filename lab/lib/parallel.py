@@ -94,6 +94,7 @@ TOPOLOGIES = [
     ("abde", "node_standby", "relay-multihop"),
     ("abe", "node_a2", "interactive-under-load"),
     ("abe", "node_a2 node_b2", "ambiguous-route"),
+    ("abe", "node_b2", "expose-all"),
     ("ad", "",
         "direct-forged-liveness direct-upload-loss exit-icmp exit-traceroute full-tunnel hole-punch "
         "mtu-partial-blackhole router-runtime"),

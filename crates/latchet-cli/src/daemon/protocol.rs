@@ -109,6 +109,8 @@ pub enum Method {
     Expose,
     /// Publish several overlay ports of one protocol, all or none.
     ExposePorts,
+    /// Publish every TCP port, or stop doing so.
+    ExposeAll,
     /// Stop publishing ports that `expose` published.
     Unexpose,
     /// Forward a loopback port into the network.
@@ -159,6 +161,7 @@ impl Method {
             Method::Events => "events",
             Method::Expose => "expose",
             Method::ExposePorts => "expose_ports",
+            Method::ExposeAll => "expose_all",
             Method::Unexpose => "unexpose",
             Method::Forward => "forward",
             Method::Unforward => "unforward",
@@ -190,6 +193,7 @@ impl Method {
             "events" => Method::Events,
             "expose" => Method::Expose,
             "expose_ports" => Method::ExposePorts,
+            "expose_all" => Method::ExposeAll,
             "unexpose" => Method::Unexpose,
             "forward" => Method::Forward,
             "unforward" => Method::Unforward,

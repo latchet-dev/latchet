@@ -13,7 +13,7 @@ use std::time::Duration;
 use latchet_core::node::Node;
 
 use latchet_core::services::{
-    ExposeHandle, ForwardHandle, LocalTarget, ProxyUrl, UnixForwardHandle,
+    ExposeAllHandle, ExposeHandle, ForwardHandle, LocalTarget, ProxyUrl, UnixForwardHandle,
 };
 use latchet_core::udp::{UdpDatagram, UdpListener};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -278,6 +278,7 @@ impl Forwarded {
 pub struct Publications {
     exposed: Vec<Exposed>,
     udp: Vec<UdpExposed>,
+    all_tcp: Option<ExposeAllHandle>,
     forwarded: Vec<Forwarded>,
     /// An egress pod must listen on every configured port before it gets traffic.
     pub(super) required_forwards: usize,
@@ -289,6 +290,16 @@ impl Publications {
     pub(super) fn forwards_ready(&self) -> bool {
         let declared = self.forwarded.iter().filter(|f| f.declarative.is_some());
         self.required_forwards == 0 || declared.count() == self.required_forwards
+    }
+
+    /// The helper that publishes every TCP port, while it runs.
+    pub fn all_tcp(&self) -> Option<&ExposeAllHandle> {
+        self.all_tcp.as_ref()
+    }
+
+    /// Starts or stops publishing every TCP port.
+    pub fn set_all_tcp(&mut self, handle: Option<ExposeAllHandle>) {
+        self.all_tcp = handle;
     }
 
     /// What the commands added and the next start restores.

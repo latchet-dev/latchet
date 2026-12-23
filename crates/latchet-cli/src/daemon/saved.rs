@@ -30,12 +30,15 @@ pub struct SavedPublications {
     /// Forwards started by `latchet forward`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward: Vec<ForwardView>,
+    /// Whether `latchet expose add all` published every TCP port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_tcp: bool,
 }
 
 impl SavedPublications {
     /// True when nothing is saved.
     pub fn is_empty(&self) -> bool {
-        self.expose.is_empty() && self.forward.is_empty()
+        self.expose.is_empty() && self.forward.is_empty() && !self.all_tcp
     }
 
     /// Reads the file; a missing file means nothing is saved.
@@ -230,7 +233,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
         assert!(SavedPublications::load(&dir).expect("missing").is_empty());
-        let mut saved = SavedPublications::default();
+        let mut saved = SavedPublications {
+            all_tcp: true,
+            ..SavedPublications::default()
+        };
+        saved.store(&dir).expect("store");
+        assert!(SavedPublications::load(&dir).expect("load").all_tcp);
+        saved.all_tcp = false;
         saved.expose.push(view(8080));
         saved.store(&dir).expect("store");
         assert_eq!(SavedPublications::load(&dir).expect("load"), saved);
