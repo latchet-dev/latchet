@@ -7,6 +7,7 @@
 # Usage:
 #   scripts/publish-r2.sh --installer-dir dist/installer --version 0.1.0 [--sdk-dir dist/sdk] [--dry-run]
 #   scripts/publish-r2.sh --docs-dir dist/site [--dry-run]
+#   scripts/publish-r2.sh --android-apk latchet-universal.apk [--dry-run]
 #   scripts/publish-r2.sh --self-test
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

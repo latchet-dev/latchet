@@ -5,6 +5,7 @@ Usage:
   python3 scripts/publish-r2.py --installer-dir DIR --version VERSION [--sdk-dir DIR]
       [--bucket BUCKET] [--endpoint URL] [--dry-run]
   python3 scripts/publish-r2.py --docs-dir DIR [--bucket BUCKET] [--endpoint URL] [--dry-run]
+  python3 scripts/publish-r2.py --android-apk FILE [--dry-run]
   python3 scripts/publish-r2.py --self-test
 
 Upload ordering and cache policy for download buckets:
@@ -90,6 +91,8 @@ def content_type_for(key: str) -> str:
         return "application/gzip"
     if name.endswith(".zip") or name.endswith(".whl") or name.endswith(".aar"):
         return "application/zip"
+    if name.endswith(".apk"):
+        return "application/vnd.android.package-archive"
     if name.endswith(".txt") or name.endswith(".md"):
         return "text/plain; charset=utf-8"
     guessed, _ = mimetypes.guess_type(name)
@@ -419,6 +422,25 @@ def build_docs_plan(docs_dir: pathlib.Path) -> list[dict]:
     return plan
 
 
+def build_android_plan(apk: pathlib.Path) -> list[dict]:
+    if not apk.is_file():
+        raise SystemExit(f"publish-r2: APK does not exist: {apk}")
+    digest, size = sha256_file(apk)
+    key = "android/latchet.apk"
+    return [
+        {
+            "phase": 1,
+            "key": key,
+            "path": apk,
+            "append_only": False,
+            "cache_control": SHORT_CACHE,
+            "content_type": content_type_for(key),
+            "sha256": digest,
+            "size": size,
+        }
+    ]
+
+
 def execute_plan(plan: list[dict], client: S3Client | None, dry_run: bool) -> dict:
     uploaded = 0
     skipped_identical = 0
@@ -635,6 +657,15 @@ def run_self_test() -> int:
                 "content_type": "application/gzip",
             }
 
+            # Verify the APK lands under its stable key and a newer one replaces it.
+            for payload in (b"apk-1", b"apk-2"):
+                apk = root / "latchet-universal.apk"
+                apk.write_bytes(payload)
+                execute_plan(build_android_plan(apk), client, dry_run=False)
+                assert store["/latchet-get/android/latchet.apk"]["body"] == payload
+            assert store["/latchet-get/android/latchet.apk"]["content_type"] == "application/vnd.android.package-archive"
+            assert store["/latchet-get/android/latchet.apk"]["cache_control"] == SHORT_CACHE
+
             # Verify append-only refusal when a versioned object is mutated.
             (root / ver / "latchet-darwin-arm64.tar.gz").write_bytes(b"tampered")
             plan_tampered = build_installer_plan(root, ver, None)
@@ -663,6 +694,7 @@ def main() -> int:
     parser.add_argument("--installer-dir", type=pathlib.Path)
     parser.add_argument("--sdk-dir", type=pathlib.Path)
     parser.add_argument("--docs-dir", type=pathlib.Path)
+    parser.add_argument("--android-apk", type=pathlib.Path)
     parser.add_argument("--version", default="")
     parser.add_argument("--bucket", default=os.environ.get("R2_BUCKET", ""))
     parser.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT", ""))
@@ -674,14 +706,16 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if bool(args.installer_dir) == bool(args.docs_dir):
-        parser.error("pass exactly one of --installer-dir or --docs-dir")
+    if sum(map(bool, (args.installer_dir, args.docs_dir, args.android_apk))) != 1:
+        parser.error("pass exactly one of --installer-dir, --docs-dir or --android-apk")
 
     if args.installer_dir:
         if not args.version:
             parser.error("--version is required with --installer-dir")
         validate_installer_dir(args.installer_dir, args.version)
         plan = build_installer_plan(args.installer_dir, args.version, args.sdk_dir)
+    elif args.android_apk:
+        plan = build_android_plan(args.android_apk)
     else:
         plan = build_docs_plan(args.docs_dir)
 

@@ -139,7 +139,7 @@ EXTRA_PAGES = [
      "Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.",
      "Operate"),
     ("docs/operator/android.md", "operator/android.md", "Latchet for Android",
-     "Install the APK, join a network and reach private services through the phone's VPN.",
+     "Install the APK, join a network and reach private services through the system VPN.",
      "Operate"),
     ("docs/operator/kubernetes.md", "operator/kubernetes.md", "Run a Latchet node in Kubernetes",
      "One manifest runs one node in a cluster.",

@@ -22,7 +22,7 @@ The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
 
 ## Install
 
-[Install the Android app](docs/operator/android.md) to reach private services through the phone’s VPN.
+[Install the Android app](docs/operator/android.md) to reach private services through the system VPN.
 
 Add a Linux, macOS, or Windows host to the hosted service at
 [app.latchet.dev](https://app.latchet.dev) with one command:

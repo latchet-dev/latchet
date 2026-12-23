@@ -10,7 +10,7 @@ SDK 和 CLI 使用 Apache-2.0，服务端和中继使用 AGPL-3.0。
 
 ## 安装
 
-[安装 Android 应用](docs/zh/operator/android.md)，通过手机 VPN 访问私网服务。
+[安装 Android 应用](docs/zh/operator/android.md)，通过系统 VPN 访问私网服务。
 
 一条命令把 Linux、macOS 或 Windows（x64、ARM64）主机接入托管服务 [app.latchet.dev](https://app.latchet.dev)：
 
