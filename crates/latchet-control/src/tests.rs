@@ -81,6 +81,8 @@ struct TestHandler {
     sharing_enabled: Arc<Mutex<bool>>,
     /// Every call of `set_shared_peers`.
     shared_calls: Arc<Mutex<Vec<(NodeKey, bool)>>>,
+    /// Makes the next `set_shared_peers` fail, as a busy store would.
+    shared_fails_once: Arc<Mutex<bool>>,
     /// Nodes with versions of their own.
     leads: Arc<Mutex<HashMap<NodeKey, watch::Sender<u64>>>>,
 }
@@ -164,6 +166,9 @@ impl Handler for TestHandler {
 
     async fn set_shared_peers(&self, key: NodeKey, accepts: bool) -> Result<(), ErrorObject> {
         self.shared_calls.lock().unwrap().push((key, accepts));
+        if std::mem::take(&mut *self.shared_fails_once.lock().unwrap()) {
+            return Err(ErrorObject::from_code(ErrorCode::Internal));
+        }
         if *self.sharing_enabled.lock().unwrap() {
             Ok(())
         } else {
@@ -429,6 +434,7 @@ fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
 }
 
 struct TestServer {
+    control: Arc<ControlServer<TestHandler>>,
     addr: SocketAddr,
     handler: TestHandler,
     version: watch::Sender<u64>,
@@ -457,10 +463,12 @@ impl TestServer {
             Arc::new(handler.clone()),
             config,
         ));
+        let control = Arc::clone(&server);
         let task = tokio::spawn(async move {
             let _ = server.serve(listener, shutdown_rx).await;
         });
         Self {
+            control,
             addr,
             handler,
             version,
@@ -491,10 +499,12 @@ impl TestServer {
             Arc::new(handler.clone()),
             Config::default(),
         ));
+        let control = Arc::clone(&server);
         let task = tokio::spawn(async move {
             let _ = server.serve(listener, shutdown_rx).await;
         });
         Self {
+            control,
             addr,
             handler,
             version,
@@ -525,10 +535,12 @@ impl TestServer {
             Arc::new(handler.clone()),
             Config::default(),
         ));
+        let control = Arc::clone(&server);
         let task = tokio::spawn(async move {
             let _ = server.serve(listener, shutdown_rx).await;
         });
         Self {
+            control,
             addr,
             handler,
             version,
@@ -1110,6 +1122,80 @@ async fn accept_shared_peers_applies_to_the_maps_of_its_connection() {
     drop((old, new));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(server.handler.shared_calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_declaration_that_was_not_recorded_is_not_a_downgrade() {
+    let server = TestServer::start(Config::default()).await;
+    *server.handler.sharing_enabled.lock().unwrap() = true;
+    *server.handler.shared_fails_once.lock().unwrap() = true;
+    let mut client = server.connect().await;
+    client.register().await;
+    client
+        .send(5, Method::AcceptSharedPeers, ping_params())
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 5, error }) => {
+            assert_eq!(error.code, ErrorCode::Internal);
+        }
+        other => panic!("expected internal, got {}", describe(other)),
+    }
+    client.watch().await;
+    let calls: Vec<bool> = server
+        .handler
+        .shared_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, accepts)| *accepts)
+        .collect();
+    assert_eq!(calls, [true, true]);
+    let state = server.handler.state.lock().unwrap();
+    assert!(state
+        .netmap_requests
+        .iter()
+        .any(|request| request.first_map && request.shared_peers));
+}
+
+#[tokio::test]
+async fn a_raised_lead_is_not_held_back_by_a_change_of_the_network() {
+    let server = TestServer::start(Config::default()).await;
+    *server.handler.sharing_enabled.lock().unwrap() = true;
+    // Enough connections for a long window between the maps of a network.
+    for number in 0..600u32 {
+        let mut key = [9u8; 32];
+        key[..4].copy_from_slice(&number.to_be_bytes());
+        server
+            .control
+            .connections
+            .lock()
+            .unwrap()
+            .insert(key, Vec::new());
+    }
+    let identity = Identity::generate().unwrap();
+    let lead = watch::channel(1u64).0;
+    server
+        .handler
+        .leads
+        .lock()
+        .unwrap()
+        .insert(identity.node_key(), lead.clone());
+    let mut client = Client::connect_with(server.addr, server.server_key, identity).await;
+    client.register().await;
+    client
+        .send(5, Method::AcceptSharedPeers, ping_params())
+        .await;
+    let _ = client.next().await;
+    let first = client.watch().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Both are seen in one go; the wake of the network is handled first.
+    let start = std::time::Instant::now();
+    server.handler.bump();
+    lead.send_replace(2);
+    assert_eq!(client.next_map().await, first + 2);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
 }
 
 #[tokio::test]
