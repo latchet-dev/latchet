@@ -29,12 +29,17 @@ use crate::{NetmapKind, NetmapPush, NetmapRequest};
 
 mod buffers;
 mod changes;
+mod foreign;
 mod shared;
 #[cfg(test)]
 mod tests;
 pub use buffers::recycle;
 pub use changes::{
     change_between, change_is_full, Chain, ChangeLog, NetmapChange, SnapshotVersion,
+};
+pub use foreign::{
+    foreign_name, network_label, viewer_home_relay, ActiveShare, ForeignNode, LeftOut,
+    SharedSource, SharedView,
 };
 pub use shared::SharedPeers;
 
@@ -118,6 +123,7 @@ pub struct NetmapContext<'a, N> {
     index: &'a HashMap<NodeId, usize>,
     inputs: MapInputs<'a>,
     multihop_offers: &'a [MultihopOffer],
+    left_out: Option<&'a LeftOut>,
 }
 
 impl<'a, N: NodeSource> NetmapContext<'a, N> {
@@ -127,7 +133,15 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
             index,
             inputs,
             multihop_offers: &[],
+            left_out: None,
         }
+    }
+
+    /// Hides shared nodes from the nodes that did not fit in their maps
+    /// ([`SharedView::left_out`]).
+    pub fn with_left_out(mut self, left_out: &'a LeftOut) -> Self {
+        self.left_out = Some(left_out);
+        self
     }
 
     /// Attaches candidate multihop relay-pair offers evaluated for this snapshot.
@@ -185,6 +199,13 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         Some(self.nodes[*position].netmap_node())
     }
 
+    /// True when a shared node's map has no room for this receiver.
+    fn is_left_out(&self, shared: NodeId, receiver: NodeId) -> bool {
+        self.left_out
+            .and_then(|left_out| left_out.get(&shared))
+            .is_some_and(|nodes| nodes.contains(&receiver))
+    }
+
     /// The relays every receiver sees, and their ids.
     fn receiver_relays(&self) -> (Vec<Relay>, BTreeSet<RelayId>) {
         let mut relays = self.inputs.relays.to_vec();
@@ -205,6 +226,9 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         peer: NodeRecord<'_>,
         relay_ids: &BTreeSet<RelayId>,
     ) -> Option<Peer> {
+        if self.is_left_out(peer.id, self_node.id) {
+            return None;
+        }
         let peer_allow = self.inputs.compiled.peer_allow(self_node.id, peer.id);
         // A route makes a source and its router visible to each other even
         // though neither grants the other a port: the source must be able to

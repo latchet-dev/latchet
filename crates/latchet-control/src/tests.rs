@@ -77,6 +77,12 @@ struct TestHandler {
     /// Per-node push senders for `access_request_update` events.
     access_update_senders:
         Arc<Mutex<HashMap<NodeKey, tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
+    /// When true, `accept_shared_peers` is known, as in the hosted service.
+    sharing_enabled: Arc<Mutex<bool>>,
+    /// Every call of `set_shared_peers`.
+    shared_calls: Arc<Mutex<Vec<(NodeKey, bool)>>>,
+    /// Nodes with versions of their own.
+    leads: Arc<Mutex<HashMap<NodeKey, watch::Sender<u64>>>>,
 }
 
 impl TestHandler {
@@ -154,6 +160,23 @@ impl Handler for TestHandler {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         self.access_update_senders.lock().unwrap().insert(key, tx);
         Some(rx)
+    }
+
+    async fn set_shared_peers(&self, key: NodeKey, accepts: bool) -> Result<(), ErrorObject> {
+        self.shared_calls.lock().unwrap().push((key, accepts));
+        if *self.sharing_enabled.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(ErrorObject::from_code(ErrorCode::UnknownMethod))
+        }
+    }
+
+    fn subscribe_node(&self, _network: &NetworkId, key: NodeKey) -> Option<watch::Receiver<u64>> {
+        self.leads
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(watch::Sender::subscribe)
     }
 
     async fn is_current_node(&self, key: NodeKey) -> bool {
@@ -289,6 +312,13 @@ impl Handler for TestHandler {
         } else {
             1
         };
+        let lead = self
+            .leads
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map_or(0, |lead| *lead.borrow());
+        let version = version + lead;
         let mut map = make_netmap_in(version, key, *network);
         if std::mem::take(&mut *self.stale_once.lock().unwrap()) {
             map.version -= 1;
@@ -1005,6 +1035,135 @@ async fn accept_route_standby_applies_to_the_maps_of_its_connection() {
         .netmap_requests
         .iter()
         .all(|request| !request.route_standby));
+}
+
+#[tokio::test]
+async fn accept_shared_peers_is_unknown_to_a_server_without_sharing() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client
+        .send(5, Method::AcceptSharedPeers, ping_params())
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 5, error }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected unknown_method, got {}", describe(other)),
+    }
+    // The node goes on as if it had not asked.
+    client.watch().await;
+    let state = server.handler.state.lock().unwrap();
+    assert!(state
+        .netmap_requests
+        .iter()
+        .all(|request| !request.shared_peers));
+}
+
+#[tokio::test]
+async fn accept_shared_peers_applies_to_the_maps_of_its_connection() {
+    let server = TestServer::start(Config::default()).await;
+    *server.handler.sharing_enabled.lock().unwrap() = true;
+    let mut old = server.connect().await;
+    let mut new = server.connect().await;
+    old.register().await;
+    new.register().await;
+    // A register alone says nothing about what the node understands.
+    assert!(server.handler.shared_calls.lock().unwrap().is_empty());
+
+    new.send(5, Method::AcceptSharedPeers, serde_json::json!({"x": 1}))
+        .await;
+    match new.next().await {
+        Message::Response(Response::Err { id: 5, error }) => {
+            assert_eq!(error.code, ErrorCode::InvalidParams);
+        }
+        other => panic!("expected invalid_params, got {}", describe(other)),
+    }
+    new.send(6, Method::AcceptSharedPeers, ping_params()).await;
+    assert!(matches!(
+        new.next().await,
+        Message::Response(Response::Ok { id: 6, .. })
+    ));
+    new.watch().await;
+    let requests = |server: &TestServer| {
+        std::mem::take(&mut server.handler.state.lock().unwrap().netmap_requests)
+    };
+    assert!(requests(&server)
+        .iter()
+        .any(|request| request.first_map && request.shared_peers));
+
+    old.watch().await;
+    assert!(requests(&server)
+        .iter()
+        .any(|request| request.first_map && !request.shared_peers));
+
+    // One call each: the declaration, and the watch of the node without it.
+    let calls: Vec<bool> = server
+        .handler
+        .shared_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, accepts)| *accepts)
+        .collect();
+    assert_eq!(calls, [true, false]);
+    drop((old, new));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.handler.shared_calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_raised_lead_wakes_one_node_with_a_higher_version() {
+    let server = TestServer::start(Config::default()).await;
+    *server.handler.sharing_enabled.lock().unwrap() = true;
+    let identity = Identity::generate().unwrap();
+    let key = identity.node_key();
+    let mut shared = Client::connect_with(server.addr, server.server_key, identity).await;
+    let mut other = server.connect().await;
+    shared.register().await;
+    other.register().await;
+    // The share begins after the node registered; it is found at the
+    // declaration.
+    let lead = watch::channel(3u64).0;
+    server
+        .handler
+        .leads
+        .lock()
+        .unwrap()
+        .insert(key, lead.clone());
+    shared
+        .send(5, Method::AcceptSharedPeers, ping_params())
+        .await;
+    assert!(matches!(
+        shared.next().await,
+        Message::Response(Response::Ok { id: 5, .. })
+    ));
+    let first = shared.watch().await;
+    let network = other.watch().await;
+    assert_eq!(first, network + 3);
+
+    lead.send_replace(4);
+    assert_eq!(shared.next_map().await, first + 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), other.next())
+            .await
+            .is_err(),
+        "the rest of the network was woken"
+    );
+
+    // A change of the network still reaches both, each in its own numbering.
+    server.handler.bump();
+    assert_eq!(shared.next_map().await, first + 2);
+    assert_eq!(other.next_map().await, network + 1);
+
+    // A lead that goes away does not take the versions back.
+    server.handler.leads.lock().unwrap().clear();
+    drop(lead);
+    shared.send(6, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        shared.next().await,
+        Message::Response(Response::Ok { id: 6, .. })
+    ));
 }
 
 #[tokio::test]

@@ -176,6 +176,14 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         if !self.inputs.names.is_empty() {
             return self.push_full(receiver, credentials);
         }
+        // Receivers of one class see the same peers, unless a shared node has
+        // no room for some of them.
+        if self
+            .left_out
+            .is_some_and(|left_out| left_out.values().any(|nodes| nodes.contains(&receiver)))
+        {
+            return self.push_full(receiver, credentials);
+        }
         let Some(class) = self.class_entries(shared, node) else {
             return self.push_full(receiver, credentials);
         };

@@ -9326,6 +9326,7 @@ mod tests {
             force_full,
             last_version,
             route_standby: true,
+            shared_peers: false,
         }
     }
 
@@ -9862,6 +9863,22 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidPolicy);
         assert!(
             error.message.contains("more than one router"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// This server has one network, so nothing can be shared into it.
+    #[test]
+    fn a_rule_for_a_shared_node_is_refused() {
+        let (directory, _report) = initialized("shared-selector");
+        let server = Server::open(&directory).expect("open");
+        let error = server
+            .propose(br#"{"rules":[{"src":["*"],"dst":["shared:db-acme"],"ports":["tcp:5432"]}],"tests":[],"endpoints":[]}"#)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPolicy);
+        assert!(
+            error.message.contains("shared:db-acme"),
             "{}",
             error.message
         );
