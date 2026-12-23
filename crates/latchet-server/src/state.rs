@@ -1827,9 +1827,7 @@ impl Server {
                 return Some(Compile {
                     policy: Arc::clone(&entry.compiled),
                     policy_generation: key.policy_generation,
-                    lagging_until_ms: Some(
-                        unix_millis().saturating_add(remaining.as_millis() as u64),
-                    ),
+                    lagging_until_ms: Some(retry_time(remaining)),
                 });
             }
         }
@@ -2178,7 +2176,6 @@ impl std::fmt::Debug for InitReport {
     }
 }
 
-/// The current UNIX time in seconds.
 /// The current UNIX time in milliseconds, for deadlines that are shorter than
 /// a second.
 pub fn unix_millis() -> u64 {
@@ -2188,6 +2185,15 @@ pub fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// When a build that must wait for `wait` may run. Both terms are cut to whole
+/// milliseconds; a retry that came early for that would only be deferred again.
+fn retry_time(wait: Duration) -> u64 {
+    unix_millis()
+        .saturating_add(wait.as_millis() as u64)
+        .saturating_add(2)
+}
+
+/// The current UNIX time in seconds.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4768,9 +4774,7 @@ impl Server {
             } else if snapshot.is_valid_at(unix_now()) {
                 let elapsed = snapshot.built_at.elapsed();
                 if elapsed < SNAPSHOT_REBUILD_SPACING {
-                    let due = unix_millis()
-                        .saturating_add((SNAPSHOT_REBUILD_SPACING - elapsed).as_millis() as u64);
-                    self.schedule_snapshot_retry(due);
+                    self.schedule_snapshot_retry(retry_time(SNAPSHOT_REBUILD_SPACING - elapsed));
                     return Ok(snapshot);
                 }
             }
