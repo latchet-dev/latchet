@@ -3044,8 +3044,8 @@ impl PathLayer {
         if self.is_inactive() {
             return;
         }
-        let (candidates, hosts, temporary_v6) =
-            self.collect_candidates(host.interfaces, host.v6_flags);
+        let (candidates, hosts, hints) =
+            self.collect_candidates(host.interfaces, host.v6_flags, host.outgoing);
         let snapshot = NetworkSnapshot {
             hosts,
             routes: host.routes,
@@ -3064,7 +3064,7 @@ impl PathLayer {
         if !(visible || reported || settling) {
             let published = {
                 let mut direct = self.direct.lock().expect("direct path");
-                direct.set_temporary_ipv6(temporary_v6);
+                direct.set_addr_hints(hints);
                 direct.set_local_candidates(std::time::Instant::now(), candidates);
                 direct.local_candidates()
             };
@@ -3072,7 +3072,7 @@ impl PathLayer {
             return;
         }
         let old_hosts = previous.map(|previous| previous.hosts).unwrap_or_default();
-        self.on_network_change(&old_hosts, &snapshot.hosts, candidates, temporary_v6);
+        self.on_network_change(&old_hosts, &snapshot.hosts, candidates, hints);
     }
 
     /// Re-registers with the relays and probes every connected peer again
@@ -3082,7 +3082,7 @@ impl PathLayer {
         old_hosts: &[EndpointAddr],
         new_hosts: &[EndpointAddr],
         candidates: Vec<Endpoint>,
-        temporary_v6: HashSet<Ipv6Addr>,
+        hints: direct::AddrHints,
     ) {
         debug!("the network changed; re-registering with the relays and probing peers again");
         // The relay sessions are bound to the old source address and must be
@@ -3104,7 +3104,7 @@ impl PathLayer {
             .collect();
         let (out, published) = {
             let mut direct = self.direct.lock().expect("direct path");
-            direct.set_temporary_ipv6(temporary_v6);
+            direct.set_addr_hints(hints);
             let out = direct.network_changed(std::time::Instant::now(), candidates, &keep);
             (out, direct.local_candidates())
         };
@@ -3135,12 +3135,13 @@ impl PathLayer {
     }
 
     /// The candidate list from interfaces and relay observations, the sorted
-    /// host addresses, and the temporary IPv6 set.
+    /// host addresses, and what the OS says about them.
     fn collect_candidates(
         &self,
         interfaces: Vec<(IpAddr, u8)>,
         v6_flags: crate::sys::Ipv6AddressFlags,
-    ) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
+        outgoing: Vec<IpAddr>,
+    ) -> (Vec<Endpoint>, Vec<EndpointAddr>, direct::AddrHints) {
         let port = self.udp.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let overlay = self
             .netmap
@@ -3158,9 +3159,18 @@ impl PathLayer {
             .filter(|ip| !is_own_overlay(*ip, overlay))
             .collect();
         let observed = self.observed.lock().expect("observed");
-        let (candidates, hosts) =
-            build_local_candidates(host_ips, port, observed.values().copied(), &v6_flags);
-        (candidates, hosts, v6_flags.temporary)
+        let hints = direct::AddrHints {
+            temporary_v6: v6_flags.temporary,
+            outgoing,
+        };
+        let (candidates, hosts) = build_local_candidates(
+            host_ips,
+            port,
+            observed.values().copied(),
+            &v6_flags.unusable,
+            &hints,
+        );
+        (candidates, hosts, hints)
     }
 
     /// Restarts every relay client so it authenticates from the current source
@@ -3496,7 +3506,15 @@ struct HostRead {
     v6_flags: crate::sys::Ipv6AddressFlags,
     /// Local address the host routes each relay address from.
     routes: Vec<(SocketAddr, Option<IpAddr>)>,
+    /// Local addresses the host sends from by default, one per family.
+    outgoing: Vec<IpAddr>,
 }
+
+/// Destinations only the default route covers: the documentation prefixes.
+const ANY_DESTINATION: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+];
 
 /// Reads the interface addresses and how each relay is routed.
 ///
@@ -3523,6 +3541,10 @@ fn read_host(relays: Vec<SocketAddr>) -> HostRead {
         routes: relays
             .into_iter()
             .map(|relay| (relay, route_source(relay)))
+            .collect(),
+        outgoing: ANY_DESTINATION
+            .into_iter()
+            .filter_map(|ip| route_source(SocketAddr::new(ip, 9)))
             .collect(),
     }
 }
@@ -3645,7 +3667,8 @@ fn build_local_candidates(
     host_ips: impl IntoIterator<Item = IpAddr>,
     port: u16,
     observed: impl IntoIterator<Item = EndpointAddr>,
-    v6_flags: &crate::sys::Ipv6AddressFlags,
+    unusable_v6: &HashSet<Ipv6Addr>,
+    hints: &direct::AddrHints,
 ) -> (Vec<Endpoint>, Vec<EndpointAddr>) {
     let mut candidates: Vec<Endpoint> = Vec::new();
     for ip in host_ips {
@@ -3660,7 +3683,7 @@ fn build_local_candidates(
                 !v6.is_loopback()
                     && !v6.is_unicast_link_local()
                     && !v6.is_multicast()
-                    && !v6_flags.unusable.contains(&v6)
+                    && !unusable_v6.contains(&v6)
             }
         };
         if !usable_host {
@@ -3686,10 +3709,7 @@ fn build_local_candidates(
             kind: EndpointKind::Reflexive,
         });
     }
-    (
-        direct::select_bounded_candidates(&candidates, &v6_flags.temporary),
-        hosts,
-    )
+    (direct::select_bounded_candidates(&candidates, hints), hosts)
 }
 
 fn to_socket_addr(addr: EndpointAddr) -> Option<SocketAddr> {
@@ -3901,7 +3921,7 @@ mod tests {
         direct, relay_for_source, route_source, run_stride, Config, EarlyDatagrams,
         NetworkSnapshot, PathLayer, Sender, EARLY_DATAGRAMS_PER_PEER,
     };
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
@@ -4063,6 +4083,7 @@ mod tests {
             interfaces: vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 24)],
             v6_flags: Default::default(),
             routes: relays.into_iter().map(|relay| (relay, None)).collect(),
+            outgoing: Vec::new(),
         }
     }
 
@@ -4653,8 +4674,12 @@ mod tests {
         host_ips.push(public_v4);
         host_ips.push(lan_v4);
 
+        let hints = direct::AddrHints {
+            temporary_v6: flags.temporary,
+            outgoing: Vec::new(),
+        };
         let (candidates, hosts) =
-            super::build_local_candidates(host_ips, 40000, [reflexive_v4], &flags);
+            super::build_local_candidates(host_ips, 40000, [reflexive_v4], &flags.unusable, &hints);
 
         assert_eq!(candidates.len(), direct::MAX_CANDIDATES);
         // Reflexive address must come first (never evicted by Host addresses).
@@ -4709,13 +4734,15 @@ mod tests {
 
         // Even on platforms where no OS flags are known, 20 stable IPv6 addresses
         // cannot evict IPv4 addresses and 20 IPv4 addresses cannot evict IPv6.
-        let empty_flags = crate::sys::Ipv6AddressFlags::default();
+        let none = HashSet::new();
+        let no_hints = direct::AddrHints::default();
         let mut v6_heavy: Vec<IpAddr> = (1u16..=20)
             .map(|i| IpAddr::V6(format!("240e:9::{i:x}").parse().unwrap()))
             .collect();
         v6_heavy.push(lan_v4);
         v6_heavy.push(public_v4);
-        let (kept_v6_heavy, _) = super::build_local_candidates(v6_heavy, 40000, [], &empty_flags);
+        let (kept_v6_heavy, _) =
+            super::build_local_candidates(v6_heavy, 40000, [], &none, &no_hints);
         assert_eq!(kept_v6_heavy.len(), direct::MAX_CANDIDATES);
         assert!(kept_v6_heavy.iter().any(|c| c.addr == public_v4_ep));
         assert!(kept_v6_heavy.iter().any(|c| c.addr == lan_v4_ep));
@@ -4727,9 +4754,29 @@ mod tests {
         let ula_v6_ep = EndpointAddr::from_ip(ula_v6, 40000).unwrap();
         v4_heavy.push(preferred_v6);
         v4_heavy.push(ula_v6);
-        let (kept_v4_heavy, _) = super::build_local_candidates(v4_heavy, 40000, [], &empty_flags);
+        let (kept_v4_heavy, _) =
+            super::build_local_candidates(v4_heavy, 40000, [], &none, &no_hints);
         assert_eq!(kept_v4_heavy.len(), direct::MAX_CANDIDATES);
         assert!(kept_v4_heavy.iter().any(|c| c.addr == preferred_v6_ep));
         assert!(kept_v4_heavy.iter().any(|c| c.addr == ula_v6_ep));
+    }
+
+    #[test]
+    fn container_networks_do_not_push_out_the_lan_address() {
+        let lan: IpAddr = "192.168.120.103".parse().unwrap();
+        let mut host_ips: Vec<IpAddr> = (1u8..=20)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(172, 17, i, 1)))
+            .collect();
+        host_ips.push(lan);
+        let hints = direct::AddrHints {
+            temporary_v6: HashSet::new(),
+            outgoing: vec![lan],
+        };
+        let reflexive = EndpointAddr::parse("198.51.100.42:40000").unwrap();
+        let (kept, _) =
+            super::build_local_candidates(host_ips, 40000, [reflexive], &HashSet::new(), &hints);
+        assert_eq!(kept.len(), direct::MAX_CANDIDATES);
+        assert_eq!(kept[0].addr, reflexive);
+        assert_eq!(kept[1].addr.ip(), lan);
     }
 }

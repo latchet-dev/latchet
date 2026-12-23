@@ -183,7 +183,7 @@ type direct struct {
 	economy bool
 
 	base       []wire.Candidate
-	temporary  map[netip.Addr]bool
+	hints      addrHints
 	learned    []netip.AddrPort
 	candidates []wire.Candidate
 	observed   map[netip.Addr]bool
@@ -240,7 +240,7 @@ func (d *direct) update(now time.Time, netmap *wire.Netmap) {
 			}
 			d.peers[peer.Key] = p
 		}
-		endpoints := boundCandidates(peer.Endpoints, nil)
+		endpoints := boundCandidates(peer.Endpoints, addrHints{})
 		relayChanged := p.homeRelay != peer.HomeRelay
 		p.homeRelay = peer.HomeRelay
 		// Addresses the peer stopped publishing are dropped unless they still
@@ -337,9 +337,9 @@ func worseProbe(a, b *candidate) bool {
 }
 
 // setLocal replaces the addresses found on this host.
-func (d *direct) setLocal(now time.Time, candidates []wire.Candidate, temporary map[netip.Addr]bool) {
-	d.temporary = temporary
-	base := boundCandidates(candidates, temporary)
+func (d *direct) setLocal(now time.Time, candidates []wire.Candidate, hints addrHints) {
+	d.hints = hints
+	base := boundCandidates(candidates, hints)
 	changed := !slices.Equal(base, d.base)
 	d.base = base
 	if d.rebuild() || changed {
@@ -369,7 +369,7 @@ func (d *direct) rebuild() bool {
 	for _, addr := range d.learned {
 		merged = append(merged, wire.Candidate{Addr: addr, Kind: wire.KindReflexive})
 	}
-	merged = boundCandidates(merged, d.temporary)
+	merged = boundCandidates(merged, d.hints)
 	if slices.Equal(merged, d.candidates) {
 		return false
 	}
@@ -430,9 +430,9 @@ func (d *direct) selectedPaths() []netip.AddrPort {
 
 // networkChanged moves off paths the host no longer routes the same way and
 // probes everything again. A path in keep stays selected but in doubt.
-func (d *direct) networkChanged(now time.Time, candidates []wire.Candidate, temporary map[netip.Addr]bool, keep []netip.AddrPort) {
-	d.temporary = temporary
-	d.base = boundCandidates(candidates, temporary)
+func (d *direct) networkChanged(now time.Time, candidates []wire.Candidate, hints addrHints, keep []netip.AddrPort) {
+	d.hints = hints
+	d.base = boundCandidates(candidates, hints)
 	d.rebuild()
 	d.epoch = now
 	for _, p := range d.peers {

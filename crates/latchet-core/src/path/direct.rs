@@ -679,7 +679,7 @@ pub struct DirectPath {
     /// configured addresses).
     local_base: Vec<Endpoint>,
     /// Temporary/privacy global IPv6 interface addresses reported by the OS.
-    temporary_v6: HashSet<Ipv6Addr>,
+    hints: AddrHints,
     /// Reflexive addresses learned from PONGs, most recent first.
     learned_reflexive: Vec<(EndpointAddr, Instant)>,
     /// The published candidate set, deduplicated and capped.
@@ -736,7 +736,7 @@ impl DirectPath {
             busy: HashSet::new(),
             reply: HashMap::new(),
             local_base: Vec::new(),
-            temporary_v6: HashSet::new(),
+            hints: AddrHints::default(),
             learned_reflexive: Vec::new(),
             local_candidates: Vec::new(),
             local_changed: false,
@@ -912,9 +912,9 @@ impl DirectPath {
         self.map = map;
     }
 
-    /// Updates the set of local temporary/privacy IPv6 addresses reported by the OS.
-    pub(crate) fn set_temporary_ipv6(&mut self, temporary: HashSet<Ipv6Addr>) {
-        self.temporary_v6 = temporary;
+    /// Updates what the OS reported about the local addresses.
+    pub(crate) fn set_addr_hints(&mut self, hints: AddrHints) {
+        self.hints = hints;
     }
 
     /// Replaces the candidate set the path layer collected locally.
@@ -931,7 +931,7 @@ impl DirectPath {
     /// Stores the locally collected candidates and reports whether the
     /// published set changed.
     fn apply_local_base(&mut self, candidates: Vec<Endpoint>) -> bool {
-        let base = select_bounded_candidates(&candidates, &self.temporary_v6);
+        let base = select_bounded_candidates(&candidates, &self.hints);
         let mut changed = base != self.local_base;
         self.local_base = base;
         if self.rebuild_local_candidates() {
@@ -2637,7 +2637,7 @@ impl DirectPath {
                 });
             }
         }
-        let merged = select_bounded_candidates(&merged, &self.temporary_v6);
+        let merged = select_bounded_candidates(&merged, &self.hints);
         let changed = merged != self.local_candidates;
         self.local_candidates = merged;
         changed
@@ -2764,14 +2764,27 @@ pub(crate) fn addr_scope_rank_with(ip: IpAddr, temporary_v6: &HashSet<Ipv6Addr>)
     }
 }
 
+/// What the OS says about the local addresses, to choose which ones to publish.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AddrHints {
+    /// Temporary (privacy) IPv6 addresses.
+    pub(crate) temporary_v6: HashSet<Ipv6Addr>,
+    /// The addresses the host sends from by default. They come first among
+    /// addresses of the same scope: on a host with many container networks the
+    /// bridge addresses would otherwise push out the one its LAN can reach.
+    pub(crate) outgoing: Vec<IpAddr>,
+}
+
 /// Sort key shared by local candidate collection and outbound candidate pruning.
 pub(crate) fn publish_sort_key_with(
     endpoint: &Endpoint,
-    temporary_v6: &HashSet<Ipv6Addr>,
-) -> (u8, u8, EndpointAddr) {
+    hints: &AddrHints,
+) -> (u8, u8, bool, EndpointAddr) {
+    let ip = endpoint.addr.ip();
     (
         publish_rank(endpoint.kind),
-        addr_scope_rank_with(endpoint.addr.ip(), temporary_v6),
+        addr_scope_rank_with(ip, &hints.temporary_v6),
+        !hints.outgoing.contains(&ip),
         endpoint.addr,
     )
 }
@@ -2781,7 +2794,7 @@ pub(crate) fn publish_sort_key_with(
 /// while reserving up to [`RESERVED_PER_FAMILY`] slots per address family.
 pub(crate) fn select_bounded_candidates(
     endpoints: &[Endpoint],
-    temporary_v6: &HashSet<Ipv6Addr>,
+    hints: &AddrHints,
 ) -> Vec<Endpoint> {
     let mut unique: Vec<Endpoint> = Vec::new();
     for endpoint in endpoints {
@@ -2796,7 +2809,7 @@ pub(crate) fn select_bounded_candidates(
             unique.push(endpoint.clone());
         }
     }
-    unique.sort_unstable_by_key(|endpoint| publish_sort_key_with(endpoint, temporary_v6));
+    unique.sort_unstable_by_key(|endpoint| publish_sort_key_with(endpoint, hints));
     if unique.len() <= MAX_CANDIDATES {
         return unique;
     }
@@ -2838,7 +2851,7 @@ pub(crate) fn select_bounded_candidates(
 
 /// Filters and deduplicates a peer's published candidate list.
 fn sanitize_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
-    select_bounded_candidates(endpoints, &HashSet::new())
+    select_bounded_candidates(endpoints, &AddrHints::default())
 }
 
 /// True when a candidate is verified, not cooling down from a QUIC black hole,

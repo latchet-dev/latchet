@@ -32,7 +32,7 @@ var (
 func known() (d *direct, self, peer party) {
 	self, peer = newParty(), newParty()
 	d = newDirect(self.id, self.sign)
-	d.setLocal(time.Now(), []wire.Candidate{{Addr: here, Kind: wire.KindHost}}, nil)
+	d.setLocal(time.Now(), []wire.Candidate{{Addr: here, Kind: wire.KindHost}}, addrHints{})
 	d.update(time.Now(), &wire.Netmap{Self: self.id})
 	d.peers[peer.id] = &peerState{key: peer.id, callmes: newBucket(2, 0.2, time.Now()),
 		pingReplies: newBucket(50, 50, time.Now()), callmeTakes: newBucket(2, 1, time.Now())}
@@ -246,4 +246,19 @@ func FuzzPathMessages(f *testing.F) {
 			}
 		}
 	})
+}
+
+// The bridges of container networks must not push out the address the LAN reaches.
+func TestLANAddressIsPublishedNextToManyContainerNetworks(t *testing.T) {
+	lan := netip.MustParseAddr("192.168.120.103")
+	var all []wire.Candidate
+	for i := range 20 {
+		bridge := netip.AddrFrom4([4]byte{172, 17, byte(i), 1})
+		all = append(all, wire.Candidate{Addr: netip.AddrPortFrom(bridge, 4000), Kind: wire.KindHost})
+	}
+	all = append(all, wire.Candidate{Addr: netip.AddrPortFrom(lan, 4000), Kind: wire.KindHost})
+	kept := boundCandidates(all, addrHints{outgoing: []netip.Addr{lan}})
+	if len(kept) != maxCandidates || kept[0].Addr.Addr() != lan {
+		t.Fatalf("published %v", kept)
+	}
 }

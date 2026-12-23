@@ -518,7 +518,7 @@ func (l *Layer) localCandidates() []wire.Candidate {
 
 func (l *Layer) setLocal(now time.Time) {
 	if l.host != nil {
-		l.direct.setLocal(now, l.localCandidates(), l.host.temporary)
+		l.direct.setLocal(now, l.localCandidates(), l.host.hints)
 	}
 }
 
@@ -580,7 +580,7 @@ func (l *Layer) checkHost(reported bool) {
 		}
 	}
 	l.mu.Lock()
-	l.direct.networkChanged(now, l.localCandidates(), current.temporary, keep)
+	l.direct.networkChanged(now, l.localCandidates(), current.hints, keep)
 	l.announce = true
 	out := l.direct.take()
 	l.mu.Unlock()
