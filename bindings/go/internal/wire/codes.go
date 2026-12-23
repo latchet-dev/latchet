@@ -11,6 +11,7 @@ const (
 	CodeNotFound                  = "not_found"
 	CodeAmbiguousRoute            = "ambiguous_route"
 	CodeNameTaken                 = "name_taken"
+	CodeNodeKeyInUse              = "node_key_in_use"
 	CodeJoinSecretRequired        = "join_secret_required"
 	CodeJoinSecretInvalid         = "join_secret_invalid"
 	CodeJoinSecretExpired         = "join_secret_expired"
@@ -104,6 +105,10 @@ var defaults = map[string]struct{ message, hint string }{
 	CodeNameTaken: {
 		"That name is already used by another node.",
 		"Pick another name that is not in use.",
+	},
+	CodeNodeKeyInUse: {
+		"This node key already belongs to another network.",
+		"Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key.",
 	},
 	CodeJoinSecretRequired: {
 		"This node needs a join key to register.",

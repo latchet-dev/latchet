@@ -432,7 +432,8 @@ func permanent(code string) bool {
 	switch code {
 	case wire.CodeJoinSecretInvalid, wire.CodeJoinSecretExpired, wire.CodeJoinSecretRevoked, wire.CodeJoinSecretExhausted,
 		wire.CodeInvalidJoinToken, wire.CodeNodeRemoved, wire.CodeNodeExpired, wire.CodeNodeLimit,
-		wire.CodeVersionUnsupported, wire.CodeNameTaken:
+		wire.CodeVersionUnsupported, wire.CodeNameTaken,
+		wire.CodeNodeKeyInUse:
 		return true
 	}
 	return false

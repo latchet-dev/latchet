@@ -2464,6 +2464,7 @@ pub fn is_permanent(code: ErrorCode) -> bool {
             | ErrorCode::NodeLimit
             | ErrorCode::VersionUnsupported
             | ErrorCode::NameTaken
+            | ErrorCode::NodeKeyInUse
     )
 }
 
@@ -2704,6 +2705,7 @@ mod tests {
             ErrorCode::NodeLimit,
             ErrorCode::VersionUnsupported,
             ErrorCode::NameTaken,
+            ErrorCode::NodeKeyInUse,
         ] {
             assert!(is_permanent(code), "{code} must be permanent");
         }

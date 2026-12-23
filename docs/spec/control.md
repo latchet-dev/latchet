@@ -125,7 +125,7 @@ Failure:
 * Permanent failures (stop retrying): `join_secret_invalid`,
   `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`,
   `invalid_join_token`, `node_removed`, `node_expired`, `node_limit`,
-  `version_unsupported`, `name_taken`.
+  `version_unsupported`, `name_taken`, `node_key_in_use`.
 * Transient failures (retry per section 4.4): `internal`, `rate_limited`,
   `resource_limit`, `control_unavailable`, and TCP/TLS errors.
 
@@ -237,8 +237,13 @@ Behaviour:
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
-`node_expired`, `node_limit`, `name_taken`, `invalid_params`, `rate_limited`,
-`resource_limit`, `unauthorized`, `internal`.
+`node_expired`, `node_limit`, `name_taken`, `node_key_in_use`, `invalid_params`,
+`rate_limited`, `resource_limit`, `unauthorized`, `internal`.
+
+`node_key_in_use` means the node key is registered in a different network. A
+control plane that holds one network never sends it. Releases up to 0.2.5 do
+not know the code: they treat it as transient and keep retrying, so a control
+plane should answer those nodes with `name_taken` and the same hint.
 
 ### 6.2 `watch_netmap`
 

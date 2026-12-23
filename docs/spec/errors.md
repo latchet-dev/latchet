@@ -46,6 +46,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. | S C |
 | `not_found` | The requested object was not found. | Check the name or id and retry. | S A |
 | `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. | S |
+| `node_key_in_use` | This node key already belongs to another network. | Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key. | S |
 | `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. | S C |
 | `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. | S C |
 | `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. | S |

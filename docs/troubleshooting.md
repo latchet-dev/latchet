@@ -329,6 +329,18 @@ key whose grant carries another name. In an unlocked network, read `node.name`
 (or `latchet status --json`) after startup to see the name the network actually
 assigned.
 
+### `node_key_in_use`
+
+**When it appears.** A node joined a hosted network while its saved node key is
+still registered in a different network. A self-hosted server holds one network
+and never sends this code.
+
+**How to confirm.** The node has a `node.key` in its state directory from an
+earlier join. The error from the failed start carries the code.
+
+**What to do.** Remove the node from the other network, or delete `state.json`
+and `node.key` from the state directory and join again with a new join key.
+
 ### `version_unsupported`
 
 **When it appears.** The node and the control plane run different protocol
