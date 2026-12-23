@@ -110,7 +110,7 @@ pub fn merge_delta(base: &Netmap, delta: &NetmapDelta) -> Result<Netmap, NetmapE
         .copied()
         .chain(delta.upsert.iter().map(|peer| peer.key))
         .collect();
-    changed.sort_unstable();
+    latchet_proto::sort::sort(&mut changed);
     let mut kept = base
         .peers
         .iter()

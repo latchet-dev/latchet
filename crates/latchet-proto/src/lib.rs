@@ -34,4 +34,6 @@ pub mod routes;
 pub mod routing_table;
 pub mod session;
 pub mod sign;
+#[doc(hidden)]
+pub mod sort;
 pub mod varint;

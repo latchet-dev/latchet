@@ -224,7 +224,7 @@ pub async fn resolve(source: NodeId, host: &HostPattern) -> Result<Vec<Ipv4Addr>
             SocketAddr::V6(_) => None,
         })
         .collect();
-    ipv4.sort_unstable();
+    latchet_proto::sort::sort(&mut ipv4);
     ipv4.dedup();
     if ipv4.is_empty() {
         return Err(ResolveError::Failed);

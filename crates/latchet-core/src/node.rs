@@ -44,6 +44,7 @@ use crate::gateway::{Gateway, IngressConnection};
 pub use crate::path::ProbeTransportMode;
 use crate::path::{self, PathLayer};
 use crate::proxy::ProxySettings;
+use crate::runtime::boxed;
 use crate::server_key::{NextServerKey, ServerKeyTrust};
 #[cfg(feature = "daemon")]
 use crate::services::ExposeOptions;
@@ -1534,10 +1535,13 @@ impl Node {
         };
 
         let tasks = vec![
-            tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
-            tokio::spawn(report_loop(node.inner.clone(), report_rx)),
-            tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
-            tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
+            tokio::spawn(boxed(dispatch_loop(node.inner.clone(), control_rx))),
+            tokio::spawn(boxed(report_loop(node.inner.clone(), report_rx))),
+            tokio::spawn(boxed(publish_loop(node.inner.clone(), dirty_rx))),
+            tokio::spawn(boxed(control_supervisor(
+                node.inner.clone(),
+                control_events,
+            ))),
         ];
         lock(&node.inner.tasks).extend(tasks);
 
@@ -2126,7 +2130,7 @@ impl Node {
     /// Publishes this node's candidates and home relay, and reports path changes.
     fn spawn_endpoint_publisher(&self, path: Arc<PathLayer>) {
         let inner = self.inner.clone();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(boxed(async move {
             let mut relays = path.home_relay_watch();
             let mut silent = inner.silent.subscribe();
             let mut states = inner.connection.subscribe();
@@ -2201,7 +2205,7 @@ impl Node {
                     }
                 }
             }
-        });
+        }));
         lock(&self.inner.tasks).push(task);
     }
 
@@ -2281,9 +2285,9 @@ impl Node {
         self.add_netmap_sink(Arc::new(SessionSink { sender }));
         let events = session.connection_events();
         let inner = self.inner.clone();
-        lock(&self.inner.tasks).push(tokio::spawn(async move {
-            forward_connection_events(inner, events).await;
-        }));
+        lock(&self.inner.tasks).push(tokio::spawn(boxed(forward_connection_events(
+            inner, events,
+        ))));
         *write(&self.inner.network) = Some(session);
         Ok(())
     }

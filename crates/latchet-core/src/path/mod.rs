@@ -37,6 +37,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tracing::{debug, warn};
 
 use crate::proxy::ProxySettings;
+use crate::runtime::boxed;
 use crate::server_key::ServerKeyTrust;
 use crate::tls::{Identity, NodeKey};
 use crate::transport::udp::{
@@ -1030,14 +1031,8 @@ impl PathLayer {
     pub fn start(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
         let _ = self.shutdown.set(shutdown.clone());
         let _ = self.runtime.set(tokio::runtime::Handle::current());
-        let receiver = self.clone();
-        tokio::spawn(async move {
-            receiver.receive_loop().await;
-        });
-        let watcher = self.clone();
-        tokio::spawn(async move {
-            watcher.home_relay_loop(shutdown).await;
-        });
+        tokio::spawn(self.clone().receive_loop());
+        tokio::spawn(boxed(self.home_relay_loop(shutdown)));
     }
 
     /// Starts the layer on a dedicated data-plane thread.
@@ -1061,14 +1056,8 @@ impl PathLayer {
         // The receive loop and the home relay watcher are ordinary tasks on
         // the plane, so the direct-path state machine stays on one thread
         // with the QUIC engine.
-        let receiver = self.clone();
-        let receive = plane.spawn_task(async move {
-            receiver.receive_loop().await;
-        });
-        let watcher = self.clone();
-        let home = plane.spawn_task(async move {
-            watcher.home_relay_loop(shutdown).await;
-        });
+        let receive = plane.spawn_task(self.clone().receive_loop());
+        let home = plane.spawn_task(boxed(self.clone().home_relay_loop(shutdown)));
         *self.data_plane.lock().expect("data plane") = Some(plane.clone());
         {
             let mut tasks = self.tasks.lock().expect("plane tasks");
@@ -1411,7 +1400,7 @@ impl PathLayer {
             let notify = self.relay_notify.clone();
             let mut watched = state_rx;
             let mut stopped = shutdown;
-            tokio::spawn(async move {
+            tokio::spawn(boxed(async move {
                 loop {
                     let _ = watched.borrow_and_update();
                     // Any state change can change which relay is preferred, so
@@ -1431,7 +1420,7 @@ impl PathLayer {
                         }
                     }
                 }
-            });
+            }));
             debug!(relay = %relay.id, addrs = address_count, "starting a relay client");
             #[cfg(feature = "transport-probe")]
             {
@@ -3080,7 +3069,7 @@ impl PathLayer {
                 .iter()
                 .map(|(_, addr)| *addr)
                 .collect();
-            relays.sort_unstable();
+            latchet_proto::sort::sort(&mut relays);
             relays.dedup();
             relays.truncate(MAX_ROUTE_CHECKS);
             relays
@@ -3441,7 +3430,7 @@ impl PathLayer {
             task.abort();
         }
         nat.measurement = None;
-        nat.task = Some(runtime.spawn(async move {
+        nat.task = Some(runtime.spawn(boxed(async move {
             let deadline = tokio::time::Instant::now() + MEASUREMENT_RELAY_WAIT;
             let relay = loop {
                 let Some(layer) = this.upgrade() else {
@@ -3472,7 +3461,7 @@ impl PathLayer {
             );
             layer.nat.lock().expect("nat state").measurement = Some(measurement);
             layer.apply_keepalive();
-        }));
+        })));
         drop(nat);
         self.apply_keepalive();
     }
@@ -3755,7 +3744,7 @@ fn build_local_candidates(
         }
     }
     let mut hosts: Vec<EndpointAddr> = candidates.iter().map(|endpoint| endpoint.addr).collect();
-    hosts.sort_unstable();
+    latchet_proto::sort::sort(&mut hosts);
     for addr in observed {
         // A relay that saw this node over IPv6 cannot report the source
         // address in its IPv4 field; that placeholder is not a candidate.

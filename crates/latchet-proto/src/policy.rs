@@ -984,7 +984,7 @@ impl AllowList {
                 _ => None,
             })
             .collect();
-        ranges.sort_unstable();
+        crate::sort::sort(&mut ranges);
         ranges
     }
 }
@@ -1010,7 +1010,7 @@ fn ranges_cover(merged: &[(u16, u16)], wanted: &[(u16, u16)]) -> bool {
 
 /// Merges sorted inclusive ranges, joining overlapping and adjacent ones.
 fn merge_ranges(mut ranges: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
-    ranges.sort_unstable();
+    crate::sort::sort(&mut ranges);
     let mut merged: Vec<(u16, u16)> = Vec::new();
     for (lo, hi) in ranges {
         match merged.last_mut() {
