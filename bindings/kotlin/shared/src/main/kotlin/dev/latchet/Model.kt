@@ -25,7 +25,12 @@ data class Peer(
 }
 
 /** The network a node joined. */
-data class Network(val id: String, val suffix: String)
+data class Network(
+    val id: String,
+    val suffix: String,
+    /** What people call the network, which can differ from its suffix. Null when the control plane keeps no such name. */
+    val name: String? = null,
+)
 
 /** Whether the app embedding a node is in front of the user; see [Node.setPowerMode]. */
 enum class PowerMode {
@@ -82,7 +87,7 @@ data class Status(
     internal companion object {
         fun parse(json: ByteArray): Status {
             val obj = Json.parse(String(json, Charsets.UTF_8)).asObject()
-            val network = obj["network"]?.asObject()?.let { Network(it["id"].asText(), it["suffix"].asText()) }
+            val network = obj["network"]?.asObject()?.let { Network(it["id"].asText(), it["suffix"].asText(), it["name"] as? String) }
             val stats = obj["stats"].asObject()
             return Status(
                 state = obj["state"].asText(),

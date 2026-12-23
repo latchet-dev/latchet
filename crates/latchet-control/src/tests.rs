@@ -199,6 +199,7 @@ impl Handler for TestHandler {
             expires_at: None,
             notice: None,
             control_endpoints: None,
+            network_name: None,
         })
     }
 

@@ -984,6 +984,18 @@ pub struct RegisterResult {
     /// in the order to try them. Absent when the server does not change them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_endpoints: Option<Vec<String>>,
+    /// What people call the network, which can differ from its domain suffix.
+    /// Absent when the server keeps no such name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
+}
+
+/// Server text a person may be shown: dropped whole when it is empty, over
+/// `max` bytes, or holds a control character, because a terminal interprets it.
+fn display_text(text: Option<&str>, max: usize) -> Option<String> {
+    let text = text?.trim();
+    let allowed = !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control);
+    allowed.then(|| text.to_owned())
 }
 
 impl RegisterResult {
@@ -1009,11 +1021,15 @@ impl RegisterResult {
     /// terminal interprets what the server controls, and a cut or cleaned-up
     /// text would still say something the server did not write.
     pub fn display_notice(&self) -> Option<String> {
-        let text = self.notice.as_deref()?.trim();
-        let allowed = !text.is_empty()
-            && text.len() <= crate::limits::MAX_NOTICE_LEN
-            && !text.chars().any(char::is_control);
-        allowed.then(|| text.to_owned())
+        display_text(self.notice.as_deref(), crate::limits::MAX_NOTICE_LEN)
+    }
+
+    /// The network's name, when it may be shown; checked like the notice.
+    pub fn display_network_name(&self) -> Option<String> {
+        display_text(
+            self.network_name.as_deref(),
+            crate::limits::MAX_NETWORK_NAME_LEN,
+        )
     }
 }
 
@@ -3163,6 +3179,21 @@ mod tests {
         assert!(!serde_json::to_string(&result).unwrap().contains("notice"));
         // An older server's unknown members are ignored: results are lenient.
         assert_eq!(register_result(r#","future":1"#).notice, None);
+    }
+
+    #[test]
+    fn a_network_name_is_optional_and_checked_like_a_notice() {
+        let plain = register_result("");
+        assert_eq!(plain.display_network_name(), None);
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("network_name"));
+        let named = register_result(r#","network_name":"Home""#);
+        assert_eq!(named.display_network_name().as_deref(), Some("Home"));
+        for bad in [r#"a\u001b[2J"#, "  ", &"a".repeat(129)] {
+            let result = register_result(&format!(r#","network_name":"{bad}""#));
+            assert_eq!(result.display_network_name(), None, "{bad:?}");
+        }
     }
 
     #[test]

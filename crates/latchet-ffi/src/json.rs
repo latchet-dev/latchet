@@ -61,6 +61,8 @@ impl<'a> PeerStatusJson<'a> {
 struct NetworkJson<'a> {
     id: &'a str,
     suffix: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -128,6 +130,7 @@ impl<'a> Serialize for StatusJson<'a> {
         let network = self.status.network.as_ref().map(|network| NetworkJson {
             id: &network.id,
             suffix: &network.suffix,
+            name: network.name.as_deref(),
         });
         s.serialize_field("network", &network)?;
         s.serialize_field("map_version", &self.status.map_version)?;

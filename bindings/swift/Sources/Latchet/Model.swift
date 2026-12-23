@@ -38,6 +38,14 @@ public struct Peer: Hashable, Sendable {
 public struct Network: Hashable, Sendable {
     public let id: String
     public let suffix: String
+    /// What people call the network, which can differ from its suffix. Nil when the control plane keeps no such name.
+    public let name: String?
+
+    public init(id: String, suffix: String, name: String? = nil) {
+        self.id = id
+        self.suffix = suffix
+        self.name = name
+    }
 }
 
 /// Whether the app embedding a node is in front of the user; see `Node.setPowerMode`.
@@ -103,7 +111,7 @@ public struct Status: Hashable, Sendable {
             throw LatchetError(status: 1, code: "unknown", detail: "The node status was not readable.", hint: "Retry; report the version if it persists.")
         }
         let stats = object["stats"] as? [String: Any] ?? [:]
-        let network = (object["network"] as? [String: Any]).map { Network(id: $0.text("id"), suffix: $0.text("suffix")) }
+        let network = (object["network"] as? [String: Any]).map { Network(id: $0.text("id"), suffix: $0.text("suffix"), name: $0["name"] as? String) }
         self.state = object.text("state")
         self.nodeId = object.text("node_id")
         self.name = object.text("name")

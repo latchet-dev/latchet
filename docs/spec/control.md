@@ -196,9 +196,10 @@ Result:
 | `network` | object | `{"id": <22 base64url chars>, "suffix": <string>}`, both required |
 | `expires_at` | integer or null | UNIX seconds of node expiry, or null |
 | `notice` | string | Optional. One line for the person who runs the node, for example that the node's protocol version will stop being supported. A node shows it in `latchet status` (the `notice` member of `--json`). At most 512 bytes of printable characters: a notice that is longer, or contains a control character (a line break, an escape sequence), is dropped whole and shown as nothing. A self-hosted server leaves it out |
+| `network_name` | string | Optional. What people call the network, for a client to show; it can differ from the suffix and never takes part in name lookup. At most 128 bytes of printable characters, otherwise it is dropped whole. A changed name arrives with the next `register`. A self-hosted server leaves it out |
 | `control_endpoints` | array of string | Optional. The control endpoints (`host:port`, validated like `u` in [Identity and credentials](identity.md) section 6.1) the node keeps for reconnecting, in the order to try them. `1..5` entries; a list that is empty, too long or has an invalid entry is ignored whole |
 
-Both optional members are ordinary result members: a node that does not know
+The optional members are ordinary result members: a node that does not know
 them ignores them, and a server that does not send them changes nothing.
 
 A node keeps the control endpoints in its state file, the one that answered

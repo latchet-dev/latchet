@@ -3037,6 +3037,7 @@ mod tests {
                         expires_at: None,
                         notice: behaviour.register_notice.clone(),
                         control_endpoints: behaviour.register_endpoints.clone(),
+                        network_name: None,
                     };
                     respond(
                         &mut write_half,

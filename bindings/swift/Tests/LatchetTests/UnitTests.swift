@@ -24,12 +24,12 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(peer, Peer(key: "k", name: "n", tags: ["t"], ip6: "fd81:a0f3:8d5a::2"))
         XCTAssertEqual(Peer(json: nil), Peer())
         let status = try Status(json: """
-            {"state":"reconnecting","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"lab"},
+            {"state":"reconnecting","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"lab-net","name":"lab"},
              "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null}],
              "stats":{"udp_send_dropped":2},"attempt":4,"delay_ms":500,"code":"network"}
             """)
         XCTAssertEqual(status.state, "reconnecting")
-        XCTAssertEqual(status.network, Network(id: "n1", suffix: "lab"))
+        XCTAssertEqual(status.network, Network(id: "n1", suffix: "lab-net", name: "lab"))
         XCTAssertEqual(status.peers.first?.rttMs, 12)
         XCTAssertEqual(status.peers.first?.path, "relay")
         XCTAssertEqual(status.peers.first?.paused, false)

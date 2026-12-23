@@ -281,6 +281,8 @@ pub struct Status {
     pub ip6: Option<std::net::Ipv6Addr>,
     /// The network this node joined, once registered.
     pub network: Option<Network>,
+    /// What people call the network, when the control plane keeps a name for it.
+    pub network_name: Option<String>,
     /// Version of the network map in force, zero before the first map.
     pub map_version: u64,
     /// Key exchange group of the current control connection.
@@ -1607,6 +1609,13 @@ impl Node {
         })
     }
 
+    /// What people call the network, when the control plane keeps a name for it.
+    pub fn network_name(&self) -> Option<String> {
+        read(&self.inner.registered)
+            .as_ref()
+            .and_then(RegisterResult::display_network_name)
+    }
+
     /// The network map in force, if one has been applied.
     pub fn netmap(&self) -> Option<Arc<Netmap>> {
         read(&self.inner.netmap).clone()
@@ -1714,6 +1723,9 @@ impl Node {
             network,
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
+            network_name: registered
+                .as_ref()
+                .and_then(RegisterResult::display_network_name),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
             peers,
         }

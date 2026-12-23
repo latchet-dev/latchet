@@ -73,6 +73,9 @@ pub const MAX_TRUSTED_SERVER_KEYS: usize = 4;
 /// one at a character boundary instead of refusing the registration.
 pub const MAX_NOTICE_LEN: usize = 512;
 
+/// Longest `network_name` of a register result, in bytes.
+pub const MAX_NETWORK_NAME_LEN: usize = 128;
+
 /// Largest number of additional control endpoints one join key may carry.
 ///
 /// The token's own address `u` is not counted. Bounded so that a node's

@@ -162,7 +162,10 @@ impl Node {
 
     /// The network this node joined, once it is registered.
     pub fn network(&self) -> Option<NetworkInfo> {
-        self.inner.network().map(NetworkInfo::from_core)
+        let name = self.inner.network_name();
+        self.inner
+            .network()
+            .map(|network| NetworkInfo::from_core(network, name))
     }
 
     /// Publish a TCP port to the network and accept connections on it.
