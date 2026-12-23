@@ -1218,6 +1218,9 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
 - **The mark, not the name, tells them apart.** A service that grants access by
   peer name or by "any member of my network" has to check `shared` in the peer
   information or TLV `0xE2` in the PROXY header.
+- **The other network chooses the names of its nodes.** The shared node keeps
+  them out of the hosts file, its resolver and the local proxy's rules, unless
+  it may connect to that node, so they cannot stand in for a real host.
 - **The end of a share is enforced by the shared node alone.** Without a
   connection to the control plane it drops every node of another network when its
   relay ticket expires, at most one hour later.

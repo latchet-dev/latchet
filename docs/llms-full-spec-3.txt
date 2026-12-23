@@ -816,7 +816,9 @@ The control plane refuses `Y == X`; an `S` already shared into `Y`
 
 A share ends when either side ends it, at `expires_at`, or when `S` is removed,
 logs out, expires or registers again with a new key, or either network is
-deleted. An ended share never becomes active again.
+deleted. Turning on the network lock of either network ends its shares, because
+no locked network accepts a foreign node. An ended share never becomes active
+again.
 
 While the organization of either network is suspended the share is inactive: it
 has the effect of an ended share, and works again when the suspension is lifted.
@@ -846,9 +848,10 @@ the scope says that the port is not shared, whether or not `S` publishes it. An
 access request for `S` is answered the same way in both cases, and approving one
 writes `shared:`, not `node:`.
 
-A foreign node is never a router, route source, gateway, ingress target, custom
-name target, connector or source of delegated keys in the network it is foreign
-to. The control plane never plans a peer relay for it. An unmodified `R` may
+A foreign node is never a router, route source, gateway, public ingress target,
+custom name target, connector, or parent of delegated keys in the network it is
+foreign to. The control plane MUST refuse a request that would make it one. It
+never plans a peer relay for a foreign node. An unmodified `R` may
 probe one; the probe fails and the path is not used. `S` ignores peer relay
 messages from a foreign peer.
 
@@ -864,7 +867,8 @@ A node that does not know the member `shared` rejects the whole map. Therefore,
 on a connection that has not called the method, the control plane MUST NOT send
 a foreign peer, a `shared` relay or a ticket with `xn`, and MUST leave `S` out of every `R`'s map.
 The control plane remembers the declaration per node, so `R`'s maps stay the same
-while `S` reconnects. `watch_netmap` on a connection that has not declared clears
+while `S` reconnects. A declaration it fails to record still counts as made: it
+tries again at `watch_netmap` and withdraws nothing. `watch_netmap` on a connection that has not declared clears
 it; `register` and a disconnect do not. A node that was downgraded therefore
 loses its shares until it is upgraded, not its own network.
 
@@ -893,7 +897,8 @@ Two networks may be served by different relays. When the lists of `S` and `Y`
 have no relay in common, the control plane adds to `relays[]` of `S` the relay of
 `Y` with the lowest id, marked `"shared": true`. It takes a relay dedicated to
 `Y`'s organization only when there is no other, and a relay already added for
-another share counts as common. `S` connects to it only to be reachable by
+another share counts as common. It adds only a relay that supports `xn`
+(section 6). `S` connects to it only to be reachable by
 foreign peers: it MUST NOT choose it as its home relay, use it for a peer of its
 own network, or use it for multihop. The lists of `R` never change, so sharing
 gives no network access to relays it does not otherwise have.
@@ -919,6 +924,10 @@ the value `0x01` ([PROXY protocol version 2 header](spec/local-services.md)). Ap
 that mark, not the shape of a name, to tell a foreign peer from one of their own
 network.
 
+The receiving network chooses the names of foreign peers. `S` MUST NOT offer the
+name of a foreign peer with an empty `allow_out` to the rest of its machine: not
+in the hosts file, a resolver, or the rules of its local proxy.
+
 `S` MUST NOT use multihop toward a foreign peer.
 
 ### 4.4 Delivery
@@ -926,6 +935,12 @@ network.
 These changes reach the other side's maps: accepting, changing or ending a share,
 suspension, `Y`'s policy, the nodes of `Y`, the name, services, addresses, home
 relay and state of `S`, and the relay list of either network.
+
+One share can also change another. A relay added for one receiving network may
+serve a second one, and the shares divide the room in `S`'s map (section 8).
+When the relays added to `S` or the nodes left out of its map change, the control
+plane MUST also send new maps to every other receiving network of `S` in which
+the `home_relay` of `S` changes, or a node starts or stops seeing `S`.
 
 * Accepting, narrowing, ending and suspending commit together with the
   notification of both networks, which are locked in the order of their ids.
@@ -957,6 +972,7 @@ or a pending proposal with `node:` or `shared:`, not a reserved node name, and
 never used by an earlier share of the network. Registering, renaming and creating
 names keep their own rules and in addition treat the name of a share that has not
 ended as taken, so no later machine inherits rules written for an earlier one.
+The control plane has to enforce all of this; nodes do not check it.
 Names of `R` in `X` do not block registration: a node of `X` that registers such
 a name gets it, and the foreign node is numbered instead.
 
@@ -968,11 +984,13 @@ shared into. No other node's ticket changes, and the payload stays within 512
 bytes. A relay rejects a malformed `xn` with `ticket_invalid`.
 
 An older relay rejects a ticket with `xn`, which would cut `S` off from that
-relay in its own network too. While any relay in `S`'s map does not support `xn`,
-all shares of `S` are inactive and its ticket carries no `xn`. A relay is marked
-as supporting it before use, and unmarked before it is downgraded.
+relay in its own network too. While any relay of `X` does not support `xn`, all
+shares of `S` are inactive and its ticket carries no `xn`. When `S` and `Y` have
+no relay in common and none of `Y`'s can be added, only the share with `Y` is
+inactive, and `xn` does not name `Y`. A relay is marked as supporting `xn` before
+use, and unmarked before it is downgraded.
 
-* When `xn` gains a network, `S` authenticates again to every relay it is
+* When `xn` gains or loses a network, `S` authenticates again to every relay it is
   connected to within 5 seconds, and retries until it succeeds.
 * A relay takes `xn` from a ticket whose `exp` is at least that of the ticket it
   last took it from.

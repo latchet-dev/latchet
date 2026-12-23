@@ -547,7 +547,8 @@ Tells the control plane that this node understands peers of other networks
 * Only a connection that called it receives a peer or relay marked `shared`, or
   a relay ticket with `xn`.
 * The control plane remembers the declaration for the node. `watch_netmap` on a
-  connection that did not call it clears it.
+  connection that did not call it clears it. A call that failed is not a missing
+  call: the control plane tries to record it again at `watch_netmap`.
 * The declaration shares nothing. Only an administrator can share a node.
 * A control plane that serves one network, like `latchet-server`, and an older
   one answer `unknown_method` and keep the connection open.
