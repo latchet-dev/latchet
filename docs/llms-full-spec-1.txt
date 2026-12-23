@@ -910,7 +910,8 @@ silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
 
 A `ts` ahead of the server's clock is recorded as the server's time. The server
 keeps at most 100000 records, and at most 5000 first reported by one node; a
-node at that bound loses its own longest unseen record first.
+node at that bound loses its own longest unseen record first. After a restart
+the server counts a stored record for the node named as its source.
 
 Errors: `invalid_params`, `rate_limited`, `internal`.
 
@@ -1280,7 +1281,7 @@ deterministic behaviour in both mixed-version directions:
 | TLS handshake timeout | 10 s |
 | backup endpoint sticky window / primary probe interval | 5 min / 5 min |
 | maximum frame size | 1 MiB (1048576 bytes) |
-| maximum frame size before `register` is accepted | 17470 bytes |
+| maximum frame size before `register` is accepted | 17464 bytes |
 | minimum frame size | 2 bytes |
 | maximum in-flight requests per connection | 64 |
 | client request timeout | 15 s |
