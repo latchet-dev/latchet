@@ -68,6 +68,8 @@ pub fn foreign_name(node: &NodeName, label: &str, taken: impl Fn(&NodeName) -> b
 /// The relay through which `viewer` reaches a peer of another network: the
 /// viewer's entry for the peer's home relay, or the first relay both have.
 ///
+/// The relays of a shared node are those of its network and [`added_relays`].
+///
 /// Relays are compared by key, because the two networks may list the same
 /// relay under different ids.
 pub fn viewer_home_relay(
@@ -167,15 +169,20 @@ pub struct SharedSource {
     pub allow: AllowList,
 }
 
-/// One active share, as the shared node's map needs it.
-pub struct ActiveShare<'a> {
-    /// [`network_label`] of the receiving network.
-    pub label: &'a str,
-    /// The relays the receiving network's nodes have.
+/// The relays the nodes of a receiving network have.
+#[derive(Clone, Copy)]
+pub struct ReceiverRelays<'a> {
     pub relays: &'a [Relay],
     /// Tells a relay that is dedicated to the receiver's organization, which
     /// the shared node is given only when there is no other.
     pub dedicated: &'a dyn Fn(&Relay) -> bool,
+}
+
+/// One active share, as the shared node's map needs it.
+pub struct ActiveShare<'a> {
+    /// [`network_label`] of the receiving network.
+    pub label: &'a str,
+    pub relays: ReceiverRelays<'a>,
     /// From [`NetmapContext::shared_sources`], the earliest registered first.
     pub sources: Vec<SharedSource>,
 }
@@ -205,7 +212,8 @@ impl SharedView {
         taken: impl Fn(&NodeName) -> bool,
         shares: Vec<ActiveShare<'_>>,
     ) -> Self {
-        let added = added_relays(relays, &shares);
+        let receivers: Vec<_> = shares.iter().map(|share| share.relays).collect();
+        let added = added_relays(relays, &receivers);
         let all: Vec<Relay> = relays.iter().chain(&added).cloned().collect();
         let room = MAX_SHARED_PEERS.min(MAX_NETMAP_PEERS.saturating_sub(own_peers));
         let mut view = Self {
@@ -239,7 +247,11 @@ impl SharedView {
                     tags: Vec::new(),
                     online: source.online,
                     endpoints,
-                    home_relay: viewer_home_relay(source.home_relay.as_ref(), share.relays, &all),
+                    home_relay: viewer_home_relay(
+                        source.home_relay.as_ref(),
+                        share.relays.relays,
+                        &all,
+                    ),
                     services: Vec::new(),
                     allow_in: source.allow.clone(),
                     allow_out: AllowList::empty(),
@@ -254,22 +266,25 @@ impl SharedView {
     }
 }
 
-/// The relays a shared node needs besides its own, one for each receiving
-/// network it has no relay in common with.
-fn added_relays(own: &[Relay], shares: &[ActiveShare<'_>]) -> Vec<Relay> {
+/// The relays a shared node needs besides those of its network: one for each
+/// receiving network it has no relay in common with.
+///
+/// Both sides of every share depend on the result, so all active shares of the
+/// node must be passed, in the same order each time.
+pub fn added_relays(own: &[Relay], receivers: &[ReceiverRelays<'_>]) -> Vec<Relay> {
     let room = MAX_SHARED_RELAYS.min(MAX_NETMAP_RELAYS.saturating_sub(own.len()));
     let mut added: Vec<Relay> = Vec::new();
-    for share in shares {
+    for receiver in receivers {
         let common = |relay: &Relay| has_key(own, relay) || has_key(&added, relay);
-        if added.len() >= room || share.relays.iter().any(common) {
+        if added.len() >= room || receiver.relays.iter().any(common) {
             continue;
         }
-        let pick = share
+        let pick = receiver
             .relays
             .iter()
             // A map lists a relay id once.
             .filter(|relay| !own.iter().chain(&added).any(|known| known.id == relay.id))
-            .min_by_key(|relay| ((share.dedicated)(relay), relay.id.clone()));
+            .min_by_key(|relay| ((receiver.dedicated)(relay), relay.id.clone()));
         if let Some(relay) = pick {
             added.push(Relay {
                 shared: true,

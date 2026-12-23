@@ -661,11 +661,17 @@ mod sharing {
                 {"src": ["node:web"], "dst": ["node:db"], "ports": ["tcp:22"]}
             ]),
         );
+        let receiver = ReceiverRelays {
+            relays: &y_relays,
+            dedicated: &|_| false,
+        };
+        let mut shared_relays = x_relays;
+        shared_relays.extend(added_relays(&shared_relays, &[receiver]));
         let foreign = ForeignNode::new(
             shared.netmap_node(),
             name("db-acme"),
             &scope,
-            viewer_home_relay(shared.home_relay.as_ref(), &x_relays, &y_relays),
+            viewer_home_relay(shared.home_relay.as_ref(), &shared_relays, &y_relays),
         );
         let y = Side::new(
             2,
@@ -692,8 +698,10 @@ mod sharing {
             |name| x.rows.iter().any(|row| row.netmap_node().name == name),
             vec![ActiveShare {
                 label: network_label(&y.network.suffix),
-                relays: &y.relays,
-                dedicated: &|_| false,
+                relays: ReceiverRelays {
+                    relays: &y.relays,
+                    dedicated: &|_| false,
+                },
                 sources: y.context().shared_sources(id(S)),
             }],
         )
@@ -754,8 +762,8 @@ mod sharing {
         let services: Vec<u16> = s.services.iter().map(|service| service.port).collect();
         assert_eq!(services, [5432], "a service outside the scope was listed");
         assert_eq!(s.offers, Offers::default());
-        // They share no relay in R's list, so R has no home to go by.
-        assert_eq!(s.home_relay, None);
+        // R does not have S's home relay, but S has been given R's.
+        assert_eq!(s.home_relay, Some(RelayId::parse("rb").unwrap()));
 
         // Nobody else in either network notices.
         let idle = y
@@ -897,8 +905,7 @@ mod sharing {
                 .iter()
                 .map(|relays| ActiveShare {
                     label: "lab",
-                    relays,
-                    dedicated,
+                    relays: ReceiverRelays { relays, dedicated },
                     sources: sources(10, 1),
                 })
                 .collect();
@@ -933,8 +940,10 @@ mod sharing {
         let build = |own_peers| {
             let share = |first, count| ActiveShare {
                 label: "lab",
-                relays: &relays,
-                dedicated: &|_| false,
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                },
                 sources: sources(first, count),
             };
             SharedView::new(

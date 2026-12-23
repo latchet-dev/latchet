@@ -38,8 +38,8 @@ pub use changes::{
     change_between, change_is_full, Chain, ChangeLog, NetmapChange, SnapshotVersion,
 };
 pub use foreign::{
-    foreign_name, network_label, viewer_home_relay, ActiveShare, ForeignNode, LeftOut,
-    SharedSource, SharedView,
+    added_relays, foreign_name, network_label, viewer_home_relay, ActiveShare, ForeignNode,
+    LeftOut, ReceiverRelays, SharedSource, SharedView,
 };
 pub use shared::SharedPeers;
 
