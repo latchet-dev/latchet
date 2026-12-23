@@ -389,8 +389,10 @@ pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 64;
 /// instead of queued.
 pub const MAX_VIA_CONCURRENT_RESOLUTIONS: usize = 32;
 
-/// Largest number of those resolutions one source node may hold at a time.
-pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 8;
+/// Largest number of those resolutions one source node may hold at a time. As
+/// many as the connections it may open per second, so a burst that the
+/// connection limit accepts is not refused for its names.
+pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 16;
 
 /// Largest number of new VIA connections one source node may open per second on
 /// one router.

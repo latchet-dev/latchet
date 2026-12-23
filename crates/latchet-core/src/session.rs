@@ -3592,7 +3592,7 @@ impl Inner {
         src: NodeId,
         proto: Proto,
         port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, ()> {
+    ) -> Result<Vec<std::net::SocketAddr>, StreamStatus> {
         match plan {
             RoutePlan::Ip(ip) => Ok(vec![std::net::SocketAddr::from((*ip, port))]),
             RoutePlan::Host { host, matched } => {
@@ -3602,6 +3602,10 @@ impl Inner {
                         host = %host,
                         "a routed host name could not be resolved"
                     );
+                    match reason {
+                        router::ResolveError::Busy => StreamStatus::TargetUnreachable,
+                        _ => StreamStatus::PolicyDenied,
+                    }
                 })?;
                 Ok(router::filter_addresses(
                     routes, src, proto, port, *matched, &addresses,
@@ -4509,9 +4513,10 @@ impl Inner {
             .await
         {
             Ok(addresses) if !addresses.is_empty() => addresses,
-            _ => {
+            refused => {
                 self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
-                answer_status(&mut send, StreamStatus::PolicyDenied).await;
+                let status = refused.err().unwrap_or(StreamStatus::PolicyDenied);
+                answer_status(&mut send, status).await;
                 return;
             }
         };
@@ -4725,9 +4730,10 @@ impl Inner {
             .await
         {
             Ok(addresses) if !addresses.is_empty() => addresses,
-            _ => {
+            refused => {
                 self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
-                answer_status(&mut send, StreamStatus::PolicyDenied).await;
+                let status = refused.err().unwrap_or(StreamStatus::PolicyDenied);
+                answer_status(&mut send, status).await;
                 return;
             }
         };

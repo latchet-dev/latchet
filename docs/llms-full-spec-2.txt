@@ -175,7 +175,7 @@ against `self.routes_in` (after confirming router role is active, else `0x02`):
 5. An address in the block that the router's own TUN device uses is always
    refused, even when a route names it.
 6. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
-   routed connections/s, `<= 8` hostname resolutions in flight) are satisfied
+   routed connections/s, `<= 16` hostname resolutions in flight) are satisfied
    (else status `0x03`).
 
 For TCP and UDP, the route MUST still be valid when the router sends the success

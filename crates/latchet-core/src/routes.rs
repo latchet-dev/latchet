@@ -549,8 +549,12 @@ mod tests {
         assert!(strict.try_acquire(key(2)).is_some());
     }
 
+    /// The places are shared by the process, and so by tests that run at once.
+    static RESOLUTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn host_name_resolution_is_bounded() {
+        let _alone = RESOLUTIONS.lock().await;
         let slots = super::resolution_slots();
         let mut held = Vec::new();
         while let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
@@ -576,6 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_peer_does_not_hold_every_resolution() {
+        let _alone = RESOLUTIONS.lock().await;
         let host = HostPattern::parse("localhost.localdomain").expect("host name");
         let held: Vec<_> =
             std::iter::from_fn(|| super::resolution_shares().try_acquire(key(41))).collect();
