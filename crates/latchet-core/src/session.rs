@@ -66,6 +66,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
 use crate::routes::{self as router, RoutePlan, SourceLimiter};
@@ -560,6 +561,9 @@ pub struct PeerInfo {
     pub tags: Vec<Tag>,
     /// The peer's overlay IPv6 address.
     pub ip6: std::net::Ipv6Addr,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Its name says which one, but only this member proves it.
+    pub shared: bool,
 }
 
 impl PeerInfo {
@@ -569,6 +573,7 @@ impl PeerInfo {
             name: peer.name.clone(),
             tags: peer.tags.clone(),
             ip6: peer.ip6,
+            shared: peer.shared,
         }
     }
 }
@@ -1470,6 +1475,9 @@ struct NetmapView {
     current: RwLock<Option<Arc<Netmap>>>,
     version: AtomicU64,
     admission: Option<Arc<SessionAdmission>>,
+    /// Refuses the peers of other networks once their time is over, which the
+    /// map itself shows a moment later.
+    foreign: Option<Arc<ForeignPeers>>,
     /// Sends every applied version, so a dial can wait for a map to land.
     changed: watch::Sender<u64>,
 }
@@ -1480,6 +1488,7 @@ impl Default for NetmapView {
             current: RwLock::new(None),
             version: AtomicU64::new(0),
             admission: None,
+            foreign: None,
             changed: watch::channel(0).0,
         }
     }
@@ -1509,10 +1518,9 @@ impl NetmapView {
 
     /// The peer entry and its public identity, both from one map snapshot.
     fn peer_with_info(&self, key: &NodeKey) -> Option<(Peer, PeerInfo)> {
-        let map = self.current()?;
-        let peer = map.peers.iter().find(|peer| peer.key.as_bytes() == key)?;
-        let info = PeerInfo::from_peer(peer);
-        Some((peer.clone(), info))
+        let peer = self.peer(key)?;
+        let info = PeerInfo::from_peer(&peer);
+        Some((peer, info))
     }
 
     fn peer(&self, key: &NodeKey) -> Option<Peer> {
@@ -1520,7 +1528,25 @@ impl NetmapView {
             .peers
             .iter()
             .find(|peer| peer.key.as_bytes() == key)
+            .filter(|peer| {
+                !self
+                    .foreign
+                    .as_ref()
+                    .is_some_and(|foreign| foreign.refuses(peer))
+            })
             .cloned()
+    }
+
+    /// True for a map that changes nothing. Foreign peers are dropped, and may
+    /// come back, without a new version.
+    fn is_repeated(&self, map: &Netmap) -> bool {
+        let version = self.version();
+        let foreign = |map: &Netmap| map.peers.iter().filter(|peer| peer.shared).count();
+        map.version < version
+            || (map.version == version
+                && self
+                    .current()
+                    .is_none_or(|current| foreign(&current) == foreign(map)))
     }
 
     fn store(&self, map: Arc<Netmap>) {
@@ -1765,7 +1791,7 @@ impl SessionLayer {
         netmap_rx: watch::Receiver<Arc<Netmap>>,
         plane: Option<Arc<crate::dataplane::DataPlane>>,
     ) -> Result<Arc<Self>, SessionError> {
-        Self::new_on_with_admission(identity, socket, netmap_rx, plane, None)
+        Self::new_on_with_admission(identity, socket, netmap_rx, plane, None, None)
     }
 
     pub(crate) fn new_on_with_admission(
@@ -1774,9 +1800,11 @@ impl SessionLayer {
         netmap_rx: watch::Receiver<Arc<Netmap>>,
         plane: Option<Arc<crate::dataplane::DataPlane>>,
         admission: Option<Arc<SessionAdmission>>,
+        foreign: Option<Arc<ForeignPeers>>,
     ) -> Result<Arc<Self>, SessionError> {
         let view = Arc::new(NetmapView {
             admission,
+            foreign,
             ..NetmapView::default()
         });
         let allowed: Arc<dyn PeerFilter> = view.clone();
@@ -2382,7 +2410,7 @@ impl Inner {
 
     fn apply_netmap(&self, netmap: &Arc<Netmap>) -> Result<(), SessionError> {
         netmap.validate()?;
-        if netmap.version <= self.netmap.version() {
+        if self.netmap.is_repeated(netmap) {
             // Older and repeated maps change nothing; a duplicate must not
             // re-run enforcement.
             return Ok(());
@@ -6123,6 +6151,14 @@ mod tests {
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         let retained = view.peer(key.as_bytes()).unwrap();
         assert!(retained.allow_in.allows(Proto::Tcp, 80));
+
+        // No admission key of this network signed a node of another one.
+        let mut foreign = map.clone();
+        foreign.version += 1;
+        foreign.peers[0].shared = true;
+        let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NetmapInvalid);
+        assert!(!PeerFilter::allows(&view, key.as_bytes()));
 
         let mut replacement = map;
         replacement.version += 2;

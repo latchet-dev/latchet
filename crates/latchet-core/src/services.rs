@@ -79,6 +79,9 @@ pub const PROXY_TLV_NODE_NAME: u8 = 0xe0;
 /// TLV type that carries one tag of the peer node, as UTF-8.
 #[cfg(feature = "daemon")]
 pub const PROXY_TLV_TAG: u8 = 0xe1;
+/// TLV type that marks a peer node of another network, with the value `0x01`.
+#[cfg(feature = "daemon")]
+pub const PROXY_TLV_SHARED: u8 = 0xe2;
 /// Fixed part of a PROXY v2 header: signature, version and command, family,
 /// length, and the IPv6 address and port quadruple.
 #[cfg(feature = "daemon")]
@@ -842,7 +845,8 @@ impl Drop for ProxyUrl {
 /// The header names the peer as the source and this node as the destination.
 /// The source port is zero: a session stream is not a TCP connection, so the
 /// peer has no source port to report. The destination port is the overlay port
-/// the peer dialled. The node name and every tag follow as TLVs.
+/// the peer dialled. The node name and every tag follow as TLVs, and a mark
+/// when the peer is a node of another network.
 #[cfg(feature = "daemon")]
 pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> Vec<u8> {
     let mut tlvs = Vec::with_capacity(8 + 2 * peer.name.as_str().len());
@@ -853,6 +857,9 @@ pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> 
     );
     for tag in &peer.tags {
         push_tlv(&mut tlvs, PROXY_TLV_TAG, tag.as_str().as_bytes());
+    }
+    if peer.shared {
+        push_tlv(&mut tlvs, PROXY_TLV_SHARED, &[1]);
     }
     let address_length = 36 + tlvs.len();
     // The length field is 16 bits and the TLV set is bounded by the node name
@@ -2165,6 +2172,7 @@ mod tests {
                 .map(|tag| Tag::parse(tag).expect("tag"))
                 .collect(),
             ip6,
+            shared: false,
         }
     }
 
@@ -2250,6 +2258,17 @@ mod tests {
             &[0xe0, 0, 4, b'e', b'd', b'g', b'e']
         );
         assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_peer_of_another_network_is_marked() {
+        let mut peer = peer("app-lab", &[], v6(9));
+        peer.shared = true;
+        assert_eq!(
+            parse_proxy_v2(&proxy_v2_header(&peer, v6(5), 443)).tlvs,
+            vec![(0xe0, b"app-lab".to_vec()), (0xe2, vec![1])]
+        );
     }
 
     #[cfg(feature = "daemon")]

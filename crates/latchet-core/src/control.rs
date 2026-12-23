@@ -1503,13 +1503,22 @@ impl ControlClient {
             &EmptyParams {},
         )
         .await?;
+        // The same goes for peers of other networks: without this the control
+        // plane shares this node with nobody.
+        write_request(
+            &mut write_half,
+            3,
+            Method::AcceptSharedPeers,
+            &EmptyParams {},
+        )
+        .await?;
         // Subscribe before anything else can change, so no map update is
         // missed between registration and the first push.
         match self
             .request_once(
                 &mut write_half,
                 &mut reader,
-                3,
+                4,
                 Method::WatchNetmap,
                 &EmptyParams {},
             )
@@ -1530,7 +1539,7 @@ impl ControlClient {
         let server_keys = Arc::clone(&self.config.server_keys);
 
         let mut pending: HashMap<u64, Pending> = HashMap::new();
-        let mut next_id: u64 = 4;
+        let mut next_id: u64 = 5;
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick of an interval completes immediately; the connection
@@ -3338,15 +3347,19 @@ mod tests {
             )
             .await
             .expect("set_services");
-        let needed = Method::SetServices;
-        assert!(
-            behaviour
-                .received
-                .lock()
-                .expect("record mutex")
-                .contains(&needed),
-            "the server must receive set_services"
-        );
+        {
+            let received = behaviour.received.lock().expect("record mutex");
+            assert!(
+                received.contains(&Method::SetServices),
+                "the server must receive set_services"
+            );
+            let position = |method| received.iter().position(|seen| *seen == method);
+            assert!(
+                position(Method::AcceptSharedPeers).expect("the declaration")
+                    < position(Method::WatchNetmap).expect("the subscription"),
+                "the first map already depends on the declaration"
+            );
+        }
 
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

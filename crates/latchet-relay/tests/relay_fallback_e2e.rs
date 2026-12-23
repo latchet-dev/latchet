@@ -18,7 +18,7 @@ mod support;
 use std::io::IoSliceMut;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_core::path::relay_client::{
@@ -27,9 +27,10 @@ use latchet_core::path::relay_client::{
 use latchet_core::server_key::ServerKeyTrust;
 use latchet_core::tls::Identity;
 use latchet_core::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
-use latchet_proto::identity::NodeId;
-use latchet_proto::netmap::RelayTicket;
+use latchet_proto::identity::{NetworkId, NodeId};
+use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
 use latchet_proto::relay::RelayMessage;
+use latchet_proto::sign::relay_ticket_signing_input;
 use latchet_relay::config::RelayConfig;
 use latchet_relay::Relay;
 use quinn::udp::RecvMeta;
@@ -77,6 +78,7 @@ struct Client {
     actions: mpsc::Sender<Action>,
     state: watch::Receiver<State>,
     shutdown: watch::Sender<bool>,
+    ticket: watch::Sender<Option<RelayTicket>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -109,7 +111,8 @@ impl Client {
 
         let (payload, signature) =
             cluster.ticket(node, network(), cluster.clock.unix_secs() + 3600);
-        let ticket = RelayTicket::from_raw(&payload, &signature);
+        let (ticket_tx, ticket_rx) =
+            watch::channel(Some(RelayTicket::from_raw(&payload, &signature)));
 
         let config = ClientConfig {
             id: "r1".parse().expect("relay id"),
@@ -120,7 +123,7 @@ impl Client {
             seed: [CLIENT_SEED; 32],
             server_keys: ServerKeyTrust::new(cluster.server_key, None),
             udp: Arc::clone(&udp),
-            ticket: Arc::new(Mutex::new(Some(ticket))),
+            ticket: ticket_rx,
             socket: Arc::clone(&socket),
             actions: actions_rx,
             activity: Arc::new(AtomicU64::new(0)),
@@ -142,6 +145,7 @@ impl Client {
             actions: actions_tx,
             state: state_rx,
             shutdown: shutdown_tx,
+            ticket: ticket_tx,
             tasks: vec![client, pump],
         }
     }
@@ -307,6 +311,63 @@ async fn the_tcp_fallback_authenticates_and_forwards_both_ways() {
         Some(&b"back to the client"[..]),
         "the client did not deliver the forwarded datagram"
     );
+}
+
+/// A map that shares the node into another network brings a new ticket while
+/// the session is up. The relay has to learn of it at once, not at the next
+/// renewal.
+#[tokio::test]
+async fn a_ticket_for_another_network_is_shown_to_the_relay_at_once() {
+    let other = NetworkId::from_bytes([0x52; 16]);
+    for transport in [RelayTransport::Udp, RelayTransport::Tcp] {
+        let cluster = Cluster::start().await;
+        let receiver = cluster.node(PEER_SEED, other).await;
+        receiver
+            .authenticate(&cluster, 3600)
+            .await
+            .expect("receiver auth");
+        let udp = match transport {
+            RelayTransport::Udp => cluster.udp(),
+            RelayTransport::Tcp => unused_udp_address().await,
+        };
+        let mut client = Client::start(
+            &cluster,
+            vec![udp],
+            vec![cluster.tcp()],
+            cluster.relay_key,
+            fast_fallback(),
+        )
+        .await;
+        assert!(client.wait_ready(transport, Duration::from_secs(10)).await);
+        client.send_to(receiver.id, b"before").await;
+        receiver.expect_silence().await;
+
+        let expires = cluster.clock.unix_secs() + 3600;
+        let ticket = RelayTicketPayload::new(client.node_id, network(), expires)
+            .shared_into(vec![other])
+            .encode()
+            .expect("ticket");
+        let signature = cluster.server.sign(&relay_ticket_signing_input(&ticket));
+        let signature = signature.as_ref().try_into().expect("signature");
+        client
+            .ticket
+            .send_replace(Some(RelayTicket::from_raw(&ticket, signature)));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            client.send_to(receiver.id, b"after").await;
+            let wait = Duration::from_millis(100);
+            if let Ok(Some(message)) = tokio::time::timeout(wait, receiver.recv_message()).await {
+                assert_eq!(expect_recv(message).payload, b"after");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relay did not learn of the share over {transport:?}"
+            );
+        }
+        assert!(client.wait_ready(transport, Duration::from_secs(1)).await);
+    }
 }
 
 #[tokio::test]
