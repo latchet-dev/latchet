@@ -57,8 +57,10 @@ pub mod limits {
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     /// Unregistered connections the server accepts at the same time.
     pub const MAX_UNREGISTERED: usize = 256;
-    /// Unregistered connections one source address (IPv6: one /64) holds at
-    /// the same time, so that a single source leaves room for the others.
+    /// Unregistered connections one source address (IPv6: one /64) holds once
+    /// half of all places are taken, so that a single source leaves room for
+    /// the others. Below that a source is not limited: a whole site behind one
+    /// address reconnects at once after an outage.
     pub const MAX_UNREGISTERED_PER_SOURCE: usize = 32;
     /// Connections one node may hold while it hands over to a new one.
     pub const MAX_CONNECTIONS_PER_NODE: u32 = 2;
@@ -621,7 +623,8 @@ impl<H: Handler> ControlServer<H> {
         {
             let mut held = self.unregistered_sources.lock().unwrap();
             let count = held.entry(source).or_default();
-            if *count >= limits::MAX_UNREGISTERED_PER_SOURCE {
+            let scarce = self.unregistered.available_permits() < self.config.max_unregistered / 2;
+            if scarce && *count >= limits::MAX_UNREGISTERED_PER_SOURCE {
                 return None;
             }
             *count += 1;

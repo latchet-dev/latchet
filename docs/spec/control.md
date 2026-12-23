@@ -705,7 +705,7 @@ deterministic behaviour in both mixed-version directions:
 | maximum in-flight requests per connection | 64 |
 | client request timeout | 15 s |
 | pre-`register` first-frame deadline | 10 s |
-| connections not yet registered | 256, at most 32 per source IP (IPv6 /64) |
+| connections not yet registered | 256; once half are taken, at most 32 per source IP (IPv6 /64) |
 | ping interval / rate limit | 30 s / 2 per second |
 | liveness idle timeout (no received frame) | 90 s |
 | reconnect delay | 0–5 s initial random, then 1, 2, 4, 8, 16, 32, 60 s (±20% jitter, max 60 s) |

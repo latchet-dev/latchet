@@ -692,6 +692,7 @@ func main() {
 EOF
 
 cd "$TMP/app"
+go mod tidy
 CGO_ENABLED=1 go build -o /results/sdkreggo .
 TMP="$TMP" /results/sdkreggo
 INNER

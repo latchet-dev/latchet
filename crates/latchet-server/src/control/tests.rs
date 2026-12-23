@@ -341,7 +341,10 @@ async fn the_single_port_listener_bounds_one_source_before_tls() {
     let control = Arc::new(ControlServer::new(
         move || keys.identity(crate::state::unix_now()),
         server,
-        Config::default(),
+        Config {
+            max_unregistered: 64,
+            ..Config::default()
+        },
     ));
     let task = tokio::spawn(crate::single_port::serve(
         listener,

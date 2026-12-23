@@ -2363,8 +2363,12 @@ async fn refused(socket: &mut TcpStream) -> bool {
 }
 
 #[tokio::test]
-async fn one_source_address_holds_only_its_share_of_unregistered_connections() {
-    let server = TestServer::start(Config::default()).await;
+async fn one_source_address_holds_only_its_share_once_places_are_scarce() {
+    let config = Config {
+        max_unregistered: 64,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
     let mut held = Vec::new();
     for _ in 0..32 {
         held.push(TcpStream::connect(server.addr).await.unwrap());
@@ -2377,6 +2381,18 @@ async fn one_source_address_holds_only_its_share_of_unregistered_connections() {
     wait_for_pending(&server, 31).await;
     let mut next = TcpStream::connect(server.addr).await.unwrap();
     assert!(!refused(&mut next).await);
+}
+
+#[tokio::test]
+async fn a_site_behind_one_address_may_use_the_free_half_of_the_places() {
+    let server = TestServer::start(Config::default()).await;
+    let mut held = Vec::new();
+    for _ in 0..128 {
+        held.push(TcpStream::connect(server.addr).await.unwrap());
+    }
+    wait_for_pending(&server, 128).await;
+    let mut extra = TcpStream::connect(server.addr).await.unwrap();
+    assert!(refused(&mut extra).await, "no room is left for the others");
 }
 
 #[tokio::test]
