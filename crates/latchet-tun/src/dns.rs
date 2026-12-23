@@ -400,7 +400,7 @@ impl Records {
             return records;
         }
         let own = std::iter::once(map.self_node.name.as_str());
-        for name in own.chain(map.peers.iter().map(|peer| peer.name.as_str())) {
+        for name in own.chain(map.named_peers().map(|peer| peer.name.as_str())) {
             let short = name.to_ascii_lowercase();
             if short != "localhost" && mapping::normalize(&short).is_some() {
                 records.names.insert(short.clone(), None);
@@ -428,8 +428,7 @@ impl Records {
         }
         let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
         let peers = map
-            .peers
-            .iter()
+            .named_peers()
             .map(|peer| (peer.name.as_str(), peer.ip6, false));
         for (name, ip6, is_self) in std::iter::once(own).chain(peers) {
             let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix);
@@ -2016,6 +2015,26 @@ mod tests {
             .answer(&query(6, "web.latchet.internal", TYPE_A), 0)
             .expect("an answer");
         assert_eq!(rcode(&reply), RCODE_NXDOMAIN);
+    }
+
+    #[test]
+    fn names_from_another_network_are_not_answered() {
+        let (block, pinned, mut map) = block_fixture();
+        map.peers[0].shared = true;
+        let exists = |map: &Netmap, name: &str| {
+            [
+                Records::from_block(map, block, &pinned),
+                Records::from_netmap_names(map),
+            ]
+            .map(|records| records.names.contains_key(name))
+        };
+        assert_eq!(exists(&map, "db.latchet.internal"), [false; 2]);
+        assert_eq!(exists(&map, "web.latchet.internal"), [true; 2]);
+        // This node may connect to it as well.
+        map.peers[0].allow_out = latchet_proto::policy::AllowList::canonicalise(vec![
+            latchet_proto::policy::PortSpec::tcp(22),
+        ]);
+        assert_eq!(exists(&map, "db.latchet.internal"), [true; 2]);
     }
 
     #[test]

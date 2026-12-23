@@ -104,8 +104,7 @@ pub struct NameSet {
 pub fn peer_names(map: &Netmap) -> Vec<String> {
     let suffix = map.network.suffix.as_str();
     let own = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
-    map.peers
-        .iter()
+    map.named_peers()
         .map(|peer| peer.name.with_suffix(suffix).to_ascii_lowercase())
         .filter(|name| *name != own)
         .collect()
@@ -154,7 +153,7 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
         block.self_addr(),
         Some(map.self_node.ip6),
     ));
-    for peer in &map.peers {
+    for peer in map.named_peers() {
         let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
         if let Some(address) = pinned.address_of(&full) {
             names.push((
@@ -1169,6 +1168,36 @@ mod tests {
         let with6 = hosts_entries(&map, block(), &pinned, true);
         let ip6 = map.peers[0].ip6;
         assert!(with6.contains(&(IpAddr::V6(ip6), map.peers[0].name.with_suffix(suffix))));
+    }
+
+    /// Another network chooses the names of its nodes, so they must neither
+    /// name a host on this machine nor push a real peer out of the block.
+    #[test]
+    fn names_from_another_network_stay_out_of_the_hosts_block() {
+        let mut map = map();
+        let own = map.peers.clone();
+        let mut foreign = own[0].clone();
+        foreign.shared = true;
+        foreign.allow_out = Default::default();
+        for index in 0..MAX_HOSTS_NAMES {
+            foreign.name = NodeName::parse(&format!("a{index:04}-lab")).expect("name");
+            map.peers.push(foreign.clone());
+        }
+        // A node shared in both directions is one this node connects to.
+        foreign.name = NodeName::parse("mutual").expect("name");
+        foreign.allow_out = latchet_proto::policy::AllowList::canonicalise(vec![
+            latchet_proto::policy::PortSpec::tcp(22),
+        ]);
+        map.peers.push(foreign);
+        let names = names_for(&map);
+        let entries = hosts_entries(&map, block(), &names.pinned(), true);
+        let listed = |text: &str| entries.iter().any(|(_, name)| name == text);
+        for peer in &own {
+            assert!(listed(peer.name.as_str()), "{} was pushed out", peer.name);
+        }
+        assert!(listed("mutual"));
+        assert!(!listed("a0000-lab") && !listed("a0999-lab"));
+        assert_eq!(peer_names(&map).len(), own.len() + 1);
     }
 
     #[test]

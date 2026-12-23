@@ -1101,6 +1101,18 @@ impl Netmap {
         Ok(map)
     }
 
+    /// The peers whose names this machine may give to its other programs, in
+    /// the hosts file, a resolver or a proxy rule.
+    ///
+    /// Another network chooses the name of a shared peer, and this node can
+    /// open nothing there unless `allow_out` says so. Its name would only take
+    /// the place of a real host.
+    pub fn named_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers
+            .iter()
+            .filter(|peer| !peer.shared || !peer.allow_out.is_empty())
+    }
+
     /// Encodes a map. Callers are the server and tests; the result is not
     /// validated here because the server validates before sending.
     pub fn encode(&self) -> Vec<u8> {
