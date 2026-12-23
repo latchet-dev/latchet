@@ -572,6 +572,24 @@ func (g *generator) mutateTree(tree any) any {
 	return g.value()
 }
 
+// This node never declares that it understands nodes of other networks, so the
+// control plane sends it none. A map that names one anyway is refused as a
+// whole: read without its mark, the peer would pass for one of this network.
+func TestAMapWithANodeOfAnotherNetworkIsRefused(t *testing.T) {
+	g := newGenerator(1)
+	for _, shared := range []bool{false, true} {
+		peer := g.peer(2, "alpha")
+		if shared {
+			peer["shared"] = true
+		}
+		delta := Object{"base": int64(3), "version": int64(4), "upsert": []any{peer}, "remove": []any{}}
+		_, err := DecodeMessage(encodeJSON(Object{"event": "netmap_delta", "data": delta}))
+		if refused := err != nil; refused != shared {
+			t.Errorf("shared %v: refused %v", shared, refused)
+		}
+	}
+}
+
 func TestNodeIP6MatchesHashes(t *testing.T) {
 	// The address is a hash of public values, so a wrong prefix or label would
 	// make every peer of every map invalid.

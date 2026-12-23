@@ -8,6 +8,11 @@ data class Peer(
     val tags: List<String> = emptyList(),
     /** The network address (IPv6). */
     val ip6: String = "",
+    /**
+     * True when the member belongs to another network that this node is shared
+     * with. Check this instead of the name.
+     */
+    val shared: Boolean = false,
 ) {
     internal companion object {
         fun parse(json: ByteArray?): Peer {
@@ -20,6 +25,7 @@ data class Peer(
             name = obj["name"].asText(),
             tags = obj["tags"].asList().map { it.asText() },
             ip6 = obj["ip6"].asText(),
+            shared = obj["shared"] == true,
         )
     }
 }

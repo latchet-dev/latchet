@@ -8,12 +8,16 @@ public struct Peer: Hashable, Sendable {
     public var tags: [String]
     /// The network address (IPv6).
     public var ip6: String
+    /// True when the member belongs to another network that this node is shared
+    /// with. Check this instead of the name.
+    public var shared: Bool
 
-    public init(key: String = "", name: String = "", tags: [String] = [], ip6: String = "") {
+    public init(key: String = "", name: String = "", tags: [String] = [], ip6: String = "", shared: Bool = false) {
         self.key = key
         self.name = name
         self.tags = tags
         self.ip6 = ip6
+        self.shared = shared
     }
 
     init(json: String?) {
@@ -29,7 +33,8 @@ public struct Peer: Hashable, Sendable {
             key: object.text("key"),
             name: object.text("name"),
             tags: (object["tags"] as? [Any])?.compactMap { $0 as? String } ?? [],
-            ip6: object.text("ip6")
+            ip6: object.text("ip6"),
+            shared: (object["shared"] as? Bool) ?? false
         )
     }
 }

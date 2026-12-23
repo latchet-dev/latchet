@@ -242,6 +242,9 @@ pub struct PeerInfo {
     pub tags: Vec<String>,
     /// The peer's network address.
     pub ip6: Ipv6Addr,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Check this instead of the name.
+    pub shared: bool,
 }
 
 impl PeerInfo {
@@ -255,6 +258,7 @@ impl PeerInfo {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             ip6: peer.ip6,
+            shared: peer.shared,
         }
     }
 }

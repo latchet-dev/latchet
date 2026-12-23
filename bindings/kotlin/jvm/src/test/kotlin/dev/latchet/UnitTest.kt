@@ -73,7 +73,7 @@ class UnitTest {
         assertEquals(Peer(), Peer.parse(null))
         val status = Status.parse(
             """{"state":"reconnecting","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"lab-net","name":"lab"},
-               "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null}],
+               "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","shared":true,"tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null}],
                "stats":{"udp_send_dropped":2},"attempt":4,"delay_ms":500,"code":"network"}""".toByteArray(),
         )
         assertEquals("reconnecting", status.state)
@@ -81,6 +81,7 @@ class UnitTest {
         assertEquals(12L, status.peers.first().rttMs)
         assertFalse(status.peers.first().paused)
         assertTrue(status.peers[1].paused)
+        assertEquals(listOf(false, true), status.peers.map { it.peer.shared })
         assertEquals(2L, status.stats.udpSendDropped)
         assertEquals("network", status.code)
     }

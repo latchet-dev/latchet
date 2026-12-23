@@ -14,6 +14,7 @@ struct PeerJson<'a> {
     name: &'a str,
     tags: &'a [String],
     ip6: String,
+    shared: bool,
 }
 
 impl<'a> PeerJson<'a> {
@@ -23,6 +24,7 @@ impl<'a> PeerJson<'a> {
             name: peer.name.as_str(),
             tags: &peer.tags,
             ip6: peer.ip6.to_string(),
+            shared: peer.shared,
         }
     }
 }
@@ -33,6 +35,7 @@ struct PeerStatusJson<'a> {
     name: &'a str,
     tags: &'a [String],
     ip6: String,
+    shared: bool,
     online: bool,
     paused: bool,
     path: Option<String>,
@@ -48,6 +51,7 @@ impl<'a> PeerStatusJson<'a> {
             name: peer.peer.name.as_str(),
             tags: &peer.peer.tags,
             ip6: peer.peer.ip6.to_string(),
+            shared: peer.peer.shared,
             online: peer.online,
             paused: peer.paused,
             path: peer.path.as_ref().map(|path| path.kind.to_string()),

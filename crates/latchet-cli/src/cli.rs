@@ -2860,6 +2860,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             router: false,
             routes_waiting: Vec::new(),
             peers: 0,
+            shared_peers: 0,
             published: 0,
             all_tcp: false,
             state_dir: state_dir.display().to_string(),
@@ -3609,7 +3610,10 @@ fn print_status(json: bool, status: &StatusView) {
         println!("notice   {notice}");
     }
     println!("map      version {}", status.map_version);
-    println!("peers    {}", status.peers);
+    match status.shared_peers {
+        0 => println!("peers    {}", status.peers),
+        shared => println!("peers    {} ({shared} from other networks)", status.peers),
+    }
     println!("ports    {} published", status.published);
     if status.all_tcp {
         println!("ports    {ALL_TCP_LINE}");
@@ -3806,7 +3810,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .join(",")
         };
         println!(
-            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}",
+            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}{}",
             peer.name,
             if peer.paused {
                 "paused"
@@ -3819,7 +3823,12 @@ fn print_peers(json: bool, peers: &[PeerView]) {
             peer.rtt_ms
                 .map(|rtt| format!("{rtt}ms"))
                 .unwrap_or_else(|| String::from("-")),
-            ports
+            ports,
+            if peer.shared {
+                "  (from another network)"
+            } else {
+                ""
+            }
         );
     }
 }

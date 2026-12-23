@@ -139,6 +139,9 @@ pub struct PeerObject {
     pub tags: Vec<String>,
     /// The peer's network address (IPv6), for display only.
     pub ip6: String,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Check this instead of the name.
+    pub shared: bool,
 }
 
 #[napi(object)]
@@ -251,6 +254,7 @@ fn peer_object(peer: &PeerInfo) -> PeerObject {
             .map(|tag| tag.as_str().to_owned())
             .collect(),
         ip6: peer.ip6.to_string(),
+        shared: peer.shared,
     }
 }
 

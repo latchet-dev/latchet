@@ -25,6 +25,11 @@ export interface PeerInfo {
   readonly tags: readonly string[]
   /** The peer's network address (IPv6), for display only. */
   readonly ip6: string
+  /**
+   * True when the peer is a node of another network that this node is shared
+   * with. Check this instead of the name.
+   */
+  readonly shared: boolean
 }
 
 /** State of the control connection. */

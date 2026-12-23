@@ -30,6 +30,7 @@ pub struct PeerInfo {
     name: String,
     tags: Vec<String>,
     ip6: String,
+    shared: bool,
 }
 
 impl PeerInfo {
@@ -44,6 +45,7 @@ impl PeerInfo {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             ip6: peer.ip6.to_string(),
+            shared: peer.shared,
         }
     }
 }
@@ -74,6 +76,13 @@ impl PeerInfo {
         &self.ip6
     }
 
+    /// True when the peer is a node of another network that this node is shared
+    /// with. Check this instead of the name.
+    #[getter]
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
     /// The same fields as a plain dictionary, for JSON and for scope state.
     pub fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
@@ -81,6 +90,7 @@ impl PeerInfo {
         dict.set_item("name", &self.name)?;
         dict.set_item("tags", self.tags.clone())?;
         dict.set_item("ip6", &self.ip6)?;
+        dict.set_item("shared", self.shared)?;
         Ok(dict)
     }
 

@@ -57,6 +57,10 @@ type Peer struct {
 	Name string   `json:"name"`
 	Tags []string `json:"tags"`
 	IP6  string   `json:"ip6"`
+	// Shared is true when the peer is a node of another network that this node
+	// is shared with. Check this instead of the name. Only the cgo build can be
+	// shared; in the pure Go build it is always false.
+	Shared bool `json:"shared"`
 }
 
 // ErrorObject is a failure as the node reports it, without the local status.
