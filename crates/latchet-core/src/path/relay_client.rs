@@ -90,18 +90,19 @@ impl Grant {
     }
 }
 
-/// Tells when a session must be authenticated again because the ticket names a
-/// network the relay was not told about: until then the relay drops what that
-/// network's nodes send here.
-struct NewNetworks {
+/// Tells when a session must be authenticated again because the ticket names
+/// other networks than the relay was told about: until then the relay drops what
+/// the nodes of a new one send here, and still passes on what the nodes of one
+/// that is gone send.
+struct SharedNetworks {
     /// `None` once the path layer is gone.
     tickets: Option<watch::Receiver<Option<RelayTicket>>>,
     known: Vec<NetworkId>,
-    /// When to authenticate again, if the ticket names a new network.
+    /// When to authenticate again, if the ticket names other networks.
     due_at: Option<Instant>,
 }
 
-impl NewNetworks {
+impl SharedNetworks {
     fn new(config: &ClientConfig, grant: &Grant) -> Self {
         let mut networks = Self {
             tickets: Some(config.ticket.clone()),
@@ -132,11 +133,11 @@ impl NewNetworks {
             return;
         };
         let ticket = tickets.borrow_and_update().clone();
-        let named = ticket
+        // Both lists have the one order a valid ticket has.
+        let same = ticket
             .and_then(|ticket| ticket.decoded_payload().ok())
-            .and_then(|payload| payload.xn)
-            .unwrap_or_default();
-        if named.iter().all(|network| self.known.contains(network)) {
+            .is_none_or(|payload| payload.xn.unwrap_or_default() == self.known);
+        if same {
             self.due_at = None;
         } else if self.due_at.is_none() {
             self.due_at = Some(Instant::now());
@@ -1085,18 +1086,18 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
     let mut missed: u32 = 0;
     let activity = Arc::clone(&config.activity);
     let mut delivered = activity.load(Ordering::Relaxed);
-    let mut new_networks = NewNetworks::new(config, &session.grant);
+    let mut shared_networks = SharedNetworks::new(config, &session.grant);
     loop {
         // Renew the session on the same link before its ticket runs out. Renewal
         // only happens when a later ticket has already arrived with a map, so a
         // removed node cannot extend its own relay access.
-        if new_networks.is_due() || reauth_due(config, session.grant.expires_at, unix_now()) {
+        if shared_networks.is_due() || reauth_due(config, session.grant.expires_at, unix_now()) {
             if let Some(credentials) = credentials(config) {
                 let mut deferred = Deferred::default();
                 match udp_authenticate(config, &credentials, &mut deferred).await {
                     Ok(mut refreshed) => {
                         debug!(relay = %relay, "renewed the relay session with a newer ticket");
-                        new_networks.renewed(&refreshed.grant);
+                        shared_networks.renewed(&refreshed.grant);
                         deferred.flush(&mut refreshed).await;
                         last_sent = Instant::now();
                         next = last_sent + keepalive_interval(&chosen, refreshed.keepalive);
@@ -1110,7 +1111,7 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                     }
                     Err(_) => {
                         debug!(relay = %relay, "the relay session could not be renewed");
-                        new_networks.retry_after(config.fallback.handshake_backoff);
+                        shared_networks.retry_after(config.fallback.handshake_backoff);
                     }
                 }
             }
@@ -1122,7 +1123,7 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                     return Served::Stop;
                 }
             }
-            () = new_networks.changed() => {}
+            () = shared_networks.changed() => {}
             _ = tokio::time::sleep_until(next) => {
                 // Datagrams the path layer delivered for this session are as
                 // good a liveness proof as a keepalive answer.
@@ -1324,17 +1325,17 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
     let mut missed: u32 = 0;
     let mut probe: Option<Probe> = None;
     let mut next_udp = 0usize;
-    let mut new_networks = NewNetworks::new(config, &grant);
+    let mut shared_networks = SharedNetworks::new(config, &grant);
 
     let served = loop {
         // Renew the session on the same link before its ticket runs out, with
         // the later ticket that arrived with a map. A node the server has
         // removed stops receiving maps, so it cannot renew beyond its ticket.
-        if new_networks.is_due() || reauth_due(config, grant.expires_at, unix_now()) {
+        if shared_networks.is_due() || reauth_due(config, grant.expires_at, unix_now()) {
             match tcp_reauth_inline(config, &mut writer, &mut inbound).await {
                 Some((ok, renewed)) => {
                     debug!(relay = %relay, "renewed the relay session with a newer ticket");
-                    new_networks.renewed(&renewed);
+                    shared_networks.renewed(&renewed);
                     grant = renewed;
                     timer = keepalive_timer(keepalive_of(&ok));
                     replies = PendingReplies::default();
@@ -1355,7 +1356,7 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     break Served::Stop;
                 }
             }
-            () = new_networks.changed() => {}
+            () = shared_networks.changed() => {}
             _ = timer.tick() => {
                 missed = missed.saturating_add(1);
                 if missed >= MAX_MISSED_KEEPALIVES {

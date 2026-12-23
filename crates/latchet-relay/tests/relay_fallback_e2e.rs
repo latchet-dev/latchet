@@ -313,11 +313,11 @@ async fn the_tcp_fallback_authenticates_and_forwards_both_ways() {
     );
 }
 
-/// A map that shares the node into another network brings a new ticket while
-/// the session is up. The relay has to learn of it at once, not at the next
-/// renewal.
+/// A map that shares the node into another network, or ends that, brings a new
+/// ticket while the session is up. The relay has to learn of it at once, not at
+/// the next renewal.
 #[tokio::test]
-async fn a_ticket_for_another_network_is_shown_to_the_relay_at_once() {
+async fn a_ticket_with_other_networks_is_shown_to_the_relay_at_once() {
     let other = NetworkId::from_bytes([0x52; 16]);
     for transport in [RelayTransport::Udp, RelayTransport::Tcp] {
         let cluster = Cluster::start().await;
@@ -342,16 +342,19 @@ async fn a_ticket_for_another_network_is_shown_to_the_relay_at_once() {
         client.send_to(receiver.id, b"before").await;
         receiver.expect_silence().await;
 
-        let expires = cluster.clock.unix_secs() + 3600;
-        let ticket = RelayTicketPayload::new(client.node_id, network(), expires)
-            .shared_into(vec![other])
-            .encode()
-            .expect("ticket");
-        let signature = cluster.server.sign(&relay_ticket_signing_input(&ticket));
-        let signature = signature.as_ref().try_into().expect("signature");
-        client
-            .ticket
-            .send_replace(Some(RelayTicket::from_raw(&ticket, signature)));
+        let show_ticket = |shared_into: Vec<NetworkId>| {
+            let expires = cluster.clock.unix_secs() + 3600;
+            let ticket = RelayTicketPayload::new(client.node_id, network(), expires)
+                .shared_into(shared_into)
+                .encode()
+                .expect("ticket");
+            let signature = cluster.server.sign(&relay_ticket_signing_input(&ticket));
+            let signature = signature.as_ref().try_into().expect("signature");
+            client
+                .ticket
+                .send_replace(Some(RelayTicket::from_raw(&ticket, signature)));
+        };
+        show_ticket(vec![other]);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -365,6 +368,24 @@ async fn a_ticket_for_another_network_is_shown_to_the_relay_at_once() {
                 tokio::time::Instant::now() < deadline,
                 "the relay did not learn of the share over {transport:?}"
             );
+        }
+
+        // The end of the share closes the way through the relay as fast.
+        show_ticket(vec![]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            client.send_to(receiver.id, b"after the end").await;
+            let wait = Duration::from_millis(300);
+            let message = tokio::time::timeout(wait, receiver.recv_message()).await;
+            if !matches!(message, Ok(Some(_))) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relay did not learn of the end of the share over {transport:?}"
+            );
+            // Slow enough that the relay's rate limit is not what ends this.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(client.wait_ready(transport, Duration::from_secs(1)).await);
     }
