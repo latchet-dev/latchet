@@ -126,6 +126,16 @@ impl<A: K8sApi> Reconciler<A> {
                         svc.namespace, svc.name
                     );
                     self.report(&svc, "ProxyNameInUse", &message).await;
+                    // Only one of the names has to collide. What this Service
+                    // already runs under the others stays.
+                    if !matches!(disposition, ServiceDisposition::Cleanup { .. }) {
+                        active_proxies.extend(
+                            existing_proxies
+                                .iter()
+                                .filter(|(_, owner)| **owner == me)
+                                .map(|(proxy, _)| proxy.clone()),
+                        );
+                    }
                     if svc.deleting && svc.has_finalizer() {
                         if let Err(error) = self.remove_finalizer(&svc).await {
                             warn!(service=%svc.name,%error,"failed removing Service finalizer; will retry");
@@ -150,7 +160,17 @@ impl<A: K8sApi> Reconciler<A> {
                     proxy_name,
                     has_finalizer,
                     clear_lb_status,
+                    refused,
                 } => {
+                    if let Some(reason) = refused {
+                        self.report(&svc, "InvalidConfiguration", &reason).await;
+                        let running = numbered_proxies(&svc).chain([proxy_name.clone()]).any(|p| {
+                            existing_proxies.contains_key(&p) || proxy_pods.contains_key(&p)
+                        });
+                        if !has_finalizer && !running {
+                            continue;
+                        }
+                    }
                     let mut waiting = false;
                     for replica in numbered_proxies(&svc) {
                         if existing_proxies.contains_key(&replica)
@@ -2108,5 +2128,70 @@ mod tests {
                 "the colliding Service can still be deleted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_published_service_that_becomes_an_external_name_loses_its_proxy() {
+        let api = Arc::new(FakeK8s::default());
+        let creds = StaticJoinKeyProvider::new("join".into(), "LATCHET_JOIN".into()).unwrap();
+        let rec = Reconciler::new(api.clone(), Arc::new(creds), test_cfg());
+        let proxy = proxy_resource_name("shop", "web");
+        let deployment = format!("/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}");
+        let path = "/api/v1/namespaces/shop/services/web";
+        let service = |spec: Value| {
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"u1",
+                   // A second mistake must not turn this into a kept proxy.
+                   "annotations":{"latchet.dev/expose":"true","latchet.dev/replicas":"1"},
+                   "finalizers":[crate::config::FINALIZER]},
+                "spec":spec
+            })
+        };
+        let mut plain =
+            service(json!({"type":"ClusterIP","clusterIP":"10.43.0.9","ports":[{"port":80}]}));
+        plain["metadata"]["annotations"] = json!({"latchet.dev/expose":"true"});
+        api.insert(path, plain);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&deployment).is_some());
+
+        let mut external = service(json!({"type":"ExternalName",
+            "externalName":"db.other-team.svc.cluster.local","ports":[{"port":80}]}));
+        external["metadata"]["annotations"]["latchet.dev/replicas"] = json!("99");
+        api.insert(path, external);
+        for _ in 0..3 {
+            rec.reconcile_all().await.unwrap();
+        }
+        assert!(api.get(&deployment).is_none());
+        assert_eq!(api.get(path).unwrap()["metadata"]["finalizers"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_collision_on_an_unused_name_leaves_the_running_proxy_alone() {
+        let api = Arc::new(FakeK8s::default());
+        let creds = StaticJoinKeyProvider::new("join".into(), "LATCHET_JOIN".into()).unwrap();
+        let rec = Reconciler::new(api.clone(), Arc::new(creds), test_cfg());
+        let at =
+            |proxy: &str| format!("/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}");
+        let mine = at(&proxy_resource_name("shop", "web"));
+        api.insert(
+            "/api/v1/namespaces/shop/services/web",
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"u1",
+                   "annotations":{"latchet.dev/expose":"true"},
+                   "finalizers":[crate::config::FINALIZER]},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.9","ports":[{"port":80}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        // Another Service's proxy sits under the name of a replica that this
+        // Service does not run.
+        let numbered = proxy_resource_name("shop", "web#3");
+        let mut other = api.get(&mine).unwrap();
+        other["metadata"]["name"] = json!(numbered);
+        other["metadata"]["labels"]["latchet.dev/proxy"] = json!(numbered);
+        other["metadata"]["labels"][LABEL_SVC_NAMESPACE] = json!("elsewhere");
+        api.insert(&at(&numbered), other);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&mine).is_some());
     }
 }

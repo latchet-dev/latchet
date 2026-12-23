@@ -245,6 +245,8 @@ pub enum ServiceDisposition {
         has_finalizer: bool,
         /// True when `status.loadBalancer` should be cleared (Service still alive and not deleting).
         clear_lb_status: bool,
+        /// Why a Service that asks to be published must not run a proxy.
+        refused: Option<String>,
     },
     /// Service opted into Latchet, but its annotations or spec are invalid.
     Invalid {
@@ -435,9 +437,27 @@ impl K8sService {
                     clear_lb_status: !self.deleting
                         && !self.lb_ingress.is_empty()
                         && self.load_balancer_class.as_deref() == Some(LOAD_BALANCER_CLASS),
+                    refused: None,
                 };
             }
             return ServiceDisposition::Ignored;
+        }
+
+        // The proxy would connect to whatever name the Service points at, from
+        // the operator's namespace and past the network policies that keep the
+        // Service's author away from it. This comes before every other check
+        // and takes a running proxy down: a proxy that is kept while the
+        // Service is invalid would follow the name.
+        if self.service_type == "ExternalName" && (is_lb || is_expose) {
+            return ServiceDisposition::Cleanup {
+                proxy_name,
+                has_finalizer,
+                clear_lb_status: false,
+                refused: Some(format!(
+                    "Service {}/{} has type ExternalName, which cannot be published. Publish the Service that selects the Pods.",
+                    self.namespace, self.name
+                )),
+            };
         }
 
         // Validate mutually exclusive modes.
@@ -537,17 +557,6 @@ impl K8sService {
 
         match mode {
             ProxyMode::Expose | ProxyMode::LoadBalancer => {
-                // The proxy would connect to whatever name the Service points
-                // at, from the operator's namespace and past the network
-                // policies that keep the Service's author away from it.
-                if self.service_type == "ExternalName" {
-                    return ServiceDisposition::Invalid {
-                        reason: format!(
-                            "Service {}/{} has type ExternalName, which cannot be published. Publish the Service that selects the Pods.",
-                            self.namespace, self.name
-                        ),
-                    };
-                }
                 let mut ports = Vec::with_capacity(self.ports.len());
                 for sp in &self.ports {
                     let proto = match sp.protocol.as_str() {
@@ -1104,7 +1113,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             external.classify("c"),
-            ServiceDisposition::Invalid { .. }
+            ServiceDisposition::Cleanup {
+                refused: Some(_),
+                ..
+            }
         ));
 
         let mut multi_rep = K8sService::from_json(&json!({
