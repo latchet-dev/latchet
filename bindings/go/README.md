@@ -8,7 +8,7 @@ thin layer over a node that comes in two builds with the same API:
 - With `CGO_ENABLED=0`, on Linux, macOS, Windows and FreeBSD, the node is written
   in Go. Nothing has to be linked, and cross-compiling works as usual.
 
-Install the module with `go get latchet.dev/latchet@v0.2.4`. Releases up to
+Install the module with `go get latchet.dev/latchet@v0.2.5`. Releases up to
 `v0.2.3` have only the build with cgo, and with 0.1.1 the library has to be built
 first; see [Building](#building).
 

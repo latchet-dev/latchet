@@ -16,7 +16,7 @@ name: latchet-sidecar
 
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:0.2.4
+    image: ghcr.io/latchet-dev/latchet:0.2.5
     restart: unless-stopped
     read_only: true
     cap_drop:

@@ -4,4 +4,4 @@ package latchet
 
 // nodeVersion is the release this module belongs to. The pure-Go node reports
 // it to the control plane; scripts/check-versions.py keeps it current.
-const nodeVersion = "0.2.4"
+const nodeVersion = "0.2.5"

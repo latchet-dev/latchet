@@ -55,6 +55,21 @@ hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
 
+## Upgrading from 0.2.4 to 0.2.5
+
+0.2.5 fixes security problems in the node, the server, the relay, the installers
+and the Kubernetes operator. Upgrade all of them. Nodes, servers and relays of
+0.2.4 and 0.2.5 work together, so you can upgrade them in any order.
+
+- **Kubernetes operator.** A Service of type `ExternalName` can no longer be
+  published. If you published one, the operator removes its proxy. Publish the
+  Service that selects the Pods instead.
+- **Routed host names.** An address that a name resolves to now has to pass the
+  same checks as that address itself. A private address needs a route that covers
+  it, even when another route opens the same port next to an exit route.
+- **macOS system service.** It runs from `/Library/Latchet`. Run the install
+  command again to move an existing service.
+
 ## Upgrading from 0.2.3 to 0.2.4
 
 Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade

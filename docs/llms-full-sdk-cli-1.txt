@@ -565,7 +565,7 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.4`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.5`.
 
 ## Join
 
@@ -1328,7 +1328,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.4",
+  "version": "0.2.5",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -2114,6 +2114,21 @@ From the first release after 0.2.0 that moves the protocol past version 2, the
 hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
+
+## Upgrading from 0.2.4 to 0.2.5
+
+0.2.5 fixes security problems in the node, the server, the relay, the installers
+and the Kubernetes operator. Upgrade all of them. Nodes, servers and relays of
+0.2.4 and 0.2.5 work together, so you can upgrade them in any order.
+
+- **Kubernetes operator.** A Service of type `ExternalName` can no longer be
+  published. If you published one, the operator removes its proxy. Publish the
+  Service that selects the Pods instead.
+- **Routed host names.** An address that a name resolves to now has to pass the
+  same checks as that address itself. A private address needs a route that covers
+  it, even when another route opens the same port next to an exit route.
+- **macOS system service.** It runs from `/Library/Latchet`. Run the install
+  command again to move an existing service.
 
 ## Upgrading from 0.2.3 to 0.2.4
 

@@ -3,7 +3,7 @@
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](#builds).
-Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.4`.
+Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.5`.
 
 ## Join
 

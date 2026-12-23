@@ -41,9 +41,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.4 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.5 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.4
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.5
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named

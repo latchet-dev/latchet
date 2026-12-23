@@ -7,7 +7,7 @@ Download prebuilt installers and SDK packages from `DOWNLOAD_URL` or build
 from source. Published Rust crates (`latchet-proto`, `latchet-sys`,
 `latchet-audit`, `latchet-policy`, `latchet-tun`, `latchet-core`, `latchet`,
 `latchet-control`, and `latchet-ffi` on crates.io) and `latchet` packages on
-PyPI and npm ship alongside `v0.2.4`.
+PyPI and npm ship alongside `v0.2.5`.
 
 | Constant | Value | Used for |
 |---|---|---|

@@ -76,7 +76,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.4
+go get latchet.dev/latchet@v0.2.5
 ```
 
 Up to `v0.2.3` the module requires Go 1.21 or newer and cgo. Later releases
