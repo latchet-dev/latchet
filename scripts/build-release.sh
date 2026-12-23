@@ -157,12 +157,14 @@ build_linux() {
         esac
     done
     if [ "$cli" = true ]; then
-        local opt=z cli_flags="${RELEASE_RUSTFLAGS:-}"
+        # Nothing unwinds an aborting program, so the index into its unwind
+        # tables would only take space.
+        local opt=z cli_flags="${RELEASE_RUSTFLAGS:+$RELEASE_RUSTFLAGS }-C link-arg=-Wl,--no-eh-frame-hdr"
         if [ "$target" = x86_64-unknown-linux-gnu ]; then
             # z costs direct TUN throughput here. Limit inlining just enough
             # to fit the installer with the pinned Rust toolchain.
             opt=s
-            cli_flags="${cli_flags:+$cli_flags }-C llvm-args=-inline-threshold=49"
+            cli_flags="$cli_flags -C llvm-args=-inline-threshold=49"
         fi
         RELEASE_RUSTFLAGS="$cli_flags" CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" \
             build_linux_once "$target" --config "profile.release.opt-level=\"$opt\"" \
