@@ -26,6 +26,7 @@ fn peer(name: &str, last: u8) -> Peer {
         allow_out: AllowList::default(),
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 

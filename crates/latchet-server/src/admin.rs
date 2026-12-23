@@ -1279,6 +1279,7 @@ async fn relay_add(server: &Server, params: Value) -> Result<Value, ErrorObject>
         udp,
         tcp,
         region: params.region,
+        shared: false,
     };
     if params.replace {
         server.replace_relay(relay)?;

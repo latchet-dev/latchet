@@ -6358,6 +6358,7 @@ mod tests {
             ]),
             lock: None,
             offers: Default::default(),
+            shared: false,
         });
         let transport = Arc::new(NeverDialTransport::default());
         let (_tx, rx) = watch::channel(Arc::new(map));

@@ -768,6 +768,12 @@ impl<H: Handler> ControlServer<H> {
                 session.respond(Response::ok(id)).await?;
                 Ok(())
             }
+            Method::AcceptSharedPeers => {
+                session
+                    .respond_error(id, ErrorObject::from_code(ErrorCode::UnknownMethod))
+                    .await?;
+                Ok(())
+            }
             Method::WatchNetmap => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session

@@ -90,6 +90,7 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
             lock: None,
             offers: Default::default(),
             paused: false,
+            shared: false,
         });
     }
     let ticket_payload = latchet_proto::netmap::RelayTicketPayload::new(
@@ -188,6 +189,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
         udp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
         tcp: vec![],
         region: "us".to_owned(),
+        shared: false,
     };
     let r2 = Relay {
         id: RelayId::parse("r2").unwrap(),
@@ -195,6 +197,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
         udp: vec![EndpointAddr::parse("198.51.100.2:7301").unwrap()],
         tcp: vec![],
         region: "eu".to_owned(),
+        shared: false,
     };
     let relays = [r1.clone(), r2.clone()];
     let offer = MultihopOffer {

@@ -2960,6 +2960,7 @@ mod tests {
                 allow_in: AllowList::default(),
                 allow_out: AllowList::default(),
                 lock: None,
+                shared: false,
             }],
             relays: if with_r1 {
                 vec![Relay {
@@ -2968,6 +2969,7 @@ mod tests {
                     udp: vec![],
                     tcp: vec![],
                     region: "default".to_owned(),
+                    shared: false,
                 }]
             } else {
                 vec![]

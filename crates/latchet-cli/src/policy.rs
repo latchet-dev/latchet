@@ -1017,6 +1017,7 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {

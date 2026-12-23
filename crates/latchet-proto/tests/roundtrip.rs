@@ -124,6 +124,7 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
         arb_allow(),
         arb_allow(),
         arb_safe_int(),
+        any::<(bool, bool)>(),
     )
         .prop_map(
             |(
@@ -137,6 +138,7 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                 allow_in,
                 allow_out,
                 ticket_exp,
+                (shared_peer, shared_relay),
             )| {
                 let ticket = RelayTicketPayload::new(self_key, network_id, ticket_exp);
                 let payload = serde_json::to_vec(&ticket).expect("ticket serialises");
@@ -176,6 +178,7 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                         lock: None,
                         offers: Default::default(),
                         paused: false,
+                        shared: shared_peer,
                     }],
                     relays: vec![Relay {
                         id: RelayId::parse("r1").expect("valid"),
@@ -183,6 +186,7 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                         udp: vec![EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 1), 7301)],
                         tcp: vec![EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 1), 7301)],
                         region: "default".to_owned(),
+                        shared: shared_relay,
                     }],
                     relay_ticket: RelayTicket::from_raw(&payload, &[0x44; 64]),
                     endpoints: vec![],
@@ -278,7 +282,7 @@ proptest! {
 
     #[test]
     fn empty_request_round_trip(id in 1u64..=((1u64 << 53) - 1)) {
-        for method in [Method::Ping, Method::Pause, Method::Logout, Method::WatchNetmap] {
+        for method in [Method::Ping, Method::Pause, Method::Logout, Method::WatchNetmap, Method::AcceptSharedPeers] {
             let request = Request::empty(id, method).unwrap();
             let encoded = request.encode().unwrap();
             let decoded = Request::decode(&encoded).unwrap();
@@ -549,6 +553,8 @@ proptest! {
         port in 1u16..=u16::MAX,
         expires in proptest::option::of(arb_safe_int()),
     ) {
+        // Ingress never targets a node of another network.
+        map.peers[0].shared = false;
         map.endpoints = vec![IngressEndpoint {
             name,
             listen: PortSpec::tcp(listen),
@@ -887,6 +893,7 @@ proptest! {
             udp: vec![EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 2), 7301)],
             tcp: Vec::new(),
             region: "east".to_owned(),
+            shared: false,
         };
         let entry = latchet_proto::relay::relay_wire_id(netmap.relays[0].key);
         let exit = latchet_proto::relay::relay_wire_id(r2.key);

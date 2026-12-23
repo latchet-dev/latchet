@@ -61,7 +61,10 @@ fuzz_target!(|data: &[u8]| {
         Some(latchet_proto::control::Method::RequestAccess) => {
             check_params!(RequestAccessParams, data, decoded)
         }
-        Some(latchet_proto::control::Method::ListAccessRequests) => {
+        Some(
+            latchet_proto::control::Method::ListAccessRequests
+            | latchet_proto::control::Method::AcceptSharedPeers,
+        ) => {
             if let Some(request) = decoded {
                 let _ = request.decode_params::<EmptyParams>();
             }

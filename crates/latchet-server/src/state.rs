@@ -7745,6 +7745,7 @@ mod tests {
             udp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("udp")],
             tcp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("tcp")],
             region: "default".to_owned(),
+            shared: false,
         };
         server
             .register_embedded_relay(entry(7301, 1))
@@ -9725,6 +9726,7 @@ mod tests {
             udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
             tcp: Vec::new(),
             region: "default".to_owned(),
+            shared: false,
         });
         assert!(change_is_full(&base, &relays, 0));
 
@@ -10008,6 +10010,7 @@ mod tests {
                 udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
+                shared: false,
             })
             .expect("relay");
         rebuild_snapshot(&server);
@@ -11417,6 +11420,7 @@ mod tests {
                 udp: vec![latchet_proto::ip::EndpointAddr::parse("127.0.0.1:7301").expect("addr")],
                 tcp: Vec::new(),
                 region: "local".to_owned(),
+                shared: false,
             })
             .expect("relay");
         let register = |pair: u8, name: &str| {

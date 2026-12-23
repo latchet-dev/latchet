@@ -604,6 +604,7 @@ impl MultihopHub {
                 allow_out: allow.clone(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             })
             .collect();
         peers.sort_by(|left, right| {
@@ -1094,6 +1095,7 @@ fn peer_with_fixed_proof(
         allow_out: latchet_proto::policy::AllowList::empty(),
         lock: Some(proof),
         offers: Default::default(),
+        shared: false,
     })
 }
 
@@ -1412,6 +1414,7 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
             allow_out: latchet_proto::policy::AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: server_key

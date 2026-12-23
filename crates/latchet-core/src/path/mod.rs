@@ -4015,6 +4015,7 @@ mod tests {
                 udp: vec![EndpointAddr::new(Ipv4Addr::LOCALHOST, 7301)],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
+                shared: false,
             }],
             relay_ticket: RelayTicket {
                 payload: "AA".to_owned(),
@@ -4056,6 +4057,7 @@ mod tests {
             allow_out: AllowList::default(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         });
         netmap
     }
@@ -4302,6 +4304,7 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             });
         }
         (netmap, keys)

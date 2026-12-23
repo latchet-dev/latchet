@@ -137,6 +137,7 @@ impl MockRelay {
             udp: vec![EndpointAddr::parse(&self.addr.to_string()).expect("addr")],
             tcp: Vec::new(),
             region: "region".to_owned(),
+            shared: false,
         }
     }
 
@@ -482,6 +483,7 @@ fn build_netmap(
             allow_out: allow,
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: relays_sorted,
         relay_ticket: RelayTicket::from_raw(&ticket_bytes, &sig),

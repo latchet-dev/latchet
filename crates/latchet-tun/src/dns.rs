@@ -1142,6 +1142,7 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
         allow_out: latchet_proto::policy::AllowList::empty(),
         lock: None,
         offers: Default::default(),
+        shared: false,
     };
     let route: RouteOut = latchet_proto::json::from_slice(
         br#"{

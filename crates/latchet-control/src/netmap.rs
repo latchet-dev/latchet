@@ -244,6 +244,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             lock: peer_lock_of(self.inputs.lock, peer.id),
             offers: peer.offers.clone(),
             paused: peer.paused,
+            shared: false,
         })
     }
 

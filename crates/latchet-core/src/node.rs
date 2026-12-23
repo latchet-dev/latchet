@@ -4346,6 +4346,7 @@ mod tests {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         };
         let mut map = Netmap {
             version: 1,
@@ -4444,6 +4445,7 @@ mod tests {
                     },
                     lock: None,
                     offers: Default::default(),
+                    shared: false,
                 })
                 .collect(),
             relays: vec![],

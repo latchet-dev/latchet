@@ -679,6 +679,7 @@ mod tests {
             )],
             tcp: Vec::new(),
             region: "region".to_owned(),
+            shared: false,
         }
     }
 
@@ -700,6 +701,7 @@ mod tests {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }
     }
 

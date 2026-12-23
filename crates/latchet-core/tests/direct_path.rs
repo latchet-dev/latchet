@@ -129,6 +129,7 @@ fn peer_entry(index: usize, node: &Node, endpoints: &[Endpoint], home_relay: Opt
         allow_out: AllowList::canonicalise(Vec::new()),
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 

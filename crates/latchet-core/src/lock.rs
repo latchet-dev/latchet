@@ -1665,6 +1665,7 @@ pub(crate) mod tests {
             allow_out: AllowList::canonicalise(vec![PortSpec::Any]),
             lock: proof,
             offers: Default::default(),
+            shared: false,
         }
     }
 

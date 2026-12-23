@@ -166,6 +166,7 @@ impl EmbeddedRelay {
             udp: vec![udp],
             tcp: vec![tcp],
             region: EMBEDDED_RELAY_REGION.to_owned(),
+            shared: false,
         };
         Ok(Self {
             relay,
@@ -325,6 +326,7 @@ async fn relay_entry(config: &ServerConfig, relay: &RelayServer) -> Result<Relay
         udp: vec![udp],
         tcp: vec![tcp],
         region: EMBEDDED_RELAY_REGION.to_owned(),
+        shared: false,
     })
 }
 

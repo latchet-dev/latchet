@@ -3046,6 +3046,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
@@ -3123,6 +3124,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
