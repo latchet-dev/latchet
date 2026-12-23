@@ -326,8 +326,9 @@ pub trait Handler: Send + Sync + 'static {
     /// Called with `true` when a connection declares it, and with `false` when
     /// a connection starts watching without having declared it: that node was
     /// downgraded. Neither a register nor a disconnect says anything about it.
-    /// Every older node takes the second call on every connection, so it must
-    /// be cheap for a node that never declared. The default answers the method
+    /// Both must be cheap when nothing changes: every older node takes the
+    /// second call on every connection and every newer one the first, which is
+    /// repeated once when it fails. The default answers the method
     /// as an older server does.
     fn set_shared_peers(
         &self,
@@ -344,11 +345,15 @@ pub trait Handler: Send + Sync + 'static {
     /// this lead. Raising the lead wakes this one node, with a version above
     /// every earlier one, and leaves the rest of its network alone. The lead
     /// never falls, not even when a share ends or the server restarts, or the
-    /// node would ignore the maps that follow.
+    /// node would ignore the maps that follow. Raise it together
+    /// with the change it announces or after it; [`netmap::push_with_shared`]
+    /// says in which order to read them.
     ///
     /// Asked once after registration and, while the answer is `None`, again
     /// when the node declares `accept_shared_peers`. `None` means a lead of
-    /// zero.
+    /// zero. It is not asked again after that, so a node that declared must get
+    /// `Some` even when it is not shared, or the connection would not notice a
+    /// share that begins later.
     fn subscribe_node(&self, _network: &NetworkId, _key: NodeKey) -> Option<watch::Receiver<u64>> {
         None
     }

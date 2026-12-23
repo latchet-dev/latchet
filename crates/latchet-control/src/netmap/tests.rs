@@ -434,12 +434,14 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
 /// Two networks, built the way the hosted service builds them.
 mod sharing {
     use super::*;
-    use std::collections::HashSet;
+    use std::cell::Cell;
 
     use latchet_policy::{compile, NodeInfo};
     use latchet_proto::limits::{MAX_NETMAP_PEERS, MAX_SHARED_PEERS, MAX_SHARED_RELAYS};
     use latchet_proto::netmap::RelayTicketPayload;
     use latchet_proto::policy::{AllowList, PolicyDocument};
+
+    use super::super::foreign::{added_relays, viewer_home_relay};
 
     const NOW: u64 = 1_760_000_000;
 
@@ -664,6 +666,7 @@ mod sharing {
         let receiver = ReceiverRelays {
             relays: &y_relays,
             dedicated: &|_| false,
+            supports: &|_| true,
         };
         let mut shared_relays = x_relays;
         shared_relays.extend(added_relays(&shared_relays, &[receiver]));
@@ -692,17 +695,21 @@ mod sharing {
 
     fn view(x: &Side, y: &Side) -> SharedView {
         SharedView::new(
-            &x.network.id,
-            &x.relays,
-            2,
+            &SharedNode {
+                network: &x.network.id,
+                relays: &x.relays,
+                home_relay: Some(&RelayId::parse("ra").unwrap()),
+                own_peers: 2,
+            },
             |name| x.rows.iter().any(|row| row.netmap_node().name == name),
             vec![ActiveShare {
                 label: network_label(&y.network.suffix),
                 relays: ReceiverRelays {
                     relays: &y.relays,
                     dedicated: &|_| false,
+                    supports: &|_| true,
                 },
-                sources: y.context().shared_sources(id(S)),
+                sources: y.context().shared_sources(id(S), |_| 0),
             }],
         )
     }
@@ -711,16 +718,19 @@ mod sharing {
     fn both_sides_of_a_share_see_exactly_each_other() {
         let (x, y) = two_networks();
         let view = view(&x, &y);
-        assert!(view.left_out.is_empty());
-        let push = x
+        let state = ReceiverState {
+            active: true,
+            home_relay: Some(RelayId::parse("rb").unwrap()),
+            left_out: BTreeSet::new(),
+        };
+        assert_eq!(view.receivers, std::slice::from_ref(&state));
+        let own = x
             .context()
-            .push_with_shared(
-                id(S),
-                x.credentials(id(S), &[y.network.id]),
-                &view,
-                x.version + 4,
-            )
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
             .unwrap();
+        let shared = push_with_shared(own, &view, x.version + 4).unwrap();
+        assert_eq!(shared.receivers, [state]);
+        let push = shared.push;
         assert_eq!(push.version, 14);
         let map = decode(&push);
         assert_eq!(map.version, 14);
@@ -785,15 +795,10 @@ mod sharing {
             .context()
             .push_full(id(S), x.credentials(id(S), &[]))
             .unwrap();
-        let empty = x
-            .context()
-            .push_with_shared(
-                id(S),
-                x.credentials(id(S), &[]),
-                &SharedView::default(),
-                x.version,
-            )
-            .unwrap();
+        let own = x.context().build(id(S), x.credentials(id(S), &[])).unwrap();
+        let empty = push_with_shared(own, &SharedView::default(), x.version)
+            .unwrap()
+            .push;
         assert_eq!(payload(&plain), payload(&empty));
         let text = String::from_utf8(payload(&plain)).unwrap();
         assert!(!text.contains("shared") && !text.contains("\"xn\""));
@@ -825,11 +830,11 @@ mod sharing {
             ]),
         );
         let view = view(&x, &y);
-        let map = decode(
-            &x.context()
-                .push_with_shared(id(S), x.credentials(id(S), &[y.network.id]), &view, 11)
-                .unwrap(),
-        );
+        let own = x
+            .context()
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
+            .unwrap();
+        let map = decode(&push_with_shared(own, &view, 11).unwrap().push);
         assert_eq!(map.peers.len(), 1);
         let peer = &map.peers[0];
         assert_eq!(peer.name.as_str(), "app-of-lab");
@@ -886,6 +891,7 @@ mod sharing {
         (first..first + count)
             .map(|seed| SharedSource {
                 id: id(seed),
+                registered_at: u64::from(seed),
                 name: name(&format!("n{seed}")),
                 endpoints: Vec::new(),
                 home_relay: None,
@@ -905,11 +911,21 @@ mod sharing {
                 .iter()
                 .map(|relays| ActiveShare {
                     label: "lab",
-                    relays: ReceiverRelays { relays, dedicated },
+                    relays: ReceiverRelays {
+                        relays,
+                        dedicated,
+                        supports: &|_| true,
+                    },
                     sources: sources(10, 1),
                 })
                 .collect();
-            SharedView::new(&network, &own, 0, |_| false, shares)
+            let node = SharedNode {
+                network: &network,
+                relays: &own,
+                home_relay: None,
+                own_peers: 0,
+            };
+            SharedView::new(&node, |_| false, shares)
                 .relays
                 .iter()
                 .map(|relay| relay.id.as_str().to_owned())
@@ -943,21 +959,29 @@ mod sharing {
                 relays: ReceiverRelays {
                     relays: &relays,
                     dedicated: &|_| false,
+                    supports: &|_| true,
                 },
                 sources: sources(first, count),
             };
             SharedView::new(
-                &network,
-                &relays,
-                own_peers,
+                &SharedNode {
+                    network: &network,
+                    relays: &relays,
+                    home_relay: None,
+                    own_peers,
+                },
                 |_| false,
                 vec![share(1_000, 3_000), share(9_000, 10)],
             )
         };
         let view = build(0);
         assert_eq!(view.peers.len(), MAX_SHARED_PEERS);
-        assert_eq!(view.left_out.len(), 3_010 - MAX_SHARED_PEERS);
-        assert!(!view.left_out.iter().any(|left| *left == id(9_009)));
+        assert_eq!(
+            view.receivers[0].left_out.len(),
+            3_010 - MAX_SHARED_PEERS,
+            "each share lists its own nodes"
+        );
+        assert!(view.receivers[1].left_out.is_empty());
         // Building again keeps the same nodes.
         assert_eq!(build(0), view);
         let crowded = build(MAX_NETMAP_PEERS - 5);
@@ -968,7 +992,7 @@ mod sharing {
     #[test]
     fn a_node_left_out_does_not_see_the_shared_node() {
         let (_, y) = two_networks();
-        let left_out = LeftOut::from([(id(S), HashSet::from([id(R)]))]);
+        let left_out = LeftOut::from([(id(S), BTreeSet::from([id(R)]))]);
         let context = y.context().with_left_out(&left_out);
         let map = decode(
             &context
@@ -1003,7 +1027,7 @@ mod sharing {
             policy_generation: 1,
             key_switch: None,
         };
-        let left_out = LeftOut::from([(id(S), HashSet::from([id(R)]))]);
+        let left_out = LeftOut::from([(id(S), BTreeSet::from([id(R)]))]);
         let before = context(&rows, 10);
         let after = context(&rows, 11).with_left_out(&left_out);
         let quiet = change_between(Some((&before, step)), &context(&rows, 11), step, 0);
@@ -1022,5 +1046,237 @@ mod sharing {
             change_between(Some((&left, step)), &after, step, 0).records(),
             1
         );
+    }
+
+    /// The view of a node with the relay `x`, shared with networks that have
+    /// these relays and one node each.
+    fn view_with(
+        receivers: &[&[Relay]],
+        supports: &dyn Fn(&Relay) -> bool,
+        dedicated: &dyn Fn(&Relay) -> bool,
+    ) -> SharedView {
+        let shares = receivers
+            .iter()
+            .zip(0..)
+            .map(|(relays, position)| ActiveShare {
+                label: "lab",
+                relays: ReceiverRelays {
+                    relays,
+                    dedicated,
+                    supports,
+                },
+                sources: sources(10 + position, 1),
+            })
+            .collect();
+        SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &[relay("x", 1)],
+                home_relay: Some(&RelayId::parse("x").unwrap()),
+                own_peers: 0,
+            },
+            |_| false,
+            shares,
+        )
+    }
+
+    #[test]
+    fn ending_one_share_changes_the_state_of_another() {
+        let first = [relay("b", 3)];
+        let second = [relay("a", 2), relay("b", 3)];
+        let home = |view: &SharedView, position: usize| {
+            let state = &view.receivers[position];
+            assert!(state.active);
+            state.home_relay.clone().unwrap()
+        };
+        let both = view_with(&[&first, &second], &|_| true, &|_| false);
+        assert_eq!(home(&both, 1).as_str(), "b");
+        // Without the first share its relay goes, and the second network has
+        // to hear of the relay that replaces it.
+        let rest = view_with(&[&second], &|_| true, &|_| false);
+        assert_eq!(home(&rest, 0).as_str(), "a");
+    }
+
+    #[test]
+    fn only_a_relay_that_supports_sharing_is_added() {
+        let mixed = [relay("a-old", 2), relay("b-new", 3)];
+        let old = [relay("c-old", 4)];
+        let supports = |relay: &Relay| !relay.id.as_str().ends_with("-old");
+        // Support comes before the preference for a public relay.
+        let dedicated = |relay: &Relay| relay.id.as_str() == "b-new";
+        let view = view_with(&[&old, &mixed], &supports, &dedicated);
+        let added: Vec<&str> = view.relays.iter().map(|relay| relay.id.as_str()).collect();
+        assert_eq!(added, ["b-new"]);
+        // The share without a usable relay is inactive, the other one is not.
+        assert_eq!(view.receivers[0], ReceiverState::default());
+        assert!(view.receivers[1].active);
+        assert_eq!(view.peers.len(), 1);
+        assert_eq!(view.peers[0].key, id(11));
+        // A relay of the node's own network that refuses its ticket stops all.
+        let view = view_with(&[&mixed], &|relay| relay.id.as_str() != "x", &|_| false);
+        assert!(!view.receivers[0].active && view.peers.is_empty());
+    }
+
+    #[test]
+    fn a_locked_network_keeps_its_map_without_the_shares() {
+        let (x, y) = two_networks();
+        let view = view(&x, &y);
+        let policy = latchet_proto::b64::encode(b"policy");
+        let mut inputs = x.context().inputs;
+        inputs.lock = Some(LockMaterial {
+            network_key: id(9),
+            signed_policy: &policy,
+            members: &[],
+            revoked_grants: &[],
+            revoked_nodes: &[],
+        });
+        let context = NetmapContext::new(&x.rows, &x.index, inputs);
+        let own = context.build(id(S), x.credentials(id(S), &[])).unwrap();
+        let shared = push_with_shared(own, &view, 11).unwrap();
+        assert_eq!(shared.receivers, [ReceiverState::default()]);
+        let map = decode(&shared.push);
+        assert_eq!((map.version, map.peers.len()), (11, 1));
+        assert_eq!(map.relays, x.relays);
+    }
+
+    #[test]
+    fn peers_the_caller_added_stay_and_what_does_not_fit_is_reported() {
+        let (x, y) = two_networks();
+        let mut view = view(&x, &y);
+        let mut own = x
+            .context()
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
+            .unwrap();
+        // Peers the caller adds after the build, large enough together to leave
+        // too little room for the foreign one.
+        let mut edge = own.peers[0].clone();
+        edge.key = id(500);
+        edge.name = name("a-edge");
+        edge.ip6 = node_ip6(&x.network.id, &edge.key);
+        own.peers.push(edge.clone());
+        let pushed = push_with_shared(own.clone(), &view, 11).unwrap();
+        let names: Vec<String> = decode(&pushed.push)
+            .peers
+            .iter()
+            .map(|peer| peer.name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["a-edge", "app-lab-2", "web"]);
+        assert!(pushed.receivers[0].left_out.is_empty());
+
+        let ports: Vec<_> = (0..latchet_proto::limits::MAX_ALLOW_ENTRIES)
+            .map(|index| format!("tcp:{}", 10_001 + 2 * index))
+            .collect();
+        let long: AllowList = serde_json::from_value(ports.into()).unwrap();
+        // Large entries first, then small ones into what they leave.
+        let mut seed = 10_000;
+        for allow in [long.clone(), edge.allow_in.clone()] {
+            edge.allow_in = allow;
+            let entry = serde_json::to_vec(&edge).unwrap().len() + 1;
+            let used = encode_map_event(&own).unwrap().len();
+            for _ in 0..(MAX_NETMAP_REASSEMBLY - used) / entry {
+                seed += 1;
+                edge.key = id(seed);
+                edge.name = name(&format!("e{seed}"));
+                edge.ip6 = node_ip6(&x.network.id, &edge.key);
+                own.peers.push(edge.clone());
+            }
+        }
+        view.peers[0].allow_in = long;
+        let pushed = push_with_shared(own.clone(), &view, 11).unwrap();
+        assert_eq!(
+            pushed.push.bytes / 1_000_000,
+            MAX_NETMAP_REASSEMBLY / 1_000_000
+        );
+        assert_eq!(pushed.receivers[0].left_out, BTreeSet::from([id(R)]));
+        assert!(pushed.receivers[0].active);
+    }
+
+    #[test]
+    fn the_earliest_registered_nodes_keep_their_place() {
+        let relays = [relay("x", 1)];
+        let mut late = sources(10, 2);
+        late[0].registered_at = 200;
+        late[1].registered_at = 100;
+        let view = SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &relays,
+                home_relay: None,
+                own_peers: MAX_NETMAP_PEERS - 1,
+            },
+            |_| false,
+            vec![ActiveShare {
+                label: "lab",
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: late,
+            }],
+        );
+        assert_eq!(view.peers[0].key, id(11));
+        assert_eq!(view.receivers[0].left_out, BTreeSet::from([id(10)]));
+
+        let (_, y) = two_networks();
+        let sources = y.context().shared_sources(id(S), |node| {
+            assert_eq!(node, id(R));
+            7
+        });
+        assert_eq!(sources[0].registered_at, 7);
+    }
+
+    #[test]
+    fn a_thousand_names_that_collide_are_numbered_in_a_few_tries_each() {
+        let relays = [relay("x", 1)];
+        // The label leaves room for 42 bytes of the name, 40 with a number:
+        // the last two differ so that the first tries do not collide.
+        let mut same = sources(10, 1_000);
+        for (index, source) in same.iter_mut().enumerate() {
+            let tail = format!("{:02x}", index % 256);
+            source.name = name(&format!("{}{tail}{index:04}", "a".repeat(40)));
+        }
+        let tries = Cell::new(0);
+        let view = SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &relays,
+                home_relay: None,
+                own_peers: 0,
+            },
+            |_| {
+                tries.set(tries.get() + 1);
+                false
+            },
+            vec![ActiveShare {
+                label: "abcdefghijklmnopqrst",
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: same,
+            }],
+        );
+        let names: BTreeSet<&NodeName> = view.peers.iter().map(|peer| &peer.name).collect();
+        assert_eq!(names.len(), 1_000);
+        assert!(tries.get() <= 2_000, "{} tries", tries.get());
+    }
+
+    #[test]
+    fn a_node_ahead_of_its_network_never_gets_a_delta() {
+        let request = |last_version| NetmapRequest {
+            first_map: false,
+            force_full: false,
+            last_version,
+            route_standby: false,
+            shared_peers: true,
+        };
+        // Version 10 of the network with a lead of 5 was sent as 15; the
+        // network's own version 15 is another map.
+        assert_eq!(delivery(20, 5, &request(15)).unwrap().delta_base, None);
+        assert_eq!(delivery(20, 0, &request(15)).unwrap().delta_base, Some(15));
+        assert!(delivery(10, 5, &request(15)).is_none());
+        assert!(delivery(11, 5, &request(15)).is_some());
     }
 }

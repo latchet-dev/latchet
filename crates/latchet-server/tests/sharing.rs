@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use latchet_control::netmap::{
-    added_relays, foreign_name, network_label, viewer_home_relay, ActiveShare, ForeignNode,
-    MapCredentials, MapInputs, NetmapContext, NodeRecord, NodeSource, ReceiverRelays, SharedView,
+    foreign_name, network_label, push_map, push_with_shared, ActiveShare, ForeignNode,
+    MapCredentials, MapInputs, NetmapContext, NodeRecord, NodeSource, ReceiverRelays,
+    ReceiverState, SharedNode, SharedView,
 };
 use latchet_control::{Config, ControlServer, Handler, NetmapPush, NetmapRequest};
 use latchet_core::node::{Node, NodeConfig};
@@ -218,7 +219,8 @@ impl Control {
         }
     }
 
-    fn side(&self, state: &State, net: usize) -> Side {
+    /// `stored` is what the share keeps for the receiving network.
+    fn side(&self, state: &State, net: usize, stored: &ReceiverState) -> Side {
         let mut rows: Vec<Row> = Vec::new();
         let mut infos = Vec::new();
         for member in state.members.iter().filter(|member| member.net == net) {
@@ -244,14 +246,14 @@ impl Control {
                 if !state.addresses {
                     record.endpoints.clear();
                 }
-                let mut relays = state.relays[X].clone();
-                relays.extend(added_relays(&relays, &[receiver(&state.relays[Y])]));
-                rows.push(Row::Foreign(ForeignNode::new(
-                    record.netmap_node(),
-                    name,
-                    scope,
-                    viewer_home_relay(node.home_relay.as_ref(), &relays, &state.relays[Y]),
-                )));
+                if stored.active {
+                    rows.push(Row::Foreign(ForeignNode::new(
+                        record.netmap_node(),
+                        name,
+                        scope,
+                        stored.home_relay.clone(),
+                    )));
+                }
             }
         }
         let policy: PolicyDocument = serde_json::from_value(
@@ -282,8 +284,13 @@ impl Control {
         request: &NetmapRequest,
     ) -> Result<Option<NetmapPush>, ErrorObject> {
         let state = self.state.lock().unwrap();
-        let side = self.side(&state, net);
-        let version = side.version + *self.lead(node).borrow();
+        let lead = *self.lead(node).borrow();
+        // The hosted service stores the state with the share; here it is
+        // computed again each time.
+        let view = self.view(&state);
+        let stored = view.receivers.first().cloned().unwrap_or_default();
+        let side = self.side(&state, net, &stored);
+        let version = side.version + lead;
         if !request.first_map && !request.force_full && version <= request.last_version {
             return Ok(None);
         }
@@ -291,7 +298,7 @@ impl Control {
             RelayTicketPayload::new(node, side.network.id, unix_now() + state.ticket_secs);
         let shared = request.shared_peers
             && active_share(&state).is_some_and(|(member, _)| member.id == node);
-        if shared {
+        if shared && stored.active {
             ticket = ticket.shared_into(vec![network_id(Y)]);
         }
         let ticket = ticket.encode().unwrap();
@@ -301,25 +308,38 @@ impl Control {
             server_key_next: None,
             route_standby: request.route_standby,
         };
-        let view = if shared {
-            let other = self.side(&state, Y);
-            SharedView::new(
-                &side.network.id,
-                &side.relays,
-                side.rows.len() - 1,
-                |name| side.rows.iter().any(|row| row.netmap_node().name == name),
-                vec![ActiveShare {
-                    label: network_label(SUFFIXES[Y]),
-                    relays: receiver(&other.relays),
-                    sources: other.context().shared_sources(node),
-                }],
-            )
-        } else {
-            SharedView::default()
+        let mut own = side.context().build(node, credentials)?;
+        if shared {
+            return Ok(Some(push_with_shared(own, &view, version)?.push));
+        }
+        own.version = version;
+        push_map(&own).map(Some)
+    }
+
+    /// What the share adds to the map of the shared node.
+    fn view(&self, state: &State) -> SharedView {
+        let Some((node, _)) = active_share(state) else {
+            return SharedView::default();
         };
-        side.context()
-            .push_with_shared(node, credentials, &view, version)
-            .map(Some)
+        let own = self.side(state, X, &ReceiverState::default());
+        let other = self.side(state, Y, &ReceiverState::default());
+        SharedView::new(
+            &SharedNode {
+                network: &own.network.id,
+                relays: &own.relays,
+                home_relay: node.home_relay.as_ref(),
+                own_peers: own.rows.len() - 1,
+            },
+            |name| own.rows.iter().any(|row| row.netmap_node().name == name),
+            vec![ActiveShare {
+                label: network_label(SUFFIXES[Y]),
+                relays: receiver(&other.relays),
+                sources: other.context().shared_sources(node.id, |id| {
+                    let position = state.members.iter().position(|member| member.id == id);
+                    position.unwrap() as u64
+                }),
+            }],
+        )
     }
 }
 
@@ -327,6 +347,7 @@ fn receiver(relays: &[Relay]) -> ReceiverRelays<'_> {
     ReceiverRelays {
         relays,
         dedicated: &|_| false,
+        supports: &|_| true,
     }
 }
 

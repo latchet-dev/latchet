@@ -5131,7 +5131,7 @@ impl Server {
             // contains this node, and the next wake-up sends it.
             return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
         }
-        let Some(delivery) = netmap::delivery(snapshot.version, request) else {
+        let Some(delivery) = netmap::delivery(snapshot.version, 0, request) else {
             return Ok(None);
         };
         let lock_ms = checked.elapsed().as_secs_f64() * 1000.0;

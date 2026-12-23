@@ -38,8 +38,8 @@ pub use changes::{
     change_between, change_is_full, Chain, ChangeLog, NetmapChange, SnapshotVersion,
 };
 pub use foreign::{
-    added_relays, foreign_name, network_label, viewer_home_relay, ActiveShare, ForeignNode,
-    LeftOut, ReceiverRelays, SharedSource, SharedView,
+    foreign_name, network_label, push_with_shared, ActiveShare, ForeignNode, LeftOut,
+    ReceiverRelays, ReceiverState, SharedNode, SharedPush, SharedSource, SharedView,
 };
 pub use shared::SharedPeers;
 
@@ -138,7 +138,7 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
     }
 
     /// Hides shared nodes from the nodes that did not fit in their maps
-    /// ([`SharedView::left_out`]).
+    /// ([`ReceiverState::left_out`]).
     pub fn with_left_out(mut self, left_out: &'a LeftOut) -> Self {
         self.left_out = Some(left_out);
         self
@@ -368,6 +368,9 @@ impl<N: NodeSource> NetmapContext<'_, N> {
 
     /// Builds a delta from the receiver's version when the chain is still
     /// available and the relay ticket carried by that version remains fresh.
+    ///
+    /// `last_version` is a version of the network: use [`Delivery::delta_base`],
+    /// not what a connection reports.
     pub fn delta_since(
         &self,
         node_id: NodeId,
@@ -898,7 +901,14 @@ pub struct Delivery {
 }
 
 /// Chooses a delivery for this connection, if the snapshot can advance it.
-pub fn delivery(version: u64, request: &NetmapRequest) -> Option<Delivery> {
+///
+/// `version` is the network's and `lead` how far the node is ahead of it
+/// ([`crate::Handler::subscribe_node`]), zero for a node without one. The change
+/// log counts in the network's versions, so the last version of a node with a
+/// lead is no base for a delta: it would skip changes. Such a node always gets
+/// whole maps.
+pub fn delivery(version: u64, lead: u64, request: &NetmapRequest) -> Option<Delivery> {
+    let version = version + lead;
     let newer = version > request.last_version;
     if request.force_full {
         if version < request.last_version {
@@ -911,6 +921,7 @@ pub fn delivery(version: u64, request: &NetmapRequest) -> Option<Delivery> {
         delta_base: (!request.first_map
             && !request.force_full
             && newer
+            && lead == 0
             && request.last_version > 0)
             .then_some(request.last_version),
     })
