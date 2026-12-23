@@ -10,6 +10,7 @@
 # Usage: scripts/build-release.sh
 #        scripts/build-release.sh --stage-installer TARGET [BINARY]
 #        scripts/build-release.sh --stage-skill
+#        scripts/build-release.sh --stage-sbom
 #        scripts/build-release.sh --finalize-installer
 #        scripts/build-release.sh --package-helm [OUT_DIR]
 #        scripts/build-release.sh --build-linux TARGET CARGO_BUILD_ARGS...
@@ -328,6 +329,20 @@ with open(out, "wb") as handle:
 PY
 }
 
+workspace_version() {
+    python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["workspace"]["package"]["version"])' "$ROOT/Cargo.toml"
+}
+
+# The dependency list published beside the archives. It needs cargo, so it is
+# staged like an archive and finalize only lists it.
+stage_sbom() {
+    local out
+    mkdir -p "$INSTALLER_DIST"
+    out="$INSTALLER_DIST/latchet-$(workspace_version).cdx.json"
+    python3 "$ROOT/scripts/sbom.py" --manifest-path "$ROOT/Cargo.toml" --output "$out"
+    printf 'staged %s\n' "$out"
+}
+
 finalize_installer() (
     local file public_key_file="${SIGN_PUBLIC_KEY:-}" signers_line version
     local -a expected=(
@@ -342,6 +357,8 @@ finalize_installer() (
         latchet-windows-arm64.zip
     )
     local -a archives=() missing=()
+    version=$(workspace_version)
+    local sbom="latchet-$version.cdx.json"
     for file in "${expected[@]}"; do
         if [ -s "$INSTALLER_DIST/$file" ]; then
             archives+=("$file")
@@ -354,6 +371,10 @@ finalize_installer() (
             "${#missing[@]}" "${#expected[@]}" "${missing[*]}" >&2
         return 1
     fi
+    if [ "${REQUIRE_ALL_PLATFORMS:-0}" = 1 ] && [ ! -s "$INSTALLER_DIST/$sbom" ]; then
+        echo "missing $sbom; run scripts/build-release.sh --stage-sbom" >&2
+        return 1
+    fi
     if [ "${#archives[@]}" -eq 0 ]; then
         echo 'no installer archives found; stage at least one target first' >&2
         return 1
@@ -361,6 +382,10 @@ finalize_installer() (
     python3 "$ROOT/scripts/check-size-budgets.py" --budgets "$ROOT/scripts/size-budgets.json" --installer-dir "$INSTALLER_DIST"
     build_skill_archive "$INSTALLER_DIST/latchet-skill.tar.gz"
     archives+=(latchet-skill.tar.gz)
+    # Listed with the archives, so the same checksum and signature cover it.
+    if [ -s "$INSTALLER_DIST/$sbom" ]; then
+        archives+=("$sbom")
+    fi
     scratch="$(mktemp -d "$INSTALLER_DIST/.finalize.XXXXXXXX")"
     trap 'rm -rf -- "$scratch"' EXIT
     local base="${DOWNLOAD_BASE:-https://get.latchet.dev}"
@@ -412,7 +437,6 @@ finalize_installer() (
         sign_sums "$SIGN_KEY" "$public_key_file" "$scratch/SHA256SUMS"
     fi
     rm -f "$INSTALLER_DIST/SHA256SUMS.sig"
-    version=$(python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["workspace"]["package"]["version"])' "$ROOT/Cargo.toml")
     local container_image target_image target_tag
     container_image=$(awk -F'|' '/`CONTAINER_IMAGE`/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3; exit}' "$ROOT/NAMING.md")
     if [ -z "$container_image" ]; then
@@ -485,6 +509,10 @@ case "${1:-}" in
         mkdir -p "$INSTALLER_DIST"
         build_skill_archive "$INSTALLER_DIST/latchet-skill.tar.gz"
         printf 'staged %s\n' "$INSTALLER_DIST/latchet-skill.tar.gz"
+        exit ;;
+    --stage-sbom)
+        [ "$#" -eq 1 ] || exit 2
+        stage_sbom
         exit ;;
     --finalize-installer)
         [ "$#" -eq 1 ] || exit 2

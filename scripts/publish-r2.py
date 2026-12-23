@@ -62,6 +62,11 @@ IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 SHORT_CACHE = "public, max-age=60"
 
 
+def release_files(version: str) -> tuple[str, ...]:
+    """Everything SHA256SUMS lists for one release."""
+    return (*REQUIRED_ARCHIVES, f"latchet-{version}.cdx.json")
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -259,7 +264,7 @@ class S3Client:
 
 def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
     missing = []
-    for name in REQUIRED_ARCHIVES:
+    for name in release_files(version):
         p = installer_dir / name
         if not p.is_file() or p.stat().st_size == 0:
             missing.append(name)
@@ -277,16 +282,16 @@ def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
         if line.strip()
     ]
     listed = {line.split()[-1] for line in sums_lines}
-    if listed != set(REQUIRED_ARCHIVES):
+    if listed != set(release_files(version)):
         raise SystemExit(
-            f"publish-r2: SHA256SUMS entries {sorted(listed)} do not match the required archives"
+            f"publish-r2: SHA256SUMS entries {sorted(listed)} do not match the required files"
         )
     ver_dir = installer_dir / version
     if not ver_dir.is_dir():
         raise SystemExit(
             f"publish-r2: missing versioned directory {ver_dir}; finalize with INSTALLER_VERSIONED=1"
         )
-    for name in (*REQUIRED_ARCHIVES, "SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
+    for name in (*release_files(version), "SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
         p = ver_dir / name
         if not p.is_file() or p.stat().st_size == 0:
             raise SystemExit(f"publish-r2: missing versioned file {p}")
@@ -338,7 +343,7 @@ def build_installer_plan(
             )
 
     # Phase 2: unversioned archives and metadata (before entrypoints flip).
-    for name in (*REQUIRED_ARCHIVES, "provenance.json", "VERSION"):
+    for name in (*release_files(version), "provenance.json", "VERSION"):
         path = installer_dir / name
         if path.is_file():
             digest, size = sha256_file(path)
@@ -584,7 +589,7 @@ def run_self_test() -> int:
             ver = "0.1.0-rc.1"
             (root / ver).mkdir()
             sums = []
-            for name in REQUIRED_ARCHIVES:
+            for name in release_files(ver):
                 payload = f"binary-{name}".encode("utf-8")
                 (root / name).write_bytes(payload)
                 (root / ver / name).write_bytes(payload)
@@ -674,6 +679,15 @@ def run_self_test() -> int:
                 raise AssertionError("expected append-only refusal")
             except SystemExit as exc:
                 assert "refusing to overwrite append-only object" in str(exc)
+
+            # Verify fail-closed rejection when the SBOM is missing.
+            (root / f"latchet-{ver}.cdx.json").unlink()
+            try:
+                validate_installer_dir(root, ver)
+                raise AssertionError("expected missing SBOM failure")
+            except SystemExit as exc:
+                assert f"latchet-{ver}.cdx.json" in str(exc)
+            (root / f"latchet-{ver}.cdx.json").write_bytes(b"sbom")
 
             # Verify fail-closed rejection when one platform is missing.
             (root / "latchet-darwin-arm64.tar.gz").unlink()

@@ -69,6 +69,15 @@ check "$GET/SHA256SUMS equals $VERSION/SHA256SUMS" sh -c "[ \"\$(curl -fsS '$GET
 for file in SHA256SUMS.sig VERSION provenance.json k8s.yaml; do
     check "$GET/$VERSION/$file" has "$GET/$VERSION/$file"
 done
+# Releases up to 0.2.5 were published without an SBOM.
+if python3 -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("-")[0].split("."))) <= (0, 2, 5))' "$VERSION"; then
+    sbom="latchet-$VERSION.cdx.json"
+    check "$GET/$VERSION/$sbom matches its SHA256SUMS line" sh -c "
+        want=\$(curl -fsS '$GET/$VERSION/SHA256SUMS' | awk -v name='$sbom' '\$2 == name {print \$1}') &&
+        got=\$(curl -fsS '$GET/$VERSION/$sbom' | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') &&
+        [ -n \"\$want\" ] && [ \"\$want\" = \"\$got\" ]"
+    check "$GET/$sbom" has "$GET/$sbom"
+fi
 check "$GET/sdk/$VERSION/SHA256SUMS" has "$GET/sdk/$VERSION/SHA256SUMS"
 check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
 check "get.sh installs $VERSION" sh -c "curl -fsS '$GET/get.sh' | grep -q 'SHA256SUMS'"
