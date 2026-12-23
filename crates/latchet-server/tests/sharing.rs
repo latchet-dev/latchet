@@ -706,7 +706,7 @@ async fn a_shared_node_is_reachable_on_its_shared_ports_only() {
     assert_eq!(peer.key, app.node_id());
     assert!(!seen.lock().unwrap()["web"].peer.shared);
 
-    // Not the other port, not the other direction, not the other nodes.
+    // Everything outside the scope stays closed, in both directions.
     assert!(app.dial_tcp(db.node_id(), 22).await.is_err());
     assert!(db.dial_tcp(app.node_id(), 80).await.is_err());
     assert!(app.dial_tcp(web.node_id(), 5432).await.is_err());
