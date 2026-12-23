@@ -288,18 +288,21 @@ where
     let mut pending = ordered.into_iter();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut handles = AbortOnDrop(Vec::new());
+    let start = |addr: SocketAddr| {
+        let attempt = dial(addr);
+        let sender = OutcomeSender {
+            addr,
+            tx: Some(tx.clone()),
+        };
+        tokio::spawn(async move {
+            sender.send(attempt.await);
+        })
+    };
     let mut in_flight: usize = 0;
     let mut last_error: Option<io::Error> = None;
 
     if let Some(first) = pending.next() {
-        let attempt = dial(first);
-        let sender = OutcomeSender {
-            addr: first,
-            tx: Some(tx.clone()),
-        };
-        handles.0.push(tokio::spawn(async move {
-            sender.send(attempt.await);
-        }));
+        handles.0.push(start(first));
         in_flight += 1;
     }
     let delay = tokio::time::sleep(attempt_delay);
@@ -331,14 +334,7 @@ where
                 // the attempt delay timer.
                 if in_flight == 0 {
                     if let Some(next) = pending.next() {
-                        let attempt = dial(next);
-                        let sender = OutcomeSender {
-                            addr: next,
-                            tx: Some(tx.clone()),
-                        };
-                        handles.0.push(tokio::spawn(async move {
-                            sender.send(attempt.await);
-                        }));
+                        handles.0.push(start(next));
                         in_flight += 1;
                         delay
                             .as_mut()
@@ -349,14 +345,7 @@ where
             RaceEvent::Finished(None) => break,
             RaceEvent::DelayElapsed => {
                 if let Some(next) = pending.next() {
-                    let attempt = dial(next);
-                    let sender = OutcomeSender {
-                        addr: next,
-                        tx: Some(tx.clone()),
-                    };
-                    handles.0.push(tokio::spawn(async move {
-                        sender.send(attempt.await);
-                    }));
+                    handles.0.push(start(next));
                     in_flight += 1;
                     delay
                         .as_mut()

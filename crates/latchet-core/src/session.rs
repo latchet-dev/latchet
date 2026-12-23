@@ -69,6 +69,7 @@ use tracing::debug;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
 use crate::routes::{self as router, RoutePlan, SourceLimiter};
+use crate::runtime::boxed;
 use crate::tls::{Identity, NodeKey, PeerFilter};
 use crate::transport::udp::PeerSocket;
 use crate::transport::{PeerConn, Transport, TransportError};
@@ -1350,7 +1351,7 @@ impl EventSink {
             wake,
             receiver: Mutex::new(Some(rx)),
         });
-        let forwarder = runtime.spawn(forward_events(sink.clone(), tx));
+        let forwarder = runtime.spawn(boxed(forward_events(sink.clone(), tx)));
         (sink, forwarder)
     }
 
@@ -2449,13 +2450,13 @@ impl Inner {
                 .into_iter()
                 .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
                 .collect();
-            drop(self.spawn_on_plane(async move {
+            drop(self.spawn_on_plane(boxed(async move {
                 tokio::time::sleep(DEPARTED_PEER_GRACE).await;
                 for stream in streams {
                     stream.revoke(StreamFailure::Unreachable);
                 }
                 conn.close(CLOSE_PEER_UNKNOWN, b"");
-            }));
+            })));
         }
 
         // Drop cached connections to peers that paused so later dials fail
@@ -2949,7 +2950,7 @@ impl Inner {
         state: Arc<ConnectionState>,
     ) -> JoinHandle<()> {
         let inner = self.clone();
-        self.spawn_on_plane(async move {
+        self.spawn_on_plane(boxed(async move {
             let peer = conn.peer();
             let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3018,7 +3019,7 @@ impl Inner {
                 conn.close(CLOSE_NO_ERROR, b"");
                 return;
             }
-        })
+        }))
     }
 
     /// Atomically marks and removes an idle connection before closing it so a
@@ -3179,14 +3180,14 @@ impl Inner {
                     rounds.insert(peer, round.clone());
                     let inner = self.clone();
                     let deadline = called + DIAL_TIMEOUT;
-                    drop(self.spawn_on_plane(async move {
+                    drop(self.spawn_on_plane(boxed(async move {
                         let result = inner.dial_round(peer, deadline).await;
                         let mut rounds = lock(&inner.dial_rounds);
                         rounds.remove(&peer);
                         crate::shrink_map_if_sparse(&mut rounds, 16);
                         drop(rounds);
                         publish.send_replace(Some(result.map_err(Arc::new)));
-                    }));
+                    })));
                     round
                 }
             }
@@ -5431,7 +5432,7 @@ impl fmt::Debug for UdpAssociation {
 type Spawn = Arc<dyn Fn(Spawned) -> JoinHandle<()> + Send + Sync>;
 
 /// A session task ready to hand to a spawner.
-type Spawned = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Spawned = crate::runtime::BoxedTask;
 
 /// Decides whether one stream is interactive or bulk from what it recently sent.
 ///

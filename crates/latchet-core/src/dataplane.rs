@@ -46,7 +46,7 @@ use tokio::task::JoinHandle;
 const STOP_GRACE: Duration = Duration::from_millis(500);
 
 /// A future handed to the data plane.
-type Spawned = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Spawned = crate::runtime::BoxedTask;
 
 /// One spawned data plane: a dedicated thread and the tasks running on it.
 ///

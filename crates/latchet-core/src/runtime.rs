@@ -1,10 +1,26 @@
-//! Worker-thread configuration for the runtimes this project creates.
+//! Configuration of the runtimes this project creates and of tasks on them.
 //!
 //! The daemon, the C ABI and the two language bindings each start a tokio
 //! runtime. Operators and embedders can set `LATCHET_WORKER_THREADS` to tune
 //! the runtime without rebuilding.
 
+use std::future::Future;
+use std::pin::Pin;
+
 const ENV_WORKER_THREADS: &str = "LATCHET_WORKER_THREADS";
+
+/// A task future behind one shared type.
+pub(crate) type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Boxes the future of a housekeeping task before it is spawned.
+///
+/// tokio compiles its task code once per future type and scheduler, about
+/// three kilobytes each time. Tasks that wait on timers, control messages or
+/// state changes share one copy this way. Tasks that carry packets or stream
+/// data are spawned as they are, without the extra indirection.
+pub(crate) fn boxed(task: impl Future<Output = ()> + Send + 'static) -> BoxedTask {
+    Box::pin(task)
+}
 
 /// Worker threads of the runtime the C ABI starts for its host language.
 ///
