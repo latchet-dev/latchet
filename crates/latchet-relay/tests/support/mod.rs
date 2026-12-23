@@ -301,6 +301,25 @@ impl TestNode {
         }
     }
 
+    /// Authenticates with explicit ticket claims.
+    pub async fn authenticate_with_ticket(
+        &self,
+        cluster: &Cluster,
+        payload: Vec<u8>,
+    ) -> Result<AuthOk, AuthErrCode> {
+        let challenge = self.challenge(cluster.udp()).await;
+        let signature = cluster.server.sign(&relay_ticket_signing_input(&payload));
+        let mut ticket_sig = [0u8; 64];
+        ticket_sig.copy_from_slice(signature.as_ref());
+        let message = self.auth_with(&challenge.cookie, payload, ticket_sig, cluster.relay_key);
+        self.send_raw(cluster.udp(), &message).await;
+        match self.recv_message().await {
+            Some(RelayMessage::AuthOk(ok)) => Ok(ok),
+            Some(RelayMessage::AuthErr(error)) => Err(error.code),
+            other => panic!("expected an auth answer, got {other:?}"),
+        }
+    }
+
     /// Sends an opaque payload to another node.
     pub async fn send_payload(&self, relay: SocketAddr, dst: NodeId, payload: &[u8]) {
         self.send_message(

@@ -634,9 +634,16 @@ fn handle_transit_exit(
         return MultihopAction::Nothing;
     }
 
-    let Some((dest_net, destination)) = state
+    // The traffic counts against the network it comes from, which for a
+    // destination shared into that network is not the destination's own.
+    let Some((payer_net, destination)) = state
         .sessions
         .address_by_node_and_transit_net(sender_network, dst)
+        .or_else(|| {
+            state
+                .sessions
+                .foreign_address_by_transit_net(sender_network, dst)
+        })
     else {
         inner
             .multihop
@@ -671,7 +678,7 @@ fn handle_transit_exit(
     };
 
     if !state.total.allow(now_ms, payload_len)
-        || !state.networks.allow_bytes(dest_net, now_ms, payload_len)
+        || !state.networks.allow_bytes(payer_net, now_ms, payload_len)
     {
         return MultihopAction::Nothing;
     }
@@ -684,7 +691,7 @@ fn handle_transit_exit(
         state
             .pair_limits
             .record_forwarded(upstream_peer, inner.relay_key, payload_len);
-        state.networks.record_tx(dest_net, now_ms, payload_len);
+        state.networks.record_tx(payer_net, now_ms, payload_len);
         inner
             .multihop
             .exit_bytes
@@ -704,7 +711,7 @@ fn handle_transit_exit(
                     state
                         .pair_limits
                         .record_forwarded(upstream_peer, inner.relay_key, payload_len);
-                    state.networks.record_tx(dest_net, now_ms, payload_len);
+                    state.networks.record_tx(payer_net, now_ms, payload_len);
                     inner
                         .multihop
                         .exit_bytes

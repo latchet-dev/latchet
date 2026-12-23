@@ -33,7 +33,7 @@ pub enum TicketMode {
 }
 
 /// What a successful `AUTH` proves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     /// The authenticated client node.
     pub node: NodeId,
@@ -45,6 +45,8 @@ pub struct Grant {
     pub mh: bool,
     /// Multihop constraint profile, when supplied (always `None` on peer relays).
     pub cp: Option<u8>,
+    /// The other networks this node is shared into (always empty on peer relays).
+    pub xn: Vec<NetworkId>,
 }
 
 /// The server keys, ticket mode, and cookie secret a relay authenticates with.
@@ -254,6 +256,7 @@ impl Authenticator {
                     exp: ticket.exp,
                     mh: ticket.mh.unwrap_or(false),
                     cp: ticket.cp,
+                    xn: ticket.xn.unwrap_or_default(),
                 }
             }
             TicketMode::PeerRelay {
@@ -285,6 +288,7 @@ impl Authenticator {
                     exp: ticket.exp,
                     mh: false,
                     cp: None,
+                    xn: Vec::new(),
                 }
             }
         };
@@ -389,6 +393,7 @@ mod tests {
                 exp: NOW + 1800,
                 mh: false,
                 cp: None,
+                xn: Vec::new(),
             })
         );
 

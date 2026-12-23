@@ -1184,7 +1184,12 @@ fn handle_send(
         );
         return Next::Nothing;
     }
-    let Some(destination) = sessions.address_of(net, dst) else {
+    // Shares are looked up only after the network itself, so they cost
+    // traffic inside one network nothing.
+    let Some(destination) = sessions
+        .address_of(net, dst)
+        .or_else(|| sessions.foreign_address_of(&key, dst))
+    else {
         return peer_gone(sessions, key, dst, nonce, now_ms);
     };
     if dst == node {
@@ -1371,6 +1376,7 @@ fn insert_session(
             if grant.exp >= existing.expires_at() {
                 existing.set_multihop(grant.mh, grant.cp);
             }
+            existing.set_shared_into(grant.exp, grant.xn);
             existing.refresh(now_ms, grant.exp);
             debug!(
                 node = %grant.node,
@@ -1412,6 +1418,7 @@ fn insert_session(
         &inner.limits.to_forward_limits(),
     );
     session.set_multihop(grant.mh, grant.cp);
+    session.set_shared_into(grant.exp, grant.xn);
     match sessions.insert(key, session) {
         Inserted::Full => auth_error(nonce, AuthErrCode::RateLimited),
         Inserted::Ok(removed) => {
