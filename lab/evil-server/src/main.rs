@@ -23,10 +23,14 @@
 //!          node of that protocol and release would (with a member this build
 //!          does not know), and prints the answer as one JSON line
 //!
+//! `share-serve`, `share-ctl` and `share-key` run a control plane with two
+//! networks for node sharing; see `sharing.rs`.
+//!
 //! The seed file is the raw 32 byte ed25519 seed of the control-plane key; the
 //! same file makes the token and the server key agree.
 
 mod evil_peer_relay;
+mod sharing;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -70,6 +74,21 @@ fn main() -> Result<(), String> {
     let Some(command) = args.get(1) else {
         return Err(usage());
     };
+    // The sharing commands take their own arguments.
+    match command.as_str() {
+        "share-key" => {
+            println!("{}", sharing::server_key());
+            return Ok(());
+        }
+        "share-serve" | "share-ctl" => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+            return match command.as_str() {
+                "share-serve" => runtime.block_on(sharing::run(&args[2..])),
+                _ => runtime.block_on(sharing::command(&args[2..])),
+            };
+        }
+        _ => {}
+    }
     let options = Options::parse(&args[2..])?;
     match command.as_str() {
         "token" => token(&options),
@@ -102,7 +121,7 @@ fn main() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe|evil-peer-relay ..."
+    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe|evil-peer-relay|share-serve|share-ctl|share-key ..."
         .to_owned()
 }
 

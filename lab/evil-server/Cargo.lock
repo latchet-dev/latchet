@@ -282,7 +282,9 @@ dependencies = [
 name = "latchet-evil-server"
 version = "0.1.0"
 dependencies = [
+ "latchet-control",
  "latchet-core",
+ "latchet-policy",
  "latchet-proto",
  "latchet-relay-core",
  "latchet-server",
