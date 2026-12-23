@@ -327,7 +327,10 @@ proptest! {
     fn policy_document_round_trip(
         rule_count in 0usize..=4,
         src in prop::collection::vec(arb_selector(), 0..=4),
-        dst in prop::collection::vec(arb_selector(), 0..=4),
+        dst in prop::collection::vec(
+            prop_oneof![arb_selector(), arb_name().prop_map(Selector::Shared)],
+            0..=4,
+        ),
         ports in prop::collection::vec(arb_port_spec(), 0..=4),
         test_port in 1u16..=u16::MAX,
         test_proto in any::<bool>(),

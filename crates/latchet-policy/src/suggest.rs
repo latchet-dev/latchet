@@ -36,13 +36,15 @@ pub fn suggest(
     let by_id: BTreeMap<NodeId, &NodeInfo> = nodes.iter().map(|node| (node.id, node)).collect();
     let mut allowed: BTreeMap<NodeId, BTreeMap<NodeId, BTreeSet<(Proto, u16)>>> = BTreeMap::new();
     let mut denied_destinations: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
-    let mut denied_triples: BTreeSet<(NodeName, NodeName, Proto, u16)> = BTreeSet::new();
+    let mut denied_triples: BTreeSet<(NodeName, Selector, Proto, u16)> = BTreeSet::new();
     for event in events {
         let (Some(source), Some(destination)) = (by_id.get(&event.src), by_id.get(&event.dst))
         else {
             continue;
         };
-        if event.src == event.dst || event.port == 0 {
+        // A shared node never opens connections into this network, so an event
+        // that says so describes nothing a rule could allow.
+        if event.src == event.dst || event.port == 0 || source.is_foreign() {
             continue;
         }
         match event.result {
@@ -61,7 +63,7 @@ pub fn suggest(
                     .insert(event.dst);
                 denied_triples.insert((
                     source.name.clone(),
-                    destination.name.clone(),
+                    node_selector(destination),
                     event.proto,
                     event.port,
                 ));
@@ -78,7 +80,7 @@ pub fn suggest(
         for (destination_id, ports) in destinations {
             let selector = match &tag {
                 Some(tag) => Selector::Tag(tag.clone()),
-                None => Selector::Node(by_id[destination_id].name.clone()),
+                None => node_selector(by_id[destination_id]),
             };
             grouped
                 .entry(selector.to_string())
@@ -200,6 +202,15 @@ pub fn suggest(
     }
 }
 
+/// The selector that names exactly this node.
+fn node_selector(node: &NodeInfo) -> Selector {
+    if node.is_foreign() {
+        Selector::Shared(node.name.clone())
+    } else {
+        Selector::Node(node.name.clone())
+    }
+}
+
 /// Picks the tag that covers every allowed destination of one source without
 /// covering a destination that source was denied on.
 fn choose_destination_tag(
@@ -234,11 +245,11 @@ fn choose_destination_tag(
 fn deny_test(
     rules: &[Rule],
     nodes: &[NodeInfo],
-    denied_triples: &BTreeSet<(NodeName, NodeName, Proto, u16)>,
+    denied_triples: &BTreeSet<(NodeName, Selector, Proto, u16)>,
 ) -> PolicyTest {
     if let Some((source, destination, proto, port)) = denied_triples.iter().next() {
         let source_selector = Selector::Node(source.clone());
-        let destination_selector = Selector::Node(destination.clone());
+        let destination_selector = destination.clone();
         if !triple_allowed(
             rules,
             nodes,
@@ -297,24 +308,20 @@ fn triple_allowed(
     port: u16,
 ) -> bool {
     for candidate_source in nodes {
-        if !source.matches(&candidate_source.ident()) {
+        if !candidate_source.matched_by(source) {
             continue;
         }
         for candidate_destination in nodes {
             if candidate_source.id == candidate_destination.id {
                 continue;
             }
-            if !destination.matches(&candidate_destination.ident()) {
+            if !candidate_destination.matched_by(destination) {
                 continue;
             }
-            if rules.iter().any(|rule| {
-                rule.matches(
-                    &candidate_source.ident(),
-                    &candidate_destination.ident(),
-                    proto,
-                    port,
-                )
-            }) {
+            if rules
+                .iter()
+                .any(|rule| candidate_source.may_reach(candidate_destination, rule, proto, port))
+            {
                 return true;
             }
         }
