@@ -250,7 +250,7 @@ func FuzzPathMessages(f *testing.F) {
 
 // The bridges of container networks must not push out the address the LAN reaches.
 func TestLANAddressIsPublishedNextToManyContainerNetworks(t *testing.T) {
-	lan := netip.MustParseAddr("192.168.120.103")
+	lan := netip.MustParseAddr("10.0.0.20")
 	var all []wire.Candidate
 	for i := range 20 {
 		bridge := netip.AddrFrom4([4]byte{172, 17, byte(i), 1})

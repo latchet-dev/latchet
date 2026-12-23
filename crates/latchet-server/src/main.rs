@@ -1184,11 +1184,18 @@ async fn run(
         (Some(_), Some(address)) => {
             let tcp = embedded::advertise_endpoint(&config, address).await?;
             Some(
-                embedded::EmbeddedRelay::bind_single_port(&config, relay_server_keys.clone(), tcp)
-                    .await?,
+                embedded::EmbeddedRelay::bind_single_port(
+                    &config,
+                    server.data_dir(),
+                    relay_server_keys.clone(),
+                    tcp,
+                )
+                .await?,
             )
         }
-        (Some(_), None) => Some(embedded::EmbeddedRelay::bind(&config, relay_server_keys).await?),
+        (Some(_), None) => Some(
+            embedded::EmbeddedRelay::bind(&config, server.data_dir(), relay_server_keys).await?,
+        ),
         (None, _) => None,
     };
     let listen = single_port.unwrap_or_else(|| {

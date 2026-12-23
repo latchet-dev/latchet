@@ -11,7 +11,9 @@
 //! a small network. The embedded relay keeps its own ed25519 identity: the
 //! server key signs relay tickets, and a relay that held that key could mint
 //! access for any node. The relay verifies tickets with the server public key
-//! it is configured with, exactly like a standalone relay.
+//! it is configured with, exactly like a standalone relay. The identity is kept
+//! in the data directory: nodes pin it, and older nodes do not notice when a
+//! relay comes back under the same id with a different key.
 //!
 //! The startup lines mirror the standalone binary, because the lab and an
 //! operator register a relay by reading them: one plain value per line, no
@@ -21,6 +23,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 
 use latchet_core::tls::Identity;
@@ -29,6 +32,7 @@ use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::netmap::{Relay, RelayId};
 use latchet_relay::advertise;
+use latchet_relay::key::load_or_create_identity;
 use latchet_relay::{Relay as RelayServer, RelayConfig, RelayError, RelayLimits, RelayShutdown};
 
 use crate::state::{validate_relay_address, ServerConfig};
@@ -37,6 +41,8 @@ use crate::state::{validate_relay_address, ServerConfig};
 pub const EMBEDDED_RELAY_ID: &str = "r1";
 /// Region label reported for the embedded relay.
 pub const EMBEDDED_RELAY_REGION: &str = "default";
+/// File in the data directory that holds the embedded relay's seed.
+pub const RELAY_KEY_FILE: &str = "relay.key";
 /// Prefix of the startup line that carries the relay public key.
 pub const RELAY_KEY_LINE: &str = "relay-key: ";
 /// Prefix of the startup line that carries the UDP service address.
@@ -57,10 +63,29 @@ pub struct EmbeddedRelay {
     limits: RelayLimits,
 }
 
+/// Reads the relay key of this data directory, creating it on the first start.
+fn load_identity(data_dir: &Path) -> Result<Arc<Identity>, ErrorObject> {
+    let path = data_dir.join(RELAY_KEY_FILE);
+    match load_or_create_identity(&path) {
+        Ok((identity, _)) => Ok(Arc::new(identity)),
+        Err(error) => Err(ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "The embedded relay key {} is not usable: {error}.",
+                path.display()
+            ),
+        )
+        .with_hint(
+            "Check that the server can read and write the file. If it is damaged, remove it: the server creates a new one at the next start.",
+        )),
+    }
+}
+
 impl EmbeddedRelay {
     /// Binds the relay described by the server configuration.
     pub async fn bind(
         config: &ServerConfig,
+        data_dir: &Path,
         server_keys: Vec<NodeId>,
     ) -> Result<Self, ErrorObject> {
         let Some(text) = config.relay.as_deref() else {
@@ -70,14 +95,7 @@ impl EmbeddedRelay {
             ));
         };
         let listen = validate_relay_address(text)?;
-        let identity = Arc::new(Identity::generate().map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::Internal,
-                format!("The embedded relay key could not be generated: {error}."),
-            )
-        })?);
-        // A fresh relay key per run is what the protocol allows for relays, and
-        // it keeps the ticket signing key out of the relay.
+        let identity = load_identity(data_dir)?;
         let limits = relay_limits(config);
         let relay = RelayServer::bind(
             RelayConfig::new(Arc::clone(&identity), server_keys, listen).with_limits(limits),
@@ -111,6 +129,7 @@ impl EmbeddedRelay {
     /// advertises that address as the relay's fallback address.
     pub async fn bind_single_port(
         config: &ServerConfig,
+        data_dir: &Path,
         server_keys: Vec<NodeId>,
         tcp: EndpointAddr,
     ) -> Result<Self, ErrorObject> {
@@ -121,12 +140,7 @@ impl EmbeddedRelay {
             ));
         };
         let listen = validate_relay_address(text)?;
-        let identity = Arc::new(Identity::generate().map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::Internal,
-                format!("The embedded relay key could not be generated: {error}."),
-            )
-        })?);
+        let identity = load_identity(data_dir)?;
         let limits = relay_limits(config);
         let relay = RelayServer::bind(
             RelayConfig::new(Arc::clone(&identity), server_keys, listen)
@@ -365,6 +379,17 @@ mod tests {
     use crate::state::{RelayLimitConfig, ServerConfig};
     use std::net::SocketAddr;
 
+    fn temporary_directory() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "latchet-embedded-relay-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("temporary directory");
+        path
+    }
+
     fn test_config(relay: Option<&str>) -> ServerConfig {
         ServerConfig {
             relay: relay.map(str::to_owned),
@@ -428,13 +453,15 @@ mod tests {
     async fn an_explicit_endpoint_overrides_the_private_bind_address_and_port() {
         let mut config = test_config(Some("127.0.0.1:0"));
         config.relay_advertise = Some("203.0.113.9:8301".to_owned());
-        let relay = EmbeddedRelay::bind(&config, vec![NodeId::from_bytes([1; 32])])
+        let directory = temporary_directory();
+        let relay = EmbeddedRelay::bind(&config, &directory, vec![NodeId::from_bytes([1; 32])])
             .await
             .unwrap();
         assert_eq!(relay.entry().udp[0].to_string(), "203.0.113.9:8301");
         assert_eq!(relay.entry().tcp[0], relay.entry().udp[0]);
         assert_eq!(relay.udp_addr().ip().to_string(), "127.0.0.1");
         relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[tokio::test]
@@ -445,7 +472,8 @@ mod tests {
             bytes_per_second: 67_108_864,
         };
         let server_key = NodeId::from_slice(&[1u8; 32]).expect("server key");
-        let relay = EmbeddedRelay::bind(&config, vec![server_key])
+        let directory = temporary_directory();
+        let relay = EmbeddedRelay::bind(&config, &directory, vec![server_key])
             .await
             .expect("bind");
         assert_eq!(relay.limits().session_packets_per_sec, 20_000);
@@ -456,13 +484,15 @@ mod tests {
             RelayLimits::default().max_sessions
         );
         relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[tokio::test]
     async fn the_default_limits_are_the_library_defaults() {
         let config = test_config(Some("127.0.0.1:0"));
         let server_key = NodeId::from_slice(&[2u8; 32]).expect("server key");
-        let relay = EmbeddedRelay::bind(&config, vec![server_key])
+        let directory = temporary_directory();
+        let relay = EmbeddedRelay::bind(&config, &directory, vec![server_key])
             .await
             .expect("bind");
         assert_eq!(relay.limits(), RelayLimits::default());
@@ -470,5 +500,30 @@ mod tests {
         // `admin stats` reads through the `RelaySessionCount` handle.
         assert_eq!(relay.session_count(), 0);
         relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn the_relay_key_survives_a_restart() {
+        let config = test_config(Some("127.0.0.1:0"));
+        let directory = temporary_directory();
+        let server_key = NodeId::from_slice(&[3u8; 32]).expect("server key");
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let relay = EmbeddedRelay::bind(&config, &directory, vec![server_key])
+                .await
+                .expect("bind");
+            keys.push(relay.key());
+            relay.shutdown().await;
+        }
+        assert_eq!(keys[0], keys[1]);
+
+        std::fs::write(directory.join(RELAY_KEY_FILE), "").expect("damage the key");
+        let error = EmbeddedRelay::bind(&config, &directory, vec![server_key])
+            .await
+            .expect_err("a damaged key must not be replaced silently");
+        assert!(error.message.contains(RELAY_KEY_FILE), "{}", error.message);
+        assert!(error.hint.contains("remove it"), "{}", error.hint);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

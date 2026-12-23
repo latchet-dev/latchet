@@ -73,6 +73,7 @@ impl Harness {
         if relay {
             let relay = latchet_server::embedded::EmbeddedRelay::bind(
                 &harness.server.config(),
+                harness.server.data_dir(),
                 vec![harness
                     .server
                     .keys()
@@ -825,9 +826,10 @@ async fn an_embedded_relay_refuses_a_busy_address() {
     let occupied = std::net::UdpSocket::bind("127.0.0.1:0").expect("occupy a udp port");
     let occupied_address = occupied.local_addr().expect("address");
     config.relay = Some(occupied_address.to_string());
-    let error = latchet_server::embedded::EmbeddedRelay::bind(&config, vec![server_key])
-        .await
-        .expect_err("a busy relay address must be refused");
+    let error =
+        latchet_server::embedded::EmbeddedRelay::bind(&config, &directory, vec![server_key])
+            .await
+            .expect_err("a busy relay address must be refused");
     assert_eq!(error.code, latchet_proto::errors::ErrorCode::IoError);
     assert!(
         error.message.contains("embedded relay could not bind"),
@@ -840,9 +842,10 @@ async fn an_embedded_relay_refuses_a_busy_address() {
     let occupied_tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a tcp port");
     let tcp_address = occupied_tcp.local_addr().expect("address");
     config.relay = Some(tcp_address.to_string());
-    let error = latchet_server::embedded::EmbeddedRelay::bind(&config, vec![server_key])
-        .await
-        .expect_err("a busy tcp fallback address must be refused");
+    let error =
+        latchet_server::embedded::EmbeddedRelay::bind(&config, &directory, vec![server_key])
+            .await
+            .expect_err("a busy tcp fallback address must be refused");
     assert_eq!(error.code, latchet_proto::errors::ErrorCode::IoError);
 
     let _ = std::fs::remove_dir_all(&directory);

@@ -4763,7 +4763,7 @@ mod tests {
 
     #[test]
     fn container_networks_do_not_push_out_the_lan_address() {
-        let lan: IpAddr = "192.168.120.103".parse().unwrap();
+        let lan: IpAddr = "10.0.0.20".parse().unwrap();
         let mut host_ips: Vec<IpAddr> = (1u8..=20)
             .map(|i| IpAddr::V4(Ipv4Addr::new(172, 17, i, 1)))
             .collect();
