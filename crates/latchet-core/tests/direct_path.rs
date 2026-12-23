@@ -1213,6 +1213,31 @@ fn callme_rate_is_limited_per_peer() {
 }
 
 #[test]
+fn a_peer_probing_every_address_we_have_is_always_answered() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peer = Node::new(2, "198.51.100.20:5000");
+    let now = Instant::now();
+    me.state.on_netmap(now, &map_with(&me, &peer, &[]));
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+
+    // One PING for each of 16 addresses every probe interval, for longer than
+    // a transaction is remembered.
+    let mut transaction = 0u16;
+    for round in 0..15 {
+        let at = now + PROBE_INTERVAL * round;
+        for _ in 0..MAX_CANDIDATES {
+            transaction += 1;
+            let mut tx_id = [0u8; 12];
+            tx_id[..2].copy_from_slice(&transaction.to_be_bytes());
+            let datagram = ping(&peer, me.id, tx_id, unix_now(), me.addr);
+            let out = me.state.on_path_datagram(at, peer.addr, &datagram);
+            assert_eq!(pongs(&out), 1, "PING {transaction} got no answer");
+        }
+    }
+}
+
+#[test]
 fn a_replayed_ping_is_answered_only_once() {
     let mut me = Node::new(1, "192.0.2.10:4000");
     let peer = Node::new(2, "198.51.100.20:5000");

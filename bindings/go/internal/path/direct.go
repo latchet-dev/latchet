@@ -38,8 +38,11 @@ const (
 
 // Bounds of what other nodes can make this one do.
 const (
-	replayGlobal        = 4096
-	replayPerPeer       = 64
+	// A probe over either limit gets no answer. A peer that probes all
+	// maxCandidates addresses every probeInterval fills about 200 entries, twice
+	// that when its clock is a minute ahead.
+	replayGlobal        = 16384
+	replayPerPeer       = 512
 	maxRateSources      = 256
 	maxLearnedReflexive = 8
 	fullQUIC            = 1200

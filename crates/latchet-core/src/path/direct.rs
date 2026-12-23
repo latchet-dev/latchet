@@ -83,8 +83,12 @@ pub const TIMESTAMP_WINDOW_SECS: u64 = 60;
 /// How long a PING may be answered by its PONG, in seconds.
 pub const PONG_WINDOW_SECS: u64 = 60;
 
-const PING_REPLAY_GLOBAL: usize = 4096;
-const PING_REPLAY_PER_PEER: usize = 64;
+/// Answered PINGs remembered to refuse replays. A PING over either limit gets
+/// no answer, so both leave room for honest peers: one that probes all of
+/// [`MAX_CANDIDATES`] addresses every [`PROBE_INTERVAL`] fills about 200
+/// entries, twice that when its clock is a minute ahead.
+const PING_REPLAY_GLOBAL: usize = 16_384;
+const PING_REPLAY_PER_PEER: usize = 512;
 
 /// A competing direct path must be faster than this percentage of the current
 /// one before it is selected. This is the anti-flapping hysteresis.
@@ -2953,12 +2957,13 @@ mod tests {
         let peer = NodeId::from_bytes([7; 32]);
         let other = NodeId::from_bytes([8; 32]);
         assert!(replay.accept(now, soon, peer, transaction(0)));
-        for index in 1..64 {
+        let full = PING_REPLAY_PER_PEER as u16;
+        for index in 1..full {
             assert!(replay.accept(now, later, peer, transaction(index)));
         }
-        assert!(!replay.accept(now, later, peer, transaction(64)));
+        assert!(!replay.accept(now, later, peer, transaction(full)));
         assert!(replay.accept(now, later, other, transaction(0)));
-        assert!(replay.accept(soon, later, peer, transaction(64)));
+        assert!(replay.accept(soon, later, peer, transaction(full)));
         assert!(!replay.accept(soon, later, peer, transaction(1)));
         assert!(replay.accept(later, later + Duration::from_secs(1), peer, transaction(1)));
     }
@@ -2970,14 +2975,15 @@ mod tests {
         let soon = now + Duration::from_secs(1);
         let later = now + Duration::from_secs(61);
         let first = NodeId::from_bytes([0; 32]);
-        for peer in 0..64 {
+        let peers = (PING_REPLAY_GLOBAL / PING_REPLAY_PER_PEER) as u8;
+        for peer in 0..peers {
             let key = NodeId::from_bytes([peer; 32]);
-            for index in 0..64 {
+            for index in 0..PING_REPLAY_PER_PEER as u16 {
                 let expires_at = if peer == 0 && index == 0 { soon } else { later };
                 assert!(replay.accept(now, expires_at, key, transaction(index)));
             }
         }
-        let extra = NodeId::from_bytes([64; 32]);
+        let extra = NodeId::from_bytes([peers; 32]);
         assert!(!replay.accept(now, later, extra, transaction(0)));
         assert!(replay.accept(soon, later, extra, transaction(0)));
         assert!(!replay.accept(soon, later, first, transaction(1)));

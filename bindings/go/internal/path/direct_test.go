@@ -70,6 +70,22 @@ func TestProbeIsAnsweredOnce(t *testing.T) {
 	}
 }
 
+// A peer probes every address it knows for us every few seconds, and a probe is
+// remembered for a minute: the table has to hold all of them.
+func TestPeerProbingEveryAddressIsAlwaysAnswered(t *testing.T) {
+	d, self, peer := known()
+	start := time.Now()
+	for round := range 15 {
+		for i := range maxCandidates {
+			message := pingFrom(peer, self.id, here, unixNow())
+			d.receive(start.Add(time.Duration(round)*probeInterval), there, message.Encode(peer.sign))
+			if out := d.take(); len(out) == 0 || wire.Classify(out[0].data) != wire.ClassPong {
+				t.Fatalf("probe %d of round %d got no answer", i, round)
+			}
+		}
+	}
+}
+
 func TestProbesThatGetNoAnswer(t *testing.T) {
 	d, self, peer := known()
 	stranger := newParty()
