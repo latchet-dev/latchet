@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # persistent-child: a gateway's persistent child nodes behave like members.
 #
-# node-edge on node_a joins with a key whose delegation allows persistent
+# node-gateway on node_a joins with a key whose delegation allows persistent
 # children and starts two children, sensor-a and sensor-b, each minted through
 # the real control channel. The scenario checks that:
 #   - both children are listed as persistent members with the gateway as parent;
@@ -21,7 +21,7 @@ source "$(dirname "$0")/../lib.sh"
 
 SCENARIO="persistent-child"
 SERVER="$(lab_binary latchet-server)"
-EDGE="$(lab_binary node-edge)"
+GATEWAY="$(lab_binary node-gateway)"
 DIAL="$(lab_binary node-dial)"
 WAIT="$(lab_binary node-wait)"
 CHILD_PORT=9500
@@ -61,16 +61,16 @@ key_to_file() { # NAME [key flags...]
     printf '%s' "$token" | lab_compose exec -T node_wan sh -c "umask 077; cat > /lab-secrets/$name.token"
 }
 
-start_edge() {
-    lab_compose exec -T node_a sh -c "mkdir -p /tmp/edge-ctl; LATCHET_JOIN=\$(cat /lab-secrets/edge.token) \
-        $EDGE --state-dir /tmp/edge --ctl-dir /tmp/edge-ctl --children sensor-a,sensor-b --port $CHILD_PORT \
-        >/tmp/edge.out 2>/tmp/edge.log &"
-    lab_wait_for_text node_a /tmp/edge.out '"event":"ready"' 90
+start_gateway() {
+    lab_compose exec -T node_a sh -c "mkdir -p /tmp/gateway-ctl; LATCHET_JOIN=\$(cat /lab-secrets/gateway.token) \
+        $GATEWAY --state-dir /tmp/gateway --ctl-dir /tmp/gateway-ctl --children sensor-a,sensor-b --port $CHILD_PORT \
+        >/tmp/gateway.out 2>/tmp/gateway.log &"
+    lab_wait_for_text node_a /tmp/gateway.out '"event":"ready"' 90
 }
 
-# The JSON line node-edge printed for one child.
+# The JSON line node-gateway printed for one child.
 child_line() {
-    lab_compose exec -T node_a grep '"event":"child-up"' /tmp/edge.out | grep "\"name\":\"$1\"" | tail -1
+    lab_compose exec -T node_a grep '"event":"child-up"' /tmp/gateway.out | grep "\"name\":\"$1\"" | tail -1
 }
 
 # A fresh probe node on node_b dials TARGET and moves 64 KiB through its echo.
@@ -79,15 +79,15 @@ probe_dial() { # TARGET PORT
         --bytes 65536 --timeout 15" 2>/dev/null | grep -qF '"match":true'
 }
 
-# Asks a child inside node-edge to dial TARGET:PORT; prints true or false.
+# Asks a child inside node-gateway to dial TARGET:PORT; prints true or false.
 child_dial() { # CHILD TARGET PORT
     local before after deadline=$((SECONDS + 30))
-    before="$(lab_compose exec -T node_a grep -c '"event":"child-dial"' /tmp/edge.out)"
-    printf '%s %s %s' "$1" "$2" "$3" | lab_compose exec -T node_a sh -c 'cat > /tmp/edge-ctl/dial'
+    before="$(lab_compose exec -T node_a grep -c '"event":"child-dial"' /tmp/gateway.out)"
+    printf '%s %s %s' "$1" "$2" "$3" | lab_compose exec -T node_a sh -c 'cat > /tmp/gateway-ctl/dial'
     while [ "$SECONDS" -lt "$deadline" ]; do
-        after="$(lab_compose exec -T node_a grep -c '"event":"child-dial"' /tmp/edge.out)"
+        after="$(lab_compose exec -T node_a grep -c '"event":"child-dial"' /tmp/gateway.out)"
         if [ "$after" -gt "$before" ]; then
-            lab_compose exec -T node_a grep '"event":"child-dial"' /tmp/edge.out | tail -1 | json_field ok
+            lab_compose exec -T node_a grep '"event":"child-dial"' /tmp/gateway.out | tail -1 | json_field ok
             return
         fi
         sleep 0.3
@@ -106,7 +106,7 @@ if ! lab/up.sh --no-check >/dev/null 2>&1 || ! lab_network_init || ! lab_server_
 fi
 pass_step control-plane
 
-if key_to_file edge --tags edge --delegable-tags device --delegable-max-ttl 10m \
+if key_to_file gateway --tags gateway --delegable-tags device --delegable-max-ttl 10m \
     --delegable-max-children 8 --delegable-persistent --yes-delegable \
     && key_to_file probe --tags probe --reusable; then
     pass_step keys
@@ -117,10 +117,10 @@ lab_node_start node_a2 node-listen api --port "$API_PORT"
 lab_wait_for_text node_a2 /tmp/node-listen-node_a2.out '"event":"listening"' 60 || fail_step api "no listener"
 leaves_before="$(audit_leaves)"
 
-if start_edge; then
-    pass_step edge-start
+if start_gateway; then
+    pass_step gateway-start
 else
-    fail_step edge-start "$(lab_compose exec -T node_a tail -3 /tmp/edge.out | cut -c1-200)"
+    fail_step gateway-start "$(lab_compose exec -T node_a tail -3 /tmp/gateway.out | cut -c1-200)"
     lab_collect_fail_logs "$SCENARIO" node_wan node_a
     lab_result "$SCENARIO" false "$detail"
     exit 1
@@ -133,7 +133,7 @@ if printf '%s' "$listed" | python3 -c 'import json, sys
 nodes = {n["name"]: n for n in json.load(sys.stdin)["nodes"]}
 for name in ("sensor-a", "sensor-b"):
     node = nodes[name]
-    assert node["ephemeral"] is False and node["parent"] == "edge", node
+    assert node["ephemeral"] is False and node["parent"] == "gateway", node
     assert "device" in node["tags"], node'; then
     pass_step listed-persistent
 else
@@ -159,9 +159,9 @@ result="$(child_dial sensor-b api "$API_PORT")"
 [ "$result" = False ] && pass_step src-denied || fail_step src-denied "sensor-b to api: $result"
 
 # Restart the gateway: the children come back from their own state.
-lab_compose exec -T node_a sh -c "pkill -9 -f '[n]ode-edge'; true"
-lab_compose exec -T node_a sh -c ': > /tmp/edge.out'
-if start_edge; then
+lab_compose exec -T node_a sh -c "pkill -9 -f '[n]ode-gateway'; true"
+lab_compose exec -T node_a sh -c ': > /tmp/gateway.out'
+if start_gateway; then
     again_a="$(child_line sensor-a)"
     again_b="$(child_line sensor-b)"
     if python3 - "$first_a" "$again_a" "$first_b" "$again_b" <<'PY'
@@ -178,7 +178,7 @@ PY
         fail_step restart-identity "changed"
     fi
 else
-    fail_step restart "$(lab_compose exec -T node_a tail -3 /tmp/edge.out | cut -c1-200)"
+    fail_step restart "$(lab_compose exec -T node_a tail -3 /tmp/gateway.out | cut -c1-200)"
 fi
 if probe_dial sensor-a "$CHILD_PORT"; then pass_step restart-traffic; else fail_step restart-traffic "probe to sensor-a"; fi
 
@@ -210,11 +210,11 @@ else
     fail_step revoke-unreachable "the watcher never saw sensor-a"
 fi
 if probe_dial sensor-a "$CHILD_PORT"; then fail_step revoke-dial "still reachable"; else pass_step revoke-dial; fi
-if lab_wait_for_text node_a /tmp/edge.out '"event":"child-removed"' 30 \
-    && ! lab_compose exec -T node_a test -e /tmp/edge/children/sensor-a; then
-    pass_step edge-dropped-key
+if lab_wait_for_text node_a /tmp/gateway.out '"event":"child-removed"' 30 \
+    && ! lab_compose exec -T node_a test -e /tmp/gateway/children/sensor-a; then
+    pass_step gateway-dropped-key
 else
-    fail_step edge-dropped-key "state still present"
+    fail_step gateway-dropped-key "state still present"
 fi
 if probe_dial sensor-b "$CHILD_PORT"; then fail_step sibling "sensor-b reachable"; fi
 result="$(child_dial sensor-b api "$API_PORT")"

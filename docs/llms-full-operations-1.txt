@@ -975,12 +975,12 @@ an attacker gains by compromising one part of a deployment.
 6. **Internet to gateway.** A public ingress listener is the only port Latchet
    opens to the internet, and it accepts only the source ranges in its policy
    entry. Anyone who can reach it is untrusted.
-7. **Device to IoT edge.** A microcontroller reaches its edge over TLS 1.3 on
+7. **Device to MCU gateway.** A microcontroller reaches its gateway over TLS 1.3 on
    the local network. Both sides pin each other's ECDSA P-256 public key; the
-   edge accepts an unknown key only while a person has claim mode open, and only
+   gateway accepts an unknown key only while a person has claim mode open, and only
    into a pending list. Each device is a persistent child node whose Latchet key
-   the edge holds, so the edge, not the device, is the end of the encrypted
-   path into the network ([IoT edge specification](spec/iot-edge.md); section
+   the gateway holds, so the gateway, not the device, is the end of the encrypted
+   path into the network ([MCU gateway specification](spec/mcu-gateway.md); section
    6.3).
 
 ## 3. A compromised control plane
@@ -1212,20 +1212,20 @@ removal of the parent. Give a delegable key only to an orchestrator that must
 create sandboxes, and treat a compromise of that node as a compromise of every
 child it created.
 
-### 6.3 A compromised IoT edge
+### 6.3 A compromised MCU gateway
 
-An IoT edge ([specification](spec/iot-edge.md)) is a node that stands in for
+An MCU gateway ([specification](spec/mcu-gateway.md)) is a node that stands in for
 microcontrollers on its local network. It holds a delegable key with a
 persistent scope, holds the Latchet private key of every device's child node,
 and terminates each device's TLS session, so device traffic is plaintext
-inside the edge process. An attacker who controls the edge host or process
+inside the gateway process. An attacker who controls the gateway host or process
 can:
 
 - **Impersonate every device it serves.** It holds their node keys, so it can
   open and accept streams as any of them, with their names, tags and policy
   grants, while the devices themselves are offline or cut off.
 - **Read and change all their traffic.** What a device sends and receives
-  passes through the edge in plaintext between the device link and the
+  passes through the gateway in plaintext between the device link and the
   device's Latchet session.
 - **Mint new persistent children** inside its scope, up to the child limit,
   each recorded in the approval log.
@@ -1233,20 +1233,20 @@ can:
 It cannot:
 
 - **Reach more than its devices' policy allows.** Each device is its own node
-  and the edge enforces that node's compiled allow list; every other node
-  enforces its own. The edge gains no right of its own over the devices'
+  and the gateway enforces that node's compiled allow list; every other node
+  enforces its own. The gateway gains no right of its own over the devices'
   destinations.
 - **Widen the scope.** Tags, the child limit and the persistent right were set
-  by a human on the edge's key, and the server checks every mint against them.
-- **Survive removal.** Removing the edge node removes all of its children and
+  by a human on the gateway's key, and the server checks every mint against them.
+- **Survive removal.** Removing the gateway node removes all of its children and
   revokes their unused tokens; removing one child takes only that device out,
-  and the edge deletes that child's key when the control plane reports it.
-- **Act as another edge's devices.** A device pins its own edge's public key,
-  and an edge accepts only the device keys a person approved on it.
+  and the gateway deletes that child's key when the control plane reports it.
+- **Act as another gateway's devices.** A device pins its own gateway's public key,
+  and a gateway accepts only the device keys a person approved on it.
 
-Treat an edge like the devices it serves: run it on a host you control,
+Treat a gateway like the devices it serves: run it on a host you control,
 give its key only the tags the devices need, keep the child limit close to the
-number of devices, and remove the edge as soon as you suspect it.
+number of devices, and remove the gateway as soon as you suspect it.
 
 ## 7. A compromised local process, SDK or host
 

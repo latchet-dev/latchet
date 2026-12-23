@@ -19,7 +19,7 @@
 //! {"event":"child-dial","child","ok"} and the file is removed.
 //!
 //! Options: --state-dir, --ctl-dir, --children (comma separated), --port
-//! (required); --name (edge), --tags (device), --admission-secs (600).
+//! (required); --name (gateway), --tags (device), --admission-secs (600).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ async fn main() -> ExitCode {
     };
     let tags = args.value("tags", "device");
     let tags: Vec<&str> = tags.split(',').filter(|tag| !tag.is_empty()).collect();
-    let name = args.value("name", "edge");
+    let name = args.value("name", "gateway");
 
     let parent = match Node::builder()
         .join_from_env()

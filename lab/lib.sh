@@ -384,7 +384,7 @@ lab_stop_helpers() {
             pkill -9 -f '[n]ode-wait' >/dev/null 2>&1
             pkill -9 -f '[n]ode-sdk' >/dev/null 2>&1
             pkill -9 -f '[n]ode-pin' >/dev/null 2>&1
-            pkill -9 -f '[n]ode-edge' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-gateway' >/dev/null 2>&1
             pkill -9 -f '[n]ode-fleet' >/dev/null 2>&1
             pkill -9 -f '[a]gent-orchestrator' >/dev/null 2>&1
             pkill -9 -f '[a]gent-sandbox' >/dev/null 2>&1

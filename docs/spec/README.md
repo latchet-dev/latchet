@@ -23,7 +23,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
-| [IoT edge](iot-edge.md) | IoT edge: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the edge |
+| [MCU gateway](mcu-gateway.md) | MCU gateway: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the gateway |
 | [Multi-replica services](multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](errors.md) | Complete wire error code table and numeric code mappings |
 
