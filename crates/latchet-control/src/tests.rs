@@ -60,6 +60,8 @@ struct TestHandler {
     /// Splits every push into this many part frames (1 keeps one frame).
     parts: Arc<Mutex<u32>>,
     stale_once: Arc<Mutex<bool>>,
+    /// How many of the next maps fail to build.
+    failing_builds: Arc<Mutex<u32>>,
     map_build_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     /// Keys the handler still reports as current but whose next register it
     /// refuses, as when a lock grant lapsed between the two checks.
@@ -307,6 +309,13 @@ impl Handler for TestHandler {
                 "The network map for this node is larger than the control frame limit.",
             )
             .with_hint("Reduce the number of nodes, services or ingress entries."));
+        }
+        {
+            let mut failing = self.failing_builds.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(ErrorObject::from_code(ErrorCode::Internal));
+            }
         }
         let gate = self.map_build_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
@@ -2019,6 +2028,43 @@ async fn a_stale_push_does_not_consume_the_latest_map_notification() {
         Message::Event(PushEvent::Netmap(map)) => assert_eq!(map.version, first + 2),
         other => panic!("expected the announced map, got {}", describe(other)),
     }
+}
+
+#[test]
+fn failed_builds_are_retried_less_and_less_often() {
+    let delay = |first_byte, failures| {
+        crate::session::build_retry_delay(&[first_byte; 32], failures).as_millis()
+    };
+    assert_eq!(
+        [0, 1, 5, 6, u32::MAX].map(|n| delay(0, n)),
+        [1000, 2000, 32000, 60000, 60000]
+    );
+    assert_eq!(delay(128, 0), 1250);
+    assert!(delay(255, 9) < 90000);
+}
+
+#[tokio::test]
+async fn a_map_that_could_not_be_built_is_built_again() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    let first = client.next_map().await;
+
+    // The failure used up the only notification of this change, and no later
+    // change comes to the rescue.
+    *server.handler.failing_builds.lock().unwrap() = 1;
+    server.handler.bump();
+    let started = std::time::Instant::now();
+    assert_eq!(client.next_map().await, first + 1);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "not in a tight loop"
+    );
 }
 
 #[tokio::test]

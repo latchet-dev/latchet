@@ -299,6 +299,9 @@ impl<H: Handler> ControlServer<H> {
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
+        // A failed build has used up the notification that asked for it.
+        let mut retry_at: Option<Instant> = None;
+        let mut failed_builds = 0u32;
         loop {
             if session.map_requested && building.is_none() {
                 if session.shared_peers && lead.updates.is_none() {
@@ -332,6 +335,7 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = false;
                 session.force_full = false;
                 push_at = None;
+                retry_at = None;
             }
             // Complete frames are handled before waiting for more input.
             match session.decoder.next_frame() {
@@ -384,6 +388,12 @@ impl<H: Handler> ControlServer<H> {
                     building = None;
                     let (push, wanted, first_map, force_full) = result;
                     let version = push.as_ref().ok().and_then(|push| push.as_ref()).map(|push| push.version);
+                    if push.is_err() {
+                        retry_at = Some(Instant::now() + build_retry_delay(&session.key, failed_builds));
+                        failed_builds = failed_builds.saturating_add(1);
+                    } else {
+                        failed_builds = 0;
+                    }
                     self.write_netmap(session, push).await?;
                     if network_closed {
                         return Err(ConnectionError::Closed);
@@ -403,13 +413,14 @@ impl<H: Handler> ControlServer<H> {
                     }
                 }
                 _ = async {
-                    match push_at {
+                    match push_at.into_iter().chain(retry_at).min() {
                         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                         None => wait_forever().await,
                     }
                 } => {
                     debug!(node = %short_key(&session.key), "map push timer fired");
                     push_at = None;
+                    retry_at = None;
                     session.map_requested = true;
                 }
                 changed = netmap_version.changed(), if !network_closed => {
@@ -1243,6 +1254,14 @@ const PUSH_RETRIES: u32 = 3;
 
 /// Wait between two attempts of one push.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Wait before a build that failed is tried again: one second at first, a
+/// minute at most, and up to half as long again, by node, so that the nodes of
+/// a server whose database was away do not all come back in the same moment.
+pub(super) fn build_retry_delay(key: &NodeKey, failures: u32) -> Duration {
+    let base = Duration::from_secs(60.min(1 << failures.min(6)));
+    base + base * u32::from(key[0]) / 512
+}
 
 /// A burst/refill rate limiter.
 pub(super) struct RateLimiter {
