@@ -191,6 +191,9 @@ pub struct StatusView {
     /// being supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// A newer release the control plane suggests this node runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
     /// The result of `latchet status --ready`, including egress listeners for proxy pods.
     pub ready: bool,
     /// Version of the network map in force.
@@ -1015,6 +1018,7 @@ pub fn status_view(
         control: ControlView::from_state(&status.state),
         control_kx: status.control_kx.clone(),
         notice: status.notice.clone(),
+        update_available: status.update_available.clone(),
         ready: status.state.is_registered()
             && status.map_version > 0
             && publications.forwards_ready(),

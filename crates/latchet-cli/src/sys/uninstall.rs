@@ -447,6 +447,8 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 config_dir: None,
                 log_file: None,
                 companion_files: vec![
+                    // The program an update replaced while it ran.
+                    install_dir.join("latchet.exe.old"),
                     install_dir.join("wintun.dll"),
                     install_dir.join("join.env"),
                     // The account that may control the service goes with it,
@@ -474,6 +476,8 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 config_dir: None,
                 log_file: None,
                 companion_files: vec![
+                    // The program an update replaced while it ran.
+                    install_dir.join("latchet.exe.old"),
                     install_dir.join("daemon.log"),
                     install_dir.join("daemon.log.1"),
                 ],

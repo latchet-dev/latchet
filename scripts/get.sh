@@ -595,6 +595,9 @@ new_version=$(version_of "$work/latchet")
 # stop it before its binary is replaced: first through its service manager,
 # then by signal for one started by hand or by an older installer in the
 # background. A node of the same release keeps running through the upgrade.
+# This session may run through that node and end with it; the node has to come
+# back all the same.
+trap '' HUP
 if [ "$configured" = true ] && [ -n "$old_version" ] && [ "$old_version" != "$new_version" ]; then
     case "$mode" in
         systemd) as_root systemctl stop latchet.service >/dev/null 2>&1 || true ;;

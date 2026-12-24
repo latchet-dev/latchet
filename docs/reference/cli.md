@@ -116,6 +116,7 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
+latchet update                                      # move this machine to the latest release
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -721,6 +722,39 @@ file (see
 
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
 `latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
+
+## Update
+
+```sh
+latchet update                                      # to the latest release
+latchet update --version 0.2.7                      # to a given release
+```
+
+It runs the published installer, which checks the release and restarts the
+node. The node keeps its identity, settings and published ports. When the latest
+release is already installed, nothing changes and the node keeps running. A
+system install needs root, so `sudo` may ask for your password; in a script, run
+the command as root.
+
+Connections through the node end when it restarts. On Linux and macOS the update
+goes on even if your SSH session is one of them; connect again after a few
+seconds.
+
+When the control plane knows a newer release, `latchet status` names it and
+prints the command (`update_available` in `--json`, absent when there is none).
+
+Only an installation made by the installer can update itself. Anything else,
+such as a container, answers `unsupported`; pull the new image there.
+
+Output of `latchet update --json`:
+
+```json
+{"from": "0.2.6", "to": "0.2.7", "updated": true}
+```
+
+`updated` is `false` when the latest release already runs, or when the installer
+failed; the command then exits with a non-zero status. What the installer prints
+goes to standard error.
 
 ## Uninstall
 

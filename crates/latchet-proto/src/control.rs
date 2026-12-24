@@ -994,6 +994,48 @@ pub struct RegisterResult {
     /// Absent when the server keeps no such name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_name: Option<String>,
+    /// The release the control plane suggests its nodes run. Absent when it
+    /// suggests none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+/// Whether `text` is a release number such as `0.2.7` or `0.2.7-rc.1`: safe to
+/// print and to pass to an installer.
+pub fn is_release_version(text: &str) -> bool {
+    text.len() <= MAX_CLIENT_VERSION_LEN && release_parts(text).is_some()
+}
+
+/// The three numbers of a release and whether it is a pre-release.
+fn release_parts(text: &str) -> Option<([u32; 3], bool)> {
+    let (numbers, pre) = match text.split_once('-') {
+        Some((numbers, pre)) => (numbers, Some(pre)),
+        None => (text, None),
+    };
+    if pre.is_some_and(|pre| {
+        pre.is_empty() || !pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    }) {
+        return None;
+    }
+    let mut parts = [0; 3];
+    let mut fields = numbers.split('.');
+    for part in &mut parts {
+        let field = fields.next()?;
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *part = field.parse().ok()?;
+    }
+    fields.next().is_none().then_some((parts, pre.is_some()))
+}
+
+/// Whether `candidate` is a release to move to from `current`. A pre-release
+/// is never one, and a full release follows its own pre-releases.
+pub fn is_newer_release(candidate: &str, current: &str) -> bool {
+    match (release_parts(candidate), release_parts(current)) {
+        (Some((new, false)), Some((old, pre))) => new > old || (new == old && pre),
+        _ => false,
+    }
 }
 
 /// Server text a person may be shown: dropped whole when it is empty, over
@@ -1036,6 +1078,14 @@ impl RegisterResult {
             self.network_name.as_deref(),
             crate::limits::MAX_NETWORK_NAME_LEN,
         )
+    }
+
+    /// The suggested release, when it is newer than `current`.
+    pub fn newer_version(&self, current: &str) -> Option<String> {
+        self.latest_version
+            .as_deref()
+            .filter(|latest| is_release_version(latest) && is_newer_release(latest, current))
+            .map(str::to_owned)
     }
 }
 

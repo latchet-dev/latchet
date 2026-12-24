@@ -479,6 +479,7 @@ async fn serve_test_connection(
                     notice: behaviour.register_notice.clone(),
                     control_endpoints: behaviour.register_endpoints.clone(),
                     network_name: None,
+                    latest_version: None,
                 };
                 respond(
                     &mut write_half,

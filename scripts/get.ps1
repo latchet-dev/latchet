@@ -495,6 +495,23 @@ function Write-LatchetResult {
     Write-LatchetProxyHint $Status.access
 }
 
+# Puts the new program in place. Windows does not let a running program be
+# overwritten, and "latchet update" runs from the very file it replaces, but it
+# lets one be renamed. The old file goes away now or at the next update.
+function Install-LatchetProgram {
+    param([string]$Source, [string]$Destination)
+    $old = "$Destination.old"
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) { Move-Item -LiteralPath $Destination -Destination $old -Force }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    } catch {
+        if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $Destination -Force }
+        throw
+    }
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+}
+
 # One copy of the function serves the installer and the launcher it writes
 # (daemon.ps1 runs alone, so it cannot reach anything defined here).
 $stopFunctionSource = @'
@@ -1169,7 +1186,7 @@ try {
 
     if ($User) {
         [void][IO.Directory]::CreateDirectory($installDir)
-        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $exe)
+        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and "$($_.Id)" -ne $env:LATCHET_UPDATE_PID })
         if ($running) {
             $downOutput = & $exe down --state-dir $state --json 2>&1 | Out-String
             if ($LASTEXITCODE -ne 0) {
@@ -1180,7 +1197,7 @@ try {
             }
             $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
         }
-        Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+        Install-LatchetProgram -Source $verifiedExe -Destination $exe
         if (-not $Ephemeral) { Update-LatchetPath $installDir User,Process }
         Set-LatchetSettings
         $daemonLog = Join-Path $installDir 'daemon.log'
@@ -1247,7 +1264,7 @@ try {
             Start-Sleep -Milliseconds 250
         }
     }
-    Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+    Install-LatchetProgram -Source $verifiedExe -Destination $exe
     # PowerShell needs to search the folder and run the CLI without granting access to state or join keys.
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     foreach ($path in $installDir, $exe) {

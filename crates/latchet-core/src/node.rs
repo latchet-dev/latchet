@@ -290,6 +290,8 @@ pub struct Status {
     pub control_kx: Option<String>,
     /// A line from the control plane for the person running the node.
     pub notice: Option<String>,
+    /// A release newer than this one that the control plane suggests.
+    pub update_available: Option<String>,
     /// Visible peers, in network map order.
     pub peers: Vec<PeerStatus>,
 }
@@ -1733,6 +1735,9 @@ impl Node {
                 .as_ref()
                 .and_then(RegisterResult::display_network_name),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
+            update_available: registered
+                .as_ref()
+                .and_then(|result| result.newer_version(latchet_proto::naming::PRODUCT_VERSION)),
             peers,
         }
     }

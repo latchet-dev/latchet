@@ -27,3 +27,4 @@ pub mod tool;
 pub mod tun;
 pub mod tun_bridge;
 pub mod uninstall;
+pub mod update;

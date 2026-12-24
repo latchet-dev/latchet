@@ -432,6 +432,16 @@ pub enum Command {
     Logout,
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
+    /// Update Latchet to the latest release.
+    ///
+    /// Runs the published installer, which checks the release and restarts the
+    /// node. The node keeps its identity and settings. When this is the latest
+    /// release already, nothing changes.
+    Update {
+        /// Install this release instead of the latest, which can be an older one.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
     /// Uninstall Latchet from this machine.
     ///
     /// Automatically detects whether Latchet was installed system-wide or for
@@ -1219,6 +1229,9 @@ pub(crate) async fn start_up(
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
+    if let Command::Update { version } = cli.command {
+        return crate::update::run(version, cli.json);
+    }
     if let Command::Uninstall {
         user,
         system,
@@ -1927,8 +1940,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Uninstall { .. } => {
-            unreachable!("uninstall is handled before state_dir resolution")
+        Command::Uninstall { .. } | Command::Update { .. } => {
+            unreachable!("handled before state_dir resolution")
         }
         Command::Admin {
             command: AdminCommand::Stats,
@@ -2855,6 +2868,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             },
             control_kx: None,
             notice: None,
+            update_available: None,
             ready: false,
             map_version: 0,
             router: false,
@@ -3621,6 +3635,12 @@ fn print_status(json: bool, status: &StatusView) {
     println!("control  {}", control_text(&status.control));
     if let Some(notice) = &status.notice {
         println!("notice   {notice}");
+    }
+    if let Some(version) = &status.update_available {
+        match crate::update::installed_scope() {
+            Some(_) => println!("update   {version} is available, run: latchet update"),
+            None => println!("update   {version} is available"),
+        }
     }
     println!("map      version {}", status.map_version);
     match status.shared_peers {

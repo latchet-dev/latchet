@@ -2505,6 +2505,7 @@ mod tests {
             }),
             control_kx: None,
             notice: None,
+            update_available: None,
             ready: control.is_registered(),
             control,
             map_version: 3,

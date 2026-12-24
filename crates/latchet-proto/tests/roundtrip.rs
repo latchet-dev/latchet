@@ -639,6 +639,7 @@ proptest! {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         };
         let bytes = serde_json::to_vec(&result).unwrap();
         prop_assert_eq!(serde_json::from_slice::<RegisterResult>(&bytes).unwrap(), result);

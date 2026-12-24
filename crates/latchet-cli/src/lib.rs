@@ -22,3 +22,4 @@ pub mod tun_check;
 pub mod tun_guard;
 pub mod tun_names;
 pub mod uninstall;
+pub mod update;
