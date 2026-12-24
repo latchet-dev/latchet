@@ -30,8 +30,11 @@ sudo latchet set exit-node on
 ```
 
 It takes effect at once, without closing the daemon's connections, and is saved
-for the next start. The service start command stays as it is. Turn it off with
-`sudo latchet set exit-node off`; the machine then uses its own connection again.
+for the next start. Turn it off with `sudo latchet set exit-node off`; the
+machine then uses its own connection again. If the node is started with
+`--exit-node`, for example by a service you set up that way earlier, remove the
+option from the start command first: `latchet set` does not change a setting the
+start command holds.
 
 The exit node needs TUN mode. If the command says that TUN mode is off, run
 `sudo latchet set tun on` first.

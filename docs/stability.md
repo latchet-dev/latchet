@@ -55,6 +55,21 @@ hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
 
+## Upgrading from 0.2.5 to 0.2.6
+
+Nodes, servers and relays of 0.2.5 and 0.2.6 work together, so you can upgrade
+them in any order. Nothing has to change in your setup.
+
+- **Exit node.** `latchet set exit-node on` and `off` switch it while the node
+  runs. A node started with `--exit-node` keeps the option on and refuses the
+  command; remove the option from the start command to switch it this way. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Stalled transfers in TUN mode.** A connection no longer stops when both
+  sides send at once and one of them is slow to read. Upgrade the machines that
+  run TUN mode.
+- **Self-hosted server.** The embedded relay now keeps its key in the data
+  directory. Before, it made a new one at every start.
+
 ## Upgrading from 0.2.4 to 0.2.5
 
 0.2.5 fixes security problems in the node, the server, the relay, the installers
