@@ -95,7 +95,7 @@ jobs:
           fi
       - name: Python binding
         run: |
-          bindings/python/build.sh
+          bindings/python/build.sh --check
           pip install --no-deps --force-reinstall bindings/python/dist/latchet-*.whl
           pytest bindings/python/tests/test_sdk_unit.py
       - name: Node.js binding
