@@ -1443,7 +1443,11 @@ impl PeerRelayManager {
             .metric(active.relay_key, peer_id)
             .and_then(|m| m.srtt_ms)
             .map(|ms| ms.round() as u32);
-        Some(PathInfo { kind, rtt_ms })
+        Some(PathInfo {
+            kind,
+            rtt_ms,
+            fallback_reason: None,
+        })
     }
 
     /// True when `peer` is currently inside a 2s failover dual-send window (§7.4 #4).

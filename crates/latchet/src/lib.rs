@@ -98,9 +98,9 @@ pub use io::{
     UdpListener, UdpSocket,
 };
 pub use types::{
-    ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, IngressConnection,
-    IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo, PathKind, PeerInfo,
-    PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
+    ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
+    IngressConnection, IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo,
+    PathKind, PeerInfo, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
 };
 
 /// The environment variable a node reads its join key from.

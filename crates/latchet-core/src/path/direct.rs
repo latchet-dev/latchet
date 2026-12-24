@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::{source_prefix, EndpointAddr};
 use latchet_proto::limits::MAX_PATH_CANDIDATES;
-use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathKind, RelayId};
+use latchet_proto::netmap::{Endpoint, EndpointKind, FallbackReason, Netmap, PathKind, RelayId};
 use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong, TX_ID_LEN};
 use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use tracing::debug;
@@ -563,6 +563,10 @@ struct PeerState {
     /// When a read of the progress was last decided on, with or without a
     /// live connection.
     auth_read_at: Option<Instant>,
+    /// Last explicit reason this peer fell back from a direct path to a relay.
+    fallback_reason: Option<FallbackReason>,
+    /// True when the local host refused a direct UDP send to this peer.
+    direct_send_error: bool,
 }
 
 /// Two consecutive reads of a peer's authenticated QUIC progress.
@@ -611,6 +615,8 @@ impl PeerState {
             direct_quic_second_tx: None,
             auth: None,
             auth_read_at: None,
+            fallback_reason: None,
+            direct_send_error: false,
         }
     }
 }
@@ -976,6 +982,8 @@ impl DirectPath {
             };
             // Probes sent from the previous network can no longer be answered.
             state.pending.clear();
+            state.fallback_reason = None;
+            state.direct_send_error = false;
             for candidate in &mut state.candidates {
                 candidate.last_probe = None;
                 // Reflexive mappings and prior black-hole flags belong to the
@@ -1160,6 +1168,8 @@ impl DirectPath {
             state.selected = None;
             state.suspect_since = None;
             state.dual_until = None;
+            state.fallback_reason = None;
+            state.direct_send_error = false;
             Self::reset_quic_progress(state);
             for candidate in &mut state.candidates {
                 if candidate.status == CandidateStatus::Verified {
@@ -1468,6 +1478,8 @@ impl DirectPath {
                 candidate.status = CandidateStatus::Verified;
             }
             if state.selected == Some(source) {
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 Self::reset_quic_progress(state);
             }
             self.reselect(state, now);
@@ -1508,7 +1520,13 @@ impl DirectPath {
                 addr = %selected,
                 "peer sent bulk QUIC over the relay while direct path had no QUIC traffic; falling back"
             );
-            Self::fall_back_to_relay(&mut state, selected, now, false);
+            Self::fall_back_to_relay(
+                &mut state,
+                selected,
+                now,
+                false,
+                FallbackReason::DirectBlackhole,
+            );
             if self.probes(&state) && self.send_callme(&mut state, now, &mut out) {
                 state.next_callme = Some(now + CALLME_FAST_INTERVAL);
             }
@@ -1572,6 +1590,58 @@ impl DirectPath {
         }
         let relay = self.map.get(&peer)?.home_relay.clone()?;
         Some(PathKind::Relay(relay))
+    }
+
+    /// Records a local kernel error when sending a direct UDP datagram to `peer`.
+    pub fn note_direct_send_error(&mut self, peer: NodeId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.direct_send_error = true;
+        }
+    }
+
+    /// Why traffic to `peer` is currently not using a direct UDP path, or
+    /// `None` when a direct path is active.
+    pub fn fallback_reason(&self, peer: NodeId, now: Instant) -> Option<FallbackReason> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Some(FallbackReason::InitialProbing);
+        }
+        if let Some(state) = self.peers.get(&peer) {
+            if state.selected.is_some() {
+                return None;
+            }
+            if state.fallback_reason == Some(FallbackReason::DirectBlackhole)
+                || state
+                    .candidates
+                    .iter()
+                    .any(|c| c.blackholed_until.is_some_and(|until| now < until))
+            {
+                return Some(FallbackReason::DirectBlackhole);
+            }
+            if state.direct_send_error {
+                return Some(FallbackReason::DirectSendError);
+            }
+            if state.candidates.is_empty() {
+                return Some(FallbackReason::NoDirectCandidates);
+            }
+            let all_failed = state
+                .candidates
+                .iter()
+                .all(|c| c.status == CandidateStatus::Failed);
+            let probe_timed_out = state
+                .probing_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= CALLME_FAST_PERIOD);
+            if all_failed || probe_timed_out {
+                return Some(FallbackReason::HolePunchTimeout);
+            }
+            return Some(FallbackReason::InitialProbing);
+        }
+        let map_peer = self.map.get(&peer)?;
+        if map_peer.endpoints.is_empty() {
+            Some(FallbackReason::NoDirectCandidates)
+        } else {
+            Some(FallbackReason::InitialProbing)
+        }
     }
 
     /// Smoothed round trip time of the selected direct path, in milliseconds.
@@ -1757,7 +1827,14 @@ impl DirectPath {
                 "direct path went silent; using the relay again"
             );
         }
-        Self::fall_back_to_relay(state, selected, now, pong_alive_without_quic);
+        let reason = if quic_stalled {
+            FallbackReason::DirectBlackhole
+        } else if state.direct_send_error {
+            FallbackReason::DirectSendError
+        } else {
+            FallbackReason::InitialProbing
+        };
+        Self::fall_back_to_relay(state, selected, now, pong_alive_without_quic, reason);
     }
 
     /// Marks `selected` stale (with optional black-hole cooldown) and drops back
@@ -1767,6 +1844,7 @@ impl DirectPath {
         selected: EndpointAddr,
         now: Instant,
         cooldown: bool,
+        reason: FallbackReason,
     ) {
         if let Some(candidate) = state.candidates.iter_mut().find(|c| c.addr == selected) {
             if candidate.status == CandidateStatus::Verified {
@@ -1782,6 +1860,7 @@ impl DirectPath {
         }
         state.selected = None;
         state.suspect_since = None;
+        state.fallback_reason = Some(reason);
         Self::reset_quic_progress(state);
         state.probing_since = Some(now);
         state.next_callme = Some(now);
@@ -1863,6 +1942,8 @@ impl DirectPath {
                     "switching to a faster direct path"
                 );
                 state.selected = Some(addr);
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 Self::reset_quic_progress(state);
             }
             return;
@@ -1874,6 +1955,8 @@ impl DirectPath {
             state.suspect_since = None;
             Self::reset_quic_progress(state);
             if let Some(addr) = next {
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 debug!(peer = %state.key.short(), addr = %addr, "using a direct path");
             }
         }
@@ -2319,6 +2402,8 @@ impl DirectPath {
         );
         state.selected = Some(fresh);
         state.suspect_since = None;
+        state.fallback_reason = None;
+        state.direct_send_error = false;
         Self::reset_quic_progress(state);
     }
 
@@ -3159,5 +3244,132 @@ mod tests {
             machine.path_to(peer),
             Some(PathKind::Relay(id)) if id.as_str() == "r1"
         ));
+    }
+
+    #[test]
+    fn fallback_reason_tracks_all_direct_path_transitions_and_clears_on_direct() {
+        let local = NodeId::from_bytes([10; 32]);
+        let peer_no_cand = NodeId::from_bytes([11; 32]);
+        let peer_with_cand = NodeId::from_bytes([12; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let now = Instant::now();
+        let net_id = latchet_proto::identity::NetworkId::from_bytes([4; 16]);
+        let netmap = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: net_id,
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: local,
+                name: latchet_proto::identity::NodeName::parse("self").unwrap(),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: latchet_proto::names::node_ip6(&net_id, &local),
+            },
+            peers: vec![
+                latchet_proto::netmap::Peer {
+                    key: peer_no_cand,
+                    name: latchet_proto::identity::NodeName::parse("nocand").unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&net_id, &peer_no_cand),
+                    tags: Vec::new(),
+                    online: true,
+                    paused: false,
+                    endpoints: Vec::new(),
+                    home_relay: Some(RelayId::parse("r1").unwrap()),
+                    services: Vec::new(),
+                    allow_in: Default::default(),
+                    allow_out: Default::default(),
+                    lock: None,
+                    offers: Default::default(),
+                    shared: false,
+                },
+                latchet_proto::netmap::Peer {
+                    key: peer_with_cand,
+                    name: latchet_proto::identity::NodeName::parse("cand").unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&net_id, &peer_with_cand),
+                    tags: Vec::new(),
+                    online: true,
+                    paused: false,
+                    endpoints: vec![Endpoint {
+                        addr: endpoint("192.0.2.30:4000"),
+                        kind: EndpointKind::Host,
+                    }],
+                    home_relay: Some(RelayId::parse("r1").unwrap()),
+                    services: Vec::new(),
+                    allow_in: Default::default(),
+                    allow_out: Default::default(),
+                    lock: None,
+                    offers: Default::default(),
+                    shared: false,
+                },
+            ],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: "AA".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        machine.on_netmap(now, &netmap);
+
+        assert_eq!(
+            machine.fallback_reason(peer_no_cand, now),
+            Some(FallbackReason::NoDirectCandidates)
+        );
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now),
+            Some(FallbackReason::InitialProbing)
+        );
+
+        // Starting probing stays in InitialProbing until timeout or all candidates fail.
+        let _ = machine.on_peer_active(now, peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(1)),
+            Some(FallbackReason::InitialProbing)
+        );
+
+        // Exceeding CALLME_FAST_PERIOD without verifying reports HolePunchTimeout.
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + CALLME_FAST_PERIOD),
+            Some(FallbackReason::HolePunchTimeout)
+        );
+
+        // Recording a local direct send error reports DirectSendError.
+        machine.note_direct_send_error(peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(1)),
+            Some(FallbackReason::DirectSendError)
+        );
+
+        // Selecting a direct path clears fallback_reason.
+        {
+            let state = machine.peers.get_mut(&peer_with_cand).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].last_rx = Some(now + Duration::from_secs(2));
+            state.candidates[0].verified_at = Some(now + Duration::from_secs(2));
+            state.candidates[0].srtt_ms = Some(5);
+        }
+        let _ = machine.tick(now + Duration::from_secs(2));
+        assert_eq!(machine.path_to(peer_with_cand), Some(PathKind::Direct));
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(2)),
+            None
+        );
+
+        // Bulk QUIC over relay while direct path had no QUIC traffic triggers DirectBlackhole.
+        let after_suspect = now + Duration::from_secs(2) + SUSPECT_WINDOW;
+        let _ = machine.on_relay_quic(after_suspect, peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, after_suspect),
+            Some(FallbackReason::DirectBlackhole)
+        );
     }
 }
