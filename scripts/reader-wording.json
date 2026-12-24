@@ -21,7 +21,6 @@
   },
   "recipe-customer-connector.md": {
     "Ask the customer’s administrator to submit": "Submit",
-    "review the widening report and select\n": "review the widening report with the human, and wait for them to select\n",
     "the customer’s administrator checks, proposes and applies": "check, propose and apply"
   },
   "recipe-docker-compose.md": {

@@ -531,45 +531,75 @@ def detect_line(profile):
     return "; ".join(parts)
 
 
-def profiles_page():
+def profiles_page(*, for_agents=False):
     """The reference page, generated from the profile files."""
     profiles = profile_files()
-    parts = [
-        "<!-- Generated from service profiles. -->\n",
-        "# Service profiles\n\n",
-        "A service profile is a starting point for the policy draft of a well-known "
-        "service. It names the ports the service listens on and what each one is "
-        "for, the ports that must not be published and why, and a policy fragment "
-        "with one test per port. The fragment is a draft: a human still proposes "
-        "it, reviews the reachability difference and applies it.\n\n",
-        "In the Latchet Agent Skill, the profile tool replaces the placeholders "
-        "{client} and {server} with the selectors you pass. Paths like "
-        "`scripts/profile` are inside the Latchet Agent Skill folder "
-        "(`agent-kit/skills/latchet/`).\n\n",
-        "## Use a profile\n\n",
-        "1. `scripts/detect-project` may report `suggested_profiles` for a project "
-        "it recognises; the name in that output is the profile name.\n",
-        "2. Render the fragment with the two selectors that name the client and "
-        "the server in the network:\n\n",
-        "   ```sh\n",
-        "   scripts/profile render <profile> --client node:<client> --server node:<server>\n",
-        "   ```\n\n",
-        "   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.\n",
-        "3. A fragment is already a complete `latchet-policy.json` for that one "
-        "service, with `endpoints` empty. To merge several services into one draft, "
-        "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
-        "add `routes` only when the deployment has a router. Keep every deny test.\n",
-        "4. Submit the draft as a proposal on the hosted service "
-        "(`https://app.latchet.dev`, see "
-        "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
-        "or hand `latchet-policy.json` to the human to review and approve in "
-        "the panel's **Access** tab. On a self-hosted server, see the "
-        "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
-        "to check and propose the draft with `latchet-server`.\n\n",
-        "## Profiles\n\n",
-        "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
-        "| --- | --- | --- | --- |\n",
-    ]
+    if for_agents:
+        parts = [
+            "<!-- Generated from service profiles. -->\n",
+            "# Service profiles\n\n",
+            "A service profile is a starting point for the policy draft of a well-known "
+            "service. It names the ports the service listens on and what each one is "
+            "for, the ports that must not be published and why, and a policy fragment "
+            "with one test per port. The fragment is a draft: a human still proposes "
+            "it, reviews the reachability difference and applies it.\n\n",
+            "In the Latchet Agent Skill, the profile tool replaces the placeholders "
+            "{client} and {server} with the selectors you pass. Paths like "
+            "`scripts/profile` are inside the Latchet Agent Skill folder "
+            "(`agent-kit/skills/latchet/`).\n\n",
+            "## Use a profile\n\n",
+            "1. `scripts/detect-project` may report `suggested_profiles` for a project "
+            "it recognises; the name in that output is the profile name.\n",
+            "2. Render the fragment with the two selectors that name the client and "
+            "the server in the network:\n\n",
+            "   ```sh\n",
+            "   scripts/profile render <profile> --client node:<client> --server node:<server>\n",
+            "   ```\n\n",
+            "   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.\n",
+            "3. A fragment is already a complete `latchet-policy.json` for that one "
+            "service, with `endpoints` empty. To merge several services into one draft, "
+            "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
+            "add `routes` only when the deployment has a router. Keep every deny test.\n",
+            "4. Submit the draft as a proposal on the hosted service "
+            "(`https://app.latchet.dev`, see "
+            "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
+            "or hand `latchet-policy.json` to the human to review and approve in "
+            "the panel's **Access** tab. On a self-hosted server, see the "
+            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
+            "to check and propose the draft with `latchet-server`.\n\n",
+            "## Profiles\n\n",
+            "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
+            "| --- | --- | --- | --- |\n",
+        ]
+    else:
+        parts = [
+            "<!-- Generated from service profiles. -->\n",
+            "# Service profiles\n\n",
+            "A service profile is a starting point for the policy of a well-known "
+            "service. It names the ports the service listens on and what each one is "
+            "for, the ports that must not be published and why, and a JSON policy "
+            "fragment with one test per port. Review the reachability difference "
+            "before applying it.\n\n",
+            "## Use a profile\n\n",
+            "1. Pick the service from the table below and copy its JSON policy fragment "
+            "into `latchet-policy.json`.\n",
+            "2. Replace `node:app` and `node:<service>` with the selectors "
+            "(`node:<name>` or `tag:<tag>`) that name your client and server in the "
+            "network.\n",
+            "3. A fragment is already a complete `latchet-policy.json` for that one "
+            "service, with `endpoints` empty. To merge several services into one "
+            "document, concatenate their `rules` and their `tests` and keep one "
+            "`endpoints` list; add `routes` only when the deployment has a router. "
+            "Keep every deny test.\n",
+            "4. Submit `latchet-policy.json` as a proposal under **Access** in the "
+            "hosted panel (`https://app.latchet.dev`), review the reachability diff, "
+            "and select **Approve and apply**. On a self-hosted server, see the "
+            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
+            "to check, propose, and apply the document with `latchet-server`.\n\n",
+            "## Profiles\n\n",
+            "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
+            "| --- | --- | --- | --- |\n",
+        ]
     for slug, profile in profiles:
         listening = port_list([record["port"] for record in profile["listening_ports"]])
         must_not = port_list([record["port"] for record in profile["must_not_publish"]])
@@ -591,13 +621,17 @@ def profiles_page():
         for record in profile["must_not_publish"]:
             parts.append("| " + str(record["port"]) + " | " +
                          record.get("proto", "tcp") + " | " + record["reason"] + " |\n")
-        if index == 0:
-            parts.append("\n**Policy fragment**, rendered with `scripts/profile render " + slug +
-                         " --client node:app --server " + server + "`:\n\n")
-            parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
+        if for_agents:
+            if index == 0:
+                parts.append("\n**Policy fragment**, rendered with `scripts/profile render " + slug +
+                             " --client node:app --server " + server + "`:\n\n")
+                parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
+            else:
+                parts.append("\n**Policy fragment:** generate with `scripts/profile render " + slug +
+                             " --client node:app --server " + server + "`.\n\n")
         else:
-            parts.append("\n**Policy fragment:** generate with `scripts/profile render " + slug +
-                         " --client node:app --server " + server + "`.\n\n")
+            parts.append("\n**Policy fragment** (replace `node:app` and `" + server + "` with your selectors):\n\n")
+            parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
         notes = profile.get("notes") or []
         for note in notes:
             parts.append("- " + note + "\n")
@@ -633,12 +667,16 @@ def error_codes_page(*, for_agents=False):
     if cur_heading and cur_rows:
         groups.append((cur_heading, cur_rows))
 
+    guardrails_tail = (
+        " Follow\n[Guardrails](guardrails.md) when an access is denied.\n\n"
+        if for_agents
+        else "\n\n"
+    )
     parts = [
         "<!-- Generated from docs/spec/errors.md. Do not edit directly. -->\n",
         "# Handling errors\n\n",
         "Branch on the stable `code`, not on `message` prose. Use `hint` to help the\n",
-        "operator recover, and never log credentials when reporting a failure. Follow\n",
-        "[Guardrails](guardrails.md) when an access is denied.\n\n",
+        "operator recover, and never log credentials when reporting a failure." + guardrails_tail,
         "For step-by-step diagnosis by code, see [troubleshooting](<DOCS_URL>/troubleshooting.md);\n",
         "for wire encoding and numeric mappings, see [Error codes](<DOCS_URL>/spec/errors.md).\n",
     ]
@@ -651,12 +689,42 @@ def error_codes_page(*, for_agents=False):
     return "".join(parts)
 
 
+def filter_audience(text, source):
+    """Strip agent-only blocks and unwrap human-only blocks for published docs."""
+    opens = text.count("<!-- agent-only -->")
+    closes = text.count("<!-- /agent-only -->")
+    if opens != closes:
+        raise SystemExit(
+            f"{source}: unmatched agent-only markers ({opens} open, {closes} close)"
+        )
+    if not opens and "<!-- human-only" not in text:
+        return text
+    # Strip block-level agent-only blocks along with one surrounding blank line when present.
+    text = re.sub(
+        r"(?ms)(?:\n^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*(?=\n\n)|"
+        r"^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*\n\n|"
+        r"^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*\n?)",
+        "",
+        text,
+    )
+    text = re.sub(r"(?s)<!-- agent-only -->.*?<!-- /agent-only -->", "", text)
+    text = re.sub(
+        r"(?ms)^[ \t]*<!-- human-only\n(.*?)\n[ \t]*-->[ \t]*$",
+        r"\1",
+        text,
+    )
+    text = re.sub(r"<!-- human-only (.*?) -->", r"\1", text)
+    if "<!-- agent-only" in text or "<!-- /agent-only" in text or "<!-- human-only" in text:
+        raise SystemExit(f"{source}: unclosed or malformed audience marker remained after filtering")
+    return text
+
+
 def reference_content(name, ref_texts=None):
     """The text of one reference page; profiles, error-codes and footprint blocks are generated."""
     if name == "profiles.md":
-        return profiles_page()
+        return profiles_page(for_agents=False)
     if name == "error-codes.md":
-        return error_codes_page()
+        return error_codes_page(for_agents=False)
     if ref_texts is not None and name in ref_texts:
         return ref_texts[name]
     return read(REFERENCE_DIR + "/" + name)
@@ -673,7 +741,11 @@ def generated_pages(ref_texts=None):
     outputs = {}
     reader_wording = read_json("scripts/reader-wording.json")
     for source, page in source_to_page.items():
-        text = reference_content(posixpath.basename(source), ref_texts) if page.startswith("reference/") else read(source)
+        if page.startswith("reference/"):
+            text = reference_content(posixpath.basename(source), ref_texts)
+            text = filter_audience(text, source)
+        else:
+            text = read(source)
 
         for instruction, wording in reader_wording.get(posixpath.basename(source), {}).items():
             text = text.replace(instruction, wording)
@@ -1451,7 +1523,7 @@ def outputs(staging=False):
     files[page_source(RESOURCE_PAGE)] = resource_page(data)
     # The profiles page is generated into the reference directory, so the page
     # and the files the render tool reads stay one source.
-    files[PROFILES_PAGE] = profiles_page()
+    files[PROFILES_PAGE] = profiles_page(for_agents=True)
     files[REFERENCE_DIR + "/error-codes.md"] = error_codes_page(for_agents=True)
     full_outputs, listing = full_text_parts(files, ref_texts)
     files[page_source("llms.txt")] = build_llms_txt(listing, data, ref_texts)

@@ -155,7 +155,7 @@ commit it.
 
 Every failure is `latchet::Error` with `code: ErrorCode`, `message: String`,
 and `hint: String`. Match on `code` (`code.as_str()`); see
-[Handling errors](reference/error-codes.md) and [Guardrails](reference/guardrails.md).
+[Handling errors](reference/error-codes.md).
 
 ## Size and memory
 
@@ -1890,8 +1890,7 @@ Output of `latchet uninstall --yes --json`:
 # Handling errors
 
 Branch on the stable `code`, not on `message` prose. Use `hint` to help the
-operator recover, and never log credentials when reporting a failure. Follow
-[Guardrails](reference/guardrails.md) when an access is denied.
+operator recover, and never log credentials when reporting a failure.
 
 For step-by-step diagnosis by code, see [troubleshooting](troubleshooting.md);
 for wire encoding and numeric mappings, see [Error codes](spec/errors.md).

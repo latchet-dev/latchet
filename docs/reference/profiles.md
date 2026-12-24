@@ -2,22 +2,14 @@
 <!-- Generated from service profiles. -->
 # Service profiles
 
-A service profile is a starting point for the policy draft of a well-known service. It names the ports the service listens on and what each one is for, the ports that must not be published and why, and a policy fragment with one test per port. The fragment is a draft: a human still proposes it, reviews the reachability difference and applies it.
-
-In the Latchet Agent Skill, the profile tool replaces the placeholders {client} and {server} with the selectors you pass. Paths like `scripts/profile` are inside the Latchet Agent Skill folder (`agent-kit/skills/latchet/`).
+A service profile is a starting point for the policy of a well-known service. It names the ports the service listens on and what each one is for, the ports that must not be published and why, and a JSON policy fragment with one test per port. Review the reachability difference before applying it.
 
 ## Use a profile
 
-1. `scripts/detect-project` may report `suggested_profiles` for a project it recognises; the name in that output is the profile name.
-2. Render the fragment with the two selectors that name the client and the server in the network:
-
-   ```sh
-   scripts/profile render <profile> --client node:<client> --server node:<server>
-   ```
-
-   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.
-3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one draft, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
-4. Submit the draft as a proposal on the hosted service (`https://app.latchet.dev`, see [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) or hand `latchet-policy.json` to the human to review and approve in the panel's **Access** tab. On a self-hosted server, see the [Self-hosted](policy-guide.md#self-hosted) section of the policy guide to check and propose the draft with `latchet-server`.
+1. Pick the service from the table below and copy its JSON policy fragment into `latchet-policy.json`.
+2. Replace `node:app` and `node:<service>` with the selectors (`node:<name>` or `tag:<tag>`) that name your client and server in the network.
+3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one document, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
+4. Submit `latchet-policy.json` as a proposal under **Access** in the hosted panel (`https://app.latchet.dev`), review the reachability diff, and select **Approve and apply**. On a self-hosted server, see the [Self-hosted](policy-guide.md#self-hosted) section of the policy guide to check, propose, and apply the document with `latchet-server`.
 
 ## Profiles
 
@@ -51,7 +43,7 @@ Node-graph UI and API for image generation.
 | 8888 | tcp | Jupyter and other notebook servers shipped in AI images are a shell on the host; they are not part of the generation API. |
 | 6006 | tcp | TensorBoard and similar training dashboards expose model internals and logs, not the generation API. |
 
-**Policy fragment**, rendered with `scripts/profile render comfyui --client node:app --server node:comfyui`:
+**Policy fragment** (replace `node:app` and `node:comfyui` with your selectors):
 
 ```json
 {
@@ -111,7 +103,40 @@ Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server
 | --- | --- | --- |
 | 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately. |
 
-**Policy fragment:** generate with `scripts/profile render gitea --client node:app --server node:gitea`.
+**Policy fragment** (replace `node:app` and `node:gitea` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:gitea"
+      ],
+      "ports": [
+        "tcp:3000"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:gitea",
+      "port": "tcp:3000",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:gitea",
+      "port": "tcp:22",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - HTTP and SSH are two different authentication surfaces: give them different tags and different policy entries so a client using the API does not automatically get push over SSH.
 - The HTTP port serves both read and write: allow it only to clients that may push.
@@ -132,7 +157,40 @@ Dashboard and alerting UI that reads from data sources.
 | --- | --- | --- |
 | 22 | tcp | A host shell next to the dashboard can read its data-source credentials; keep SSH on the host. |
 
-**Policy fragment:** generate with `scripts/profile render grafana --client node:app --server node:grafana`.
+**Policy fragment** (replace `node:app` and `node:grafana` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:grafana"
+      ],
+      "ports": [
+        "tcp:3000"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:grafana",
+      "port": "tcp:3000",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:grafana",
+      "port": "tcp:22",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - The UI and the admin API share port 3000: a peer allowed there can change dashboards, data sources and users depending on its Grafana role. Create per-client users with viewer roles.
 - Disable anonymous access before publishing the port.
@@ -153,7 +211,40 @@ Notebook server that exposes an interactive Python kernel over HTTP and WebSocke
 | --- | --- | --- |
 | 22 | tcp | A host shell next to a notebook is root-equivalent. Publish only the notebook port; keep SSH on the host. |
 
-**Policy fragment:** generate with `scripts/profile render jupyter --client node:app --server node:jupyter`.
+**Policy fragment** (replace `node:app` and `node:jupyter` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:jupyter"
+      ],
+      "ports": [
+        "tcp:8888"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:jupyter",
+      "port": "tcp:8888",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:jupyter",
+      "port": "tcp:22",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - The notebook token in the URL is a password, not per-client authorization: every peer allowed on 8888 can open any notebook and run code in every kernel it owns. Create one Jupyter user, or one server, per client you allow.
 - Kernel and terminal ports are loopback-only by default; do not publish them.
@@ -174,7 +265,40 @@ S3-compatible object store with an API port and a separate web console.
 | --- | --- | --- |
 | 9001 | tcp | The web console logs in with the root or console credentials and can change buckets, users and policies. Keep it on the object-store host and reach it through the host, not the network. |
 
-**Policy fragment:** generate with `scripts/profile render minio --client node:app --server node:minio`.
+**Policy fragment** (replace `node:app` and `node:minio` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:minio"
+      ],
+      "ports": [
+        "tcp:9000"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:minio",
+      "port": "tcp:9000",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:minio",
+      "port": "tcp:9001",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - The S3 API uses access keys and per-bucket policies; create one key per allowed client instead of sharing the root credentials.
 - Publishing the console would let a network peer try root credentials against the whole object store.
@@ -196,7 +320,46 @@ Serves local language models over an HTTP API.
 | 3000 | tcp | A chat web UI (Open WebUI and similar) is a separate service for separate people; run it as its own node with its own profile instead of publishing it from the model server. |
 | 8888 | tcp | Notebook and Jupyter servers bundled with model images are a shell on the host, not part of the model API. |
 
-**Policy fragment:** generate with `scripts/profile render ollama --client node:app --server node:ollama`.
+**Policy fragment** (replace `node:app` and `node:ollama` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:ollama"
+      ],
+      "ports": [
+        "tcp:11434"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:ollama",
+      "port": "tcp:11434",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:ollama",
+      "port": "tcp:3000",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:ollama",
+      "port": "tcp:8888",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - The API has no authentication of its own, so the network policy is the only access control. Allow only the nodes that need inference.
 - A peer allowed on 11434 can list, pull and delete models and read every prompt, so keep the rule narrow and keep a deny test for the ports above.
@@ -219,7 +382,52 @@ Self-hosted chat UI and OpenAI-compatible API in front of one or more model serv
 | 6379 | tcp | The Redis instance used for sessions and websocket fan-out. It holds live session data and has no separate access control of its own. |
 | 11434 | tcp | The model server it calls. Publish that port from the model server's node with the Ollama profile, so the model API has its own rule and its own deny tests. |
 
-**Policy fragment:** generate with `scripts/profile render open-webui --client node:app --server node:open-webui`.
+**Policy fragment** (replace `node:app` and `node:open-webui` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:open-webui"
+      ],
+      "ports": [
+        "tcp:8080"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:open-webui",
+      "port": "tcp:8080",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:open-webui",
+      "port": "tcp:5432",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:open-webui",
+      "port": "tcp:6379",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:open-webui",
+      "port": "tcp:11434",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - The first account that signs in becomes the administrator, so publishing this port exposes an admin surface; allow only the people and nodes that need the UI.
 - The model server and the database are reached by the UI node over the network; give each of them its own node and its own profile instead of publishing their ports here.
@@ -241,7 +449,46 @@ Relational database that speaks the PostgreSQL wire protocol.
 | 9187 | tcp | The metrics exporter (postgres_exporter and similar) is unauthenticated and names databases, tables and query shapes; keep it on the database host. |
 | 6432 | tcp | The PgBouncer admin console can pause, resume and reconfigure the pooler; it must stay on the database host. |
 
-**Policy fragment:** generate with `scripts/profile render postgresql --client node:app --server node:postgresql`.
+**Policy fragment** (replace `node:app` and `node:postgresql` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:postgresql"
+      ],
+      "ports": [
+        "tcp:5432"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:postgresql",
+      "port": "tcp:5432",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:postgresql",
+      "port": "tcp:9187",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:postgresql",
+      "port": "tcp:6432",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - Connections carry database credentials and row data. The network is encrypted, but authorization is the policy: allow only the nodes that run the application.
 - Use the database from a client with forward or the SDK's dial, so the database port is bound to loopback on the database host and published only to the network.
@@ -263,7 +510,47 @@ Vector database with a REST API and a gRPC API.
 | --- | --- | --- |
 | 22 | tcp | A host shell next to the database is root-equivalent; keep SSH on the database host. |
 
-**Policy fragment:** generate with `scripts/profile render qdrant --client node:app --server node:qdrant`.
+**Policy fragment** (replace `node:app` and `node:qdrant` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:qdrant"
+      ],
+      "ports": [
+        "tcp:6333",
+        "tcp:6334"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:qdrant",
+      "port": "tcp:6333",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:qdrant",
+      "port": "tcp:6334",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:qdrant",
+      "port": "tcp:22",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - REST on 6333 and gRPC on 6334 are two entry points to the same data; if a client only needs one, allow only that port.
 - Qdrant API keys are optional; without one every allowed peer has full access to the collections.
@@ -286,7 +573,52 @@ In-memory data store that speaks RESP.
 | 16379 | tcp | The cluster bus carries membership and slot gossip; it must stay between cluster nodes. |
 | 9121 | tcp | The metrics exporter is unauthenticated and reveals keys, memory use and command rates. |
 
-**Policy fragment:** generate with `scripts/profile render redis --client node:app --server node:redis`.
+**Policy fragment** (replace `node:app` and `node:redis` with your selectors):
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:redis"
+      ],
+      "ports": [
+        "tcp:6379"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:redis",
+      "port": "tcp:6379",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:redis",
+      "port": "tcp:26379",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:redis",
+      "port": "tcp:16379",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:redis",
+      "port": "tcp:9121",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
 
 - There is no per-key authorization in the network layer: a peer allowed on 6379 gets the whole database, including FLUSHALL and CONFIG SET. Use Redis ACLs and a dedicated user for each allowed client.
 - Keep Sentinel, the cluster bus and the metrics exporter off the published port list.

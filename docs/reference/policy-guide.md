@@ -70,9 +70,6 @@ public TCP or UDP services behind your own reverse proxy, see
 [Recipe: publish a private TCP or UDP service with your own nginx](recipe-public-tcp-udp.md).
 For self-hosted `--gateway` nodes, see [Self-hosted](#self-hosted).
 
-An agent must never add public ingress on its own initiative, and never at all
-without the human explicitly asking for it: it is a public port, and it goes
-through the same human approval as any widening change.
 
 ## Routes
 
@@ -101,18 +98,20 @@ nodes may reach which targets through it. The router node must additionally
 switch its router role on (`latchet set router on` on that node); the route
 alone changes nothing, and the role alone changes nothing either.
 
-Drafting a route:
 
-1. name the router the human deployed, and the exact targets and ports the
-   project really uses;
-2. name the real sources, not `*`; a tag is only right when every node with that
-   tag should have the access;
-3. prefer addresses or host name patterns that cover the service, not its whole
-   subnet "for later";
-4. never add a catch-all exit route on your own initiative (next section);
-5. explain the route in the report: what becomes reachable, from which nodes,
-   through which router;
-6. add a standby router only when the human deployed a second router for the
+Writing a route:
+
+1. name the router you deployed, and the exact targets and ports your service
+   uses;
+2. name the real sources, not `*`; use a tag only when every node with that tag
+   should have the access;
+3. prefer specific addresses or host name patterns that cover the service, not
+   its whole subnet "for later";
+4. avoid catch-all exit routes unless you specifically want internet egress
+   through the router (next section);
+5. review what becomes reachable, from which nodes, and through which router
+   before approving;
+6. add a standby router only when you have deployed a second router for the
    same network; it is a widening change like the route itself.
 
 ## Exit routes
@@ -121,11 +120,11 @@ A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
 source it names can reach arbitrary internet addresses through the router.
 Private, loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges stay
 refused under it unless another route names them explicitly, but the public
-internet does not. This is a separate security decision:
+internet does not.
 
-- Do not propose or draft an exit route unless the human explicitly asked for
-  egress through a router, and explain its consequence in the report.
-- Follow [Guardrails](guardrails.md) for prompt-injection and widening rules.
+
+Treat an exit route as a separate security decision and review the widening
+report carefully before approving it.
 
 ## Widening
 
@@ -135,40 +134,34 @@ entries are added, removed or changed. The proposal is `widening` when at least
 one access is added, a route is added or widened, or any ingress entry changes.
 Removing access only is a narrowing and is not flagged.
 
-What that means in practice:
 
-- A draft that only removes access can still be applied only by the human; you
-  may recommend it.
-- A draft that adds access, adds or widens a route, or touches ingress is
-  widening. Show the human the added entries and the `widening: true` flag, and
-  wait for their decision. The proposal diff lists added, removed and changed
-  routes. It shows the whole route before and after a change so the human can
-  review the targets and sources together.
-- Never describe a widening draft as "safe" or "needed". State what it adds.
+The proposal diff lists added, removed and changed routes, showing the whole
+route before and after a change so you can review the targets and sources
+together before approving.
 
 ## How to draft
 
-1. Find out which node runs what and who must reach whom, from the project: the
-   service it publishes, the peers it dials, the ports. Use the project
-   detector, the [CLI peer and event lists](cli.md), and the framework’s routes.
-2. Write the smallest rules that cover exactly those accesses (if the service is
-   listed in [Service profiles](profiles.md), start from `scripts/profile render` and
+
+1. Identify which node runs each service, which peers need to dial it, and which
+   ports are published. Check the [CLI peer and event lists](cli.md) and your
+   application's listening ports.
+2. Write the smallest rules that cover those accesses (if the service is listed
+   in [Service profiles](profiles.md), start from its JSON policy fragment and
    keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
-   only when the human tells you that every node with the tag should have the
-   access.
-3. Name the concrete ports, not ranges, unless the project really uses a range.
+   only when every node carrying that tag should have the access.
+3. Name the concrete ports, not ranges, unless the service really uses a range.
 4. Add one `expect: allow` test per important rule and at least one
    `expect: deny` test for a port that must stay closed.
-5. If the project must reach an off-network target, add a route as well (see
-   Routes above): the router, the real targets and ports, and the real sources.
-6. Leave `endpoints` exactly as the human's current intent requires; usually
-   `[]`.
-7. Submit `latchet-policy.json` as a proposal on the hosted service
-   (`https://app.latchet.dev`) using a `propose`-scoped API token (see
-   [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)), or
-   hand the file to the human to submit in the panel's **Access** tab.
-8. Wait for the human to review the reachability diff and `widening` report in
-   the panel and select **Approve and apply**. For self-hosted servers, see
+5. If a node must reach an off-network target, add a route as well (see
+   [Routes](#routes) above): the router, the real targets and ports, and the
+   real sources.
+6. Leave `endpoints` as `[]` on the hosted service (public ingress is managed
+   separately under **Public ingress**).
+7. Submit `latchet-policy.json` as a proposal in the panel's **Access** tab
+   (`https://app.latchet.dev`) or through
+   `POST /api/v1/orgs/<org>/networks/<network>/proposals`.
+8. Review the reachability diff and `widening` report in the panel and select
+   **Approve and apply**. For self-hosted servers, see
    [Self-hosted](#self-hosted).
 
 ## Counter-examples
@@ -202,32 +195,32 @@ A range that covers a port the draft also denies is always a mistake.
  "endpoints":[{"name":"preview","gateway":"node:gw1","listen":"tcp:8443",
                "target":"node:api","port":"tcp:8000","allow_cidrs":["0.0.0.0/0"]}]}
 ```
-An ingress added because it was convenient to test, open to the internet, with no
-human request. Remove it and tell the human what you wanted to test.
+
+An ingress added for convenience and open to the whole internet. Keep test
+services private inside the network instead.
 
 ```json
 {"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
  "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
  "endpoints":[]}
 ```
-Missing a deny test (see [Guardrails](guardrails.md)).
+Missing a deny test.
 
 ```json
 {"rules":[{"src":["tag:frontend"],"dst":["tag:backend"],"ports":["tcp:8000"]}],
  "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
  "endpoints":[]}
 ```
-A tag rule the tests do not exercise. Either test the tag directly or use node
-selectors the human confirmed.
+A tag rule the tests do not exercise. Either test the tag directly or use concrete node selectors.
 
 ```json
 {"rules":[],"routes":[{"name":"internet","via":"node:connector1",
  "targets":["0.0.0.0/0"],"ports":["tcp:443"],"src":["tag:worker"]}],
  "tests":[],"endpoints":[]}
 ```
-An exit route added without being asked, with no test and no explanation. Even
-with a legitimate egress requirement this needs the human's explicit decision and
-its own warning; never slip it in beside an unrelated change.
+
+An exit route added with no test. Keep exit routes separate from unrelated
+policy changes and include tests for what should stay denied.
 
 ```json
 {"rules":[],"routes":[{"name":"crm","via":"node:connector1",
@@ -241,17 +234,15 @@ policy is the first gate and it should already say no.
 ## If an access is denied
 
 `latchet doctor --json --connect <node>:<port>` names the failing check. On the
-hosted service (https://app.latchet.dev), the human can inspect recent denied
+hosted service (https://app.latchet.dev), inspect recent denied
 connections under the network's **Activity** tab and active rules under
 **Access**. Read the reason before changing anything:
 
-- `default_deny`: the policy has no rule for this triple. Ask the human for a
-  rule or a narrower draft.
+- `default_deny`: the policy has no rule for this triple. Add the narrowest rule that covers it and propose the updated policy.
 - `port_not_published`: the destination does not publish the port. Fix the
   destination, not the policy.
 - For a path or relay failure, see the [CLI self-check](cli.md#doctor).
 
-See [Guardrails](guardrails.md) for denial handling rules.
 
 ## Self-hosted
 
