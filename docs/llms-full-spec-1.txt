@@ -1810,8 +1810,10 @@ the gateway without rewriting the stored policy document.
 | `ports` | array (`1..64`) | Unique port specs as in section 2.2, plus `icmp` |
 | `src` | array (`1..64`) | Unique selectors identifying source nodes |
 
-At most 256 routes per document (`invalid_policy` if `src` resolves to any
-router in `via`, or `via` names a router twice). Traffic through a route
+At most 256 routes per document (`invalid_policy` if `src` names a router of
+`via` as `node:<name>`, or `via` names a router twice). When `*` or a tag in
+`src` matches a router of `via`, that router is left out of the sources, so
+`"src": ["*"]` means every node except the routers of the route. Traffic through a route
 requires both an approved route entry in the map and the router node's own
 `router` offer ([Control channel](spec/control.md) section 6.4); see [Peer sessions
 (QUIC)](spec/session.md) section 5.1 for router enforcement order.

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use latchet_proto::identity::{NodeId, NodeName};
 use latchet_proto::limits::{MAX_ALLOW_ENTRIES, MAX_INGRESS_PER_GATEWAY};
 use latchet_proto::policy::{
-    AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, Rule, Selector,
+    AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, RouteSpec, Rule, Selector,
 };
 use latchet_proto::routes::{targets_cover, RouteTarget};
 
@@ -185,13 +185,38 @@ fn first_pair_over_bound(
     None
 }
 
+/// Refuses a route whose src names one of its own routers.
+///
+/// Only a node:<name> selector is a mistake here. `*` and tags match a router
+/// by accident, for example when the whole network uses one exit, and the
+/// compiler leaves it out of the sources.
+pub(crate) fn refuse_router_as_source(
+    route: &RouteSpec,
+    routers: &[&NodeInfo],
+) -> Result<(), PolicyError> {
+    let named = routers.iter().find(|router| {
+        route
+            .src
+            .iter()
+            .any(|selector| matches!(selector, Selector::Node(name) if *name == router.name))
+    });
+    match named {
+        Some(router) => Err(PolicyError::invalid(format!(
+            "route {} would route node {} through itself",
+            route.name, router.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Compiles the routes of a document for every registered node.
 ///
 /// A route is compiled as one entry: the router node, the source nodes that match
 /// its src selectors and the target list. A route whose src matches no node is
 /// left out (a document must be proposable before the first node with that tag
-/// joins), and a route that would route a node through itself is refused: it
-/// could only loop.
+/// joins). The routers of a route are never among its sources, because a node
+/// routed through itself could only loop: `*` and tags skip them, and a src that
+/// names one of them is refused.
 pub fn compile_routes(
     document: &PolicyDocument,
     index: &NodeIndex<'_>,
@@ -216,19 +241,15 @@ pub fn compile_routes(
         let Some(via) = routers.first().copied() else {
             continue;
         };
+        refuse_router_as_source(spec, &routers)?;
         let sources: Vec<NodeId> = index
             .resolve_rule(&spec.src)?
             .into_iter()
             .map(|node| node.id)
+            .filter(|id| routers.iter().all(|router| router.id != *id))
             .collect();
         if sources.is_empty() {
             continue;
-        }
-        if let Some(router) = routers.iter().find(|router| sources.contains(&router.id)) {
-            return Err(PolicyError::invalid(format!(
-                "route {} would route node {} through itself",
-                spec.name, router.name
-            )));
         }
         let mut targets: Vec<RouteTarget> = spec.targets.clone();
         targets.sort_unstable();
