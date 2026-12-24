@@ -54,7 +54,7 @@ done
 # Releases up to 0.2.5 were published without Helm chart attestations.
 if python3 -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("-")[0].split("."))) <= (0, 2, 5))' "$VERSION"; then
     for chart in latchet latchet-operator; do
-        check "Helm chart $chart $VERSION provenance" gh attestation verify "oci://ghcr.io/latchet-dev/charts/$chart:$VERSION" --repo latchet-dev/latchet
+        check "Helm chart $chart $VERSION provenance" gh attestation verify "oci://ghcr.io/latchet-dev/charts/$chart:$VERSION" --bundle-from-oci --repo latchet-dev/latchet
     done
 fi
 
