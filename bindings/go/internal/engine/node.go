@@ -111,6 +111,10 @@ type Node struct {
 
 	stopping sync.Once
 	stopped  chan struct{}
+
+	eventSubsMu  sync.Mutex
+	eventSubs    map[*EventStream]struct{}
+	eventsClosed bool
 }
 
 func asError(err error, fallback string) *wire.Error {
@@ -322,6 +326,7 @@ func (n *Node) setState(state State) {
 	n.state = state
 	n.wake()
 	n.mu.Unlock()
+	n.emitControlEvent(state)
 }
 
 func (n *Node) nudge() {
@@ -422,6 +427,7 @@ func (n *Node) startNetwork() *wire.Error {
 // record queues an access attempt for the network's log. The log is worth less
 // than the traffic, so a full queue loses entries.
 func (n *Node) record(event session.Event) {
+	n.emitConnectionEvent(event)
 	select {
 	case n.events <- event:
 	default:
@@ -544,6 +550,7 @@ func (n *Node) registered(e control.Registered) {
 	n.state = State{Name: Registered}
 	n.wake()
 	n.mu.Unlock()
+	n.emitControlEvent(State{Name: Registered})
 	n.save()
 	n.nudge()
 }
@@ -596,6 +603,7 @@ func (n *Node) apply(netmap *wire.Netmap) {
 	n.netmap = netmap
 	n.wake()
 	n.mu.Unlock()
+	n.emitNetmapEvent(netmap.Version)
 	if renamed {
 		n.save()
 	}
@@ -684,6 +692,7 @@ func (n *Node) shutdown() {
 		n.path.Close()
 	}
 	n.setState(State{Name: Stopped})
+	n.closeEventStreams()
 	n.dir.Close()
 }
 

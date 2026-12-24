@@ -77,6 +77,11 @@ enum Json {
         guard let data = text.data(using: .utf8) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
+
+    static func array(_ text: String) -> [[String: Any]]? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+    }
 }
 
 extension Dictionary where Key == String, Value == Any {

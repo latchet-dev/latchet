@@ -370,6 +370,8 @@ fn c_type(rust: &str) -> Option<&'static str> {
         "*const LatchetOptions" => "const latchet_options *",
         "*mut LatchetStream" => "latchet_stream *",
         "LatchetStream" => "latchet_stream",
+        "*mut LatchetEventStream" => "latchet_event_stream *",
+        "LatchetEventStream" => "latchet_event_stream",
         "*mut LatchetPacket" => "latchet_packet *",
         "LatchetPacketWrite" => "latchet_packet_write",
         "*mut c_void" => "void *",
@@ -519,6 +521,7 @@ typedef uint64_t latchet_service;
 typedef uint64_t latchet_udp_listener;
 typedef uint64_t latchet_udp_socket;
 typedef uint64_t latchet_stream;
+typedef uint64_t latchet_event_stream;
 
 /*
  * How to start a node, for latchet_up().

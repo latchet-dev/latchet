@@ -54,4 +54,19 @@ class NativeTest {
         }
         assertEquals("invalid_argument", error.code)
     }
+
+    @Test
+    fun nativeRoutesEventsAndDialUdpViaReportUnknownHandles() {
+        val unknown = 0x7fff_fff0L
+        assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.routesJson(unknown) }.code)
+        assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsSubscribe(unknown) }.code)
+        assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsNext(unknown, 50) }.code)
+        assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsFree(unknown) }.code)
+        assertEquals(
+            "invalid_argument",
+            assertFailsWith<LatchetException> {
+                Native.dialUdpVia(unknown, "router".toByteArray(), "10.0.0.1".toByteArray(), 53, 50)
+            }.code,
+        )
+    }
 }

@@ -40,6 +40,117 @@ final class UnitTests: XCTestCase {
         XCTAssertThrowsError(try Status(json: "{"))
     }
 
+    func testRoutesAndNativeEventsParse() throws {
+        let routes = try RouteInfo.parseList(
+            json: #"[{"name":"corp","via":"aa","targets":["10.0.0.0/8"],"ports":["53","443"],"standby":["bb"]}]"#
+        )
+        XCTAssertEqual(routes, [RouteInfo(name: "corp", via: "aa", targets: ["10.0.0.0/8"], ports: ["53", "443"], standby: ["bb"])])
+
+        if case let .pathChanged(peer, path, rttMs) = try NodeEvent.parse(
+            json: #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":12}"#
+        ) {
+            XCTAssertEqual(peer, "aa")
+            XCTAssertEqual(path, "direct")
+            XCTAssertEqual(rttMs, 12)
+        } else {
+            XCTFail("expected pathChanged")
+        }
+
+        if case let .connection(peer, proto, port, result, ts) = try NodeEvent.parse(
+            json: #"{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}"#
+        ) {
+            XCTAssertEqual(peer, "aa")
+            XCTAssertEqual(proto, "tcp")
+            XCTAssertEqual(port, 443)
+            XCTAssertEqual(result, "allowed")
+            XCTAssertEqual(ts, 1700000000)
+        } else {
+            XCTFail("expected connection")
+        }
+
+        if case let .udpDrop(reason, peer, port, ts) = try NodeEvent.parse(
+            json: #"{"kind":"udp_drop","reason":"receive_queue_full","peer":null,"port":53,"ts":1700000001}"#
+        ) {
+            XCTAssertEqual(reason, "receive_queue_full")
+            XCTAssertNil(peer)
+            XCTAssertEqual(port, 53)
+            XCTAssertEqual(ts, 1700000001)
+        } else {
+            XCTFail("expected udpDrop")
+        }
+
+        if case let .lagged(missed) = try NodeEvent.parse(json: #"{"kind":"lagged","missed":4}"#) {
+            XCTAssertEqual(missed, 4)
+        } else {
+            XCTFail("expected lagged")
+        }
+    }
+
+    func testEventStreamDeliversNativeEventsWithoutIdlePollingAndClosesOnCancel() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var statusCalls = 0
+            var step = 0
+            var closed = false
+
+            func nextStep() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = step
+                step += 1
+                return current
+            }
+
+            func recordStatus() {
+                lock.lock()
+                statusCalls += 1
+                lock.unlock()
+            }
+
+            func markClosed() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+        }
+
+        let state = Counter()
+        let initial = try Status(
+            json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
+        )
+        let stream = Node.makeEventStream(
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextStep() {
+                case 0, 1:
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
+                case 2:
+                    return #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":9}"#
+                case 3:
+                    return #"{"kind":"lagged","missed":5}"#
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in state.markClosed() },
+            fetchStatus: {
+                state.recordStatus()
+                return initial
+            },
+            isNodeClosed: { false }
+        )
+
+        var collected: [NodeEvent] = []
+        for try await event in stream {
+            collected.append(event)
+            if collected.count == 3 { break }
+        }
+
+        XCTAssertEqual(state.statusCalls, 1, "idle timeouts and native events must not poll status()")
+        XCTAssertTrue(state.closed, "ending iteration must close the native event stream handle")
+        XCTAssertEqual(collected.count, 3)
+    }
+
     func testAddressesSplitAtTheLastColon() throws {
         XCTAssertEqual(try splitAddress("api:8000").host, "api")
         XCTAssertEqual(try splitAddress("api:8000").port, 8000)

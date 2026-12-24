@@ -446,6 +446,30 @@ JNIEXPORT jlong JNICALL Java_dev_latchet_Native_dialUdp(JNIEnv *env, jclass cls,
     return (jlong)socket;
 }
 
+JNIEXPORT jlong JNICALL Java_dev_latchet_Native_dialUdpVia(JNIEnv *env, jclass cls, jlong node, jbyteArray router,
+                                                           jbyteArray target, jint port, jint timeout_ms) {
+    (void)cls;
+    char *router_c = take_cstr(env, router);
+    char *target_c = take_cstr(env, target);
+    if (router_c == NULL || target_c == NULL) {
+        free(router_c);
+        free(target_c);
+        throw_memory(env);
+        return 0;
+    }
+    latchet_udp_socket socket = 0;
+    char *error = NULL;
+    int32_t status =
+        latchet_dial_udp_via((latchet_node)node, router_c, target_c, (uint16_t)port, timeout_ms, &socket, &error);
+    free(router_c);
+    free(target_c);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+        return 0;
+    }
+    return (jlong)socket;
+}
+
 JNIEXPORT void JNICALL Java_dev_latchet_Native_udpSocketFree(JNIEnv *env, jclass cls, jlong socket) {
     (void)cls;
     char *error = NULL;
@@ -533,6 +557,62 @@ JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_statusJson(JNIEnv *env, jcl
     jbyteArray result = make_bytes(env, json);
     drop(json);
     return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_routesJson(JNIEnv *env, jclass cls, jlong node) {
+    (void)cls;
+    char *json = NULL;
+    char *error = NULL;
+    int32_t status = latchet_routes_json((latchet_node)node, &json, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+        return NULL;
+    }
+    jbyteArray result = make_bytes(env, json);
+    drop(json);
+    return result;
+}
+
+JNIEXPORT jlong JNICALL Java_dev_latchet_Native_eventsSubscribe(JNIEnv *env, jclass cls, jlong node) {
+    (void)cls;
+    latchet_event_stream stream = 0;
+    char *error = NULL;
+    int32_t status = latchet_events_subscribe((latchet_node)node, &stream, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+        return 0;
+    }
+    return (jlong)stream;
+}
+
+/* Returns the event JSON, or null when the event stream ended. */
+JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_eventsNext(JNIEnv *env, jclass cls, jlong stream,
+                                                                jint timeout_ms) {
+    (void)cls;
+    char *json = NULL;
+    int32_t ended = 0;
+    char *error = NULL;
+    int32_t status = latchet_events_next((latchet_event_stream)stream, timeout_ms, &json, &ended, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+        return NULL;
+    }
+    if (ended) {
+        drop(json);
+        return NULL;
+    }
+    jbyteArray result = make_bytes(env, json);
+    drop(json);
+    return result;
+}
+
+JNIEXPORT void JNICALL Java_dev_latchet_Native_eventsFree(JNIEnv *env, jclass cls, jlong stream) {
+    (void)cls;
+    char *error = NULL;
+    int32_t status = latchet_events_close((latchet_event_stream)stream, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_setPowerMode(JNIEnv *env, jclass cls, jlong node,

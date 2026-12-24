@@ -131,6 +131,46 @@ func (n *Node) Status() Status {
 	return out
 }
 
+// RouteInfo describes one route this node may use.
+type RouteInfo struct {
+	Name    string   `json:"name"`
+	Via     string   `json:"via"`
+	Targets []string `json:"targets"`
+	Ports   []string `json:"ports"`
+	Standby []string `json:"standby"`
+}
+
+// Routes returns the routes this node may use, as the network map compiled them.
+func (n *Node) Routes() []RouteInfo {
+	netmap := n.Netmap()
+	if netmap == nil || len(netmap.RoutesOut) == 0 {
+		return []RouteInfo{}
+	}
+	routes := make([]RouteInfo, 0, len(netmap.RoutesOut))
+	for _, route := range netmap.RoutesOut {
+		targets := make([]string, 0, len(route.Targets))
+		for _, target := range route.Targets {
+			targets = append(targets, target.String())
+		}
+		ports := make([]string, 0, len(route.Ports))
+		for _, port := range route.Ports {
+			ports = append(ports, port.String())
+		}
+		standby := make([]string, 0, len(route.Standby))
+		for _, id := range route.Standby {
+			standby = append(standby, id.String())
+		}
+		routes = append(routes, RouteInfo{
+			Name:    route.Name,
+			Via:     route.Via.String(),
+			Targets: targets,
+			Ports:   ports,
+			Standby: standby,
+		})
+	}
+	return routes
+}
+
 type mintParams struct {
 	Tags    []string `json:"tags"`
 	TTL     uint32   `json:"ttl"`

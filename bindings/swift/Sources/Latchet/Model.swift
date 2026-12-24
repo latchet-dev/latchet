@@ -145,6 +145,43 @@ public struct Status: Hashable, Sendable {
     }
 }
 
+/// One route advertised by a router member and visible to this node.
+public struct RouteInfo: Hashable, Sendable {
+    public let name: String
+    public let via: String
+    public let targets: [String]
+    public let ports: [String]
+    public let standby: [String]
+
+    public init(name: String, via: String, targets: [String], ports: [String], standby: [String] = []) {
+        self.name = name
+        self.via = via
+        self.targets = targets
+        self.ports = ports
+        self.standby = standby
+    }
+
+    static func parseList(json: String) throws -> [RouteInfo] {
+        guard let list = Json.array(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node route list was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        return list.map { obj in
+            RouteInfo(
+                name: obj.text("name"),
+                via: obj.text("via"),
+                targets: (obj["targets"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                ports: (obj["ports"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                standby: (obj["standby"] as? [Any])?.compactMap { $0 as? String } ?? []
+            )
+        }
+    }
+}
+
 /// What the node reports through `Node.events`.
 public enum NodeEvent: Sendable {
     /// The control connection moved to `state` (see `Status.state`); `previous` is nil for the first report.
@@ -159,6 +196,95 @@ public enum NodeEvent: Sendable {
     case resumed(pausedMs: Int)
     /// A member came online or went offline.
     case peerChanged(Peer, online: Bool)
+    /// A new network map was applied.
+    case netmapApplied(version: Int)
+    /// A network map was rejected.
+    case netmapRejected(code: String, message: String, hint: String)
+    /// The control connection changed state.
+    case control(state: String, attempt: Int?, delayMs: Int?, code: String?, message: String?)
+    /// The active path to `peer` changed (`direct`, `relay`, or nil when disconnected).
+    case pathChanged(peer: String, path: String?, rttMs: Int?)
+    /// A peer connection attempt completed or was rejected.
+    case connection(peer: String, proto: String, port: Int, result: String, ts: Int64)
+    /// A UDP datagram was dropped.
+    case udpDrop(reason: String, peer: String?, port: Int?, ts: Int64)
+    /// A public ingress connection event.
+    case ingress(ingress: String, source: String, target: String, port: Int, result: String, ts: Int64)
+    /// Shutdown timed out with unacknowledged data remaining.
+    case shutdownIncomplete(undeliveredBytes: Int64, streams: Int)
+    /// The subscriber fell behind and `missed` older events were dropped.
+    case lagged(missed: Int)
+    /// An event kind this binding version does not recognise yet.
+    case unknown(kind: String, rawJSON: String)
+
+    static func parse(json: String) throws -> NodeEvent {
+        guard let obj = Json.object(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node event was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        let kind = obj.text("kind")
+        switch kind {
+        case "netmap":
+            return .netmapApplied(version: obj.int("version"))
+        case "netmap_rejected":
+            return .netmapRejected(
+                code: obj.text("code"),
+                message: obj.text("message"),
+                hint: obj.text("hint")
+            )
+        case "control":
+            return .control(
+                state: obj.text("state"),
+                attempt: (obj["attempt"] as? NSNumber)?.intValue,
+                delayMs: (obj["delay_ms"] as? NSNumber)?.intValue,
+                code: obj["code"] as? String,
+                message: obj["message"] as? String
+            )
+        case "path":
+            return .pathChanged(
+                peer: obj.text("peer"),
+                path: obj["path"] as? String,
+                rttMs: (obj["rtt_ms"] as? NSNumber)?.intValue
+            )
+        case "connection":
+            return .connection(
+                peer: obj.text("peer"),
+                proto: obj.text("proto"),
+                port: obj.int("port"),
+                result: obj.text("result"),
+                ts: (obj["ts"] as? NSNumber)?.int64Value ?? 0
+            )
+        case "udp_drop":
+            return .udpDrop(
+                reason: obj.text("reason"),
+                peer: obj["peer"] as? String,
+                port: (obj["port"] as? NSNumber)?.intValue,
+                ts: (obj["ts"] as? NSNumber)?.int64Value ?? 0
+            )
+        case "ingress":
+            return .ingress(
+                ingress: obj.text("ingress"),
+                source: obj.text("source"),
+                target: obj.text("target"),
+                port: obj.int("port"),
+                result: obj.text("result"),
+                ts: (obj["ts"] as? NSNumber)?.int64Value ?? 0
+            )
+        case "shutdown_incomplete":
+            return .shutdownIncomplete(
+                undeliveredBytes: (obj["undelivered_bytes"] as? NSNumber)?.int64Value ?? 0,
+                streams: obj.int("streams")
+            )
+        case "lagged":
+            return .lagged(missed: obj.int("missed"))
+        default:
+            return .unknown(kind: kind, rawJSON: json)
+        }
+    }
 }
 
 /// The loopback proxy of a node.

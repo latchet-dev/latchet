@@ -127,6 +127,29 @@ data class Status(
     }
 }
 
+/** One route advertised by a router member and visible to this node. */
+data class RouteInfo(
+    val name: String,
+    val via: String,
+    val targets: List<String>,
+    val ports: List<String>,
+    val standby: List<String> = emptyList(),
+) {
+    internal companion object {
+        fun parseList(json: ByteArray): List<RouteInfo> =
+            Json.parse(String(json, Charsets.UTF_8)).asList().map {
+                val obj = it.asObject()
+                RouteInfo(
+                    name = obj["name"].asText(),
+                    via = obj["via"].asText(),
+                    targets = obj["targets"].asList().map { target -> target.asText() },
+                    ports = obj["ports"].asList().map { port -> port.asText() },
+                    standby = obj["standby"].asList().map { router -> router.asText() },
+                )
+            }
+    }
+}
+
 /** What the node reports through [Node.events]. */
 sealed interface NodeEvent {
     /** The control connection moved to [state] (see [Status.state]); [previous] is null for the first report. */
@@ -148,6 +171,114 @@ sealed interface NodeEvent {
 
     /** A member came online or went offline. */
     data class PeerChanged(val peer: Peer, val online: Boolean) : NodeEvent
+
+    /** A new network map was applied. */
+    data class NetmapApplied(val version: Long) : NodeEvent
+
+    /** A network map was rejected. */
+    data class NetmapRejected(val code: String, val message: String, val hint: String) : NodeEvent
+
+    /** The control connection changed state. */
+    data class Control(
+        val state: String,
+        val attempt: Long? = null,
+        val delayMs: Long? = null,
+        val code: String? = null,
+        val message: String? = null,
+    ) : NodeEvent
+
+    /** The active path to [peer] changed (`direct`, `relay`, or null when disconnected). */
+    data class PathChanged(val peer: String, val path: String?, val rttMs: Long? = null) : NodeEvent
+
+    /** A peer connection attempt completed or was rejected. */
+    data class Connection(
+        val peer: String,
+        val proto: String,
+        val port: Int,
+        val result: String,
+        val ts: Long,
+    ) : NodeEvent
+
+    /** A UDP datagram was dropped. */
+    data class UdpDrop(
+        val reason: String,
+        val peer: String?,
+        val port: Int?,
+        val ts: Long,
+    ) : NodeEvent
+
+    /** A public ingress connection event. */
+    data class Ingress(
+        val ingress: String,
+        val source: String,
+        val target: String,
+        val port: Int,
+        val result: String,
+        val ts: Long,
+    ) : NodeEvent
+
+    /** Shutdown timed out with unacknowledged data remaining. */
+    data class ShutdownIncomplete(val undeliveredBytes: Long, val streams: Int) : NodeEvent
+
+    /** The subscriber fell behind and [missed] older events were dropped. */
+    data class Lagged(val missed: Long) : NodeEvent
+
+    /** An event kind this binding version does not recognise yet. */
+    data class Unknown(val kind: String, val rawJson: String) : NodeEvent
+
+    internal companion object {
+        fun parse(json: ByteArray): NodeEvent {
+            val raw = String(json, Charsets.UTF_8)
+            val obj = Json.parse(raw).asObject()
+            return when (val kind = obj["kind"].asText()) {
+                "netmap" -> NetmapApplied(version = obj["version"].asLong())
+                "netmap_rejected" -> NetmapRejected(
+                    code = obj["code"].asText(),
+                    message = obj["message"].asText(),
+                    hint = obj["hint"].asText(),
+                )
+                "control" -> Control(
+                    state = obj["state"].asText(),
+                    attempt = (obj["attempt"] as? Number)?.toLong(),
+                    delayMs = (obj["delay_ms"] as? Number)?.toLong(),
+                    code = obj["code"] as? String,
+                    message = obj["message"] as? String,
+                )
+                "path" -> PathChanged(
+                    peer = obj["peer"].asText(),
+                    path = obj["path"] as? String,
+                    rttMs = (obj["rtt_ms"] as? Number)?.toLong(),
+                )
+                "connection" -> Connection(
+                    peer = obj["peer"].asText(),
+                    proto = obj["proto"].asText(),
+                    port = obj["port"].asLong().toInt(),
+                    result = obj["result"].asText(),
+                    ts = obj["ts"].asLong(),
+                )
+                "udp_drop" -> UdpDrop(
+                    reason = obj["reason"].asText(),
+                    peer = obj["peer"] as? String,
+                    port = (obj["port"] as? Number)?.toInt(),
+                    ts = obj["ts"].asLong(),
+                )
+                "ingress" -> Ingress(
+                    ingress = obj["ingress"].asText(),
+                    source = obj["source"].asText(),
+                    target = obj["target"].asText(),
+                    port = obj["port"].asLong().toInt(),
+                    result = obj["result"].asText(),
+                    ts = obj["ts"].asLong(),
+                )
+                "shutdown_incomplete" -> ShutdownIncomplete(
+                    undeliveredBytes = obj["undelivered_bytes"].asLong(),
+                    streams = obj["streams"].asLong().toInt(),
+                )
+                "lagged" -> Lagged(missed = obj["missed"].asLong())
+                else -> Unknown(kind = kind, rawJson = raw)
+            }
+        }
+    }
 }
 
 /**

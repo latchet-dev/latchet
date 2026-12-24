@@ -1,12 +1,17 @@
 package dev.latchet
 
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 
 /** Checks that need no network and no native library. */
 class UnitTest {
@@ -109,5 +114,80 @@ class UnitTest {
         assertEquals(1, timeoutMillis(kotlin.time.Duration.ZERO + kotlin.time.Duration.parse("1ms"), 5))
         assertEquals(MAX_TIMEOUT_MS, timeoutMillis(kotlin.time.Duration.parse("1h"), 5))
         assertEquals(7, timeoutMillis(kotlin.time.Duration.INFINITE, 7))
+    }
+
+    @Test
+    fun routesAndNativeEventsParse() {
+        val routes = RouteInfo.parseList(
+            """[{"name":"corp","via":"aa","targets":["10.0.0.0/8"],"ports":["53","443"],"standby":["bb"]}]""".toByteArray(),
+        )
+        assertEquals(listOf(RouteInfo("corp", "aa", listOf("10.0.0.0/8"), listOf("53", "443"), standby = listOf("bb"))), routes)
+
+        assertEquals(
+            NodeEvent.PathChanged(peer = "aa", path = "direct", rttMs = 12L),
+            NodeEvent.parse("""{"kind":"path","peer":"aa","path":"direct","rtt_ms":12}""".toByteArray()),
+        )
+        assertEquals(
+            NodeEvent.Connection(peer = "aa", proto = "tcp", port = 443, result = "allowed", ts = 1700000000L),
+            NodeEvent.parse("""{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}""".toByteArray()),
+        )
+        assertEquals(
+            NodeEvent.UdpDrop(reason = "receive_queue_full", peer = null, port = 53, ts = 1700000001L),
+            NodeEvent.parse("""{"kind":"udp_drop","reason":"receive_queue_full","peer":null,"port":53,"ts":1700000001}""".toByteArray()),
+        )
+        assertEquals(
+            NodeEvent.Lagged(missed = 4L),
+            NodeEvent.parse("""{"kind":"lagged","missed":4}""".toByteArray()),
+        )
+        assertEquals(
+            NodeEvent.ShutdownIncomplete(undeliveredBytes = 512L, streams = 1),
+            NodeEvent.parse("""{"kind":"shutdown_incomplete","undelivered_bytes":512,"streams":1}""".toByteArray()),
+        )
+    }
+
+    @Test
+    fun eventFlowDeliversNativeEventsWithoutIdleStatusPollingAndClosesOnCancel() = runBlocking {
+        val statusCalls = AtomicInteger(0)
+        val closed = AtomicBoolean(false)
+        val step = AtomicInteger(0)
+        val initialStatus = Status(
+            state = "registered",
+            nodeId = "id",
+            name = "me",
+            ip6 = "fd00::1",
+            network = null,
+            mapVersion = 1,
+            peers = emptyList(),
+            stats = NodeStats(0, 0, 0, 0, 0),
+            attempt = 0,
+            delayMs = 0,
+            code = null,
+        )
+
+        val events = Node.eventFlow(
+            subscribe = { 1L },
+            next = { _, _ ->
+                when (step.getAndIncrement()) {
+                    0, 1 -> throw LatchetException(STATUS_TIMEOUT, """{"code":"timeout","message":"idle","hint":""}""".toByteArray())
+                    2 -> """{"kind":"path","peer":"aa","path":"direct","rtt_ms":9}""".toByteArray()
+                    3 -> """{"kind":"udp_drop","reason":"receive_queue_full","peer":"aa","port":53,"ts":1700000002}""".toByteArray()
+                    4 -> """{"kind":"lagged","missed":5}""".toByteArray()
+                    else -> null
+                }
+            },
+            closeStream = { closed.set(true) },
+            fetchStatus = {
+                statusCalls.incrementAndGet()
+                initialStatus
+            },
+            isNodeClosed = { false },
+        ).take(4).toList()
+
+        assertEquals(1, statusCalls.get(), "idle timeouts and non-control/netmap events must not poll status()")
+        assertTrue(closed.get(), "cancelling collection must close the native event stream handle")
+        assertTrue(events[0] is NodeEvent.StateChanged)
+        assertEquals(NodeEvent.PathChanged("aa", "direct", 9L), events[1])
+        assertEquals(NodeEvent.UdpDrop("receive_queue_full", "aa", 53, 1700000002L), events[2])
+        assertEquals(NodeEvent.Lagged(5L), events[3])
     }
 }

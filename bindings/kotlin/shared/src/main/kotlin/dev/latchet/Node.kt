@@ -5,9 +5,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
@@ -286,6 +284,29 @@ class Node internal constructor(
         return result
     }
 
+    /**
+     * Opens a UDP association to an external target through a router member.
+     * The route must be in this node's route list and served by the router.
+     */
+    suspend fun dialUdpVia(router: String, target: String, port: Int, timeout: Duration? = null): UdpSocket {
+        open()
+        if (router.isBlank()) {
+            throw LatchetException.invalid("The router must not be empty.", "Pass the name of the member that routes the datagrams.")
+        }
+        requireTarget(target)
+        requirePort(port, "destination")
+        val routerBytes = router.toByteArray()
+        val targetBytes = target.toByteArray()
+        val deadline = ms(timeout)
+        val socket = blocking<Long>({ Native.udpSocketFree(it) }) {
+            Native.dialUdpVia(handle, routerBytes, targetBytes, port, deadline)
+        }
+        val result = UdpSocket(this, socket, Peer(name = target))
+        listeners.add(result)
+        if (closed.get()) result.close()
+        return result
+    }
+
     /** Finds the member behind a local address (`IP:PORT`) of an exposed connection. */
     suspend fun whois(address: String): Peer {
         open()
@@ -321,6 +342,12 @@ class Node internal constructor(
     /** The members this node can see. */
     suspend fun peers(): List<PeerStatus> = status().peers
 
+    /** The routes advertised by router members and visible to this node. */
+    suspend fun routes(): List<RouteInfo> {
+        open()
+        return RouteInfo.parseList(blockingCall { Native.routesJson(handle) })
+    }
+
     /**
      * Tells the node whether the app is in the foreground, in the background,
      * or silently suspended. Call it from the app's lifecycle callbacks; on
@@ -347,53 +374,39 @@ class Node internal constructor(
     }
 
     /**
-     * Reports what happens to the node: the control connection state changing,
-     * reconnects, members going online or offline, and the process resuming
-     * after it was suspended.
+     * Reports what happens to the node from the native event stream: control
+     * connection changes, network map updates, path switches, peer connections,
+     * UDP drops, ingress state, lag notices, and lifecycle compatibility events
+     * ([NodeEvent.StateChanged], [NodeEvent.Reconnecting],
+     * [NodeEvent.Reconnected], [NodeEvent.PeerChanged]).
      *
-     * The flow is cold and polls the node every [interval]; it ends when the node
-     * closes. A resume is detected as a gap in the polling: when the process was
-     * frozen (an app in the background) for more than a few intervals, a
-     * [NodeEvent.Resumed] comes first, then the state changes the node went
-     * through while catching up.
+     * The flow is cold and reads directly from a bounded native event stream
+     * without periodic polling; cancelling collection or closing the node
+     * closes the stream handle immediately.
      */
-    fun events(interval: Duration = 1.seconds): Flow<NodeEvent> = flow {
-        var previous: Status? = null
-        var wasDown = false
-        var last = System.currentTimeMillis()
-        val gap = maxOf(interval.inWholeMilliseconds * 5, 5_000L)
-        while (!isClosed) {
-            val status = try {
-                status()
-            } catch (e: LatchetException) {
-                if (isClosed) break
-                throw e
-            }
-            val now = System.currentTimeMillis()
-            // Wall time keeps running while the process is frozen; a monotonic
-            // clock may not.
-            if (now - last > gap) emit(NodeEvent.Resumed(now - last - interval.inWholeMilliseconds))
-            last = now
-            val before = previous
-            if (before == null || before.state != status.state) {
-                emit(NodeEvent.StateChanged(before?.state, status.state, status))
-                if (status.state == "reconnecting") emit(NodeEvent.Reconnecting(status.attempt, status.delayMs))
-                if (status.state != "registered" && before != null) wasDown = true
-                if (status.state == "registered" && wasDown) {
-                    wasDown = false
-                    emit(NodeEvent.Reconnected(status))
+    fun events(interval: Duration = 1.seconds): Flow<NodeEvent> {
+        // Kept for source compatibility; events are delivered directly from the native stream.
+        @Suppress("UNUSED_EXPRESSION")
+        interval
+        return eventFlow(
+            subscribe = {
+                open()
+                val streamHandle = Native.eventsSubscribe(handle)
+                val subscription = EventSubscription(this, streamHandle)
+                listeners.add(subscription)
+                if (closed.get()) {
+                    subscription.close()
+                    throw LatchetException.closed("node")
                 }
-            }
-            if (before != null) {
-                val old = before.peers.associateBy { it.peer.key }
-                for (peer in status.peers) {
-                    val was = old[peer.peer.key]?.online
-                    if (was != peer.online && (was != null || peer.online)) emit(NodeEvent.PeerChanged(peer.peer, peer.online))
-                }
-            }
-            previous = status
-            delay(interval.inWholeMilliseconds.milliseconds)
-        }
+                subscription
+            },
+            next = { subscription, timeoutMs ->
+                blockingCall { Native.eventsNext(subscription.handle, timeoutMs) }
+            },
+            closeStream = { subscription -> subscription.close() },
+            fetchStatus = { status() },
+            isNodeClosed = { isClosed },
+        )
     }
 
     internal fun forget(item: Closeable) {
@@ -434,6 +447,86 @@ class Node internal constructor(
                 throw LatchetException.invalid("\"$address\" is not host:port.", "Write the address like api:8000.")
             }
             return address.substring(0, cut).removePrefix("[").removeSuffix("]") to port
+        }
+
+        internal fun <S> eventFlow(
+            subscribe: suspend () -> S,
+            next: suspend (S, Int) -> ByteArray?,
+            closeStream: (S) -> Unit,
+            fetchStatus: suspend () -> Status,
+            isNodeClosed: () -> Boolean,
+        ): Flow<NodeEvent> = flow {
+            val subscription = try {
+                subscribe()
+            } catch (e: LatchetException) {
+                if (isNodeClosed() || e.code == "closed") return@flow
+                throw e
+            }
+            var previous: Status? = null
+            var wasDown = false
+            try {
+                val initial = try {
+                    fetchStatus()
+                } catch (e: LatchetException) {
+                    if (isNodeClosed() || e.code == "closed") return@flow
+                    throw e
+                }
+                emit(NodeEvent.StateChanged(null, initial.state, initial))
+                if (initial.state == "reconnecting") {
+                    emit(NodeEvent.Reconnecting(initial.attempt, initial.delayMs))
+                }
+                previous = initial
+
+                while (!isNodeClosed()) {
+                    val bytes = try {
+                        next(subscription, MAX_TIMEOUT_MS)
+                    } catch (e: LatchetException) {
+                        if (isNodeClosed() || e.code == "closed" || e.code == "cancelled") break
+                        if (e.isTimeout) continue
+                        throw e
+                    } ?: break
+
+                    val event = NodeEvent.parse(bytes)
+                    emit(event)
+
+                    if (event is NodeEvent.Control || event is NodeEvent.NetmapApplied) {
+                        val current = try {
+                            fetchStatus()
+                        } catch (e: LatchetException) {
+                            if (isNodeClosed() || e.code == "closed") break
+                            throw e
+                        }
+                        val before = previous
+                        if (before == null || before.state != current.state) {
+                            emit(NodeEvent.StateChanged(before?.state, current.state, current))
+                            if (current.state == "reconnecting") {
+                                emit(NodeEvent.Reconnecting(current.attempt, current.delayMs))
+                            }
+                            if (current.state != "registered" && before != null) wasDown = true
+                            if (current.state == "registered" && wasDown) {
+                                wasDown = false
+                                emit(NodeEvent.Reconnected(current))
+                            }
+                        }
+                        if (before != null) {
+                            val old = before.peers.associateBy { it.peer.key }
+                            for (peer in current.peers) {
+                                val was = old[peer.peer.key]?.online
+                                if (was != peer.online && (was != null || peer.online)) {
+                                    emit(NodeEvent.PeerChanged(peer.peer, peer.online))
+                                }
+                            }
+                        }
+                        previous = current
+                    }
+                }
+            } finally {
+                try {
+                    closeStream(subscription)
+                } catch (_: Throwable) {
+                    // Closing a stream that already ended or was torn down by Node.close is harmless.
+                }
+            }
         }
 
         private fun quote(text: String): String {
@@ -518,4 +611,20 @@ internal class ServiceHandles {
 
     @Synchronized
     fun takeAll(): List<Long> = handles.orEmpty().also { handles = null }
+}
+
+private class EventSubscription(
+    private val node: Node,
+    val handle: Long,
+) : Closeable {
+    private val closed = AtomicBoolean(false)
+
+    override fun close() {
+        if (closed.getAndSet(true)) return
+        try {
+            Native.eventsFree(handle)
+        } finally {
+            node.forget(this)
+        }
+    }
 }

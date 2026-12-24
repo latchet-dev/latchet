@@ -410,6 +410,31 @@ public final class Node: @unchecked Sendable {
         return result
     }
 
+    /// Opens a UDP association to an external target through a router member.
+    /// The route must be in this node's route list and served by the router.
+    public func dialUdpVia(router: String, target: String, port: Int, timeout: TimeInterval? = nil) async throws -> UdpSocket {
+        try ensureOpen()
+        if router.trimmingCharacters(in: .whitespaces).isEmpty {
+            throw LatchetError.invalid("The router must not be empty.", hint: "Pass the name of the member that routes the datagrams.")
+        }
+        try requireTarget(target)
+        try requirePort(port, "destination")
+        let handle = self.handle
+        let deadline = ms(timeout)
+        let socket: latchet_udp_socket = try await blocking(release: { latchet_udp_socket_free($0) }) {
+            var socket: latchet_udp_socket = 0
+            var error: UnsafeMutablePointer<CChar>?
+            let status = router.withCString { via in
+                target.withCString { latchet_dial_udp_via(handle, via, $0, UInt16(port), deadline, &socket, &error) }
+            }
+            try check(status, error)
+            return socket
+        }
+        let result = UdpSocket(node: self, handle: socket, peer: Peer(name: target))
+        adopt(result)
+        return result
+    }
+
     // MARK: Information
 
     /// Finds the member behind a local address (`IP:PORT`) of an exposed connection.
@@ -481,6 +506,21 @@ public final class Node: @unchecked Sendable {
         try await status().peers
     }
 
+    /// The routes advertised by router members and visible to this node.
+    public func routes() async throws -> [RouteInfo] {
+        try ensureOpen()
+        let handle = self.handle
+        let json: String = try await blocking {
+            var text: UnsafeMutablePointer<CChar>?
+            var error: UnsafeMutablePointer<CChar>?
+            let status = latchet_routes_json(handle, &text, &error)
+            let result = takeString(text)
+            try check(status, error)
+            return result ?? "[]"
+        }
+        return try RouteInfo.parseList(json: json)
+    }
+
     /// Tells the node whether the app is in the foreground, in the background,
     /// or silently suspended. Call it from the app's lifecycle callbacks
     /// (scene phase changes in SwiftUI, `didEnterBackground` and
@@ -508,64 +548,243 @@ public final class Node: @unchecked Sendable {
         try check(status, error)
     }
 
-    /// Reports what happens to the node: the control connection state
-    /// changing, reconnects, members going online or offline, and the process
-    /// resuming after it was suspended.
+    /// Reports what happens to the node from the native event stream: control
+    /// connection changes, network map updates, path switches, peer connections,
+    /// UDP drops, ingress state, lag notices, and lifecycle compatibility events
+    /// (`.stateChanged`, `.reconnecting`, `.reconnected`, `.peerChanged`).
     ///
-    /// The stream polls the node every `interval` seconds and ends when the node
-    /// closes or the consuming task is cancelled. A resume is detected as a gap
-    /// in the polling: when the process was frozen (an app in the background)
-    /// for more than a few intervals, `.resumed` comes first, then the state
-    /// changes the node went through while catching up.
+    /// Events are read directly from a bounded native event stream without
+    /// periodic polling. Cancelling the consuming task or closing the node
+    /// closes the stream handle immediately.
     public func events(interval: TimeInterval = 1) -> AsyncThrowingStream<NodeEvent, Error> {
+        // Kept for source compatibility; events are delivered directly from the native stream.
+        _ = interval
+        return Node.makeEventStream(
+            subscribe: {
+                try self.ensureOpen()
+                let nodeHandle = self.handle
+                let streamHandle: latchet_event_stream = try await blocking(release: { latchet_events_free($0) }) {
+                    var stream: latchet_event_stream = 0
+                    var error: UnsafeMutablePointer<CChar>?
+                    let status = latchet_events_subscribe(nodeHandle, &stream, &error)
+                    try check(status, error)
+                    return stream
+                }
+                let subscription = EventSubscription(node: self, handle: streamHandle)
+                self.adopt(subscription)
+                if self.isClosed {
+                    subscription.close()
+                    throw LatchetError.closed("node")
+                }
+                return subscription
+            },
+            next: { subscription, timeoutMs in
+                let streamHandle = subscription.handle
+                return try await blocking {
+                    var text: UnsafeMutablePointer<CChar>?
+                    var ended: Int32 = 0
+                    var error: UnsafeMutablePointer<CChar>?
+                    let status = latchet_events_next(streamHandle, timeoutMs, &text, &ended, &error)
+                    let payload = takeString(text)
+                    try check(status, error)
+                    return ended != 0 ? nil : payload
+                }
+            },
+            closeStream: { subscription in
+                subscription.close()
+            },
+            fetchStatus: {
+                try await self.status()
+            },
+            isNodeClosed: {
+                self.isClosed
+            }
+        )
+    }
+
+    static func makeEventStream<S: Sendable>(
+        subscribe: @escaping @Sendable () async throws -> S,
+        next: @escaping @Sendable (S, Int32) async throws -> String?,
+        closeStream: @escaping @Sendable (S) -> Void,
+        fetchStatus: @escaping @Sendable () async throws -> Status,
+        isNodeClosed: @escaping @Sendable () -> Bool
+    ) -> AsyncThrowingStream<NodeEvent, Error> {
         AsyncThrowingStream { continuation in
+            let slot = EventStreamSlot<S>(closeStream: closeStream)
             let task = Task {
+                let subscription: S
+                do {
+                    subscription = try await subscribe()
+                } catch {
+                    if isNodeClosed() || Task.isCancelled || (error as? LatchetError)?.code == "closed" {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                    return
+                }
+                guard slot.install(subscription) else {
+                    continuation.finish()
+                    return
+                }
+                defer { slot.cancel() }
+
                 var previous: Status?
                 var wasDown = false
-                var last = Date()
-                let gap = max(interval * 5, 5)
-                while !Task.isCancelled && !self.isClosed {
-                    let status: Status
+                do {
+                    let initial = try await fetchStatus()
+                    continuation.yield(.stateChanged(previous: nil, state: initial.state, status: initial))
+                    if initial.state == "reconnecting" {
+                        continuation.yield(.reconnecting(attempt: initial.attempt, delayMs: initial.delayMs))
+                    }
+                    previous = initial
+                } catch {
+                    if isNodeClosed() || Task.isCancelled || (error as? LatchetError)?.code == "closed" {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                    return
+                }
+
+                while !Task.isCancelled && !isNodeClosed() {
+                    let raw: String?
                     do {
-                        status = try await self.status()
+                        raw = try await next(subscription, maxTimeoutMs)
+                    } catch let error as LatchetError {
+                        if isNodeClosed() || Task.isCancelled || error.code == "closed" || error.code == "cancelled" {
+                            break
+                        }
+                        if error.isTimeout { continue }
+                        continuation.finish(throwing: error)
+                        return
+                    } catch is CancellationError {
+                        break
                     } catch {
-                        if self.isClosed || Task.isCancelled { break }
+                        if isNodeClosed() || Task.isCancelled { break }
                         continuation.finish(throwing: error)
                         return
                     }
-                    let now = Date()
-                    // Wall time keeps running while the process is frozen; a
-                    // monotonic clock may not.
-                    let elapsed = now.timeIntervalSince(last)
-                    if elapsed > gap { continuation.yield(.resumed(pausedMs: Int((elapsed - interval) * 1000))) }
-                    last = now
-                    if previous == nil || previous?.state != status.state {
-                        continuation.yield(.stateChanged(previous: previous?.state, state: status.state, status: status))
-                        if status.state == "reconnecting" {
-                            continuation.yield(.reconnecting(attempt: status.attempt, delayMs: status.delayMs))
-                        }
-                        if status.state != "registered" && previous != nil { wasDown = true }
-                        if status.state == "registered" && wasDown {
-                            wasDown = false
-                            continuation.yield(.reconnected(status))
-                        }
+                    guard let json = raw else { break }
+
+                    let event: NodeEvent
+                    do {
+                        event = try NodeEvent.parse(json: json)
+                    } catch {
+                        continuation.finish(throwing: error)
+                        return
                     }
-                    if let before = previous {
-                        var old: [String: Bool] = [:]
-                        for peer in before.peers { old[peer.peer.key] = peer.online }
-                        for peer in status.peers {
-                            let was = old[peer.peer.key]
-                            if was != peer.online && (was != nil || peer.online) {
-                                continuation.yield(.peerChanged(peer.peer, online: peer.online))
+                    continuation.yield(event)
+
+                    switch event {
+                    case .control, .netmapApplied:
+                        let current: Status
+                        do {
+                            current = try await fetchStatus()
+                        } catch {
+                            if isNodeClosed() || Task.isCancelled || (error as? LatchetError)?.code == "closed" {
+                                continuation.finish()
+                                return
+                            }
+                            continuation.finish(throwing: error)
+                            return
+                        }
+                        if previous == nil || previous?.state != current.state {
+                            continuation.yield(.stateChanged(previous: previous?.state, state: current.state, status: current))
+                            if current.state == "reconnecting" {
+                                continuation.yield(.reconnecting(attempt: current.attempt, delayMs: current.delayMs))
+                            }
+                            if current.state != "registered" && previous != nil { wasDown = true }
+                            if current.state == "registered" && wasDown {
+                                wasDown = false
+                                continuation.yield(.reconnected(current))
                             }
                         }
+                        if let before = previous {
+                            var old: [String: Bool] = [:]
+                            for peer in before.peers { old[peer.peer.key] = peer.online }
+                            for peer in current.peers {
+                                let was = old[peer.peer.key]
+                                if was != peer.online && (was != nil || peer.online) {
+                                    continuation.yield(.peerChanged(peer.peer, online: peer.online))
+                                }
+                            }
+                        }
+                        previous = current
+                    default:
+                        break
                     }
-                    previous = status
-                    try? await Task.sleep(nanoseconds: UInt64(max(interval, 0.01) * 1_000_000_000))
                 }
                 continuation.finish()
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                slot.cancel()
+                task.cancel()
+            }
+        }
+    }
+}
+
+private final class EventSubscription: @unchecked Sendable, Releasable {
+    private weak var node: Node?
+    let handle: latchet_event_stream
+    private let lock = NSLock()
+    private var closed = false
+
+    init(node: Node, handle: latchet_event_stream) {
+        self.node = node
+        self.handle = handle
+    }
+
+    deinit {
+        close()
+    }
+
+    func close() {
+        let first = lock.locked { () -> Bool in
+            let was = closed
+            closed = true
+            return !was
+        }
+        guard first else { return }
+        var error: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_events_close(handle, &error), error, "event stream")
+        node?.forget(self)
+    }
+}
+
+private final class EventStreamSlot<S: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private let closeStream: @Sendable (S) -> Void
+    private var subscription: S?
+    private var cancelled = false
+
+    init(closeStream: @escaping @Sendable (S) -> Void) {
+        self.closeStream = closeStream
+    }
+
+    func install(_ sub: S) -> Bool {
+        let shouldClose = lock.locked { () -> Bool in
+            if cancelled { return true }
+            subscription = sub
+            return false
+        }
+        if shouldClose {
+            closeStream(sub)
+            return false
+        }
+        return true
+    }
+
+    func cancel() {
+        let sub = lock.locked { () -> S? in
+            cancelled = true
+            let current = subscription
+            subscription = nil
+            return current
+        }
+        if let sub {
+            closeStream(sub)
         }
     }
 }

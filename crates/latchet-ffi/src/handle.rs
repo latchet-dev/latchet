@@ -9,10 +9,11 @@
 //! that was released earlier can never start addressing a different object.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use latchet::{ExposeHandle, ForwardHandle, Node, ProxyUrl, UdpListener, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 #[cfg(feature = "packet")]
@@ -56,6 +57,96 @@ impl std::fmt::Debug for StreamState {
     }
 }
 
+/// The underlying source of events for an event stream handle.
+pub(crate) enum EventSource {
+    /// A live subscription on a running node.
+    Live(latchet::EventStream),
+    /// A bounded broadcast channel used by unit tests to exercise the FFI
+    /// event stream without starting a network node.
+    #[cfg(test)]
+    Channel(tokio::sync::broadcast::Receiver<String>),
+}
+
+impl EventSource {
+    pub(crate) async fn recv_json(&mut self) -> Option<String> {
+        match self {
+            Self::Live(stream) => stream
+                .recv()
+                .await
+                .map(|event| crate::json::event_text(&event)),
+            #[cfg(test)]
+            Self::Channel(rx) => match rx.recv().await {
+                Ok(text) => Some(text),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    Some(format!("{{\"kind\":\"lagged\",\"missed\":{missed}}}"))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            },
+        }
+    }
+}
+
+/// State behind an event stream handle: the bounded receiver and close wake signal.
+pub(crate) struct EventStreamState {
+    pub(crate) source: tokio::sync::Mutex<EventSource>,
+    closed: AtomicBool,
+    wake: Notify,
+}
+
+impl EventStreamState {
+    pub(crate) fn new(stream: latchet::EventStream) -> Self {
+        Self {
+            source: tokio::sync::Mutex::new(EventSource::Live(stream)),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_channel(rx: tokio::sync::broadcast::Receiver<String>) -> Self {
+        Self {
+            source: tokio::sync::Mutex::new(EventSource::Channel(rx)),
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    /// Marks the stream closed and wakes any blocked `latchet_events_next` call.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    /// Waits for the next event JSON, or returns `None` when the stream ends or is closed.
+    pub(crate) async fn next_json(&self) -> Option<String> {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = tokio::select! {
+            biased;
+            _ = notified.as_mut() => return None,
+            guard = self.source.lock() => guard,
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = notified.as_mut() => None,
+            event = guard.recv_json() => event,
+        }
+    }
+}
+
+impl std::fmt::Debug for EventStreamState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStreamState").finish_non_exhaustive()
+    }
+}
+
 /// A local service handle: one of the three things a node can publish.
 ///
 /// The SDK handles are held, never read: dropping one is what stops the
@@ -90,6 +181,8 @@ pub(crate) enum Entry {
     UdpSocket(Arc<UdpSocket>),
     /// One TCP stream handed out as a descriptor.
     Stream(Arc<StreamState>),
+    /// One event stream subscription on a running node.
+    EventStream(Arc<EventStreamState>),
 }
 
 /// The handle table itself.
@@ -274,6 +367,26 @@ impl Registry {
             |entry| matches!(entry, Entry::Service(_)),
             |entry| match entry {
                 Entry::Service(service) => Some(service),
+                _ => None,
+            },
+        )
+    }
+
+    /// Looks up an event stream handle.
+    pub(crate) fn event_stream(&self, identifier: u64) -> Option<Arc<EventStreamState>> {
+        match self.entries.get(&identifier) {
+            Some(Entry::EventStream(stream)) => Some(Arc::clone(stream)),
+            _ => None,
+        }
+    }
+
+    /// Removes an event stream handle.
+    pub(crate) fn take_event_stream(&mut self, identifier: u64) -> Option<Arc<EventStreamState>> {
+        self.take_matching(
+            identifier,
+            |entry| matches!(entry, Entry::EventStream(_)),
+            |entry| match entry {
+                Entry::EventStream(stream) => Some(stream),
                 _ => None,
             },
         )
