@@ -1,13 +1,50 @@
 //! Application-facing sides of terminated flows.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, Notify};
+
+/// Shared wakeup queue recording which TCP sockets have application-side work.
+pub(crate) struct DirtyWake {
+    wake: Notify,
+    handles: Mutex<Vec<SocketHandle>>,
+}
+
+impl DirtyWake {
+    pub(crate) fn new() -> Self {
+        Self {
+            wake: Notify::new(),
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn mark(&self, handle: SocketHandle) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(handle);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn drain_into(&self, dst: &mut HashSet<SocketHandle>) {
+        let mut guard = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dst.extend(guard.drain(..));
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
+    }
+}
 
 /// One TCP connection terminated by the stack.
 ///
@@ -20,6 +57,8 @@ pub struct TcpFlow {
     remote: SocketAddr,
     stream: DuplexStream,
     abort: mpsc::Sender<()>,
+    handle: SocketHandle,
+    wake: Arc<DirtyWake>,
 }
 
 impl TcpFlow {
@@ -28,12 +67,16 @@ impl TcpFlow {
         remote: SocketAddr,
         stream: DuplexStream,
         abort: mpsc::Sender<()>,
+        handle: SocketHandle,
+        wake: Arc<DirtyWake>,
     ) -> Self {
         Self {
             local,
             remote,
             stream,
             abort,
+            handle,
+            wake,
         }
     }
 
@@ -55,6 +98,7 @@ impl TcpFlow {
     /// network stream for a flow.
     pub fn abort(self) {
         let _ = self.abort.try_send(());
+        self.wake.mark(self.handle);
         drop(self.stream);
     }
 }
@@ -183,52 +227,37 @@ pub(crate) async fn bridge(
     stream: DuplexStream,
     mut to_app: mpsc::Receiver<Vec<u8>>,
     from_app: mpsc::Sender<Vec<u8>>,
-    wake: Arc<Notify>,
+    handle: SocketHandle,
+    wake: Arc<DirtyWake>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut to_stack = Some(from_app);
-    let mut write_open = true;
-    loop {
-        if to_stack.is_none() && !write_open {
-            break;
-        }
-        tokio::select! {
-            read = reader.read(&mut buf), if to_stack.is_some() => {
-                match read {
-                    Ok(0) | Err(_) => {
-                        // The application closed its write side; forward the
-                        // half-close so the peer sees a FIN.
-                        to_stack = None;
-                        wake.notify_one();
-                    }
-                    Ok(n) => {
-                        if let Some(tx) = to_stack.as_ref() {
-                            if tx.send(buf[..n].to_vec()).await.is_err() {
-                                to_stack = None;
-                            }
-                            wake.notify_one();
-                        }
-                    }
-                }
+    // The directions run side by side: an application that stopped reading may
+    // be waiting for its own bytes to leave.
+    let outbound = async {
+        let from_app = from_app;
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf).await {
+            if from_app.send(buf[..n].to_vec()).await.is_err() {
+                break;
             }
-            data = to_app.recv(), if write_open => {
-                match data {
-                    Some(data) => {
-                        if writer.write_all(&data).await.is_err() {
-                            write_open = false;
-                        }
-                        // The stack may have room for more socket data now.
-                        wake.notify_one();
-                    }
-                    None => {
-                        let _ = writer.shutdown().await;
-                        write_open = false;
-                        wake.notify_one();
-                    }
-                }
-            }
+            wake.mark(handle);
         }
-    }
-    wake.notify_one();
+        // The application closed its write side; forward the half-close so the
+        // peer sees a FIN.
+        drop(from_app);
+        wake.mark(handle);
+    };
+    let inbound = async {
+        while let Some(data) = to_app.recv().await {
+            if writer.write_all(&data).await.is_err() {
+                break;
+            }
+            // The stack may have room for more socket data now.
+            wake.mark(handle);
+        }
+        let _ = writer.shutdown().await;
+        wake.mark(handle);
+    };
+    tokio::join!(outbound, inbound);
+    wake.mark(handle);
 }

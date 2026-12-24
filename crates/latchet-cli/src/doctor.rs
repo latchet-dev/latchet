@@ -890,6 +890,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     checks.extend(route_checks(&inputs.snapshot, mapped));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
+    checks.extend(exit_node_check(&inputs.snapshot));
     checks.extend(dns_checks(&inputs.snapshot));
     for check in &mut checks {
         if check.hint == ErrorCode::Timeout.hint() {
@@ -2144,6 +2145,23 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
     checks
 }
 
+/// Whether the exit node carries this machine's traffic, while it is asked to.
+fn exit_node_check(snapshot: &DoctorSnapshot) -> Option<Check> {
+    let exit = snapshot.status.exit_node.as_ref()?;
+    let line = format!("Exit node: {}", exit.status_line()?);
+    Some(if exit.state == "active" {
+        Check::ok("exit-node", format!("{line}."))
+    } else {
+        Check::warn(
+            "exit-node",
+            line,
+            String::from(
+                "Fix the reason given, or run latchet set exit-node off to use this machine's own connection.",
+            ),
+        )
+    })
+}
+
 /// The TUN address conflict checks.
 ///
 /// With TUN mode running the daemon's live findings are reported; without it the
@@ -2608,6 +2626,7 @@ mod tests {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         }
     }
 

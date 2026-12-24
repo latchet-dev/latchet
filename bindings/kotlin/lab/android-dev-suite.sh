@@ -8,6 +8,10 @@ set -uo pipefail
 
 : "${LATCHET_JOIN:?set LATCHET_JOIN}"
 WINDOW_SECONDS="${1:-${LATCHET_POWER_WINDOW_SECS:-600}}"
+if [[ ! "$WINDOW_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Invalid WINDOW_SECONDS: %s. Pass a positive integer.\n' "$WINDOW_SECONDS" >&2
+    exit 1
+fi
 ECHO_TARGET="${LATCHET_ECHO_TARGET:-rustecho}"
 ECHO_PORT="${LATCHET_ECHO_PORT:-9100}"
 MULTI_ENDPOINT="${LATCHET_MULTI_ENDPOINT:-1}"

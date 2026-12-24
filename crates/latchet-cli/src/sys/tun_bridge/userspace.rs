@@ -21,7 +21,7 @@ use latchet_proto::identity::NodeId;
 use latchet_proto::names::network_prefix;
 use latchet_tun::{lock_responder, LocalBlock};
 
-use super::exit::ExitRules;
+use super::exit::ExitNode;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
@@ -90,7 +90,7 @@ pub async fn start(
     let TunSettings {
         dns,
         control_host,
-        exit_mark,
+        exit,
         state_dir,
         ..
     } = settings;
@@ -204,7 +204,7 @@ pub async fn start(
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
-    let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
+    let exit = ExitNode::new(exit, bridge.device_name(), &SystemRunner);
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let attached = Attached {
@@ -243,7 +243,7 @@ struct Attached {
     name_sync: NameSync,
     responder: Arc<std::sync::Mutex<latchet_tun::Responder>>,
     listeners: Vec<JoinHandle<()>>,
-    exit: Option<ExitRules>,
+    exit: ExitNode,
 }
 
 impl Attached {
@@ -277,12 +277,10 @@ impl Attached {
     }
 
     fn apply_exit(&mut self) {
-        let Some(map) = self.node.netmap() else {
-            return;
-        };
-        if let Some(exit) = self.exit.as_mut() {
-            let transport = self.guard.transport_addresses(&map);
-            exit.set(super::exit::offered(&map), &transport, &SystemRunner);
+        if let Some(map) = self.node.netmap() {
+            let guard = &self.guard;
+            self.exit
+                .apply(&map, || guard.transport_addresses(&map), &SystemRunner);
         }
     }
 }
@@ -293,12 +291,21 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     attached.apply_exit();
     let mut events = attached.node.events();
     let mut lost6 = attached.guard.lost6();
+    let mut exit_clock = attached.exit.clock();
     let removed = super::device_removed(attached.bridge.device_name().to_owned());
     tokio::pin!(removed);
     loop {
         tokio::select! {
             _ = attached.bridge.closed() => break,
             () = &mut removed => break,
+            () = exit_clock.due() => {
+                if let Some(map) = attached.node.netmap() {
+                    let guard = &attached.guard;
+                    attached
+                        .exit
+                        .check(&map, || guard.transport_addresses(&map), &SystemRunner);
+                }
+            }
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();
@@ -332,9 +339,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     for listener in std::mem::take(&mut attached.listeners) {
         let _ = listener.await;
     }
-    if let Some(exit) = attached.exit.as_mut() {
-        exit.set(false, &[], &SystemRunner);
-    }
+    attached.exit.stop(&SystemRunner);
     if let Err(error) = attached.bridge.shutdown().await {
         warn!(error = %error.message, "TUN mode cleanup failed");
     }

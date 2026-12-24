@@ -150,7 +150,7 @@ commit it.
 
 Every failure is `latchet::Error` with `code: ErrorCode`, `message: String`,
 and `hint: String`. Match on `code` (`code.as_str()`); see
-[Handling errors](error-codes.md) and [Guardrails](guardrails.md).
+[Handling errors](error-codes.md).
 
 ## Size and memory
 

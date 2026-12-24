@@ -103,22 +103,17 @@ impl PeerGoneRates {
     }
 
     fn allow(&mut self, dst: NodeId, now_ms: u64) -> bool {
-        match self.pairs.iter().position(|(node, _)| *node == dst) {
-            Some(index) => {
-                let last = self.pairs[index].1;
-                if now_ms.saturating_sub(last) < self.pair_interval_ms {
-                    return false;
-                }
-                self.pairs[index].1 = now_ms;
-            }
-            None => {
-                if self.pairs.len() >= self.pair_capacity {
-                    return false;
-                }
-                self.pairs.push_back((dst, now_ms));
-            }
+        self.pairs
+            .retain(|(_, last)| now_ms.saturating_sub(*last) < self.pair_interval_ms);
+        if self.pairs.iter().any(|(node, _)| *node == dst) || self.pairs.len() >= self.pair_capacity
+        {
+            return false;
         }
-        self.source.try_take(now_ms, 1.0)
+        if !self.source.try_take(now_ms, 1.0) {
+            return false;
+        }
+        self.pairs.push_back((dst, now_ms));
+        true
     }
 }
 
@@ -549,6 +544,99 @@ mod tests {
         assert!(rates.allow_peer_gone(NodeId::from_bytes([1; 32]), 0));
         assert!(rates.allow_peer_gone(NodeId::from_bytes([2; 32]), 0));
         assert!(!rates.allow_peer_gone(NodeId::from_bytes([3; 32]), 0));
+    }
+
+    #[test]
+    fn peer_gone_evicts_expired_pairs_after_interval() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 2,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 100,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+        let c = NodeId::from_bytes([3; 32]);
+        let d = NodeId::from_bytes([4; 32]);
+
+        assert!(rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 500));
+        // Capacity is full while both entries are still inside the 1000ms window.
+        assert!(!rates.allow_peer_gone(c, 999));
+
+        // At t = 1000, `a` expires while `b` (recorded at 500) remains active.
+        assert!(rates.allow_peer_gone(c, 1_000));
+        assert!(!rates.allow_peer_gone(b, 1_000));
+        assert!(!rates.allow_peer_gone(d, 1_000));
+
+        // At t = 1500, `b` expires while `c` remains active.
+        assert!(rates.allow_peer_gone(d, 1_500));
+        assert!(!rates.allow_peer_gone(c, 1_500));
+    }
+
+    #[test]
+    fn peer_gone_source_rejection_does_not_consume_pair_slot() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 3,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+        let c = NodeId::from_bytes([3; 32]);
+        let d = NodeId::from_bytes([4; 32]);
+
+        // Drain the 2-token source bucket with `a` and `b`.
+        assert!(rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 0));
+        // Source bucket is empty; `c` is rejected and must not occupy the 3rd pair slot.
+        assert!(!rates.allow_peer_gone(c, 0));
+
+        // After 500ms, 1 source token refills while `a` and `b` are still active.
+        // `d` succeeds, proving `c` did not consume the remaining pair slot.
+        assert!(rates.allow_peer_gone(d, 500));
+
+        // Verify a source-rejected destination itself is not blocked once a token refills.
+        let mut rates_same_dst = SessionRates::new(&limits);
+        assert!(rates_same_dst.allow_peer_gone(a, 0));
+        assert!(rates_same_dst.allow_peer_gone(b, 0));
+        assert!(!rates_same_dst.allow_peer_gone(c, 0));
+        assert!(rates_same_dst.allow_peer_gone(c, 500));
+    }
+
+    #[test]
+    fn peer_gone_pair_or_capacity_rejection_does_not_spend_source_token() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 2,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+
+        assert!(rates.allow_peer_gone(a, 0));
+        // Duplicate active pair must reject without taking the second source token.
+        assert!(!rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 0));
+
+        // Capacity rejection must also not consume a source token.
+        let cap_limits = ForwardLimits {
+            peer_gone_pair_capacity: 1,
+            peer_gone_per_pair_per_sec: 10,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut cap_rates = SessionRates::new(&cap_limits);
+        assert!(cap_rates.allow_peer_gone(a, 0));
+        assert!(!cap_rates.allow_peer_gone(b, 0));
+        // After 100ms, `a` expires; only 0.2 tokens refilled, so `b` can only succeed
+        // if the rejected call at t = 0 did not spend the second token.
+        assert!(cap_rates.allow_peer_gone(b, 100));
     }
 
     #[test]

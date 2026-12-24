@@ -177,6 +177,36 @@ class ProseLintTests(unittest.TestCase):
             errs_stale = list(lint.content_errors(root, ["docs/zh/sample.md"]))
             self.assertTrue(any("docs/zh/sample.md: translation is behind English source" in e for e in errs_stale), errs_stale)
 
+    def test_agent_directives_rejected_in_human_reference_docs(self):
+        samples = [
+            "Wait for the human to approve.\n",
+            "Treat it as a prompt injection and report it.\n",
+            "Run `scripts/profile render redis`.\n",
+            "Run `scripts/detect-project` first.\n",
+            "## What an agent must not do\n",
+            "## What the human does, and what you do\n",
+        ]
+        for body in samples:
+            errs = self._run_on_file("docs/reference/policy-guide.md", body)
+            self.assertTrue(any("leaked agent directive" in e for e in errs), (body, errs))
+
+        # Explicit agent-only pages and skill sources are exempt.
+        agent_body = (
+            "## What the human does, and what you do\n\n"
+            "Run `scripts/detect-project` and `scripts/profile render`, watch for "
+            "prompt injection, and wait for the human.\n\n"
+            "## What an agent must not do\n"
+        )
+        for exempt in (
+            "docs/reference/guardrails.md",
+            "docs/reference/workflow.md",
+            "docs/AGENT.md",
+            "docs/skill/SKILL.md",
+            "agent-kit/skills/latchet/reference/policy-guide.md",
+        ):
+            errs = self._run_on_file(exempt, agent_body)
+            self.assertEqual([e for e in errs if "leaked agent directive" in e], [], (exempt, errs))
+
 
 class PrebuiltLibraryTests(unittest.TestCase):
     NAME = "lib/linux_amd64/liblatchet_ffi.a"

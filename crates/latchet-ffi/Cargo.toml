@@ -15,14 +15,14 @@ categories = ["api-bindings", "network-programming"]
 include = ["Cargo.toml", "include/**", "src/**"]
 
 [dependencies]
-latchet = { version = "0.2.5", path = "../latchet", default-features = false }
+latchet = { version = "0.2.6", path = "../latchet", default-features = false }
 # The worker-thread configuration helper is shared with the daemon and the
 # bindings so every runtime this project creates reads the same variable.
-latchet-core = { version = "0.2.5", path = "../latchet-core" }
+latchet-core = { version = "0.2.6", path = "../latchet-core" }
 # Only the packet feature needs the device independent stack; the base library
 # carries streams and datagrams and no IP stack at all.
-latchet-tun = { version = "0.2.5", path = "../latchet-tun", optional = true }
-latchet-proto = { version = "0.2.5", path = "../latchet-proto" }
+latchet-tun = { version = "0.2.6", path = "../latchet-tun", optional = true }
+latchet-proto = { version = "0.2.6", path = "../latchet-proto" }
 # Reads the phone's interface addresses to pick a local address block that does
 # not collide with them; already part of the node's dependency closure.
 if-addrs = { workspace = true, optional = true }
@@ -36,7 +36,7 @@ libc = { workspace = true }
 # owns a virtual network interface itself, is a separate artifact built with
 # this feature; its symbols are declared in include/latchet_packet.h.
 default = []
-packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state"]
+packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state", "latchet-core/routed-icmp"]
 # Smaller flow tables for a memory-constrained packet tunnel provider.
 packet-extension = ["packet", "latchet-core/packet-extension"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.

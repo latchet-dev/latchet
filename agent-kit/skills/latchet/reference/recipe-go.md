@@ -7,7 +7,7 @@ This recipe adds one node to a Go HTTP service and publishes the port it serves.
 Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 
 ```sh
-go get latchet.dev/latchet@v0.2.5
+go get latchet.dev/latchet@v0.2.6
 ```
 
 The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. Releases after `v0.2.3` also build with `CGO_ENABLED=0`, without the library and without a C compiler. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
@@ -144,7 +144,7 @@ deny test:
 }
 ```
 
-Submit the draft as a proposal under **Access** in the panel or through the API, and follow the [review steps](workflow.md#5-hand-the-draft-to-the-human).
+Submit the draft as a proposal under **Access** in the panel or through the API. A person reviews the diff and selects **Approve and apply** (see [Policy guide](policy-guide.md#how-to-draft)).<!-- agent-only --> Follow the [review steps](workflow.md#5-hand-the-draft-to-the-human).<!-- /agent-only -->
 
 ## 6. Verify
 
@@ -167,13 +167,13 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.5` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
+| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.6` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
 | `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](api-go.md#builds) |
 | `undefined reference to 'fstat64'` (or `open64`, `mmap64`) when linking | the build image uses musl (Alpine) | build on a glibc image such as `golang:1.25-bookworm` |
 | `exec /app: no such file or directory` at start | the runtime image has no glibc (Alpine, `scratch`) | run on `debian:bookworm-slim` or another glibc image |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
-| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
+| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | add a rule for this source, destination and port and have it approved; do not widen the bind or add a tunnel |
 | `port_not_published` | the destination does not publish the port | publish it on the destination, or dial the port it does serve |
 | the node changes name after a restart | no `StateDir`, so the identity is new each time | give the process a state directory outside the repository |

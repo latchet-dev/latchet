@@ -19,7 +19,7 @@ kubectl create namespace latchet-system
 printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
   --from-file=LATCHET_JOIN=/dev/stdin
 helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
-  --version 0.2.5 --namespace latchet-system
+  --version 0.2.6 --namespace latchet-system
 ```
 
 ## Key values
@@ -27,9 +27,9 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | Value | Default | Description |
 |---|---|---|
 | `image.repository` | `ghcr.io/latchet-dev/latchet-operator` | Operator image repository |
-| `image.tag` | `Chart.appVersion` (`0.2.5`) | Operator image tag |
+| `image.tag` | `Chart.appVersion` (`0.2.6`) | Operator image tag |
 | `proxyImage.repository` | `ghcr.io/latchet-dev/latchet` | Proxy node image repository |
-| `proxyImage.tag` | `Chart.appVersion` (`0.2.5`) | Proxy node image tag |
+| `proxyImage.tag` | `Chart.appVersion` (`0.2.6`) | Proxy node image tag |
 | `clusterName` | `default` | Cluster name reported in proxy hostnames (`k8s-svc:<cluster>/<ns>/<svc>`) |
 | `watchNamespace` | `""` | Empty watches all namespaces; set one namespace to restrict RBAC to a `Role` |
 | `joinSecret.name` | `latchet-operator-join` | Pre-created Secret holding the reusable ephemeral join key |

@@ -2,9 +2,9 @@
 # builds from scripts/build-images.sh).
 #
 # Compose project: latchet-package
-# Images:          ghcr.io/latchet-dev/latchet-server:0.2.5,
-#                  ghcr.io/latchet-dev/latchet-relay:0.2.5,
-#                  ghcr.io/latchet-dev/latchet:0.2.5 (optional tun profile)
+# Images:          ghcr.io/latchet-dev/latchet-server:0.2.6,
+#                  ghcr.io/latchet-dev/latchet-relay:0.2.6,
+#                  ghcr.io/latchet-dev/latchet:0.2.6 (optional tun profile)
 # Host ports:      7300/tcp (control plane), 7301/udp+tcp (relay via host network)
 # Exec CLI port:   7302/tcp (optional tun profile daemon)
 # Data directory:  named volumes latchet-server-data and latchet-relay-data
@@ -20,7 +20,7 @@ name: latchet-package
 
 services:
   server:
-    image: ghcr.io/latchet-dev/latchet-server:0.2.5
+    image: ghcr.io/latchet-dev/latchet-server:0.2.6
     container_name: latchet-package-server
     restart: unless-stopped
     command: ["--data", "/data", "run"]
@@ -30,7 +30,7 @@ services:
       - latchet-server-data:/data
 
   relay:
-    image: ghcr.io/latchet-dev/latchet-relay:0.2.5
+    image: ghcr.io/latchet-dev/latchet-relay:0.2.6
     container_name: latchet-package-relay
     restart: unless-stopped
     # Host networking avoids per-packet NAT and conntrack table overhead on UDP.
@@ -55,7 +55,7 @@ services:
   # The 0.2.0 CLI wrote this volume as uid 10001. Transfer ownership
   # before starting the TUN daemon without filesystem capabilities.
   tun-state:
-    image: ghcr.io/latchet-dev/latchet:0.2.5
+    image: ghcr.io/latchet-dev/latchet:0.2.6
     profiles: ["tun"]
     user: "0"
     network_mode: none
@@ -74,7 +74,7 @@ services:
   # no-new-privileges enabled. Attach other containers with
   # `network_mode: service:cli-tun` to share this TUN interface and DNS.
   cli-tun:
-    image: ghcr.io/latchet-dev/latchet:0.2.5
+    image: ghcr.io/latchet-dev/latchet:0.2.6
     container_name: latchet-package-cli
     depends_on:
       tun-state:

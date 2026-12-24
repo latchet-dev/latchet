@@ -18,10 +18,12 @@ include = ["Cargo.toml", "build.rs", "src/**"]
 default = []
 # Cross-organization connector enforcement; omitted from language SDKs.
 cross-org = ["latchet-proto/cross-org"]
+# Sending an ICMP echo through a router; the daemon and mobile packet mode use it.
+routed-icmp = ["latchet-proto/daemon"]
 # Daemon-only capabilities (local proxy, PROXY protocol v2, Unix socket forwarding,
-# routed ICMP echo/probe, firewall bypass marks, reinstall recovery, TUN state).
+# serving routed ICMP echo/probe, firewall bypass marks, reinstall recovery, TUN state).
 # Enabled by latchet-cli, latchet-server, and fuzzers; omitted from language SDKs.
-daemon = ["latchet-proto/daemon", "router", "tun-state"]
+daemon = ["routed-icmp", "router", "tun-state"]
 # Serving routed VIA requests (router role); enabled by the Rust SDK default and the
 # daemon, omitted from language bindings that do not expose the router role.
 router = []
@@ -33,8 +35,8 @@ packet-extension = []
 transport-probe = []
 
 [dependencies]
-latchet-proto = { version = "0.2.5", path = "../latchet-proto" }
-latchet-sys = { version = "0.2.5", path = "../latchet-sys" }
+latchet-proto = { version = "0.2.6", path = "../latchet-proto" }
+latchet-sys = { version = "0.2.6", path = "../latchet-sys" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
