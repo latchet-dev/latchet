@@ -586,9 +586,10 @@ async fn run_udp_batched(inner: Arc<RelayInner>, udp: Arc<UdpSocket>) {
                         match handle_message(&inner, slice, source, Transport::Udp, None) {
                             Next::Nothing => {}
                             Next::Reply(reply) => {
-                                // Handshake replies are rare and small; they do
-                                // not need batching.
-                                let _ = udp.send_to(&reply, udp_target(is_ipv6, source)).await;
+                                // Defer reply sends until after the zero-copy
+                                // forwarding batch is flushed so a reply syscall
+                                // never stalls queued forwards.
+                                owned_outbox.push((reply, source));
                             }
                             Next::ForwardSlice { to, start, end } => {
                                 // The header of the message was rewritten in
@@ -914,9 +915,24 @@ async fn run_housekeeping(inner: Arc<RelayInner>) {
             _ = ticker.tick() => {
                 let now_ms = inner.clock.now_millis();
                 let unix_secs = inner.clock.unix_secs();
-                let expired = {
+                let (expired, due) = {
                     let mut state = inner.lock();
-                    state.sessions.expire(now_ms, inner.expiry_ms, unix_secs)
+                    let expired = state.sessions.expire(now_ms, inner.expiry_ms, unix_secs);
+                    let live: Vec<_> = state
+                        .sessions
+                        .networks_in_use()
+                        .copied()
+                        .collect();
+                    state.networks.prune(&live, now_ms);
+                    state.preauth.expire(now_ms);
+                    let due = state.probes.take_due(now_ms);
+                    // An echo goes out only while the session that asked for it
+                    // still exists.
+                    let due = due
+                        .into_iter()
+                        .filter(|due| state.sessions.get(&due.session).is_some())
+                        .collect::<Vec<_>>();
+                    (expired, due)
                 };
                 for session in &expired {
                     close_outbound(session);
@@ -924,25 +940,6 @@ async fn run_housekeeping(inner: Arc<RelayInner>) {
                 if !expired.is_empty() {
                     debug!(count = expired.len(), "relay expired sessions");
                 }
-                {
-                    let mut state = inner.lock();
-                    let live: Vec<_> = state
-                        .sessions
-                        .networks_in_use()
-                        .copied()
-                        .collect();
-                    state.networks.prune(&live, now_ms);
-                }
-                let due = {
-                    let mut state = inner.lock();
-                    state.preauth.expire(now_ms);
-                    let due = state.probes.take_due(now_ms);
-                    // An echo goes out only while the session that asked for it
-                    // still exists.
-                    due.into_iter()
-                        .filter(|due| state.sessions.get(&due.session).is_some())
-                        .collect::<Vec<_>>()
-                };
                 send_nat_probe_echoes(&inner, &due).await;
             }
         }
@@ -1057,91 +1054,267 @@ fn handle_message(
     }
     let key = SourceAddr::new(transport, source);
     let type_byte = buffer[0];
-    let mut state = inner.lock();
-    // A session that has outlived its timeout is removed before anything else,
-    // so a message is never accepted on a session whose expiry has passed, even
-    // when the housekeeping task has not run yet.
-    if let Some(expired) = state
-        .sessions
-        .remove_expired(&key, now_ms, inner.expiry_ms, unix_secs)
-    {
+    match type_byte {
+        latchet_proto::relay::RELAY_HELLO => {
+            return handle_hello(inner, buffer, source, observed, key, now_ms, unix_secs);
+        }
+        latchet_proto::relay::RELAY_AUTH => {
+            return handle_auth(
+                inner, buffer, source, observed, key, now_ms, unix_secs, transport, tcp,
+            );
+        }
+        _ => {}
+    }
+    let (next, expired) = {
+        let mut state = inner.lock();
+        // A session that has outlived its timeout is removed before anything else,
+        // so a message is never accepted on a session whose expiry has passed, even
+        // when the housekeeping task has not run yet.
+        let expired = state
+            .sessions
+            .remove_expired(&key, now_ms, inner.expiry_ms, unix_secs);
+        let State {
+            sessions,
+            preauth,
+            networks,
+            total,
+            probes,
+            ..
+        } = &mut *state;
+
+        let next = if sessions.get(&key).is_some() {
+            handle_session_message(
+                inner, sessions, networks, total, probes, buffer, observed, key, now_ms, unix_secs,
+            )
+        } else {
+            // Nothing here has proven the source address yet, so only the coarse
+            // global bound is charged: an off-path spoofer must not be able to
+            // empty a real client's per-source buckets.
+            if !preauth.allow_unproven(now_ms) {
+                debug!(?source, type_byte, "relay preauth: unproven datagram limit");
+            }
+            Next::Nothing
+        };
+        (next, expired)
+    };
+    if let Some(expired) = expired {
         close_outbound(&expired);
     }
-    let State {
-        sessions,
-        preauth,
-        networks,
-        total,
-        probes,
-        ..
-    } = &mut *state;
+    next
+}
 
-    if sessions.get(&key).is_some() {
-        handle_session_message(
-            inner, sessions, networks, total, probes, buffer, observed, key, now_ms, unix_secs, tcp,
-        )
-    } else {
-        // Nothing here has proven the source address yet, so only the coarse
-        // global bound is charged: an off-path spoofer must not be able to
-        // empty a real client's per-source buckets.
-        if !preauth.allow_unproven(now_ms) {
-            debug!(?source, type_byte, "relay preauth: unproven datagram limit");
-            return Next::Nothing;
-        }
-        match type_byte {
-            latchet_proto::relay::RELAY_HELLO => {
-                let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
-                    debug!(
-                        ?source,
-                        len = buffer.len(),
-                        "relay preauth: undecodable HELLO"
-                    );
-                    return Next::Nothing;
-                };
-                // The answer is a stateless cookie; it costs no per-source
-                // state, so the per-source hello budget is not spent here.
-                encode(RelayMessage::Challenge(
-                    inner.auth.challenge(observed, hello, unix_secs),
-                ))
+enum AuthGate {
+    Drop,
+    BadCookie,
+    Verify { preauth: bool },
+}
+
+enum InsertOutcome {
+    Drop,
+    RateLimited,
+    Ok {
+        node: NodeId,
+        replaced: [Option<Box<Session>>; 2],
+    },
+}
+
+fn handle_hello(
+    inner: &RelayInner,
+    buffer: &[u8],
+    source: SocketAddr,
+    observed: EndpointAddr,
+    key: SourceAddr,
+    now_ms: u64,
+    unix_secs: u64,
+) -> Next {
+    let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
+        debug!(
+            ?source,
+            len = buffer.len(),
+            "relay preauth: undecodable HELLO"
+        );
+        return Next::Nothing;
+    };
+    let (allowed, expired) = {
+        let mut state = inner.lock();
+        let expired = state
+            .sessions
+            .remove_expired(&key, now_ms, inner.expiry_ms, unix_secs);
+        let allowed = if let Some(session) = state.sessions.get_mut(&key) {
+            session.touch(now_ms);
+            if !session.rates_mut().allow_packet(now_ms, 0) {
+                debug!(
+                    node = %session.node().short(),
+                    "relay dropped a message above the session packet limit"
+                );
+                false
+            } else {
+                true
             }
-            latchet_proto::relay::RELAY_AUTH => {
-                let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
-                    return Next::Nothing;
-                };
-                // The cookie is cheap and proves the address, so the per-source
-                // buckets start being charged only from this point on. The
-                // compact refusal fits within the request budget.
-                if !inner.auth.cookie_proven(observed, &auth, unix_secs) {
-                    return auth_error(auth.nonce, AuthErrCode::BadCookie);
-                }
-                let Some(entry) = preauth.entry(source.ip(), now_ms) else {
+        } else if !state.preauth.allow_unproven(now_ms) {
+            debug!(
+                ?source,
+                type_byte = latchet_proto::relay::RELAY_HELLO,
+                "relay preauth: unproven datagram limit"
+            );
+            false
+        } else {
+            true
+        };
+        (allowed, expired)
+    };
+    if let Some(expired) = expired {
+        close_outbound(&expired);
+    }
+    if !allowed {
+        return Next::Nothing;
+    }
+    // The answer is a stateless cookie; it costs no per-source state and does
+    // not need the global state lock.
+    encode(RelayMessage::Challenge(
+        inner.auth.challenge(observed, hello, unix_secs),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_auth(
+    inner: &RelayInner,
+    buffer: &[u8],
+    source: SocketAddr,
+    observed: EndpointAddr,
+    key: SourceAddr,
+    now_ms: u64,
+    unix_secs: u64,
+    transport: Transport,
+    tcp: Option<&Arc<OutQueue>>,
+) -> Next {
+    let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
+        return Next::Nothing;
+    };
+    // The cookie is cheap and stateless; check it outside the state lock so
+    // only a source that proved its address can spend per-source or session
+    // auth budgets.
+    let cookie_ok = inner.auth.cookie_proven(observed, &auth, unix_secs);
+
+    let (gate, expired) = {
+        let mut state = inner.lock();
+        let expired = state
+            .sessions
+            .remove_expired(&key, now_ms, inner.expiry_ms, unix_secs);
+        let gate = if let Some(session) = state.sessions.get_mut(&key) {
+            session.touch(now_ms);
+            if !session.rates_mut().allow_packet(now_ms, 0) {
+                debug!(
+                    node = %session.node().short(),
+                    "relay dropped a message above the session packet limit"
+                );
+                AuthGate::Drop
+            } else if !cookie_ok {
+                AuthGate::BadCookie
+            } else if !session.rates_mut().allow_auth(now_ms) {
+                AuthGate::Drop
+            } else {
+                AuthGate::Verify { preauth: false }
+            }
+        } else if !state.preauth.allow_unproven(now_ms) {
+            debug!(
+                ?source,
+                type_byte = latchet_proto::relay::RELAY_AUTH,
+                "relay preauth: unproven datagram limit"
+            );
+            AuthGate::Drop
+        } else if !cookie_ok {
+            AuthGate::BadCookie
+        } else {
+            match state.preauth.entry(source.ip(), now_ms) {
+                None => {
                     debug!(?source, "relay preauth: no limiter entry");
-                    return Next::Nothing;
-                };
-                if !entry.take_datagram(now_ms) {
-                    debug!(?source, type_byte, "relay preauth: datagram limit");
-                    return Next::Nothing;
+                    AuthGate::Drop
                 }
-                if !entry.auth_allowed(now_ms) {
-                    return Next::Nothing;
-                }
-                match inner.auth.verify(observed, &auth, unix_secs) {
-                    Ok(grant) => insert_session(
-                        inner, sessions, networks, key, grant, auth.nonce, observed, now_ms,
-                        transport, tcp,
-                    ),
-                    Err(code) => {
-                        // Only a source that answered the cookie challenge can be
-                        // locked out: a spoofed datagram must not spend the real
-                        // client's failure budget.
-                        if records_auth_failure(code) {
-                            entry.record_auth_failure(now_ms);
-                        }
-                        auth_error(auth.nonce, code)
+                Some(entry) => {
+                    if !entry.take_datagram(now_ms) {
+                        debug!(
+                            ?source,
+                            type_byte = latchet_proto::relay::RELAY_AUTH,
+                            "relay preauth: datagram limit"
+                        );
+                        AuthGate::Drop
+                    } else if !entry.auth_allowed(now_ms) {
+                        AuthGate::Drop
+                    } else {
+                        AuthGate::Verify { preauth: true }
                     }
                 }
             }
-            _ => Next::Nothing,
+        };
+        (gate, expired)
+    };
+    if let Some(expired) = expired {
+        close_outbound(&expired);
+    }
+
+    let is_preauth = match gate {
+        AuthGate::Drop => return Next::Nothing,
+        AuthGate::BadCookie => return auth_error(auth.nonce, AuthErrCode::BadCookie),
+        AuthGate::Verify { preauth } => preauth,
+    };
+
+    // Run both Ed25519 verifications outside the global state lock.
+    let grant = match inner.auth.verify_after_cookie(&auth, unix_secs) {
+        Ok(grant) => grant,
+        Err(code) => {
+            // Only a pre-auth source that answered the cookie challenge can be
+            // locked out: a spoofed datagram must not spend the real client's
+            // failure budget.
+            if is_preauth && records_auth_failure(code) {
+                let mut state = inner.lock();
+                if let Some(entry) = state.preauth.entry(source.ip(), now_ms) {
+                    entry.record_auth_failure(now_ms);
+                }
+            }
+            return auth_error(auth.nonce, code);
+        }
+    };
+
+    if tcp.is_some_and(|queue| queue.is_closed()) {
+        return Next::Nothing;
+    }
+
+    let (outcome, commit_expired) = {
+        let mut state = inner.lock();
+        // Re-check expiry atomically in case the session expired while
+        // verification ran unlocked.
+        let commit_expired =
+            state
+                .sessions
+                .remove_expired(&key, now_ms, inner.expiry_ms, unix_secs);
+        let State {
+            sessions, networks, ..
+        } = &mut *state;
+        let outcome = insert_session(
+            inner, sessions, networks, key, grant, now_ms, transport, tcp,
+        );
+        (outcome, commit_expired)
+    };
+    if let Some(expired) = commit_expired {
+        close_outbound(&expired);
+    }
+
+    match outcome {
+        InsertOutcome::Drop => Next::Nothing,
+        InsertOutcome::RateLimited => auth_error(auth.nonce, AuthErrCode::RateLimited),
+        InsertOutcome::Ok { node, replaced } => {
+            for session in replaced.into_iter().flatten() {
+                // Re-authenticating on the same connection must not close it.
+                let same_connection = match (session.outbound(), tcp) {
+                    (Outbound::Tcp(old), Some(queue)) => Arc::ptr_eq(old, queue),
+                    _ => false,
+                };
+                if !same_connection {
+                    close_outbound(&session);
+                }
+            }
+            auth_ok(inner, node, auth.nonce, observed)
         }
     }
 }
@@ -1249,7 +1422,6 @@ fn handle_session_message(
     key: SourceAddr,
     now_ms: u64,
     unix_secs: u64,
-    tcp: Option<&Arc<OutQueue>>,
 ) -> Next {
     let type_byte = buffer[0];
     // Every message from an authenticated node costs one packet token. Without
@@ -1303,45 +1475,6 @@ fn handle_session_message(
             }
             Next::Nothing
         }
-        latchet_proto::relay::RELAY_HELLO => {
-            let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
-                return Next::Nothing;
-            };
-            encode(RelayMessage::Challenge(
-                inner.auth.challenge(observed, hello, unix_secs),
-            ))
-        }
-        latchet_proto::relay::RELAY_AUTH => {
-            let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
-                return Next::Nothing;
-            };
-            // The cookie comes first so that only a source that proved the
-            // address can spend the session's budget.
-            if !inner.auth.cookie_proven(observed, &auth, unix_secs) {
-                return auth_error(auth.nonce, AuthErrCode::BadCookie);
-            }
-            if !sessions
-                .get_mut(&key)
-                .is_some_and(|session| session.rates_mut().allow_auth(now_ms))
-            {
-                return Next::Nothing;
-            }
-            match inner.auth.verify(observed, &auth, unix_secs) {
-                Ok(grant) => insert_session(
-                    inner,
-                    sessions,
-                    networks,
-                    key,
-                    grant,
-                    auth.nonce,
-                    observed,
-                    now_ms,
-                    key.transport(),
-                    tcp,
-                ),
-                Err(code) => auth_error(auth.nonce, code),
-            }
-        }
         _ => Next::Nothing,
     }
 }
@@ -1353,22 +1486,16 @@ fn insert_session(
     networks: &mut NetworkTable,
     key: SourceAddr,
     grant: crate::auth::Grant,
-    nonce: Nonce,
-    observed: EndpointAddr,
     now_ms: u64,
     transport: Transport,
     tcp: Option<&Arc<OutQueue>>,
-) -> Next {
+) -> InsertOutcome {
     let outbound = match transport {
         Transport::Udp => Outbound::Udp,
         Transport::Tcp => match tcp {
             Some(queue) => Outbound::Tcp(Arc::clone(queue)),
-            None => return Next::Nothing,
+            None => return InsertOutcome::Drop,
         },
-    };
-    let keep = match &outbound {
-        Outbound::Tcp(queue) => Some(Arc::clone(queue)),
-        Outbound::Udp => None,
     };
     // Re-authentication of the same identity preserves the transport and rate limits.
     if let Some(existing) = sessions.get_mut(&key) {
@@ -1384,7 +1511,10 @@ fn insert_session(
                 expires_at = grant.exp,
                 "relay session refreshed"
             );
-            return auth_ok(inner, grant.node, nonce, observed);
+            return InsertOutcome::Ok {
+                node: grant.node,
+                replaced: [None, None],
+            };
         }
     }
     // The network comes from the ticket that just verified, so this is the
@@ -1407,7 +1537,7 @@ fn insert_session(
             live = live_in_net,
             "relay refused AUTH above the per-network session limit"
         );
-        return auth_error(nonce, AuthErrCode::RateLimited);
+        return InsertOutcome::RateLimited;
     }
     let mut session = Session::new(
         grant.node,
@@ -1420,24 +1550,17 @@ fn insert_session(
     session.set_multihop(grant.mh, grant.cp);
     session.set_shared_into(grant.exp, grant.xn);
     match sessions.insert(key, session) {
-        Inserted::Full => auth_error(nonce, AuthErrCode::RateLimited),
+        Inserted::Full => InsertOutcome::RateLimited,
         Inserted::Ok(removed) => {
-            for replaced in removed.into_iter().flatten() {
-                // Re-authenticating on the same connection must not close it.
-                let same_connection = match (replaced.outbound(), &keep) {
-                    (Outbound::Tcp(old), Some(queue)) => Arc::ptr_eq(old, queue),
-                    _ => false,
-                };
-                if !same_connection {
-                    close_outbound(&replaced);
-                }
-            }
             debug!(
                 node = %grant.node,
                 source = ?key,
                 "relay session authenticated"
             );
-            auth_ok(inner, grant.node, nonce, observed)
+            InsertOutcome::Ok {
+                node: grant.node,
+                replaced: removed,
+            }
         }
     }
 }
