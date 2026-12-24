@@ -283,10 +283,11 @@ access (`network_mode: host`) and container-only access
 
 ## Declarative node configuration
 
-`latchet up` accepts exposed ports, local forwards, and router consent
-declaratively through a config file (`--config <path>` / `LATCHET_CONFIG`), flags
-(`--expose`, `--forward`, `--router`), or environment variables
-(`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`). The same file can also
+`latchet up` accepts exposed ports, local forwards, router consent, and
+peer-relay hosting preference declaratively through a config file
+(`--config <path>` / `LATCHET_CONFIG`), flags (`--expose`, `--forward`,
+`--router`, `--relay=on|off`), or environment variables (`LATCHET_EXPOSE`,
+`LATCHET_FORWARD`, `LATCHET_ROUTER`, `LATCHET_RELAY`). The same file can also
 turn on the [local proxy](local-proxy.md) (`local-proxy`, `LATCHET_LOCAL_PROXY`).
 
 ### File and environment formats
@@ -299,14 +300,16 @@ A config file is at most 64 KiB (`65,536` bytes) of UTF-8 text in either format:
   * `forward <local-port> <target> [--udp] [--via <node>]`
   * `forward --unix <path> <node>:<port>`
   * `router on|off`
+  * `relay on|off`
   * `local-proxy [<address>:<port>]`
 * **JSON format** (when the first non-whitespace byte is `{`): an object with
-  optional keys `expose`, `forward`, `router`, and `local_proxy` (`true` or an
-  address). Unknown fields are rejected.
+  optional keys `expose`, `forward`, `router`, `relay`, and `local_proxy`
+  (`true` or an address). Unknown fields are rejected.
 
 In `LATCHET_EXPOSE` and `LATCHET_FORWARD`, separate multiple entries with `;` or
 newlines so commas remain available for port lists (`8080,8081`).
-`LATCHET_ROUTER` accepts `on`/`off`, `true`/`false`, or `1`/`0`.
+`LATCHET_ROUTER` accepts `on`/`off`, `true`/`false`, or `1`/`0`; `LATCHET_RELAY`
+accepts `on` or `off`.
 
 ### Validation and live reload
 

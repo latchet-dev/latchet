@@ -222,7 +222,7 @@ Pass a path to override the default `latchet-doctor-report.json` (for example
 `latchet doctor --report /tmp/latchet-diag.json`).
 
 * **Includes:** CLI and daemon versions, OS and architecture, control and peer
-  path state (peer names and RTT), doctor check verdicts/codes/hints, and
+  path state (IPv6 Latchet IPs and RTT), doctor check verdicts/codes/hints, and
   recent non-allowed error codes.
 * **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
   (`lct_`), PEM blocks, URL passwords, and home directory usernames.

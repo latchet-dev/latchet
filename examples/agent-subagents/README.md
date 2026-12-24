@@ -12,7 +12,7 @@ admin (human, once)
    v
 orchestrator (tags: orchestrator)
    |-- mint(["db"], 60s)        -> refused: delegation_tag_denied
-   |-- mint(["subagent"], 900s) -> worker-ok.token      (keeps working)
+   |-- mint(["subagent"], 500s) -> worker-ok.token      (keeps working)
    |-- mint(["subagent"], 12s)  -> worker-expiry.token  (expires)
    v
 worker-ok    dials the orchestrator and keeps its access
