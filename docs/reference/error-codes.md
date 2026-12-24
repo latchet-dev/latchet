@@ -88,10 +88,6 @@ for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. |
