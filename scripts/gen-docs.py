@@ -101,7 +101,7 @@ REFERENCES = [
     ("recipe-router.md", "Deploy a router node and use the routes a policy names."),
     ("browser-access.md", "Open private DNS names in the user's browser, command line tools or proxy app: detect, set the proxy environment variables, connect Clash, Mihomo, sing-box or Surge, or the system proxy script, and check."),
     ("recipe-split-domain.md", "The same domain on the public internet and in the private network, with your own certificate."),
-    ("recipe-full-tunnel-linux.md", "Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with --exit-node."),
+    ("recipe-full-tunnel-linux.md", "Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with latchet set exit-node on."),
     ("recipe-cross-org.md", "Authorize cross-organization access to named services."),
     ("recipe-proxy-protocol.md", "Pass authenticated node identity to an HTTP proxy."),
     ("recipe-public-tcp-udp.md", "Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control."),

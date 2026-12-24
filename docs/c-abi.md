@@ -64,6 +64,31 @@ interface:
 - `mapping` and `flow_identities`: reserved ranges inside the address block.
 - `routes`: the one local /16 block followed by the network's routed targets.
   A peer adds no route, and a catch-all target is never listed.
+- `exit`: `{"via": ["name"]}` when an approved exit route is available to this
+  node, with its routers preferred first, else `null`. It does not say whether
+  they are online.
+
+An approved exit route captures nothing by itself. A host that wants it adds
+`0.0.0.0/0` to its interface, normally after asking the user, and then:
+
+- keeps the library's own sockets outside the tunnel. There is no socket protect
+  hook and the descriptors are not exposed. On Android, call
+  `addDisallowedApplication` for the app that runs the library, which also keeps
+  that app's own traffic out of the tunnel. On iOS, run the node inside the
+  packet tunnel provider; that the system keeps the provider's own sockets out
+  of its tunnel has not been verified on a device with this library.
+- decides about IPv6. An exit route covers IPv4 only, so IPv6 uses the physical
+  network unless the host captures `::/0` too, where it is dropped.
+- leaves the local network's ranges outside the tunnel, because a router refuses
+  private addresses under an exit route. Every entry of `routes` stays inside.
+- arranges DNS. The resolver at `dns` refuses public names. Queries sent to a
+  public resolver address through the interface go through the exit router, which
+  needs `udp:53` and `tcp:53` in the route; queries forwarded from a socket
+  outside the tunnel do not.
+
+TCP to an address and port no route allows is accepted and then reset, and UDP
+is dropped. An echo request to an address outside the network is answered only
+when the target answered through a router whose route allows `icmp`.
 
 No address comes from the network. The library picks one local /16 block from a
 short list of candidates and skips any that collides with an address already on

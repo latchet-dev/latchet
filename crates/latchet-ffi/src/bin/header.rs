@@ -575,9 +575,17 @@ const PACKET_PREAMBLE: &str = r#"/*
  * calls latchet_packet_attach() with a callback, feeds inbound IP packets with
  * latchet_packet_input() and releases the interface with latchet_packet_detach().
  * latchet_packet_config_json() returns the addresses, routes, resolver address
- * and domain suffix the host has to configure. The callback runs on a library
- * thread, one packet at a time; it must not block and must not call
- * latchet_packet_detach(). One node has at most one packet interface attached.
+ * and domain suffix the host has to configure. "routes" never holds the default
+ * route. "exit" is {"via": [router names]} when an approved exit route is
+ * available, else null; only the host decides to route 0.0.0.0/0 into its
+ * interface. It must then keep the library's own sockets outside the tunnel:
+ * there is no protect hook, so an Android app excludes itself with
+ * addDisallowedApplication, and on iOS the node runs in the packet tunnel
+ * provider (not verified on a device). The interface carries IPv4 only.
+ *
+ * The write callback runs on a library thread, one packet at a time; it must not
+ * block and must not call latchet_packet_detach(). One node has at most one
+ * packet interface attached.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the

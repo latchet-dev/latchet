@@ -5,7 +5,9 @@
 //! through a callback, inbound packets go in through [latchet_packet_input]. The
 //! packet stack behind the interface is the same device independent one the
 //! daemon uses: TCP is terminated locally and becomes a network stream, UDP
-//! becomes a network association, and ICMP echo is answered in the stack. Nothing
+//! becomes a network association. ICMP echo to the network's own addresses is
+//! answered in the stack; echo to any other address is sent through the router
+//! whose route allows `icmp` there, and stays unanswered without one. Nothing
 //! a peer sends is ever parsed as an IP packet; the only producer of packets into
 //! this path is the host's own kernel.
 //!
@@ -44,6 +46,43 @@
 //! packet; the stack treats the packet as lost, which TCP retransmits and UDP
 //! tolerates.
 //!
+//! # Exit routes
+//!
+//! `routes` in [latchet_packet_config_json] never holds the default route.
+//! `exit` says whether an approved route offers it; the host decides, usually
+//! after asking the user, whether to add `0.0.0.0/0` to its interface. Once it
+//! does, the host has to take care of the following.
+//!
+//! The library's own sockets (control server, relays, direct paths) must stay
+//! outside the tunnel, or the tunnel carries itself. The library has no
+//! per-socket protect hook and does not hand out its socket descriptors, so
+//! `VpnService.protect` cannot be applied to them.
+//!
+//! - Android: exclude the app that runs the library with
+//!   `VpnService.Builder.addDisallowedApplication(getPackageName())`, or do not
+//!   use an allow list that contains it. That app's own traffic then bypasses
+//!   the tunnel too.
+//! - iOS: run the node inside the packet tunnel provider. The system is
+//!   understood to keep a provider's own sockets out of its tunnel; this
+//!   library has not verified that on a device. A node in the containing app is
+//!   not excluded.
+//!
+//! The interface carries IPv4 only, and an exit route is IPv4 only. IPv6 keeps
+//! using the physical network unless the host also captures `::/0`; the stack
+//! drops what it then receives.
+//!
+//! A router refuses private addresses under an exit route, so the host should
+//! leave the local network's ranges outside the tunnel, while keeping every
+//! entry of `routes` inside it. TCP to an address and port no route allows is
+//! accepted locally and then reset; UDP is dropped. Nothing is sent to the
+//! physical network in either case.
+//!
+//! The resolver at `dns` answers only the network's own names and refuses all
+//! others, and the library chooses no public resolver. Queries the host sends
+//! to a public resolver address through the interface go through the exit
+//! router, which needs `udp:53` (and `tcp:53` for large answers) in the route.
+//! Queries the host forwards from a socket outside the tunnel do not.
+//!
 //! # Buffers
 //!
 //! The input buffer is copied before it is queued, so the caller keeps ownership
@@ -57,20 +96,25 @@ use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node, NodeEvent, Target};
 use latchet_core::state::{self, LocalNamesWriter, StateLocation};
+use latchet_proto::identity::NodeId as ProtoNodeId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
+use latchet_proto::routes::{
+    check_host_icmp_dial, check_ip_icmp_dial, HostPattern, RouteOut, RouteTarget,
+};
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::pinned::PinnedNames;
+use latchet_tun::stack::{echo_reply_with_payload, echo_request};
 use latchet_tun::{
-    lock_responder, run, Config as StackConfig, Event, IpPacketIo, Responder, Stack, TcpFlow,
-    UdpFlow,
+    lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Responder, Stack,
+    StackUpdate, TcpFlow, UdpFlow,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::convert::{require_out, write_out, write_string_out};
@@ -107,6 +151,12 @@ const PACKET_QUEUE: usize = 64;
 
 /// How many new flows wait between the stack and the flow tasks.
 const EVENT_QUEUE: usize = 32;
+
+/// How many routed echo requests wait for their answer at once.
+const PING_LIMIT: usize = 8;
+
+/// How long a routed echo request waits for its answer.
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
@@ -760,7 +810,10 @@ fn start_interface(
     let _ = state.dns.set(dns.clone());
     state.set_addresses(addresses);
 
+    let mut stack = stack;
+    stack.set_defer_routed_icmp(true);
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
+    let (updates, update_queue) = mpsc::channel(PING_LIMIT);
     let io = PacketIo {
         inbound: inbound_queue,
         write: WriteHandle {
@@ -773,9 +826,15 @@ fn start_interface(
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
             // the stack reads end of file, or the stack reports a device error.
-            let _ = run(stack, io, events).await;
+            let _ = run_controlled(stack, io, events, update_queue).await;
         });
-        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names, resolver));
+        let pump_task = runtime.spawn(pump_flows(
+            event_queue,
+            updates,
+            node.clone(),
+            names,
+            resolver,
+        ));
         // The extension consumes map notifications itself. Only publish
         // records when it takes the matching system settings snapshot.
         if cfg!(feature = "packet-extension") {
@@ -888,9 +947,9 @@ pub unsafe extern "C" fn latchet_packet_detach(
 /// plus the routed targets.
 ///
 /// No route is listed per peer: a peer's address is chosen on this device, so
-/// the block covers it. A route's catch-all target is left out on purpose:
-/// installing it as the host's default route would capture the control channel
-/// too, so an exit route is reached through the proxy.
+/// the block covers it. A route's catch-all target is left out on purpose: an
+/// approval alone must never capture all of a device's traffic, so the host
+/// adds the default route itself after reading `exit`.
 fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
     let mut routes: Vec<String> = vec![block.cidr().to_string()];
     routes.extend(
@@ -960,6 +1019,32 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
     i32::from(allowed)
 }
 
+/// Who carries the traffic when the host opts into an approved exit route.
+#[derive(Serialize)]
+struct ExitDocument {
+    via: Vec<String>,
+}
+
+/// The routers of the routes that offer the default route, preferred first.
+fn exit_document(map: &Netmap) -> Option<ExitDocument> {
+    let mut via: Vec<String> = Vec::new();
+    let exits = map.self_node.routes_out.iter().flatten().filter(|route| {
+        route
+            .targets
+            .iter()
+            .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
+    });
+    for router in exits.flat_map(|route| route.routers()) {
+        if let Some(peer) = map.peers.iter().find(|peer| peer.key == router) {
+            let name = peer.name.as_str().to_owned();
+            if !via.contains(&name) {
+                via.push(name);
+            }
+        }
+    }
+    (!via.is_empty()).then_some(ExitDocument { via })
+}
+
 fn packet_config(
     block: LocalBlock,
     map: Option<&Netmap>,
@@ -994,6 +1079,7 @@ fn packet_config(
         mapping: String,
         flow_identities: String,
         routes: Vec<String>,
+        exit: Option<ExitDocument>,
         #[serde(skip_serializing_if = "Option::is_none")]
         domains: Option<Vec<String>>,
     }
@@ -1008,6 +1094,7 @@ fn packet_config(
         flow_identities: block.flow_identities().to_string(),
         domains,
         routes,
+        exit: map.and_then(exit_document),
     };
     serde_json::to_string(&document)
         .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))
@@ -1022,10 +1109,12 @@ fn packet_config(
 /// local addresses come from that block, which the library picks so that it does
 /// not collide with an address already on the device, and keeps for the node
 /// (in the state directory when there is one). A peer that joins adds no route.
-/// A route's catch-all target is left out on purpose: installing it as the
-/// host's default route would capture the control channel too, so an exit route
-/// is reached through the proxy. The routed targets come from the node's
-/// current network map, so the host should call it again after the map changes.
+/// A route's catch-all target is never listed. When an approved route offers
+/// one, `exit` is `{"via": [router names, preferred first]}`, otherwise `null`;
+/// it says nothing about whether those routers are online. See the module
+/// documentation for what a host must do before it routes `0.0.0.0/0` here. The
+/// routed targets and `exit` come from the node's current network map, so the
+/// host should call it again after the map changes.
 ///
 /// While an interface is attached the block is the one it runs on: the call
 /// does not choose again and writes nothing, even when the device moved to a
@@ -1064,11 +1153,13 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 /// Serves new flows until the event queue closes.
 async fn pump_flows(
     mut events: mpsc::Receiver<Event>,
+    updates: mpsc::Sender<StackUpdate>,
     node: Arc<Node>,
     names: Names,
     resolver: Arc<Mutex<Responder>>,
 ) {
     let mut flows = JoinSet::new();
+    let pings = Arc::new(Semaphore::new(PING_LIMIT));
     loop {
         tokio::select! {
             event = events.recv() => match event {
@@ -1082,6 +1173,15 @@ async fn pump_flows(
                 Some(Event::Udp(flow)) => {
                     flows.spawn(serve_udp(flow, node.clone(), names.clone()));
                 }
+                Some(Event::Icmp { destination: std::net::IpAddr::V4(destination), packet, .. }) => {
+                    if let Ok(permit) = pings.clone().try_acquire_owned() {
+                        let (node, names, updates) = (node.clone(), names.clone(), updates.clone());
+                        flows.spawn(async move {
+                            serve_ping(destination, packet, &node, &names, &updates).await;
+                            drop(permit);
+                        });
+                    }
+                }
                 Some(Event::TcpConnect { .. })
                 | Some(Event::Icmp { .. })
                 | Some(Event::Probe { .. }) => {
@@ -1094,6 +1194,67 @@ async fn pump_flows(
         }
     }
     flows.shutdown().await;
+}
+
+/// The one router whose routes allow ICMP to an address, or to the host name
+/// behind a mapped address. Two candidates are as good as none, as on the
+/// desktop.
+fn icmp_router(routes: &[RouteOut], address: Ipv4Addr, host: Option<&str>) -> Option<ProtoNodeId> {
+    let pattern = match host {
+        Some(host) => Some(HostPattern::parse(host).ok()?),
+        None => None,
+    };
+    let mut found = None;
+    for route in routes {
+        let allowed = match &pattern {
+            Some(pattern) => check_host_icmp_dial(routes, route.via, pattern).is_ok(),
+            None => check_ip_icmp_dial(routes, route.via, address).is_ok(),
+        };
+        if allowed && found.replace(route.via).is_some_and(|via| via != route.via) {
+            return None;
+        }
+    }
+    found
+}
+
+/// Answers one deferred echo request when the target, reached through its
+/// router, answered.
+async fn serve_ping(
+    address: Ipv4Addr,
+    request: Vec<u8>,
+    node: &Node,
+    names: &Names,
+    updates: &mpsc::Sender<StackUpdate>,
+) {
+    let host = match names.destination(address, latchet_tun::now_ms()) {
+        // A custom name stands for a node of this network, not a routed target.
+        Ok(Destination::Mapped(name)) if is_custom_name(node, &name) => {
+            let answered = true;
+            let _ = updates
+                .send(StackUpdate::IcmpReply { request, answered })
+                .await;
+            return;
+        }
+        Ok(Destination::Mapped(name)) => Some(name),
+        Ok(Destination::Outside) => None,
+        Ok(Destination::Node(_)) | Err(_) => return,
+    };
+    let routes = node.runtime_unstable().routes();
+    let Some(router) = icmp_router(&routes, address, host.as_deref()) else {
+        return;
+    };
+    let Some((id, sequence, payload)) = echo_request(&request) else {
+        return;
+    };
+    let target = host.unwrap_or_else(|| address.to_string());
+    let echo =
+        node.runtime_unstable()
+            .icmp_echo_via(router, &target, id, sequence, payload.to_vec());
+    if let Ok(Ok(outcome)) = tokio::time::timeout(PING_TIMEOUT, echo).await {
+        if let Some(reply) = echo_reply_with_payload(&request, &outcome.payload) {
+            let _ = updates.send(StackUpdate::Packet(reply)).await;
+        }
+    }
 }
 
 /// Keeps the answerer's names current as network maps arrive.
@@ -1565,5 +1726,119 @@ mod tests {
             config_block(node_handle, || Ok(moved)).expect("chosen"),
             candidates[1]
         );
+    }
+
+    fn exit_map() -> (LocalBlock, Netmap) {
+        let (block, _, mut map) = latchet_tun::dns::block_fixture();
+        let route = |name: &str, via: u8, target: &str, ports: &str| {
+            let via = format!("{via:02x}").repeat(32);
+            let text = format!(
+                r#"{{"name":"{name}","via":"{via}","targets":["{target}"],"ports":[{ports}]}}"#
+            );
+            latchet_proto::json::from_slice::<RouteOut>(text.as_bytes()).expect("route")
+        };
+        map.self_node.routes_out = Some(vec![
+            route("lan", 3, "10.20.0.0/24", r#""tcp:22","icmp""#),
+            route("out", 2, "0.0.0.0/0", r#""tcp:443","udp:53","icmp""#),
+        ]);
+        (block, map)
+    }
+
+    /// The exit route is reported by router name and changes no route: a host
+    /// that does not know the field captures exactly what it did before.
+    #[test]
+    fn an_approved_exit_route_is_offered_and_not_installed() {
+        let (block, mut map) = exit_map();
+        let read = |map: &Netmap| -> serde_json::Value {
+            serde_json::from_str(&packet_config(block, Some(map), None).expect("config"))
+                .expect("json")
+        };
+        let config = read(&map);
+        assert_eq!(config["exit"], serde_json::json!({"via": ["db"]}));
+        assert_eq!(
+            config["routes"],
+            serde_json::json!([block.cidr().to_string(), "10.20.0.0/24"])
+        );
+        map.self_node.routes_out.as_mut().expect("routes").pop();
+        assert_eq!(read(&map)["exit"], serde_json::Value::Null);
+    }
+
+    fn ipv4(protocol: u8, destination: Ipv4Addr, source: Ipv4Addr, body: &[u8]) -> Vec<u8> {
+        fn checksum(bytes: &[u8]) -> [u8; 2] {
+            let mut sum: u32 = bytes
+                .chunks(2)
+                .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            (!(sum as u16)).to_be_bytes()
+        }
+        let mut packet = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, protocol, 0, 0];
+        packet[2..4].copy_from_slice(&(20 + body.len() as u16).to_be_bytes());
+        packet.extend(source.octets());
+        packet.extend(destination.octets());
+        let header = checksum(&packet);
+        packet[10..12].copy_from_slice(&header);
+        let mut body = body.to_vec();
+        if protocol == 1 {
+            let sum = checksum(&body);
+            body[2..4].copy_from_slice(&sum);
+        }
+        packet.extend(body);
+        packet
+    }
+
+    /// With the default route on the interface, what a phone sends to public
+    /// addresses leaves the stack as flows and echo requests for the exit
+    /// router. Nothing is answered locally except names.
+    #[tokio::test]
+    async fn public_packets_are_handed_on_for_routing() {
+        let (block, _) = exit_map();
+        let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+        stack.set_defer_routed_icmp(true);
+        let app = block.self_addr();
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let mut written = Vec::new();
+
+        let udp = [0x9c, 0x40, 0, 53, 0, 9, 0, 0, 1];
+        stack.ingest(&ipv4(17, public, app, &udp), 0);
+        let flow = stack.take_udp_flow().expect("a UDP flow");
+        assert_eq!(flow.remote_addr(), std::net::SocketAddr::from((public, 53)));
+        let names = names_for(block, &[]);
+        assert_eq!(
+            names.destination(public, 0).expect("outside"),
+            Destination::Outside
+        );
+
+        // Type 8, code 0, identifier 7, sequence 9.
+        let echo = [8, 0, 0, 0, 0, 7, 0, 9, 42];
+        stack.ingest(&ipv4(1, public, app, &echo), 0);
+        stack.poll(1, &mut |packet| written.push(packet.to_vec()));
+        assert!(written.is_empty(), "a public address was answered locally");
+        let (destination, _, request) = stack.take_icmp_event().expect("an echo request");
+        assert_eq!(destination, std::net::IpAddr::V4(public));
+        assert_eq!(echo_request(&request), Some((7, 9, &[42u8][..])));
+
+        // The interface's own address is still answered in the stack.
+        stack.ingest(&ipv4(1, app, app, &echo), 2);
+        stack.poll(3, &mut |packet| written.push(packet.to_vec()));
+        assert_eq!(written.len(), 1);
+        assert!(stack.take_icmp_event().is_none());
+    }
+
+    #[test]
+    fn public_echo_goes_to_the_exit_router_only_when_the_route_allows_it() {
+        let (_, mut map) = exit_map();
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let mut routes = map.self_node.routes_out.take().expect("routes");
+        assert_eq!(icmp_router(&routes, public, None), Some(routes[1].via));
+        // Private addresses are not reachable through an exit route.
+        assert_eq!(
+            icmp_router(&routes, Ipv4Addr::new(192, 168, 1, 1), None),
+            None
+        );
+        routes.pop();
+        assert_eq!(icmp_router(&routes, public, None), None);
     }
 }
