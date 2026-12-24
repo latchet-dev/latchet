@@ -374,39 +374,55 @@ class Node internal constructor(
     }
 
     /**
-     * Reports what happens to the node from the native event stream: control
-     * connection changes, network map updates, path switches, peer connections,
-     * UDP drops, ingress state, lag notices, and lifecycle compatibility events
-     * ([NodeEvent.StateChanged], [NodeEvent.Reconnecting],
-     * [NodeEvent.Reconnected], [NodeEvent.PeerChanged]).
+     * Reports lifecycle changes for the node ([NodeEvent.StateChanged],
+     * [NodeEvent.Reconnecting], [NodeEvent.Reconnected], [NodeEvent.Resumed],
+     * [NodeEvent.PeerChanged]).
      *
-     * The flow is cold and reads directly from a bounded native event stream
-     * without periodic polling; cancelling collection or closing the node
-     * closes the stream handle immediately.
+     * The flow is cold and backed by the native event stream without periodic
+     * [status] polling. A resume is detected as a wall-clock gap exceeding a
+     * multiple of [interval] (at least 5 seconds), so an app frozen in the
+     * background still receives [NodeEvent.Resumed]. Cancelling collection or
+     * closing the node closes the native event stream handle immediately.
      */
-    fun events(interval: Duration = 1.seconds): Flow<NodeEvent> {
-        // Kept for source compatibility; events are delivered directly from the native stream.
-        @Suppress("UNUSED_EXPRESSION")
-        interval
-        return eventFlow(
-            subscribe = {
-                open()
-                val streamHandle = Native.eventsSubscribe(handle)
-                val subscription = EventSubscription(this, streamHandle)
-                listeners.add(subscription)
-                if (closed.get()) {
-                    subscription.close()
-                    throw LatchetException.closed("node")
-                }
-                subscription
-            },
-            next = { subscription, timeoutMs ->
-                blockingCall { Native.eventsNext(subscription.handle, timeoutMs) }
-            },
-            closeStream = { subscription -> subscription.close() },
-            fetchStatus = { status() },
-            isNodeClosed = { isClosed },
-        )
+    fun events(interval: Duration = 1.seconds): Flow<NodeEvent> = eventFlow(
+        intervalMs = interval.inWholeMilliseconds,
+        subscribe = { subscribeEvents() },
+        next = { subscription, timeoutMs ->
+            blockingCall { Native.eventsNext(subscription.handle, timeoutMs) }
+        },
+        closeStream = { subscription -> subscription.close() },
+        fetchStatus = { status() },
+        isNodeClosed = { isClosed },
+    )
+
+    /**
+     * Streams every raw native node event (network map updates, control state
+     * changes, path switches, peer connections, UDP drops, ingress events,
+     * incomplete shutdown notices, and lag notices).
+     *
+     * The flow is cold and pull-driven against a bounded native queue; a slow
+     * collector receives a [NativeEvent] with `kind == "lagged"`. Cancelling
+     * collection or closing the node closes the stream handle immediately.
+     */
+    fun nativeEvents(): Flow<NativeEvent> = nativeEventFlow(
+        subscribe = { subscribeEvents() },
+        next = { subscription, timeoutMs ->
+            blockingCall { Native.eventsNext(subscription.handle, timeoutMs) }
+        },
+        closeStream = { subscription -> subscription.close() },
+        isNodeClosed = { isClosed },
+    )
+
+    private fun subscribeEvents(): EventSubscription {
+        open()
+        val streamHandle = Native.eventsSubscribe(handle)
+        val subscription = EventSubscription(this, streamHandle)
+        listeners.add(subscription)
+        if (closed.get()) {
+            subscription.close()
+            throw LatchetException.closed("node")
+        }
+        return subscription
     }
 
     internal fun forget(item: Closeable) {
@@ -449,12 +465,46 @@ class Node internal constructor(
             return address.substring(0, cut).removePrefix("[").removeSuffix("]") to port
         }
 
+        internal fun <S> nativeEventFlow(
+            subscribe: suspend () -> S,
+            next: suspend (S, Int) -> ByteArray?,
+            closeStream: (S) -> Unit,
+            isNodeClosed: () -> Boolean,
+        ): Flow<NativeEvent> = flow {
+            val subscription = try {
+                subscribe()
+            } catch (e: LatchetException) {
+                if (isNodeClosed() || e.code == "closed") return@flow
+                throw e
+            }
+            try {
+                while (true) {
+                    val bytes = try {
+                        next(subscription, MAX_TIMEOUT_MS)
+                    } catch (e: LatchetException) {
+                        if (isNodeClosed() || e.code == "closed" || e.code == "cancelled") break
+                        if (e.isTimeout) continue
+                        throw e
+                    } ?: break
+                    emit(NativeEvent.parse(bytes))
+                }
+            } finally {
+                try {
+                    closeStream(subscription)
+                } catch (_: Throwable) {
+                    // Closing a stream that already ended or was torn down by Node.close is harmless.
+                }
+            }
+        }
+
         internal fun <S> eventFlow(
+            intervalMs: Long = 1_000L,
             subscribe: suspend () -> S,
             next: suspend (S, Int) -> ByteArray?,
             closeStream: (S) -> Unit,
             fetchStatus: suspend () -> Status,
             isNodeClosed: () -> Boolean,
+            nowMs: () -> Long = { System.currentTimeMillis() },
         ): Flow<NodeEvent> = flow {
             val subscription = try {
                 subscribe()
@@ -462,8 +512,11 @@ class Node internal constructor(
                 if (isNodeClosed() || e.code == "closed") return@flow
                 throw e
             }
+            val waitMs = intervalMs.coerceIn(100L, MAX_TIMEOUT_MS.toLong()).toInt()
+            val gap = maxOf(waitMs.toLong() * 5, 5_000L)
             var previous: Status? = null
             var wasDown = false
+            var last = nowMs()
             try {
                 val initial = try {
                     fetchStatus()
@@ -478,18 +531,39 @@ class Node internal constructor(
                 previous = initial
 
                 while (!isNodeClosed()) {
+                    var timedOut = false
                     val bytes = try {
-                        next(subscription, MAX_TIMEOUT_MS)
+                        next(subscription, waitMs)
                     } catch (e: LatchetException) {
                         if (isNodeClosed() || e.code == "closed" || e.code == "cancelled") break
-                        if (e.isTimeout) continue
-                        throw e
-                    } ?: break
+                        if (e.isTimeout) {
+                            timedOut = true
+                            null
+                        } else {
+                            throw e
+                        }
+                    }
 
-                    val event = NodeEvent.parse(bytes)
-                    emit(event)
+                    val now = nowMs()
+                    val elapsed = now - last
+                    last = now
+                    val resumed = elapsed > gap
+                    if (resumed) {
+                        emit(NodeEvent.Resumed(maxOf(0L, elapsed - waitMs)))
+                    }
 
-                    if (event is NodeEvent.Control || event is NodeEvent.NetmapApplied) {
+                    if (timedOut) {
+                        if (!resumed) continue
+                    } else if (bytes == null) {
+                        break
+                    }
+
+                    val shouldRefresh = resumed || bytes?.let {
+                        val kind = NativeEvent.parse(it).kind
+                        kind == "control" || kind == "netmap" || kind == "lagged"
+                    } == true
+
+                    if (shouldRefresh) {
                         val current = try {
                             fetchStatus()
                         } catch (e: LatchetException) {

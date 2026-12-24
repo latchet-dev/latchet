@@ -61,7 +61,8 @@ class NativeTest {
         assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.routesJson(unknown) }.code)
         assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsSubscribe(unknown) }.code)
         assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsNext(unknown, 50) }.code)
-        assertEquals("invalid_argument", assertFailsWith<LatchetException> { Native.eventsFree(unknown) }.code)
+        // Releasing an unknown event stream handle is a no-op.
+        Native.eventsFree(unknown)
         assertEquals(
             "invalid_argument",
             assertFailsWith<LatchetException> {

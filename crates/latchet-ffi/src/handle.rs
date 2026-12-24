@@ -88,16 +88,20 @@ impl EventSource {
 
 /// State behind an event stream handle: the bounded receiver and close wake signal.
 pub(crate) struct EventStreamState {
+    node_handle: u64,
     pub(crate) source: tokio::sync::Mutex<EventSource>,
     closed: AtomicBool,
+    node_stopped: AtomicBool,
     wake: Notify,
 }
 
 impl EventStreamState {
-    pub(crate) fn new(stream: latchet::EventStream) -> Self {
+    pub(crate) fn new(node_handle: u64, stream: latchet::EventStream) -> Self {
         Self {
+            node_handle,
             source: tokio::sync::Mutex::new(EventSource::Live(stream)),
             closed: AtomicBool::new(false),
+            node_stopped: AtomicBool::new(false),
             wake: Notify::new(),
         }
     }
@@ -105,15 +109,27 @@ impl EventStreamState {
     #[cfg(test)]
     pub(crate) fn from_channel(rx: tokio::sync::broadcast::Receiver<String>) -> Self {
         Self {
+            node_handle: 0,
             source: tokio::sync::Mutex::new(EventSource::Channel(rx)),
             closed: AtomicBool::new(false),
+            node_stopped: AtomicBool::new(false),
             wake: Notify::new(),
         }
+    }
+
+    pub(crate) fn node_handle(&self) -> u64 {
+        self.node_handle
     }
 
     /// Marks the stream closed and wakes any blocked `latchet_events_next` call.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    /// Marks the owning node as stopped/freed and wakes any waiting reader.
+    pub(crate) fn finish(&self) {
+        self.node_stopped.store(true, Ordering::Release);
         self.wake.notify_waiters();
     }
 
@@ -127,15 +143,53 @@ impl EventStreamState {
         }
         let mut guard = tokio::select! {
             biased;
-            _ = notified.as_mut() => return None,
+            _ = notified.as_mut() => {
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.source.lock().await
+            }
             guard = self.source.lock() => guard,
         };
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
+        if self.node_stopped.load(Ordering::Acquire) {
+            // Drain any already-buffered event without blocking, then end.
+            let mut recv = std::pin::pin!(guard.recv_json());
+            return tokio::select! {
+                biased;
+                event = recv.as_mut() => event,
+                _ = std::future::ready(()) => None,
+            };
+        }
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.node_stopped.load(Ordering::Acquire) {
+            let mut recv = std::pin::pin!(guard.recv_json());
+            return tokio::select! {
+                biased;
+                event = recv.as_mut() => event,
+                _ = std::future::ready(()) => None,
+            };
+        }
         tokio::select! {
             biased;
-            _ = notified.as_mut() => None,
+            _ = notified.as_mut() => {
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut recv = std::pin::pin!(guard.recv_json());
+                tokio::select! {
+                    biased;
+                    event = recv.as_mut() => event,
+                    _ = std::future::ready(()) => None,
+                }
+            }
             event = guard.recv_json() => event,
         }
     }
@@ -390,6 +444,19 @@ impl Registry {
                 _ => None,
             },
         )
+    }
+
+    /// Returns all event streams subscribed to `node_handle`.
+    pub(crate) fn event_streams_for(&self, node_handle: u64) -> Vec<Arc<EventStreamState>> {
+        self.entries
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::EventStream(stream) if stream.node_handle() == node_handle => {
+                    Some(Arc::clone(stream))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }
 

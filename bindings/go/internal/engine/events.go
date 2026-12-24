@@ -54,18 +54,32 @@ func (s *EventStream) push(payload string) {
 	s.signal()
 }
 
-// Close ends the subscription and wakes any waiting Next call.
+// Close ends the subscription immediately (dropping unread items) and wakes any waiting Next call.
 func (s *EventStream) Close() {
 	s.mu.Lock()
 	already := s.closed
 	s.closed = true
 	s.queue = nil
+	s.missed = 0
 	s.mu.Unlock()
 	if !already {
 		s.signal()
 		if s.node != nil {
 			s.node.unsubscribeEvents(s)
 		}
+	}
+}
+
+// Finish marks the stream ended because the node stopped, preserving any
+// already-queued events (such as stopped or shutdown_incomplete) for the reader
+// to drain before Next reports ended=true.
+func (s *EventStream) Finish() {
+	s.mu.Lock()
+	already := s.closed
+	s.closed = true
+	s.mu.Unlock()
+	if !already {
+		s.signal()
 	}
 }
 
@@ -111,7 +125,7 @@ func (n *Node) SubscribeEvents() *EventStream {
 	n.eventSubsMu.Lock()
 	if n.eventsClosed {
 		n.eventSubsMu.Unlock()
-		stream.Close()
+		stream.Finish()
 		return stream
 	}
 	if n.eventSubs == nil {
@@ -128,7 +142,7 @@ func (n *Node) unsubscribeEvents(stream *EventStream) {
 	n.eventSubsMu.Unlock()
 }
 
-func (n *Node) closeEventStreams() {
+func (n *Node) finishEventStreams() {
 	n.eventSubsMu.Lock()
 	n.eventsClosed = true
 	subs := make([]*EventStream, 0, len(n.eventSubs))
@@ -138,7 +152,7 @@ func (n *Node) closeEventStreams() {
 	n.eventSubs = nil
 	n.eventSubsMu.Unlock()
 	for _, sub := range subs {
-		sub.Close()
+		sub.Finish()
 	}
 }
 
@@ -186,6 +200,35 @@ func (n *Node) emitNetmapEvent(version uint64) {
 	}))
 }
 
+func (n *Node) emitNetmapRejectedEvent(err *wire.Error) {
+	if err == nil {
+		return
+	}
+	n.broadcastEvent(marshalEvent(map[string]any{
+		"kind":    "netmap_rejected",
+		"code":    err.Code,
+		"message": err.Message,
+		"hint":    err.Hint,
+	}))
+}
+
+func (n *Node) emitPathEvent(peer wire.NodeID, kind string, rtt uint32) {
+	var pathVal any
+	var rttVal any
+	if kind != "" {
+		pathVal = kind
+		if rtt > 0 || kind == "direct" {
+			rttVal = rtt
+		}
+	}
+	n.broadcastEvent(marshalEvent(map[string]any{
+		"kind":   "path",
+		"peer":   peer.String(),
+		"path":   pathVal,
+		"rtt_ms": rttVal,
+	}))
+}
+
 func (n *Node) emitConnectionEvent(event session.Event) {
 	n.broadcastEvent(marshalEvent(map[string]any{
 		"kind":   "connection",
@@ -194,6 +237,44 @@ func (n *Node) emitConnectionEvent(event session.Event) {
 		"port":   event.Port,
 		"result": string(event.Result),
 		"ts":     event.Time,
+	}))
+}
+
+func (n *Node) emitUdpDropEvent(reason session.Drop, peer *wire.NodeID, port *uint16, ts uint64) {
+	var peerVal any
+	if peer != nil {
+		peerVal = peer.String()
+	}
+	var portVal any
+	if port != nil {
+		portVal = *port
+	}
+	n.broadcastEvent(marshalEvent(map[string]any{
+		"kind":   "udp_drop",
+		"reason": reason.String(),
+		"peer":   peerVal,
+		"port":   portVal,
+		"ts":     ts,
+	}))
+}
+
+func (n *Node) emitIngressEvent(ingress, source string, target wire.NodeID, port uint16, result session.Result, ts uint64) {
+	n.broadcastEvent(marshalEvent(map[string]any{
+		"kind":    "ingress",
+		"ingress": ingress,
+		"source":  source,
+		"target":  target.String(),
+		"port":    port,
+		"result":  string(result),
+		"ts":      ts,
+	}))
+}
+
+func (n *Node) emitShutdownIncompleteEvent(undeliveredBytes uint64, streams uint64) {
+	n.broadcastEvent(marshalEvent(map[string]any{
+		"kind":              "shutdown_incomplete",
+		"undelivered_bytes": undeliveredBytes,
+		"streams":           streams,
 	}))
 }
 

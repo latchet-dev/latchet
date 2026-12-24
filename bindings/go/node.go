@@ -205,6 +205,8 @@ type Node struct {
 
 	eventsMu     sync.Mutex
 	eventStreams map[uint64]struct{}
+	closedCh     chan struct{}
+	closedChDone bool
 
 	nameMu    sync.Mutex
 	localName string
@@ -345,19 +347,6 @@ func (n *Node) Close() error {
 		recordErr(socket.Close())
 	}
 
-	n.eventsMu.Lock()
-	eventHandles := make([]uint64, 0, len(n.eventStreams))
-	for handle := range n.eventStreams {
-		eventHandles = append(eventHandles, handle)
-	}
-	n.eventStreams = nil
-	n.eventsMu.Unlock()
-	for _, handle := range eventHandles {
-		if failure := ffiEventsClose(handle); failure != nil {
-			recordErr(failure)
-		}
-	}
-
 	n.servicesMu.Lock()
 	for _, service := range n.services {
 		if failure := ffiServiceClose(service); failure != nil {
@@ -371,12 +360,15 @@ func (n *Node) Close() error {
 	// below waits for the same shutdown a little longer before it releases the
 	// handle. Neither wait running out stops the shutdown itself, but an
 	// internal error (such as a caught panic) is never swallowed as success.
+	// Run shutdown before signalling event streams so unread events (including
+	// shutdown_incomplete and stopped) are delivered before the stream ends.
 	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
 		recordErr(failure)
 	}
 	if failure := ffiNodeClose(n.handle); failure != nil {
 		recordErr(failure)
 	}
+	n.signalClosed()
 	return n.closeErr
 }
 
@@ -765,6 +757,7 @@ func (n *Node) Events(ctx context.Context) (<-chan NodeEvent, error) {
 
 	out := make(chan NodeEvent, 16)
 	done := make(chan struct{})
+	closedCh := n.closedSignal()
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -777,7 +770,7 @@ func (n *Node) Events(ctx context.Context) (<-chan NodeEvent, error) {
 		defer closeStream()
 		defer close(out)
 		for {
-			if ctx.Err() != nil || n.closed.Load() {
+			if ctx.Err() != nil {
 				return
 			}
 			payload, ended, failure := ffiEventsNext(handle, int32(maxTimeout.Milliseconds()))
@@ -796,12 +789,54 @@ func (n *Node) Events(ctx context.Context) (<-chan NodeEvent, error) {
 			}
 			select {
 			case out <- event:
+				continue
+			default:
+			}
+			select {
+			case out <- event:
 			case <-ctx.Done():
 				return
+			case <-closedCh:
+				// The node has stopped and out is full. Give an active reader a
+				// brief grace window to drain buffered events (including stopped),
+				// without blocking forever if the reader stopped reading.
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case out <- event:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					return
+				}
 			}
 		}
 	}()
 	return out, nil
+}
+
+func (n *Node) closedSignal() <-chan struct{} {
+	n.eventsMu.Lock()
+	defer n.eventsMu.Unlock()
+	if n.closedCh == nil {
+		n.closedCh = make(chan struct{})
+		if n.closedChDone {
+			close(n.closedCh)
+		}
+	}
+	return n.closedCh
+}
+
+func (n *Node) signalClosed() {
+	n.eventsMu.Lock()
+	if !n.closedChDone {
+		n.closedChDone = true
+		if n.closedCh != nil {
+			close(n.closedCh)
+		}
+	}
+	n.eventsMu.Unlock()
 }
 
 // Name returns the name the network assigned to this node.

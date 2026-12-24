@@ -130,8 +130,10 @@ func (g *gateway) close() {
 	}
 }
 
-func (g *gateway) record(i *ingress, result session.Result) {
-	g.node.record(session.Event{Peer: i.entry.Target, Proto: wire.TCP, Port: i.entry.Port, Result: result, Time: control.Now()})
+func (g *gateway) record(i *ingress, source netip.Addr, result session.Result) {
+	ts := control.Now()
+	g.node.emitIngressEvent(i.entry.Name, source.Unmap().String(), i.entry.Target, i.entry.Port, result, ts)
+	g.node.record(session.Event{Peer: i.entry.Target, Proto: wire.TCP, Port: i.entry.Port, Result: result, Time: ts})
 }
 
 func (i *ingress) admits(source netip.Addr) bool {
@@ -160,25 +162,26 @@ func (g *gateway) serve(i *ingress) {
 			continue
 		}
 		public := accepted.(*net.TCPConn)
+		source := public.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()
 		if !live(&i.entry) {
 			public.Close()
 			continue
 		}
-		if !i.admits(public.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()) {
-			g.record(i, session.Denied)
+		if !i.admits(source) {
+			g.record(i, source, session.Denied)
 			public.Close()
 			continue
 		}
 		select {
 		case i.places <- struct{}{}:
 		default:
-			g.record(i, session.Denied)
+			g.record(i, source, session.Denied)
 			public.Close()
 			continue
 		}
 		if !i.withinRate() || !g.node.run(func() {
 			defer func() { <-i.places }()
-			g.bridge(i, public)
+			g.bridge(i, public, source)
 		}) {
 			public.Close()
 			<-i.places
@@ -186,7 +189,7 @@ func (g *gateway) serve(i *ingress) {
 	}
 }
 
-func (g *gateway) bridge(i *ingress, public *net.TCPConn) {
+func (g *gateway) bridge(i *ingress, public *net.TCPConn, source netip.Addr) {
 	ctx, cancel := context.WithTimeout(g.node.ctx, ingressDial)
 	stream, err := g.node.session.DialTCP(ctx, i.entry.Target, i.entry.Port, true)
 	cancel()
@@ -194,6 +197,6 @@ func (g *gateway) bridge(i *ingress, public *net.TCPConn) {
 		public.Close()
 		return
 	}
-	g.record(i, session.Allowed)
+	g.record(i, source, session.Allowed)
 	g.node.splice(public, stream)
 }

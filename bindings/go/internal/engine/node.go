@@ -397,6 +397,9 @@ func (n *Node) startNetwork() *wire.Error {
 	n.applying.Lock()
 	defer n.applying.Unlock()
 	sessions := session.New(n.identity, n.record)
+	sessions.SetOnDrop(func(reason session.Drop) {
+		n.emitUdpDropEvent(reason, nil, nil, control.Now())
+	})
 	layer, err := path.New(path.Config{
 		Identity:       n.identity,
 		Proxy:          n.proxy,
@@ -404,6 +407,7 @@ func (n *Node) startNetwork() *wire.Error {
 		Authenticated:  sessions.Authenticated,
 		Flowing:        sessions.Flowing,
 		Changed:        n.nudge,
+		PathChanged:    n.emitPathEvent,
 	})
 	if err != nil {
 		return wire.Errorf(wire.CodeIoError, "The peer network could not start: %v.", err)
@@ -527,6 +531,8 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 			_ = n.dir.Save(saved)
 		}
 		_ = n.dir.SaveNextKey(nil)
+	case control.MapRejected:
+		n.emitNetmapRejectedEvent(e.Err)
 	case *wire.Netmap:
 		n.apply(e)
 	}
@@ -670,7 +676,9 @@ func (n *Node) shutdown() {
 	}
 	n.services.close()
 	if n.session != nil {
-		n.session.Shutdown(deadline)
+		if unacknowledged := n.session.Shutdown(deadline); unacknowledged > 0 {
+			n.emitShutdownIncompleteEvent(0, uint64(unacknowledged))
+		}
 	}
 	n.mu.Lock()
 	member := n.registration != nil && n.state.Name == Registered
@@ -692,7 +700,7 @@ func (n *Node) shutdown() {
 		n.path.Close()
 	}
 	n.setState(State{Name: Stopped})
-	n.closeEventStreams()
+	n.finishEventStreams()
 	n.dir.Close()
 }
 

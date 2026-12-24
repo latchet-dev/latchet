@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"latchet.dev/latchet/internal/session"
+	"latchet.dev/latchet/internal/wire"
 )
 
 func TestEventStreamReceiveLagTimeoutAndCloseWakeup(t *testing.T) {
@@ -71,3 +74,58 @@ func TestEventStreamReceiveLagTimeoutAndCloseWakeup(t *testing.T) {
 		t.Fatal("Close did not wake waiting Next call")
 	}
 }
+
+func TestEventStreamEmitsAllParityKindsAndDrainsOnFinish(t *testing.T) {
+	node := &Node{}
+	stream := node.SubscribeEvents()
+
+	var peer wire.NodeID
+	peer[0] = 0xab
+	port := uint16(5353)
+
+	node.emitNetmapEvent(3)
+	node.emitNetmapRejectedEvent(wire.Errorf(wire.CodeNetmapInvalid, "bad map"))
+	node.emitControlEvent(State{Name: Registered})
+	node.emitPathEvent(peer, "direct", 12)
+	node.emitConnectionEvent(session.Event{Peer: peer, Proto: wire.TCP, Port: 443, Result: session.Allowed, Time: 100})
+	node.emitUdpDropEvent(session.DropReceive, &peer, &port, 101)
+	node.emitIngressEvent("web", "198.51.100.1", peer, 8080, session.Allowed, 102)
+	node.emitShutdownIncompleteEvent(1024, 2)
+	node.emitControlEvent(State{Name: Stopped})
+	node.finishEventStreams()
+
+	wantKinds := []string{
+		"netmap",
+		"netmap_rejected",
+		"control",
+		"path",
+		"connection",
+		"udp_drop",
+		"ingress",
+		"shutdown_incomplete",
+		"control",
+	}
+	for i, want := range wantKinds {
+		payload, ended, err := stream.Next(context.Background())
+		if err != nil || ended {
+			t.Fatalf("event %d (%s): ended=%v err=%v", i, want, ended, err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+			t.Fatalf("event %d unmarshal: %v", i, err)
+		}
+		if parsed["kind"] != want {
+			t.Fatalf("event %d: got kind=%v, want %s (%s)", i, parsed["kind"], want, payload)
+		}
+		if i == len(wantKinds)-1 && parsed["state"] != Stopped {
+			t.Fatalf("final control event: got state=%v, want %s", parsed["state"], Stopped)
+		}
+	}
+
+	// After draining all unread events including stopped, Next reports ended=true.
+	_, ended, err := stream.Next(context.Background())
+	if err != nil || !ended {
+		t.Fatalf("expected ended=true after draining finished stream, got ended=%v err=%v", ended, err)
+	}
+}
+

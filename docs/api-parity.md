@@ -50,7 +50,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
 | Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
-| Event stream | `events` | `events` | `events` | `Events` | `events` | `events` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
+| Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
@@ -70,9 +70,12 @@ carries on. Calling shutdown again waits for that same shutdown and returns
 success only once the node has stopped.
 
 **Events.** The event stream is bounded. A receiver that falls behind loses the
-oldest events and receives `NodeEvent::Lagged` (Rust / Kotlin / Swift) or a
-`lagged` event with the missed count (Python, Node.js, Go, and C ABI); read
-node status to catch up.
+oldest events and receives `NodeEvent::Lagged` (Rust) or a `lagged` event with
+the missed count (Python, Node.js, Go, C ABI, and Kotlin/Swift `nativeEvents`);
+read node status to catch up. In Kotlin and Swift, `events` remains a lifecycle
+stream (`StateChanged`, `Reconnecting`, `Reconnected`, `Resumed`, `PeerChanged`)
+backed by the native event stream so exhaustive `when`/`switch` callers stay
+source-compatible.
 
 **UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
 `frame_too_large`.

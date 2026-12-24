@@ -46,51 +46,93 @@ final class UnitTests: XCTestCase {
         )
         XCTAssertEqual(routes, [RouteInfo(name: "corp", via: "aa", targets: ["10.0.0.0/8"], ports: ["53", "443"], standby: ["bb"])])
 
-        if case let .pathChanged(peer, path, rttMs) = try NodeEvent.parse(
-            json: #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":12}"#
-        ) {
-            XCTAssertEqual(peer, "aa")
-            XCTAssertEqual(path, "direct")
-            XCTAssertEqual(rttMs, 12)
-        } else {
-            XCTFail("expected pathChanged")
-        }
+        let path = try NativeEvent.parse(json: #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":12}"#)
+        XCTAssertEqual(path.kind, "path")
+        XCTAssertEqual(path.peer, "aa")
+        XCTAssertEqual(path.path, "direct")
+        XCTAssertEqual(path.rttMs, 12)
 
-        if case let .connection(peer, proto, port, result, ts) = try NodeEvent.parse(
+        let conn = try NativeEvent.parse(
             json: #"{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}"#
-        ) {
-            XCTAssertEqual(peer, "aa")
-            XCTAssertEqual(proto, "tcp")
-            XCTAssertEqual(port, 443)
-            XCTAssertEqual(result, "allowed")
-            XCTAssertEqual(ts, 1700000000)
-        } else {
-            XCTFail("expected connection")
-        }
+        )
+        XCTAssertEqual(conn.kind, "connection")
+        XCTAssertEqual(conn.peer, "aa")
+        XCTAssertEqual(conn.proto, "tcp")
+        XCTAssertEqual(conn.port, 443)
+        XCTAssertEqual(conn.result, "allowed")
+        XCTAssertEqual(conn.ts, 1700000000)
 
-        if case let .udpDrop(reason, peer, port, ts) = try NodeEvent.parse(
-            json: #"{"kind":"udp_drop","reason":"receive_queue_full","peer":null,"port":53,"ts":1700000001}"#
-        ) {
-            XCTAssertEqual(reason, "receive_queue_full")
-            XCTAssertNil(peer)
-            XCTAssertEqual(port, 53)
-            XCTAssertEqual(ts, 1700000001)
-        } else {
-            XCTFail("expected udpDrop")
-        }
+        let drop = try NativeEvent.parse(
+            json: #"{"kind":"udp_drop","reason":"udp_receive_dropped","peer":null,"port":53,"ts":1700000001}"#
+        )
+        XCTAssertEqual(drop.kind, "udp_drop")
+        XCTAssertEqual(drop.reason, "udp_receive_dropped")
+        XCTAssertNil(drop.peer)
+        XCTAssertEqual(drop.port, 53)
+        XCTAssertEqual(drop.ts, 1700000001)
 
-        if case let .lagged(missed) = try NodeEvent.parse(json: #"{"kind":"lagged","missed":4}"#) {
-            XCTAssertEqual(missed, 4)
-        } else {
-            XCTFail("expected lagged")
-        }
+        let lagged = try NativeEvent.parse(json: #"{"kind":"lagged","missed":4}"#)
+        XCTAssertEqual(lagged.kind, "lagged")
+        XCTAssertEqual(lagged.missed, 4)
     }
 
-    func testEventStreamDeliversNativeEventsWithoutIdlePollingAndClosesOnCancel() async throws {
+    func testNativeEventStreamPullsOnDemandAndDeliversLagged() async throws {
+        final class PullCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var pulls = 0
+            var closed = false
+
+            func nextPull() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = pulls
+                pulls += 1
+                return current
+            }
+
+            func markClosed() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+        }
+
+        let state = PullCounter()
+        let stream = Node.makeNativeEventStream(
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextPull() {
+                case 0:
+                    return #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":9}"#
+                case 1:
+                    return #"{"kind":"lagged","missed":5}"#
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in state.markClosed() },
+            isNodeClosed: { false }
+        )
+
+        var iterator = stream.makeAsyncIterator()
+        XCTAssertEqual(state.pulls, 0, "nativeEvents() must not pull ahead before the reader awaits")
+        let first = try await iterator.next()
+        XCTAssertEqual(first?.kind, "path")
+        XCTAssertEqual(state.pulls, 1, "reading one event must pull only once so backpressure reaches the native queue")
+        let second = try await iterator.next()
+        XCTAssertEqual(second?.kind, "lagged")
+        XCTAssertEqual(second?.missed, 5)
+        let end = try await iterator.next()
+        XCTAssertNil(end)
+        XCTAssertTrue(state.closed, "ending iteration must close the native event stream handle")
+    }
+
+    func testLifecycleEventStreamEmitsResumedWithoutIdlePolling() async throws {
         final class Counter: @unchecked Sendable {
             private let lock = NSLock()
             var statusCalls = 0
             var step = 0
+            var clockMs: Int64 = 1_000
             var closed = false
 
             func nextStep() -> Int {
@@ -99,6 +141,18 @@ final class UnitTests: XCTestCase {
                 let current = step
                 step += 1
                 return current
+            }
+
+            func advance(by ms: Int64) {
+                lock.lock()
+                clockMs += ms
+                lock.unlock()
+            }
+
+            func now() -> Int64 {
+                lock.lock()
+                defer { lock.unlock() }
+                return clockMs
             }
 
             func recordStatus() {
@@ -119,15 +173,17 @@ final class UnitTests: XCTestCase {
             json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
         )
         let stream = Node.makeEventStream(
+            interval: 0.25,
             subscribe: { 1 },
             next: { _, _ in
                 switch state.nextStep() {
-                case 0, 1:
+                case 0:
+                    state.advance(by: 250)
                     throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
-                case 2:
-                    return #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":9}"#
-                case 3:
-                    return #"{"kind":"lagged","missed":5}"#
+                case 1:
+                    // Simulate an 8-second process freeze.
+                    state.advance(by: 8_000)
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
                 default:
                     return nil
                 }
@@ -137,18 +193,28 @@ final class UnitTests: XCTestCase {
                 state.recordStatus()
                 return initial
             },
-            isNodeClosed: { false }
+            isNodeClosed: { false },
+            nowMs: { state.now() }
         )
 
         var collected: [NodeEvent] = []
         for try await event in stream {
             collected.append(event)
-            if collected.count == 3 { break }
         }
 
-        XCTAssertEqual(state.statusCalls, 1, "idle timeouts and native events must not poll status()")
+        XCTAssertEqual(state.statusCalls, 1, "idle timeouts must not poll status()")
         XCTAssertTrue(state.closed, "ending iteration must close the native event stream handle")
-        XCTAssertEqual(collected.count, 3)
+        XCTAssertEqual(collected.count, 2)
+        if case .stateChanged(_, let st, _) = collected[0] {
+            XCTAssertEqual(st, "registered")
+        } else {
+            XCTFail("expected initial stateChanged")
+        }
+        if case .resumed(let pausedMs) = collected[1] {
+            XCTAssertGreaterThanOrEqual(pausedMs, 5_000)
+        } else {
+            XCTFail("expected resumed after freeze")
+        }
     }
 
     func testAddressesSplitAtTheLastColon() throws {

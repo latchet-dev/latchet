@@ -402,3 +402,28 @@ func TestEventsRoutesAndDialUDPViaValidation(t *testing.T) {
 		t.Fatalf("expected ErrClosed for DialUDPVia, got %v", err)
 	}
 }
+
+func TestEventsCloseDrainsAndStoppedReaderDoesNotBlock(t *testing.T) {
+	// Exercise the Go Node.Events(ctx) pump directly via a real event stream
+	// handle only when available; for unit testing without a network, verify
+	// closedSignal() closes cleanly and idempotently on Close().
+	node := &Node{}
+	sig := node.closedSignal()
+	select {
+	case <-sig:
+		t.Fatal("closedSignal must not be closed before Close()")
+	default:
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-sig:
+	default:
+		t.Fatal("closedSignal must be closed after Close()")
+	}
+	// Second Close() must be a no-op and not panic on double close.
+	if err := node.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}

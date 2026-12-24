@@ -828,10 +828,20 @@ pub unsafe extern "C" fn latchet_up(
     })
 }
 
+fn finish_event_streams_for(node_handle: u64) {
+    let streams = registry().event_streams_for(node_handle);
+    for stream in streams {
+        stream.finish();
+    }
+}
+
 fn close_node_handle(node: LatchetNode) -> Result<(), FfiError> {
-    let taken = registry().take_node(node.raw());
+    let raw = node.raw();
+    let taken = registry().take_node(raw);
     if let Some(node) = taken {
-        wait_for_shutdown(node.shutdown())?;
+        let result = wait_for_shutdown(node.shutdown());
+        finish_event_streams_for(raw);
+        result?;
     }
     Ok(())
 }
@@ -1833,8 +1843,9 @@ pub unsafe extern "C" fn latchet_events_subscribe(
 ) -> i32 {
     call(out_error, || {
         require_out(out_stream, "out_stream")?;
+        let node_raw = node.raw();
         let node = node_of(node)?;
-        let state = Arc::new(EventStreamState::new(node.events()));
+        let state = Arc::new(EventStreamState::new(node_raw, node.events()));
         let identifier = registry().insert(Entry::EventStream(state));
         // SAFETY: the out parameter is checked against null by write_out.
         unsafe { write_out(out_stream, LatchetEventStream(identifier), "out_stream")? };
@@ -2161,6 +2172,7 @@ pub unsafe extern "C" fn latchet_shutdown(
     out_error: *mut *mut c_char,
 ) -> i32 {
     call(out_error, || {
+        let node_raw = node.raw();
         let node = node_of(node)?;
         block_on(
             timeout_ms,
@@ -2168,6 +2180,7 @@ pub unsafe extern "C" fn latchet_shutdown(
             "Shutting the node down",
             node.shutdown(),
         )?;
+        finish_event_streams_for(node_raw);
         Ok(())
     })
 }

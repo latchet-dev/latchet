@@ -48,6 +48,8 @@ type Config struct {
 	Flowing func(peer wire.NodeID) bool
 	// Changed is called when Published may return something new.
 	Changed func()
+	// PathChanged is called when the active path to a peer changes.
+	PathChanged func(peer wire.NodeID, kind string, rtt uint32)
 }
 
 type peer struct {
@@ -100,6 +102,7 @@ type Layer struct {
 	mode         Mode
 	paused       bool
 	closed       bool
+	lastPath     map[wire.NodeID]string
 
 	injectMu sync.Mutex
 	injected []injected
@@ -320,6 +323,10 @@ func (l *Layer) Opened(key wire.NodeID) (closed func()) {
 func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.infoLocked(key)
+}
+
+func (l *Layer) infoLocked(key wire.NodeID) (kind string, rtt uint32) {
 	if d := l.direct.peers[key]; d != nil {
 		if c := d.find(d.selected); c != nil {
 			return "direct", c.rtt
@@ -339,6 +346,47 @@ func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 		}
 	}
 	return kind, rtt
+}
+
+type pathChange struct {
+	peer wire.NodeID
+	kind string
+	rtt  uint32
+}
+
+func (l *Layer) notifyPathChanges() {
+	if l.config.PathChanged == nil {
+		return
+	}
+	var changes []pathChange
+	l.mu.Lock()
+	if l.lastPath == nil {
+		l.lastPath = map[wire.NodeID]string{}
+	}
+	for key := range l.peers {
+		kind, rtt := l.infoLocked(key)
+		if prev, seen := l.lastPath[key]; !seen {
+			if kind != "" {
+				l.lastPath[key] = kind
+				changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+			}
+		} else if prev != kind {
+			l.lastPath[key] = kind
+			changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+		}
+	}
+	for key, prev := range l.lastPath {
+		if _, ok := l.peers[key]; !ok {
+			delete(l.lastPath, key)
+			if prev != "" {
+				changes = append(changes, pathChange{peer: key, kind: "", rtt: 0})
+			}
+		}
+	}
+	l.mu.Unlock()
+	for _, change := range changes {
+		l.config.PathChanged(change.peer, change.kind, change.rtt)
+	}
 }
 
 // Published returns what other nodes need to reach this one.
@@ -409,6 +457,7 @@ func (l *Layer) loop() {
 		}
 		l.chooseHome()
 		l.tick()
+		l.notifyPathChanges()
 		if l.config.Changed != nil {
 			l.config.Changed()
 		}
