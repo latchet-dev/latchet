@@ -3361,10 +3361,9 @@ impl DaemonState {
     async fn exit_node_view(&self) -> ExitNodeView {
         let wanted = self.inner.exit.wanted();
         let outcome = self.inner.exit.outcome();
-        let device = self
-            .inner
-            .access
-            .tun_view()
+        let tun = self.inner.access.tun_view();
+        let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
+        let device = tun
             .map(|tun| tun.device)
             .filter(|_| wanted && outcome.installed);
         let taken = match device {
@@ -3382,6 +3381,7 @@ impl DaemonState {
             &self.inner.access.view(),
             &outcome,
             &taken,
+            fake_ip,
             &route_views(&self.inner.node),
         )
     }

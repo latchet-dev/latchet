@@ -766,6 +766,9 @@ pub struct BsdRoute {
     pub gateway: Option<String>,
     /// The interface the packet would leave through.
     pub interface: Option<String>,
+    /// The system made this host route itself from a wider one, for an address
+    /// that is in use. It goes away when the wider route changes.
+    pub cloned: bool,
 }
 
 impl BsdRoute {
@@ -784,6 +787,12 @@ impl BsdRoute {
                 "destination" => route.destination = value.to_owned(),
                 "gateway" => route.gateway = Some(value.to_owned()),
                 "interface" => route.interface = Some(value.to_owned()),
+                "flags" => {
+                    route.cloned = value
+                        .trim_matches(['<', '>'])
+                        .split(',')
+                        .any(|flag| flag == "WASCLONED");
+                }
                 _ => {}
             }
         }
