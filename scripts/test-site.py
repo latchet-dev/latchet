@@ -206,10 +206,6 @@ class SyncTests(unittest.TestCase):
                 handle.write("# \u5957\u9910\n\n\u4e2d\u6587\u5957\u9910\u3002\n\n[commands](../commands.json)\n")
             site = run_sync(cloud=cloud)
             try:
-                with open(os.path.join(site, "src", "content", "docs", "index.md"), encoding="utf-8") as handle:
-                    en_home = handle.read()
-                self.assertIn("## Hosted cloud", en_home)
-                self.assertIn("[Plans](/cloud/plans)", en_home)
                 for locale, word in (("zh", "\u4e2d\u6587\u5957\u9910"),):
                     path = os.path.join(site, "src", "content", "docs", locale, "cloud", "plans.md")
                     with open(path, encoding="utf-8") as handle:
@@ -217,10 +213,6 @@ class SyncTests(unittest.TestCase):
                     self.assertIn(word, body)
                     self.assertIn("(/cloud/commands.json)", body)
                     self.assertNotIn("banner", front(path))
-                    with open(os.path.join(site, "src", "content", "docs", locale, "index.md"), encoding="utf-8") as handle:
-                        loc_home = handle.read()
-                    self.assertIn("## " + sync.SECTION_LABELS[locale]["Hosted cloud"], loc_home)
-                    self.assertIn("(/zh/cloud/plans)", loc_home)
             finally:
                 shutil.rmtree(site)
 

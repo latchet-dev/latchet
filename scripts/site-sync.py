@@ -511,8 +511,6 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
     home_text = index_text
     if raw_home is not None:
         home_text = apply_staging_urls(raw_home) if staging else raw_home
-        if cloud_pages:
-            home_text = home_text.rstrip("\n") + "\n" + cloud_index(cloud_pages)
     all_en = {**pages, **cloud_pages}
     problems = check_site(all_en, extra, index_text, staging=staging)
     if raw_home is not None:
@@ -544,7 +542,7 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
                 stale.add(path)
         home_stale = loc_home_raw is not None and extract_source_sha256(loc_home_raw) != en_index_hash
         home = loc_home_raw
-        if home is not None and cloud_pages:
+        if home is not None and cloud_pages and raw_home is None:
             merged = {**cloud_pages, **loc_cloud}
             home = home.rstrip("\n") + "\n" + cloud_index(merged, heading=SECTION_LABELS[locale]["Hosted cloud"])
         if staging:
