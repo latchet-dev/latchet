@@ -69,7 +69,6 @@
 
 /* ---- Starlight mapping ---- */
 :root {
-  --border-control: oklch(62% 0.007 72);
   --sl-font: var(--font-sans);
   --sl-font-mono: var(--font-mono);
   --sl-text-code: 0.8125rem;
@@ -119,7 +118,6 @@
   --sl-color-purple-high: var(--ok);
 }
 :root[data-theme='dark'] {
-  --border-control: oklch(54% 0.007 60);
   --sl-color-backdrop-overlay: oklch(4% 0.004 60 / 0.6);
 }
 
