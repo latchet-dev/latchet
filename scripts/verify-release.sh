@@ -11,7 +11,7 @@
 #   SKIP_SITES=1 leaves out the download and docs sites, which are signed and
 #   uploaded by hand after the release workflow, and the hosted panel, whose
 #   recommended version is deployed by hand too.
-# Needs curl, python3 and docker (for the Go build and the image checks).
+# Needs curl, python3, docker (for the Go build and the image checks) and gh (for chart provenance).
 set -uo pipefail
 
 VERSION="${1:?usage: scripts/verify-release.sh VERSION [GO_VERSION]}"
@@ -51,6 +51,12 @@ done
 for chart in latchet latchet-operator; do
     check "Helm chart $chart $VERSION" docker run --rm alpine/helm:3.17.3 show chart oci://ghcr.io/latchet-dev/charts/"$chart" --version "$VERSION"
 done
+# Releases up to 0.2.5 were published without Helm chart attestations.
+if python3 -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("-")[0].split("."))) <= (0, 2, 5))' "$VERSION"; then
+    for chart in latchet latchet-operator; do
+        check "Helm chart $chart $VERSION provenance" gh attestation verify "oci://ghcr.io/latchet-dev/charts/$chart:$VERSION" --repo latchet-dev/latchet
+    done
+fi
 
 # Go: the proxy's latest is this release, and a program links against it the way a user builds.
 [ "$(json_field https://proxy.golang.org/latchet.dev/latchet/@latest 'd["Version"]')" = "v$GO_VERSION" ] \
