@@ -2519,6 +2519,62 @@ mod tests {
         (flow, local, remote, client_seq + 1, peer_next_seq)
     }
 
+    /// An application may write without reading first. Its bytes have to leave
+    /// even when everything towards it is full, or two sides that both wait for
+    /// their writes to drain hang for good.
+    #[tokio::test]
+    async fn a_full_inbound_direction_does_not_block_outbound_bytes() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.app_buffer_bytes = 1024;
+        let mut stack = Stack::new(config).expect("stack");
+        let (mut flow, local, remote, client_seq, mut peer_seq) =
+            establish_tcp(&mut stack, 44_000, 0);
+
+        // More than the application buffer holds, and nobody reads it.
+        let inbound = vec![0xcd; 1400];
+        for i in 0..3 {
+            let segment = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq + i * 1400,
+                Some(peer_seq),
+                &inbound,
+            );
+            stack.ingest(&segment, 1);
+            stack.poll(1, &mut |_| {});
+            tokio::task::yield_now().await;
+        }
+
+        let writer = tokio::spawn(async move {
+            flow.write_all(&[0xab; 4096]).await.expect("write");
+            flow
+        });
+        let mut received = 0;
+        for now_ms in 2..200 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |packet| out.push(packet.to_vec()));
+            for sent in out.iter().filter_map(|packet| parse_tcp(packet)) {
+                received += sent.payload.len();
+                peer_seq = peer_seq.wrapping_add(sent.payload.len() as u32);
+            }
+            let ack = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq + 3 * 1400,
+                Some(peer_seq),
+                &[],
+            );
+            stack.ingest(&ack, now_ms);
+        }
+        assert_eq!(received, 4096, "outbound bytes stuck behind inbound ones");
+        drop(writer.await.expect("writer"));
+    }
+
     #[tokio::test]
     async fn ipv6_segments_reach_the_application_without_the_periodic_sweep() {
         use tokio::io::AsyncReadExt;

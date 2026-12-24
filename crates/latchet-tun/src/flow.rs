@@ -231,49 +231,33 @@ pub(crate) async fn bridge(
     wake: Arc<DirtyWake>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut to_stack = Some(from_app);
-    let mut write_open = true;
-    loop {
-        if to_stack.is_none() && !write_open {
-            break;
-        }
-        tokio::select! {
-            read = reader.read(&mut buf), if to_stack.is_some() => {
-                match read {
-                    Ok(0) | Err(_) => {
-                        // The application closed its write side; forward the
-                        // half-close so the peer sees a FIN.
-                        to_stack = None;
-                        wake.mark(handle);
-                    }
-                    Ok(n) => {
-                        if let Some(tx) = to_stack.as_ref() {
-                            if tx.send(buf[..n].to_vec()).await.is_err() {
-                                to_stack = None;
-                            }
-                            wake.mark(handle);
-                        }
-                    }
-                }
+    // The directions run side by side: an application that stopped reading may
+    // be waiting for its own bytes to leave.
+    let outbound = async {
+        let from_app = from_app;
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf).await {
+            if from_app.send(buf[..n].to_vec()).await.is_err() {
+                break;
             }
-            data = to_app.recv(), if write_open => {
-                match data {
-                    Some(data) => {
-                        if writer.write_all(&data).await.is_err() {
-                            write_open = false;
-                        }
-                        // The stack may have room for more socket data now.
-                        wake.mark(handle);
-                    }
-                    None => {
-                        let _ = writer.shutdown().await;
-                        write_open = false;
-                        wake.mark(handle);
-                    }
-                }
-            }
+            wake.mark(handle);
         }
-    }
+        // The application closed its write side; forward the half-close so the
+        // peer sees a FIN.
+        drop(from_app);
+        wake.mark(handle);
+    };
+    let inbound = async {
+        while let Some(data) = to_app.recv().await {
+            if writer.write_all(&data).await.is_err() {
+                break;
+            }
+            // The stack may have room for more socket data now.
+            wake.mark(handle);
+        }
+        let _ = writer.shutdown().await;
+        wake.mark(handle);
+    };
+    tokio::join!(outbound, inbound);
     wake.mark(handle);
 }
