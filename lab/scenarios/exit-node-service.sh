@@ -123,7 +123,7 @@ apply_policy() { # ROUTES-JSON
         python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     lab_embedded_policy_apply "$SERVER" "$LATCHET_LAB_DATA" "$id" "${lock_args[@]}" >/dev/null
 }
-exit_route='[{"name": "exit", "via": "node:ens-exit", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080"], "src": ["tag:client"]}]'
+exit_route='[{"name": "exit", "via": "node:ens-exit", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080"], "src": ["*"]}]'
 
 # Holds a connection to an echo server: TAG SOURCE HOST PORT. It creates
 # /tmp/ens-TAG-open after the first answer. Once that file is removed, it asks
