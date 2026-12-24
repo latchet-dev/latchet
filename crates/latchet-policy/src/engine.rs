@@ -45,6 +45,15 @@ pub fn compile(
     nodes: &[NodeInfo],
     now_unix: u64,
 ) -> Result<CompiledPolicy, PolicyError> {
+    compile_inner(document, nodes, now_unix, true)
+}
+
+fn compile_inner(
+    document: &PolicyDocument,
+    nodes: &[NodeInfo],
+    now_unix: u64,
+    enforce_port_bound: bool,
+) -> Result<CompiledPolicy, PolicyError> {
     let index = NodeIndex::new(nodes)?;
     let mut grouped: BTreeMap<(Vec<NodeId>, Vec<NodeId>), Vec<PortSpec>> = BTreeMap::new();
     for rule in &document.rules {
@@ -104,7 +113,7 @@ pub fn compile(
         }
         // Scoped foreign destinations stay bounded by their share scope, so
         // only unscoped groups participate in the per-pair entry bound check.
-        if scope.is_none() {
+        if enforce_port_bound && scope.is_none() {
             if ports.len() > MAX_ALLOW_ENTRIES {
                 if let Some((src, dst)) = first_non_self_pair(&sources, &destinations) {
                     return Err(pair_over_bound_error(&index, src, dst)?);
@@ -123,7 +132,7 @@ pub fn compile(
     // most MAX_ALLOW_ENTRIES, no pair can exceed the bound regardless of how
     // groups overlap. Otherwise, partition nodes into rule-membership
     // equivalence classes and check each non-self class pair once.
-    if unscoped_total_ports > MAX_ALLOW_ENTRIES {
+    if enforce_port_bound && unscoped_total_ports > MAX_ALLOW_ENTRIES {
         if let Some((src, dst)) = first_class_pair_over_bound(&groups, &unscoped_indices) {
             return Err(pair_over_bound_error(&index, src, dst)?);
         }
@@ -477,7 +486,10 @@ pub fn diff(
     now_unix: u64,
 ) -> Result<PolicyDiff, PolicyError> {
     let index = NodeIndex::new(nodes)?;
-    let before = compile(before, nodes, now_unix)?;
+    // Skip the per-pair port bound on `before` so an already-stored over-limit
+    // policy (for example one accepted before the bound counted the last
+    // overlapping group) can still be diffed and replaced by a valid `after`.
+    let before = compile_inner(before, nodes, now_unix, false)?;
     let after = compile(after, nodes, now_unix)?;
     // The pairs are streamed source by source: for each source either document
     // mentions, the two destination walks are merged online in destination

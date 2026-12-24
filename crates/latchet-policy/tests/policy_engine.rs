@@ -2129,3 +2129,277 @@ fn overflow_reports_lowest_deterministic_non_self_witness_pair() {
         }
     }
 }
+
+#[test]
+fn diff_allows_replacing_an_over_limit_stored_policy() {
+    let nodes = vec![
+        node(1, "alpha", &["a"]),
+        node(2, "beta", &["b"]),
+        node(3, "other", &[]),
+    ];
+    let p0 = non_adjacent_tcp_ports(1000, 64);
+    let p1 = non_adjacent_tcp_ports(2000, 64);
+    let p2 = non_adjacent_tcp_ports(3000, 64);
+    let p3 = non_adjacent_tcp_ports(4000, 64);
+    let p4 = non_adjacent_tcp_ports(5000, 64);
+    let r0: Vec<&str> = p0.iter().map(String::as_str).collect();
+    let r1: Vec<&str> = p1.iter().map(String::as_str).collect();
+    let r2: Vec<&str> = p2.iter().map(String::as_str).collect();
+    let r3: Vec<&str> = p3.iter().map(String::as_str).collect();
+    let r4: Vec<&str> = p4.iter().map(String::as_str).collect();
+
+    // Three `* -> *` rules (192 ports) plus two `tag:a -> tag:b` rules (128
+    // ports) give `alpha -> beta` 320 non-adjacent TCP ports. Earlier code
+    // accepted this because it omitted the last overlapping group's ports.
+    let over_limit = document(
+        vec![
+            rule(&["*"], &["*"], &r0),
+            rule(&["*"], &["*"], &r1),
+            rule(&["*"], &["*"], &r2),
+            rule(&["tag:a"], &["tag:b"], &r3),
+            rule(&["tag:a"], &["tag:b"], &r4),
+        ],
+        vec![],
+        vec![],
+    );
+    assert!(validate_apply(&over_limit, &nodes, &PolicyLimits::default(), NOW).is_ok());
+    assert!(matches!(
+        compile(&over_limit, &nodes, NOW),
+        Err(PolicyError::InvalidPolicy { .. })
+    ));
+
+    // A corrected replacement policy can be diffed against the over-limit
+    // stored policy so an operator is never locked out of proposing a fix.
+    let narrowed = document(vec![rule(&["*"], &["*"], &r0)], vec![], vec![]);
+    let difference = diff(&over_limit, &narrowed, &nodes, NOW)
+        .expect("diff must allow replacing an over-limit stored policy");
+    assert!(difference.added.is_empty());
+    assert!(!difference.widening);
+    // alpha -> beta loses 256 ports (320 - 64); the other 5 non-self pairs
+    // each lose 128 ports (192 - 64), for 256 + 5 * 128 = 896 removed entries.
+    assert_eq!(difference.removed.len(), 256 + 5 * 128);
+
+    // Replacing with merged ranges also succeeds.
+    let merged = document(
+        vec![
+            rule(
+                &["*"],
+                &["*"],
+                &["tcp:1000-1126", "tcp:2000-2126", "tcp:3000-3126"],
+            ),
+            rule(&["tag:a"], &["tag:b"], &["tcp:4000-4126", "tcp:5000-5126"]),
+        ],
+        vec![],
+        vec![],
+    );
+    assert!(diff(&over_limit, &merged, &nodes, NOW).is_ok());
+
+    // Proposing the over-limit policy as the new target must still fail.
+    assert!(matches!(
+        diff(&narrowed, &over_limit, &nodes, NOW),
+        Err(PolicyError::InvalidPolicy { .. })
+    ));
+}
+
+#[test]
+fn randomised_per_pair_port_limit_matches_brute_force_oracle() {
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    let mut rng = Rng(0x5e7a_801e_3c59_48b1);
+    let tags = ["a", "b", "c", "d"];
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut accepted_slow_path = 0usize;
+    let mut accepted_merged_overlap = 0usize;
+
+    for case in 0..400usize {
+        let local_count = 4 + rng.range(5);
+        let mut nodes: Vec<NodeInfo> = (0..local_count)
+            .map(|i| {
+                let mut node_tags = Vec::new();
+                for &t in &tags {
+                    if rng.range(3) == 0 {
+                        node_tags.push(t);
+                    }
+                }
+                node((i + 1) as u32, &format!("n{i}"), &node_tags)
+            })
+            .collect();
+        let has_foreign = rng.range(4) == 0;
+        if has_foreign {
+            let scope = latchet_proto::policy::AllowList::canonicalise(vec![
+                port("tcp:443"),
+                port("tcp:8443"),
+                port("udp:53"),
+            ]);
+            nodes.push(NodeInfo::foreign(node_id(999), name("ext"), scope));
+        }
+
+        let rule_count = 2 + rng.range(6);
+        let mut rules = Vec::with_capacity(rule_count);
+        for _ in 0..rule_count {
+            let pick_selector = |rng: &mut Rng, allow_shared: bool| -> String {
+                let kind = rng.range(if allow_shared { 5 } else { 4 });
+                match kind {
+                    0 => "*".to_owned(),
+                    1 | 2 => format!("tag:{}", tags[rng.range(tags.len())]),
+                    3 => format!("node:n{}", rng.range(local_count)),
+                    _ => "shared:ext".to_owned(),
+                }
+            };
+            let mut src = Vec::new();
+            for _ in 0..(1 + rng.range(2)) {
+                let s = pick_selector(&mut rng, false);
+                if !src.contains(&s) {
+                    src.push(s);
+                }
+            }
+            let mut dst = Vec::new();
+            for _ in 0..(1 + rng.range(2)) {
+                let d = pick_selector(&mut rng, has_foreign);
+                if !dst.contains(&d) {
+                    dst.push(d);
+                }
+            }
+
+            // Mix disjoint non-adjacent ports, overlapping bases, and adjacent
+            // ports so cases exercise fast path, slow path, canonical merging,
+            // and true >256 overflows.
+            let stride: u16 = if rng.range(3) == 0 { 1 } else { 2 };
+            let base: u16 = match rng.range(5) {
+                0 => 1000,
+                1 => 1040,
+                2 => 1500,
+                3 => 2000,
+                _ => 3000 + (rng.range(4) as u16) * 400,
+            };
+            let count = match rng.range(4) {
+                0 => 1 + rng.range(16),
+                1 => 40 + rng.range(50),
+                2 => 80 + rng.range(60),
+                _ => 120 + rng.range(50),
+            };
+            let proto = if rng.range(5) == 0 { "udp" } else { "tcp" };
+            let ports: Vec<String> = (0..count)
+                .map(|k| format!("{proto}:{}", base + (k as u16) * stride))
+                .collect();
+            let src_refs: Vec<&str> = src.iter().map(String::as_str).collect();
+            let dst_refs: Vec<&str> = dst.iter().map(String::as_str).collect();
+            let port_refs: Vec<&str> = ports.iter().map(String::as_str).collect();
+            rules.push(rule(&src_refs, &dst_refs, &port_refs));
+        }
+        let policy = document(rules, vec![], vec![]);
+
+        // Brute-force oracle over all non-self local pairs.
+        let selector_matches = |node: &NodeInfo, sel: &Selector| -> bool {
+            match sel {
+                Selector::Shared(n) => node.is_foreign() && node.name == *n,
+                _ => {
+                    !node.is_foreign()
+                        && sel.matches(&latchet_proto::policy::NodeIdent {
+                            name: &node.name,
+                            tags: &node.tags,
+                        })
+                }
+            }
+        };
+        let mut oracle_over_limit = std::collections::BTreeSet::new();
+        let mut oracle_allowed = std::collections::BTreeMap::new();
+        let mut any_merged_overlap = false;
+        let mut raw_total_ports = 0usize;
+        for r in &policy.rules {
+            raw_total_ports += r.ports.len();
+        }
+        for src in nodes.iter().filter(|n| !n.is_foreign()) {
+            for dst in nodes.iter().filter(|n| !n.is_foreign()) {
+                if src.id == dst.id {
+                    continue;
+                }
+                let mut specs = Vec::new();
+                for r in &policy.rules {
+                    if r.src.iter().any(|s| selector_matches(src, s))
+                        && r.dst.iter().any(|d| selector_matches(dst, d))
+                    {
+                        specs.extend_from_slice(&r.ports);
+                    }
+                }
+                let raw_len = specs.len();
+                let canonical = latchet_proto::policy::AllowList::canonicalise(specs);
+                if raw_len > latchet_proto::limits::MAX_ALLOW_ENTRIES
+                    && canonical.len() <= latchet_proto::limits::MAX_ALLOW_ENTRIES
+                {
+                    any_merged_overlap = true;
+                }
+                if canonical.len() > latchet_proto::limits::MAX_ALLOW_ENTRIES {
+                    oracle_over_limit.insert((src.name.as_str(), dst.name.as_str()));
+                }
+                oracle_allowed.insert((src.id, dst.id), canonical);
+            }
+        }
+
+        match compile(&policy, &nodes, NOW) {
+            Ok(compiled) => {
+                assert!(
+                    oracle_over_limit.is_empty(),
+                    "case {case}: compile accepted a policy with over-limit pairs {oracle_over_limit:?}"
+                );
+                for ((src_id, dst_id), expected) in &oracle_allowed {
+                    assert_eq!(
+                        compiled.allowed(*src_id, *dst_id),
+                        *expected,
+                        "case {case}: allowed ports mismatch"
+                    );
+                }
+                accepted += 1;
+                if raw_total_ports > latchet_proto::limits::MAX_ALLOW_ENTRIES {
+                    accepted_slow_path += 1;
+                }
+                if any_merged_overlap {
+                    accepted_merged_overlap += 1;
+                }
+            }
+            Err(PolicyError::InvalidPolicy { message }) => {
+                assert!(
+                    !oracle_over_limit.is_empty(),
+                    "case {case}: compile rejected a policy within bound: {message}"
+                );
+                let pair_prefix = message
+                    .split(" compiles to more than ")
+                    .next()
+                    .expect("over-limit error format");
+                let (src_name, dst_name) = pair_prefix
+                    .split_once(" -> ")
+                    .expect("pair separator in error");
+                assert!(
+                    oracle_over_limit.contains(&(src_name, dst_name)),
+                    "case {case}: reported pair ({src_name} -> {dst_name}) is not over limit in oracle {oracle_over_limit:?}"
+                );
+                rejected += 1;
+            }
+            Err(other) => panic!("case {case}: unexpected error {other:?}"),
+        }
+    }
+
+    assert!(accepted > 0, "randomised test must cover accepted policies");
+    assert!(rejected > 0, "randomised test must cover rejected policies");
+    assert!(
+        accepted_slow_path > 0,
+        "randomised test must cover accepted slow-path policies"
+    );
+    assert!(
+        accepted_merged_overlap > 0,
+        "randomised test must cover overlapping rules merging within bound"
+    );
+}
