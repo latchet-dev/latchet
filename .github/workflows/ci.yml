@@ -110,6 +110,10 @@ jobs:
           CGO_ENABLED=1 go test -race -count=1 ./...
       - name: Go and Rust source archives stay within their size limits
         run: scripts/build-sdk-packages.sh --only go,rust --out "$RUNNER_TEMP/sdk-archives"
+      - name: The agent skill archive stays within its size limit
+        run: |
+          INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill
+          python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
 
   python-musl:
     name: Python musllinux wheel (Alpine)

@@ -1,7 +1,4 @@
 {
-  "cold-standby.md": {
-    "These steps are for the server administrator. ": ""
-  },
   "policy-guide.md": {
     "the administrator sets `SERVER_DATA_DIR` to the running\nserver's data directory and runs": "set `SERVER_DATA_DIR` to the running\nserver's data directory and run"
   },
@@ -37,13 +34,6 @@
   },
   "recipe-go.md": {
     "Ask the administrator to supply it through": "Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in"
-  },
-  "recipe-public-tcp-udp.md": {
-    "\nThe network administrator reviews and applies each proposal. The operator\nconfigures nginx and the firewall. Agents can draft changes for review.\n": "",
-    "<policy>}`). Ask the administrator to review the diff": "<policy>}`), review the diff,",
-    ".../proposals`. Ask the administrator to review the diff": ".../proposals`, review the diff,",
-    "wait for administrator approval.\n": "select **Approve and apply**.\n",
-    "the administrator exports, checks, proposes and applies": "export, check, propose and apply"
   },
   "recipe-router.md": {
     "the administrator manages": "manage"
