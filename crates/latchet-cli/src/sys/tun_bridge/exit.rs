@@ -179,18 +179,19 @@ impl ExitNode {
     }
 
     /// Acts between network maps: on a moved switch, on routing that could not
-    /// be installed before, and on a new default gateway.
+    /// be installed before or that another program removed, on a new default
+    /// gateway and on a new address of the control server.
     pub fn check(
         &mut self,
         map: &Netmap,
-        transport: impl FnOnce() -> Vec<Ipv4Addr>,
+        transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
         let settled = wanted == self.switch.outcome().wanted;
         let due = wanted
             && if self.rules.installed() {
-                self.rules.moved(runner)
+                self.rules.moved(runner) || self.rules.stale(&transport(), runner)
             } else {
                 offered(map)
             };
@@ -206,7 +207,7 @@ impl ExitNode {
     pub fn apply(
         &mut self,
         map: &Netmap,
-        transport: impl FnOnce() -> Vec<Ipv4Addr>,
+        transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
@@ -344,6 +345,8 @@ struct Split {
     next_hop: Option<NextHop>,
     /// Host routes through the original next hop, in the order they were added.
     bypass: Vec<Ipv4Addr>,
+    /// The transport addresses the host routes were last made for.
+    transport: Vec<Ipv4Addr>,
 }
 
 /// The exit node routing of one TUN device, installed while an exit route is
@@ -484,6 +487,13 @@ impl ExitRules {
         }
         match self.tool {
             RouteTool::Ip => {
+                if self.installed && self.stale(&[], runner) {
+                    warn!(
+                        "another program removed the exit node's routing rules; adding them again"
+                    );
+                    self.remove_policy(runner);
+                    self.installed = false;
+                }
                 if self.installed {
                     self.follow_addresses(runner);
                 } else {
@@ -529,6 +539,23 @@ impl ExitRules {
                     .bypass
                     .first()
                     .is_some_and(|address| self.needs_bypass(*address, runner)))
+    }
+
+    /// True when the installed routing no longer does its job: on Linux
+    /// because another program removed the rules, which systemd-networkd does
+    /// when it restarts, and on macOS because the daemon talks to other
+    /// addresses now.
+    fn stale(&self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) -> bool {
+        match self.tool {
+            RouteTool::Ip => read(runner, &["rule", "show"]).is_ok_and(|listed| {
+                [PREF_SPECIFIC, PREF_TUNNEL].iter().any(|pref| {
+                    let prefix = format!("{pref}:");
+                    !listed.lines().any(|line| line.starts_with(&prefix))
+                })
+            }),
+            RouteTool::Bsd => transport != self.split.transport,
+            RouteTool::Netsh => false,
+        }
     }
 
     /// Removes the routing and returns the addresses that had a host route.
@@ -641,7 +668,8 @@ impl ExitRules {
         commands
     }
 
-    /// The `ip` arguments that remove the rules again, the tunnel rule first.
+    /// The `ip` arguments that remove the rules again, the tunnel rule first
+    /// and whatever its mark: a killed daemon may have used another one.
     fn remove_commands(&self) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
         let mut commands = vec![strings(&[
@@ -649,9 +677,6 @@ impl ExitRules {
             "del",
             "pref",
             &PREF_TUNNEL.to_string(),
-            "not",
-            "fwmark",
-            &format!("{:#x}", self.mark),
             "table",
             &table,
         ])];
@@ -747,10 +772,14 @@ impl ExitRules {
         let Some(next_hop) = self.split.next_hop.clone() else {
             return;
         };
-        let mut wanted: Vec<Ipv4Addr> = transport.to_vec();
-        wanted.sort_unstable();
-        wanted.dedup();
-        wanted.truncate(MAX_BYPASS);
+        self.split.transport = transport.to_vec();
+        // The first ones matter most and must survive the limit.
+        let mut wanted: Vec<Ipv4Addr> = Vec::new();
+        for address in transport {
+            if wanted.len() < MAX_BYPASS && !wanted.contains(address) {
+                wanted.push(*address);
+            }
+        }
         let mut changed = false;
         let mut kept = Vec::with_capacity(self.split.bypass.len());
         for address in std::mem::take(&mut self.split.bypass) {
@@ -1140,7 +1169,7 @@ mod tests {
         assert_eq!(
             take(&recorder),
             [
-                "ip rule del pref 32710 not fwmark 0x4c54 table 19540",
+                "ip rule del pref 32710 table 19540",
                 "ip rule del pref 32700 table main suppress_prefixlength 0",
                 "ip route del default dev latchet0 table 19540",
             ]
@@ -1607,6 +1636,60 @@ mod tests {
         assert!(take(&recorder).contains(&String::from(
             "route -n add -inet -host 10.9.120.103 198.51.100.1"
         )));
+    }
+
+    /// systemd-networkd removes rules it did not add when it restarts.
+    #[test]
+    fn linux_adds_rules_again_that_another_program_removed() {
+        let there = "0:\tfrom all lookup local\n32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n";
+        let mut recorder = Recorder {
+            lookups: vec![("default", ""), ("show", there)],
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        rules.set(true, &[], &recorder);
+        take(&recorder);
+        assert!(!rules.stale(&[], &recorder));
+        rules.set(true, &[], &recorder);
+        assert!(take(&recorder).is_empty());
+
+        recorder.lookups[1].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
+        assert!(rules.stale(&[], &recorder));
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(take(&recorder).contains(&String::from(
+            "ip rule add pref 32710 not fwmark 0x4c54 table 19540"
+        )));
+    }
+
+    /// The control server comes first and keeps its host route in a network
+    /// with more addresses than there may be routes.
+    #[test]
+    fn macos_keeps_the_first_transport_addresses_and_follows_new_ones() {
+        let mut recorder = Recorder {
+            lookups: vec![
+                ("default", DEFAULT_ROUTE),
+                ("203.0.113.250", VIA_DEFAULT),
+                ("203.0.113.251", VIA_DEFAULT),
+            ],
+            ..Recorder::default()
+        };
+        let mut exit = mac_exit("order", true, &recorder);
+        let map = exit_map();
+        let crowd = |control: u8| {
+            let mut addresses = vec![Ipv4Addr::new(203, 0, 113, control)];
+            addresses.extend((0..100).map(|last| Ipv4Addr::new(192, 0, 2, last)));
+            addresses
+        };
+        exit.apply(&map, || crowd(250), &recorder);
+        let added = |address: &str| format!("route -n add -inet -host {address} 172.20.10.1");
+        assert!(take(&recorder).contains(&added("203.0.113.250")));
+        recorder.lookups[1].1 =
+            "destination: 203.0.113.250\n    gateway: 172.20.10.1\n  interface: en0\n";
+        exit.check(&map, || crowd(250), &recorder);
+        assert!(take(&recorder).is_empty(), "nothing changed");
+        exit.check(&map, || crowd(251), &recorder);
+        assert!(take(&recorder).contains(&added("203.0.113.251")));
     }
 
     #[test]

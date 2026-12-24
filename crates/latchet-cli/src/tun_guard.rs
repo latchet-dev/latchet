@@ -83,6 +83,10 @@ pub struct TunGuard {
     /// The fake-ip probe of this run: made at the start, and again only when
     /// the name servers or the default gateways change.
     fake_ip: Arc<host_net::FakeIpProbe>,
+    /// The control server's addresses from the last lookup that found any.
+    /// The packet loop must never look the name up itself: with an exit node
+    /// on, the answer may have to come through that very loop.
+    control: Mutex<Vec<Ipv4Addr>>,
 }
 
 /// A block given up for another one, and why.
@@ -260,6 +264,7 @@ impl TunGuard {
             ..TunChecks::default()
         };
         let device = spec.device.clone();
+        let control = facts.as_ref().map(|facts| facts.control.clone());
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
         Ok(Arc::new(Self {
@@ -279,6 +284,7 @@ impl TunGuard {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip,
+            control: Mutex::new(control.unwrap_or_default()),
         }))
     }
 
@@ -376,14 +382,15 @@ impl TunGuard {
         // The route targets are checked against the host's routes and
         // addresses only; the fake-ip answer plays no part, and its lookup
         // could hold this thread up to the probe's wait.
-        let Ok(facts) = host_net::gather(
+        let Ok(mut facts) = host_net::gather(
             &self.spec.resolv_conf,
-            self.spec.control_host.as_deref(),
+            None,
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
             return targets.to_vec();
         };
+        facts.control = self.control_addresses();
         let relays = node
             .netmap()
             .map(|map| relay_addresses(&map))
@@ -420,19 +427,30 @@ impl TunGuard {
 
     /// The addresses the daemon's own transport talks to: the control plane,
     /// the relays and the public endpoints of the peers. An exit node must not
-    /// carry them, or the tunnel would carry itself.
+    /// carry them, or the tunnel would carry itself. The ones it cannot do
+    /// without come first. It does not wait for a name lookup.
     pub fn transport_addresses(&self, map: &Netmap) -> Vec<Ipv4Addr> {
-        let mut addresses = self
-            .spec
-            .control_host
-            .as_deref()
-            .map(host_net::resolve_ipv4)
-            .unwrap_or_default();
+        let mut addresses = self.control_addresses();
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
-        addresses.sort_unstable();
-        addresses.dedup();
         addresses
+    }
+
+    fn control_addresses(&self) -> Vec<Ipv4Addr> {
+        self.control
+            .lock()
+            .map(|control| control.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keeps what a lookup found. One that found nothing changes nothing: the
+    /// daemon still talks to the addresses it knew.
+    fn learn_control(&self, found: Vec<Ipv4Addr>) {
+        if !found.is_empty() {
+            if let Ok(mut control) = self.control.lock() {
+                *control = found;
+            }
+        }
     }
 
     fn device_name(&self) -> String {
@@ -479,7 +497,9 @@ impl TunGuard {
                     ipv6_disabled,
                     lost,
                     leak6,
+                    control,
                 } = round;
+                guard.learn_control(control);
                 if egress.state == EgressState::Error {
                     for leak in &egress.leaks {
                         error!(
@@ -572,6 +592,8 @@ struct Round {
     lost: Option<String>,
     /// Why the IPv6 overlay does not enter the device, when it does not.
     leak6: Option<String>,
+    /// The control server's addresses, empty when the lookup failed.
+    control: Vec<Ipv4Addr>,
 }
 
 /// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
@@ -641,6 +663,7 @@ fn round(inputs: &RoundInputs) -> Round {
         ipv6_disabled,
         lost: taken.or(leaked),
         leak6,
+        control: facts.map(|facts| facts.control).unwrap_or_default(),
     }
 }
 
@@ -849,7 +872,19 @@ mod tests {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip: Default::default(),
+            control: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The exit node's host routes are made for the known addresses, so a
+    /// failed lookup must not make the daemon forget the control server.
+    #[test]
+    fn a_failed_lookup_keeps_the_control_addresses() {
+        let guard = bare_guard();
+        let known = vec![Ipv4Addr::new(203, 0, 113, 9)];
+        guard.learn_control(known.clone());
+        guard.learn_control(Vec::new());
+        assert_eq!(guard.control_addresses(), known);
     }
 
     /// A device that could not be given its IPv6 address is not checked for
@@ -939,6 +974,7 @@ mod tests {
             ipv6_disabled: None,
             lost: lost.map(str::to_owned),
             leak6: leak6.map(str::to_owned),
+            control: Vec::new(),
         }
     }
 

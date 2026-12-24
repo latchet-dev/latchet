@@ -189,10 +189,7 @@ fn explain_routed_target(
         let Some((via, standby)) = route_routers(route) else {
             continue;
         };
-        let src_matched = sources
-            .iter()
-            .any(|source| route.src.iter().any(|selector| source.matched_by(selector)));
-        if !src_matched {
+        if !route_serves(route, sources) {
             continue;
         }
         let target_matched = match &target {
@@ -289,6 +286,19 @@ fn route_routers(route: &RouteSpec) -> Option<(NodeName, Vec<NodeName>)> {
     Some((via, names))
 }
 
+/// True when one of the sources may use the route. A route's own routers may
+/// not, even when `*` or a tag in `src` matches them.
+fn route_serves(route: &RouteSpec, sources: &[&NodeInfo]) -> bool {
+    sources.iter().any(|source| {
+        route.src.iter().any(|selector| source.matched_by(selector))
+            && !route
+                .via
+                .as_slice()
+                .iter()
+                .any(|router| source.matched_by(router))
+    })
+}
+
 /// The routes whose src selectors match one of the queried sources.
 fn routes_for(
     document: &PolicyDocument,
@@ -300,10 +310,7 @@ fn routes_for(
         let Some((via, standby)) = route_routers(route) else {
             continue;
         };
-        let matched = sources
-            .iter()
-            .any(|source| route.src.iter().any(|selector| source.matched_by(selector)));
-        if !matched {
+        if !route_serves(route, sources) {
             continue;
         }
         let port_allowed = match query {
