@@ -10,12 +10,14 @@ use std::os::raw::c_char;
 
 use latchet_ffi::{
     latchet_abi_version, latchet_accept, latchet_bind_udp, latchet_commit, latchet_dial,
-    latchet_dial_udp, latchet_dial_via, latchet_expose, latchet_forward, latchet_listen,
-    latchet_listener_free, latchet_mint_join_token, latchet_node_free, latchet_service_free,
-    latchet_set_power_mode, latchet_shutdown, latchet_status_json, latchet_stream_free,
-    latchet_stream_wait_closed, latchet_string_free, latchet_udp_listener_free, latchet_udp_recv,
-    latchet_udp_recv_from, latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free,
-    latchet_up, latchet_version, latchet_whois, LatchetListener, LatchetNode, LatchetOptions,
+    latchet_dial_udp, latchet_dial_udp_via, latchet_dial_via, latchet_events_close,
+    latchet_events_free, latchet_events_next, latchet_events_subscribe, latchet_expose,
+    latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_join_token,
+    latchet_node_free, latchet_routes_json, latchet_service_free, latchet_set_power_mode,
+    latchet_shutdown, latchet_status_json, latchet_stream_free, latchet_stream_wait_closed,
+    latchet_string_free, latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from,
+    latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version,
+    latchet_whois, LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions,
     LatchetService, LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
     LATCHET_POWER_BACKGROUND, LATCHET_POWER_FOREGROUND, LATCHET_POWER_SILENT,
     LATCHET_UDP_MAX_PAYLOAD,
@@ -885,5 +887,129 @@ fn the_packet_interface_rejects_malformed_calls() {
             latchet_packet_detach(LatchetPacket::from_raw(0), std::ptr::null_mut()),
             OK
         );
+    }
+}
+
+#[test]
+fn events_routes_and_dial_udp_via_reject_invalid_handles_and_arguments() {
+    let router = c("gw");
+    let target = c("10.0.0.5");
+    let mut socket = LatchetUdpSocket::from_raw(0);
+    let mut stream = LatchetEventStream::from_raw(0);
+    let mut json: *mut c_char = std::ptr::null_mut();
+    let mut ended: i32 = 0;
+    let mut error: *mut c_char = std::ptr::null_mut();
+
+    // SAFETY: every pointer is either null (intentionally tested) or points to a live local.
+    unsafe {
+        // Null out parameters are rejected before handle lookup.
+        assert_eq!(
+            latchet_routes_json(unknown_node(), std::ptr::null_mut(), &mut error),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_events_subscribe(unknown_node(), std::ptr::null_mut(), &mut error),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_events_next(
+                LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0),
+                100,
+                std::ptr::null_mut(),
+                &mut ended,
+                &mut error,
+            ),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_dial_udp_via(
+                unknown_node(),
+                router.as_ptr(),
+                target.as_ptr(),
+                53,
+                100,
+                std::ptr::null_mut(),
+                &mut error,
+            ),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        // Unknown node / event stream handles are rejected.
+        assert_eq!(
+            latchet_routes_json(unknown_node(), &mut json, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert!(json.is_null());
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_events_subscribe(unknown_node(), &mut stream, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(stream.raw(), 0);
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_events_next(
+                LatchetEventStream::from_raw(0),
+                100,
+                &mut json,
+                &mut ended,
+                &mut error,
+            ),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_events_next(
+                LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0),
+                100,
+                &mut json,
+                &mut ended,
+                &mut error,
+            ),
+            INVALID_ARGUMENT
+        );
+        error_of(&mut error);
+
+        assert_eq!(
+            latchet_dial_udp_via(
+                unknown_node(),
+                router.as_ptr(),
+                target.as_ptr(),
+                53,
+                100,
+                &mut socket,
+                &mut error,
+            ),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(socket.raw(), 0);
+        error_of(&mut error);
+
+        // Closing or freeing an unknown or zero event stream handle is a no-op.
+        assert_eq!(
+            latchet_events_close(LatchetEventStream::from_raw(0), &mut error),
+            OK
+        );
+        assert!(error.is_null());
+        assert_eq!(
+            latchet_events_close(
+                LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0),
+                &mut error,
+            ),
+            OK
+        );
+        assert!(error.is_null());
+        latchet_events_free(LatchetEventStream::from_raw(0));
+        latchet_events_free(LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0));
     }
 }

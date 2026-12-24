@@ -203,6 +203,24 @@ func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSoc
 	return s, nil
 }
 
+// DialUDPVia opens a UDP association to an address behind a router.
+func (n *Node) DialUDPVia(ctx context.Context, router, target string, port uint16) (*UDPSocket, *wire.Error) {
+	via, ok := wire.ParseViaTarget(target)
+	if !ok {
+		return nil, wire.Errorf(wire.CodeInvalidArgument, "%.253s is not an IPv4 address or a host name.", target).
+			WithHint("Pass an IPv4 address such as 10.20.0.5, or a host name such as db.corp.internal.")
+	}
+	key, err := n.router(router)
+	if err != nil {
+		return nil, err
+	}
+	a, err := n.session.DialUDPVia(ctx, key, via, port)
+	if err != nil {
+		return nil, err
+	}
+	return &UDPSocket{node: n, port: port, done: make(chan struct{}), direct: a}, nil
+}
+
 // follow carries the datagrams of a custom name. It opens a new association
 // when there is something to send and the old one no longer serves the name.
 func (s *UDPSocket) follow(current *session.Association) {

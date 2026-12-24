@@ -40,6 +40,330 @@ final class UnitTests: XCTestCase {
         XCTAssertThrowsError(try Status(json: "{"))
     }
 
+    func testRoutesAndNativeEventsParse() throws {
+        let routes = try RouteInfo.parseList(
+            json: #"[{"name":"corp","via":"aa","targets":["10.0.0.0/8"],"ports":["53","443"],"standby":["bb"]}]"#
+        )
+        XCTAssertEqual(routes, [RouteInfo(name: "corp", via: "aa", targets: ["10.0.0.0/8"], ports: ["53", "443"], standby: ["bb"])])
+
+        let path = try NativeEvent.parse(json: #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":12}"#)
+        XCTAssertEqual(path.kind, "path")
+        XCTAssertEqual(path.peer, "aa")
+        XCTAssertEqual(path.path, "direct")
+        XCTAssertEqual(path.rttMs, 12)
+
+        let conn = try NativeEvent.parse(
+            json: #"{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}"#
+        )
+        XCTAssertEqual(conn.kind, "connection")
+        XCTAssertEqual(conn.peer, "aa")
+        XCTAssertEqual(conn.proto, "tcp")
+        XCTAssertEqual(conn.port, 443)
+        XCTAssertEqual(conn.result, "allowed")
+        XCTAssertEqual(conn.ts, 1700000000)
+
+        let drop = try NativeEvent.parse(
+            json: #"{"kind":"udp_drop","reason":"udp_receive_dropped","peer":null,"port":53,"ts":1700000001}"#
+        )
+        XCTAssertEqual(drop.kind, "udp_drop")
+        XCTAssertEqual(drop.reason, "udp_receive_dropped")
+        XCTAssertNil(drop.peer)
+        XCTAssertEqual(drop.port, 53)
+        XCTAssertEqual(drop.ts, 1700000001)
+
+        let lagged = try NativeEvent.parse(json: #"{"kind":"lagged","missed":4}"#)
+        XCTAssertEqual(lagged.kind, "lagged")
+        XCTAssertEqual(lagged.missed, 4)
+    }
+
+    func testNativeEventStreamPullsOnDemandAndDeliversLagged() async throws {
+        final class PullCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var pulls = 0
+            var closed = false
+
+            func nextPull() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = pulls
+                pulls += 1
+                return current
+            }
+
+            func markClosed() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+        }
+
+        let state = PullCounter()
+        let stream = Node.makeNativeEventStream(
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextPull() {
+                case 0:
+                    return #"{"kind":"path","peer":"aa","path":"direct","rtt_ms":9}"#
+                case 1:
+                    return #"{"kind":"lagged","missed":5}"#
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in state.markClosed() },
+            isNodeClosed: { false }
+        )
+
+        var iterator = stream.makeAsyncIterator()
+        XCTAssertEqual(state.pulls, 0, "nativeEvents() must not pull ahead before the reader awaits")
+        let first = try await iterator.next()
+        XCTAssertEqual(first?.kind, "path")
+        XCTAssertEqual(state.pulls, 1, "reading one event must pull only once so backpressure reaches the native queue")
+        let second = try await iterator.next()
+        XCTAssertEqual(second?.kind, "lagged")
+        XCTAssertEqual(second?.missed, 5)
+        let end = try await iterator.next()
+        XCTAssertNil(end)
+        XCTAssertTrue(state.closed, "ending iteration must close the native event stream handle")
+    }
+
+    func testLifecycleEventStreamEmitsResumedWithoutIdlePolling() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var statusCalls = 0
+            var step = 0
+            var clockMs: Int64 = 1_000
+            var closed = false
+
+            func nextStep() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = step
+                step += 1
+                return current
+            }
+
+            func advance(by ms: Int64) {
+                lock.lock()
+                clockMs += ms
+                lock.unlock()
+            }
+
+            func now() -> Int64 {
+                lock.lock()
+                defer { lock.unlock() }
+                return clockMs
+            }
+
+            func recordStatus() {
+                lock.lock()
+                statusCalls += 1
+                lock.unlock()
+            }
+
+            func markClosed() {
+                lock.lock()
+                closed = true
+                lock.unlock()
+            }
+        }
+
+        let state = Counter()
+        let initial = try Status(
+            json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
+        )
+        let stream = Node.makeEventStream(
+            interval: 0.25,
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextStep() {
+                case 0:
+                    state.advance(by: 250)
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
+                case 1:
+                    // Simulate an 8-second process freeze.
+                    state.advance(by: 8_000)
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in state.markClosed() },
+            fetchStatus: {
+                state.recordStatus()
+                return initial
+            },
+            isNodeClosed: { false },
+            nowMs: { state.now() }
+        )
+
+        var collected: [NodeEvent] = []
+        for try await event in stream {
+            collected.append(event)
+        }
+
+        XCTAssertEqual(state.statusCalls, 2, "idle timeouts must not poll status(); only initial and post-resume refresh should")
+        XCTAssertTrue(state.closed, "ending iteration must close the native event stream handle")
+        XCTAssertEqual(collected.count, 2)
+        if case .stateChanged(_, let st, _) = collected[0] {
+            XCTAssertEqual(st, "registered")
+        } else {
+            XCTFail("expected initial stateChanged")
+        }
+        if case .resumed(let pausedMs) = collected[1] {
+            XCTAssertGreaterThanOrEqual(pausedMs, 5_000)
+        } else {
+            XCTFail("expected resumed after freeze")
+        }
+    }
+
+    func testLifecycleEventStreamDoesNotEmitResumedOnSlowLoopBody() async throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var step = 0
+            var clockMs: Int64 = 1_000
+
+            func nextStep() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = step
+                step += 1
+                return current
+            }
+
+            func advance(by ms: Int64) {
+                lock.lock()
+                clockMs += ms
+                lock.unlock()
+            }
+
+            func now() -> Int64 {
+                lock.lock()
+                defer { lock.unlock() }
+                return clockMs
+            }
+        }
+
+        let state = State()
+        let initial = try Status(
+            json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
+        )
+        let reconnecting = try Status(
+            json: #"{"state":"reconnecting","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":1,"delay_ms":500,"code":"network"}"#
+        )
+        let statusIndex = State()
+        let stream = Node.makeEventStream(
+            interval: 0.25,
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextStep() {
+                case 0:
+                    state.advance(by: 10)
+                    return #"{"kind":"control","state":"reconnecting","attempt":1,"delay_ms":500,"code":"network"}"#
+                case 1:
+                    state.advance(by: 250)
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in },
+            fetchStatus: {
+                statusIndex.nextStep() == 0 ? initial : reconnecting
+            },
+            isNodeClosed: { false },
+            nowMs: { state.now() }
+        )
+
+        var collected: [NodeEvent] = []
+        for try await event in stream {
+            collected.append(event)
+            // Simulate a slow caller loop body taking longer than gapMs (5s).
+            state.advance(by: 10_000)
+        }
+
+        XCTAssertFalse(
+            collected.contains { if case .resumed = $0 { return true } else { return false } },
+            "a slow loop body between waits must not be reported as .resumed: \(collected)"
+        )
+        XCTAssertEqual(collected.count, 3)
+    }
+
+    func testLifecycleEventStreamRefreshesStatusAfterLaggedEvent() async throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var statusCalls = 0
+            var step = 0
+
+            func nextStep() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = step
+                step += 1
+                return current
+            }
+
+            func nextStatusCall() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                statusCalls += 1
+                return statusCalls
+            }
+        }
+
+        let state = State()
+        let initial = try Status(
+            json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[{"key":"p1","name":"api","tags":[],"ip6":"fd00::2","online":false,"path":null,"rtt_ms":null}],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
+        )
+        let afterLag = try Status(
+            json: #"{"state":"reconnecting","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":2,"peers":[{"key":"p1","name":"api","tags":[],"ip6":"fd00::2","online":true,"path":"direct","rtt_ms":4}],"stats":{},"attempt":2,"delay_ms":500,"code":"network"}"#
+        )
+        let stream = Node.makeEventStream(
+            interval: 0.25,
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextStep() {
+                case 0:
+                    return #"{"kind":"lagged","missed":7}"#
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in },
+            fetchStatus: {
+                state.nextStatusCall() == 1 ? initial : afterLag
+            },
+            isNodeClosed: { false },
+            nowMs: { 1_000 }
+        )
+
+        var collected: [NodeEvent] = []
+        for try await event in stream {
+            collected.append(event)
+        }
+
+        XCTAssertEqual(state.statusCalls, 2, "lagged event must re-read status()")
+        XCTAssertEqual(collected.count, 4)
+        if case .stateChanged(let prev, let cur, _) = collected[1] {
+            XCTAssertEqual(prev, "registered")
+            XCTAssertEqual(cur, "reconnecting")
+        } else {
+            XCTFail("expected stateChanged after lagged event")
+        }
+        if case .reconnecting(let attempt, let delayMs) = collected[2] {
+            XCTAssertEqual(attempt, 2)
+            XCTAssertEqual(delayMs, 500)
+        } else {
+            XCTFail("expected reconnecting after lagged event")
+        }
+        if case .peerChanged(let peer, let online) = collected[3] {
+            XCTAssertEqual(peer.key, "p1")
+            XCTAssertTrue(online)
+        } else {
+            XCTFail("expected peerChanged after lagged event")
+        }
+    }
+
     func testAddressesSplitAtTheLastColon() throws {
         XCTAssertEqual(try splitAddress("api:8000").host, "api")
         XCTAssertEqual(try splitAddress("api:8000").port, 8000)

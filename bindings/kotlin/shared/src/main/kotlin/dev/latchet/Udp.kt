@@ -95,7 +95,7 @@ class UdpListener internal constructor(
     }
 }
 
-/** A UDP association to a port another member published. */
+/** A UDP association opened via [Node.dialUdp] or [Node.dialUdpVia]. */
 class UdpSocket internal constructor(
     private val node: Node,
     private val handle: Long,

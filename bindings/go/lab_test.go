@@ -1113,3 +1113,91 @@ func TestDuplicateNameAssignsSuffix(t *testing.T) {
 		t.Fatalf("expected second name %q, got %q", base+"-2", got)
 	}
 }
+
+// TestEventsReceiveLiveAndDrainStoppedOnClose verifies that a live node's
+// Events channel receives events, delivers control:stopped on Close(), and
+// closes cleanly without dropping buffered events.
+func TestEventsReceiveLiveAndDrainStoppedOnClose(t *testing.T) {
+	if os.Getenv("LATCHET_LAB") == "" {
+		t.Skip("set LATCHET_LAB=1 inside the lab to run the network tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	node, err := Up(ctx, Options{Name: "goevents", Ephemeral: true})
+	if err != nil {
+		t.Fatalf("up: %v", err)
+	}
+	evCtx, evCancel := context.WithCancel(context.Background())
+	defer evCancel()
+	ch, err := node.Events(evCtx)
+	if err != nil {
+		_ = node.Close()
+		t.Fatalf("events: %v", err)
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	var sawStopped bool
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				if !sawStopped {
+					t.Fatal("expected control:stopped event before channel closed")
+				}
+				return
+			}
+			if ev.Kind == "control" && ev.State == "stopped" {
+				sawStopped = true
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for Events channel to close after node.Close()")
+		}
+	}
+}
+
+// TestRoutesAndDialUDPViaLive checks Routes() and, when LATCHET_ROUTE_UDP is
+// set to "router:target:port", sends a real routed UDP echo payload through
+// DialUDPVia.
+func TestRoutesAndDialUDPViaLive(t *testing.T) {
+	_, client := labNodes(t)
+	routes, err := client.Routes()
+	if err != nil {
+		t.Fatalf("routes: %v", err)
+	}
+	spec := os.Getenv("LATCHET_ROUTE_UDP")
+	if spec == "" {
+		t.Logf("observed %d route(s); set LATCHET_ROUTE_UDP=router:target:port to test routed UDP echo", len(routes))
+		return
+	}
+	parts := strings.Split(spec, ":")
+	if len(parts) != 3 {
+		t.Fatalf("LATCHET_ROUTE_UDP %q must be router:target:port", spec)
+	}
+	port, err := strconv.Atoi(parts[2])
+	if err != nil || port <= 0 || port > 65535 {
+		t.Fatalf("invalid port in LATCHET_ROUTE_UDP %q", spec)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sock, err := client.DialUDPVia(ctx, parts[0], parts[1], uint16(port))
+	if err != nil {
+		t.Fatalf("DialUDPVia: %v", err)
+	}
+	defer sock.Close()
+	msg := []byte("go-routed-udp-echo")
+	if err := sock.Send(msg); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := sock.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("deadline: %v", err)
+	}
+	reply, err := sock.Recv()
+	if err != nil {
+		t.Fatalf("recv: %v", err)
+	}
+	if !bytes.Equal(reply, msg) {
+		t.Fatalf("routed UDP echo mismatch: got %q, want %q", reply, msg)
+	}
+}

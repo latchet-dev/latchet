@@ -76,7 +76,9 @@ use crate::convert::{
     write_string_out,
 };
 use crate::error::{FfiError, STATUS_OK};
-use crate::handle::{registry, Entry, Incoming, ListenerState, ServiceState, StreamState};
+use crate::handle::{
+    registry, Entry, EventStreamState, Incoming, ListenerState, ServiceState, StreamState,
+};
 
 /// The version of this ABI.
 ///
@@ -351,6 +353,27 @@ impl LatchetService {
     }
 }
 
+/// An opaque handle to a node event stream subscription.
+///
+/// The subscription stays active until released with [`latchet_events_close`]
+/// or [`latchet_events_free`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatchetEventStream(u64);
+
+impl LatchetEventStream {
+    /// Builds a handle value. Any integer can be built; only a value the
+    /// library returned addresses a live event stream.
+    pub fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The integer behind the handle.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 // --- shared state ----------------------------------------------------------
 
 static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -528,6 +551,22 @@ fn unknown_udp_listener() -> FfiError {
     FfiError::argument(
         "The UDP listener handle is not valid.",
         "Use the handle latchet_bind_udp returned, and release it only once with latchet_udp_listener_free.",
+    )
+}
+
+fn event_stream_of(handle: LatchetEventStream) -> Result<Arc<EventStreamState>, FfiError> {
+    if handle.raw() == 0 {
+        return Err(unknown_event_stream());
+    }
+    registry()
+        .event_stream(handle.raw())
+        .ok_or_else(unknown_event_stream)
+}
+
+fn unknown_event_stream() -> FfiError {
+    FfiError::argument(
+        "The event stream handle is not valid.",
+        "Use the handle latchet_events_subscribe returned, and release it only once with latchet_events_free.",
     )
 }
 
@@ -799,10 +838,20 @@ pub unsafe extern "C" fn latchet_up(
     })
 }
 
+fn finish_event_streams_for(node_handle: u64) {
+    let streams = registry().event_streams_for(node_handle);
+    for stream in streams {
+        stream.finish();
+    }
+}
+
 fn close_node_handle(node: LatchetNode) -> Result<(), FfiError> {
-    let taken = registry().take_node(node.raw());
+    let raw = node.raw();
+    let taken = registry().take_node(raw);
     if let Some(node) = taken {
-        wait_for_shutdown(node.shutdown())?;
+        let result = wait_for_shutdown(node.shutdown());
+        finish_event_streams_for(raw);
+        result?;
     }
     Ok(())
 }
@@ -1517,6 +1566,67 @@ pub unsafe extern "C" fn latchet_dial_udp(
     })
 }
 
+/// Opens a UDP association to an external target through a router member.
+///
+/// `router` names the member that routes, `target` is an address or a host name
+/// outside the network and `port` is the destination port. The route has to be
+/// in this node's route list and the router has to serve it; either failure is
+/// reported before an association is opened. On success `out_socket` holds a
+/// `latchet_udp_socket` handle usable with `latchet_udp_send`,
+/// `latchet_udp_recv`, `latchet_udp_socket_close`, and
+/// `latchet_udp_socket_free`.
+///
+/// # Safety
+///
+/// `router` and `target` must be NUL terminated UTF-8 and `out_socket` writable
+/// for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_dial_udp_via(
+    node: LatchetNode,
+    router: *const c_char,
+    target: *const c_char,
+    port: u16,
+    timeout_ms: i32,
+    out_socket: *mut LatchetUdpSocket,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(out_socket, "out_socket")?;
+        let node = node_of(node)?;
+        // SAFETY: the pointer contract is documented above.
+        let router = unsafe { string_in(router, "router")? };
+        let target = unsafe { string_in(target, "target")? };
+        if router.trim().is_empty() {
+            return Err(FfiError::argument(
+                "router must not be empty.",
+                "Pass the name of the member that routes the connection.",
+            ));
+        }
+        if target.trim().is_empty() {
+            return Err(FfiError::argument(
+                "target must not be empty.",
+                "Pass an address or a host name outside the network.",
+            ));
+        }
+        if port == 0 {
+            return Err(FfiError::argument(
+                "Port 0 is not a valid destination port.",
+                "Pass a port between 1 and 65535.",
+            ));
+        }
+        let socket = block_on(
+            timeout_ms,
+            DEFAULT_TIMEOUT_MS,
+            "Opening the routed UDP association",
+            node.dial_udp_via(Target::from(router.as_str()), &target, port),
+        )?;
+        let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
+        // SAFETY: the out parameter is checked against null by write_out.
+        unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket")? };
+        Ok(())
+    })
+}
+
 fn close_udp_socket_handle(socket: LatchetUdpSocket) {
     let taken = registry().take_udp_socket(socket.raw());
     if let Some(socket) = taken {
@@ -1698,6 +1808,161 @@ pub unsafe extern "C" fn latchet_status_json(
         unsafe { write_string_out(out_json, &text, "out_json")? };
         Ok(())
     })
+}
+
+/// Returns the routes this node may use as a JSON array.
+///
+/// Each element is an object with `name`, `via` (hex node id), `targets`,
+/// `ports`, and `standby` (array of hex node ids). A node that no route admits
+/// receives an empty array `[]`. The string is owned by the caller and must be
+/// released with `latchet_string_free`.
+///
+/// # Safety
+///
+/// `out_json` must be writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_routes_json(
+    node: LatchetNode,
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(out_json, "out_json")?;
+        let node = node_of(node)?;
+        let text = json::routes_text(&node);
+        // SAFETY: the out parameter is checked against null by the helper.
+        unsafe { write_string_out(out_json, &text, "out_json")? };
+        Ok(())
+    })
+}
+
+/// Subscribes to the node's bounded event stream.
+///
+/// Events are pulled with `latchet_events_next`. Release the handle with
+/// `latchet_events_close` or `latchet_events_free`; doing so wakes any waiting
+/// `latchet_events_next` call immediately.
+///
+/// # Safety
+///
+/// `out_stream` must be writable for one handle.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_events_subscribe(
+    node: LatchetNode,
+    out_stream: *mut LatchetEventStream,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(out_stream, "out_stream")?;
+        let node_raw = node.raw();
+        let node = node_of(node)?;
+        let state = Arc::new(EventStreamState::new(node_raw, node.events()));
+        let identifier = registry().insert(Entry::EventStream(state));
+        // SAFETY: the out parameter is checked against null by write_out.
+        unsafe { write_out(out_stream, LatchetEventStream(identifier), "out_stream")? };
+        Ok(())
+    })
+}
+
+/// Waits for the next event on an event stream.
+///
+/// On success with an event, `out_event_json` receives a newly allocated
+/// `kind`-tagged JSON string (release with `latchet_string_free`) and
+/// `out_ended` (when non-null) is set to zero. When the stream ended or was
+/// closed, `out_event_json` is set to null and `out_ended` (when non-null) is
+/// set to one. When no event arrives before `timeout_ms` expires, returns
+/// `LATCHET_TIMEOUT`. A `timeout_ms` of zero uses the default deadline of 30
+/// seconds.
+///
+/// # Safety
+///
+/// `out_event_json` must be writable for one string pointer and `out_ended`
+/// null or writable for one integer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_events_next(
+    stream: LatchetEventStream,
+    timeout_ms: i32,
+    out_event_json: *mut *mut c_char,
+    out_ended: *mut i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(out_event_json, "out_event_json")?;
+        let state = event_stream_of(stream)?;
+        let mut slot = None;
+        {
+            let mut work = std::pin::pin!(async {
+                slot = state.next_json().await;
+                Ok(())
+            });
+            block_on_pinned(
+                timeout_ms,
+                DEFAULT_TIMEOUT_MS,
+                "Waiting for a node event",
+                work.as_mut(),
+            )?;
+        }
+        match slot {
+            Some(text) => {
+                // SAFETY: out_event_json was checked against null above.
+                unsafe { write_string_out(out_event_json, &text, "out_event_json")? };
+                if !out_ended.is_null() {
+                    // SAFETY: caller guarantees non-null out_ended is writable.
+                    unsafe { write_out(out_ended, 0, "out_ended")? };
+                }
+            }
+            None => {
+                // SAFETY: out_event_json was checked against null above.
+                unsafe { write_out(out_event_json, std::ptr::null_mut(), "out_event_json")? };
+                if !out_ended.is_null() {
+                    // SAFETY: caller guarantees non-null out_ended is writable.
+                    unsafe { write_out(out_ended, 1, "out_ended")? };
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn close_event_stream_handle(stream: LatchetEventStream) {
+    if let Some(state) = registry().take_event_stream(stream.raw()) {
+        state.close();
+    }
+}
+
+/// Closes and releases an event stream handle, reporting any internal failure
+/// through `out_error`.
+///
+/// Any `latchet_events_next` call waiting on this handle wakes immediately and
+/// reports stream end (`out_ended = 1`). Closing an invalid or already-closed
+/// handle succeeds without error.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_events_subscribe` or zero,
+/// and `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_events_close(
+    stream: LatchetEventStream,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_event_stream_handle(stream);
+        Ok(())
+    })
+}
+
+/// Closes and releases an event stream handle.
+///
+/// Any `latchet_events_next` call waiting on this handle wakes immediately and
+/// reports stream end (`out_ended = 1`). Releasing an invalid handle does
+/// nothing.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_events_subscribe` or zero.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_events_free(stream: LatchetEventStream) {
+    release(|| close_event_stream_handle(stream));
 }
 
 /// Tells the node whether the application is in the foreground, the background,
@@ -1917,6 +2182,7 @@ pub unsafe extern "C" fn latchet_shutdown(
     out_error: *mut *mut c_char,
 ) -> i32 {
     call(out_error, || {
+        let node_raw = node.raw();
         let node = node_of(node)?;
         block_on(
             timeout_ms,
@@ -1924,6 +2190,7 @@ pub unsafe extern "C" fn latchet_shutdown(
             "Shutting the node down",
             node.shutdown(),
         )?;
+        finish_event_streams_for(node_raw);
         Ok(())
     })
 }
@@ -2181,6 +2448,171 @@ mod tests {
                 latchet_stream_close(LatchetStream::from_raw(0), std::ptr::null_mut()),
                 STATUS_OK
             );
+            assert_eq!(
+                latchet_events_close(LatchetEventStream::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
         }
+    }
+
+    /// Event streams deliver queued JSON events, report timeout when idle,
+    /// report lag when a slow consumer falls behind, and wake immediately when
+    /// closed concurrently from another thread.
+    #[test]
+    fn event_stream_receive_timeout_lag_and_concurrent_close_wakeup() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<String>(2);
+        let id = registry().insert(Entry::EventStream(Arc::new(
+            EventStreamState::from_channel(rx),
+        )));
+        let handle = LatchetEventStream::from_raw(id);
+
+        // 1. Timeout when idle.
+        let mut json: *mut c_char = std::ptr::null_mut();
+        let mut ended: i32 = -1;
+        let mut error: *mut c_char = std::ptr::null_mut();
+        // SAFETY: all out pointers reference live stack variables.
+        let status = unsafe { latchet_events_next(handle, 40, &mut json, &mut ended, &mut error) };
+        assert_eq!(status, crate::error::STATUS_TIMEOUT);
+        assert!(json.is_null());
+        assert!(!error.is_null());
+        // SAFETY: error was allocated by latchet_events_next.
+        unsafe { latchet_string_free(error) };
+
+        // 2. Receive a single event.
+        tx.send(r#"{"kind":"path","peer":"aa","path":"direct","rtt_ms":7}"#.to_owned())
+            .expect("send");
+        error = std::ptr::null_mut();
+        // SAFETY: all out pointers reference live stack variables.
+        let status = unsafe { latchet_events_next(handle, 500, &mut json, &mut ended, &mut error) };
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(ended, 0);
+        assert!(error.is_null());
+        assert!(!json.is_null());
+        // SAFETY: json was allocated by latchet_events_next.
+        let text = unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: released once.
+        unsafe { latchet_string_free(json) };
+        assert!(text.contains(r#""kind":"path""#), "{text}");
+
+        // 3. Overflow bounded channel (capacity 2) to trigger lag reporting.
+        tx.send(r#"{"kind":"netmap","version":1}"#.to_owned())
+            .expect("send 1");
+        tx.send(r#"{"kind":"netmap","version":2}"#.to_owned())
+            .expect("send 2");
+        tx.send(r#"{"kind":"netmap","version":3}"#.to_owned())
+            .expect("send 3");
+        tx.send(r#"{"kind":"netmap","version":4}"#.to_owned())
+            .expect("send 4");
+        json = std::ptr::null_mut();
+        ended = -1;
+        // SAFETY: all out pointers reference live stack variables.
+        let status = unsafe { latchet_events_next(handle, 500, &mut json, &mut ended, &mut error) };
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(ended, 0);
+        // SAFETY: json was allocated by latchet_events_next.
+        let lagged = unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: released once.
+        unsafe { latchet_string_free(json) };
+        assert_eq!(lagged, r#"{"kind":"lagged","missed":2}"#);
+
+        // Drain the two remaining queued events.
+        for expected in [
+            r#"{"kind":"netmap","version":3}"#,
+            r#"{"kind":"netmap","version":4}"#,
+        ] {
+            json = std::ptr::null_mut();
+            ended = -1;
+            // SAFETY: all out pointers reference live stack variables.
+            let status =
+                unsafe { latchet_events_next(handle, 500, &mut json, &mut ended, &mut error) };
+            assert_eq!(status, STATUS_OK);
+            assert_eq!(ended, 0);
+            // SAFETY: json was allocated by latchet_events_next.
+            let got = unsafe { std::ffi::CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
+            // SAFETY: released once.
+            unsafe { latchet_string_free(json) };
+            assert_eq!(got, expected);
+        }
+
+        // 4. Concurrent close wakes a waiting latchet_events_next immediately.
+        let waiter = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut out_json: *mut c_char = std::ptr::null_mut();
+            let mut out_ended: i32 = 0;
+            let mut out_err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: all out pointers reference live stack variables.
+            let status = unsafe {
+                latchet_events_next(handle, 10_000, &mut out_json, &mut out_ended, &mut out_err)
+            };
+            (
+                status,
+                out_json.is_null(),
+                out_ended,
+                out_err.is_null(),
+                started.elapsed(),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        // SAFETY: handle is valid and closed once here.
+        assert_eq!(
+            unsafe { latchet_events_close(handle, std::ptr::null_mut()) },
+            STATUS_OK
+        );
+        let (status, json_null, out_ended, err_null, elapsed) = waiter.join().expect("waiter");
+        assert_eq!(status, STATUS_OK);
+        assert!(json_null);
+        assert_eq!(out_ended, 1);
+        assert!(err_null);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "close must wake waiting next immediately, took {elapsed:?}"
+        );
+
+        // 5. Closed handle is rejected on subsequent calls and safe to free again.
+        // SAFETY: all out pointers reference live stack variables.
+        let status = unsafe { latchet_events_next(handle, 100, &mut json, &mut ended, &mut error) };
+        assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+        // SAFETY: error was allocated by latchet_events_next.
+        unsafe { latchet_string_free(error) };
+        // SAFETY: double-freeing an event stream handle is a no-op.
+        unsafe { latchet_events_free(handle) };
+        drop(tx);
+    }
+
+    #[test]
+    fn event_and_route_json_shapes_match_schema() {
+        let control = latchet::NodeEvent::Control(latchet::ConnectionState::Registered);
+        assert_eq!(
+            json::event_text(&control),
+            r#"{"kind":"control","state":"registered"}"#
+        );
+        let failed = latchet::NodeEvent::Control(latchet::ConnectionState::Failed(
+            latchet::Error::new(latchet::ErrorCode::Unauthorized, "bad key"),
+        ));
+        let failed_val: serde_json::Value =
+            serde_json::from_str(&json::event_text(&failed)).expect("json");
+        assert_eq!(failed_val["kind"], "control");
+        assert_eq!(failed_val["state"], "failed");
+        assert_eq!(failed_val["code"], "unauthorized");
+        assert_eq!(failed_val["message"], "bad key");
+
+        let rejected = latchet::NodeEvent::NetmapRejected(
+            latchet::Error::new(latchet::ErrorCode::InvalidArgument, "bad map")
+                .with_hint("retry later"),
+        );
+        let rejected_val: serde_json::Value =
+            serde_json::from_str(&json::event_text(&rejected)).expect("json");
+        assert_eq!(rejected_val["kind"], "netmap_rejected");
+        assert_eq!(rejected_val["code"], "invalid_argument");
+        assert_eq!(rejected_val["message"], "bad map");
+        assert_eq!(rejected_val["hint"], "retry later");
+
+        assert_eq!(json::routes_list_text(&[]), "[]");
     }
 }

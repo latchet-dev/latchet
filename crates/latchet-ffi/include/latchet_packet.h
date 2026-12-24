@@ -102,6 +102,7 @@ int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
  * Waits for a map change or a three-second status heartbeat.
  * Call on a worker thread with the last map version seen by the host.
  * On return, read status and apply the packet configuration if it changed.
+ * Returns a non-zero status once the node has stopped.
  */
 int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 

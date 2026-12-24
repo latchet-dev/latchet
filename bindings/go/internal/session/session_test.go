@@ -1015,3 +1015,36 @@ func FuzzReassembler(f *testing.F) {
 		}
 	})
 }
+
+func TestExpireDatagramsReportsReassemblyTimeout(t *testing.T) {
+	s := &Session{}
+	var reasons []Drop
+	s.SetOnDrop(func(reason Drop) {
+		reasons = append(reasons, reason)
+	})
+	a := &Association{}
+	c := &conn{session: s}
+	c.udp.flows = map[bool]map[uint64]*Association{
+		true:  {1: a},
+		false: {},
+	}
+	d := wire.UDPDatagram{
+		Flow:    1,
+		Payload: []byte("part"),
+		Fragment: &wire.Fragment{
+			Packet: 1,
+			Offset: 0,
+			Total:  16,
+		},
+	}
+	if _, result := c.udp.assembler.push(&a.parts, &d, time.Now().Add(-2*partialLifetime)); result != pending {
+		t.Fatalf("expected pending partial datagram, got %v", result)
+	}
+	c.expireDatagrams()
+	if got := s.Dropped(DropReassemblyTimeout); got != 1 {
+		t.Fatalf("Dropped(DropReassemblyTimeout) = %d, want 1", got)
+	}
+	if len(reasons) != 1 || reasons[0] != DropReassemblyTimeout || reasons[0].String() != "udp_reassembly_timeout" {
+		t.Fatalf("OnDrop reasons = %v, want [udp_reassembly_timeout]", reasons)
+	}
+}

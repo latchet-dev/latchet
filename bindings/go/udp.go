@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -212,13 +213,31 @@ type UDPSocket struct {
 // the port_not_published code. The context bounds the call that opens the
 // association; the association itself is not tied to it.
 func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSocket, error) {
+	return n.dialUDP(ctx, "", target, port)
+}
+
+// DialUDPVia opens a UDP association to an external target through a router
+// member.
+//
+// The route has to be in this node's route list and the router has to serve it;
+// either failure is reported before an association is opened. The context
+// bounds the call that opens the association; the association itself is not
+// tied to it.
+func (n *Node) DialUDPVia(ctx context.Context, router, target string, port uint16) (*UDPSocket, error) {
+	if strings.TrimSpace(router) == "" {
+		return nil, invalidArgument("The router must not be empty.", "Pass the name of the member that routes the connection.")
+	}
+	return n.dialUDP(ctx, router, target, port)
+}
+
+func (n *Node) dialUDP(ctx context.Context, router, target string, port uint16) (*UDPSocket, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := n.checkOpen(); err != nil {
 		return nil, err
 	}
-	if target == "" {
+	if strings.TrimSpace(target) == "" {
 		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name or a node id.")
 	}
 	if port == 0 {
@@ -227,7 +246,13 @@ func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSoc
 	timeout := timeoutMilliseconds(ctx, n.timeout)
 	outcome := make(chan udpDialOutcome, 1)
 	go func() {
-		handle, failure := ffiDialUDP(n.handle, target, port, timeout)
+		var handle uint64
+		var failure *Error
+		if router == "" {
+			handle, failure = ffiDialUDP(n.handle, target, port, timeout)
+		} else {
+			handle, failure = ffiDialUDPVia(n.handle, router, target, port, timeout)
+		}
 		outcome <- udpDialOutcome{handle: handle, failure: failure}
 	}()
 	select {

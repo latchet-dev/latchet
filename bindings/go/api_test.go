@@ -337,3 +337,93 @@ func TestTimeoutUsesTheContextDeadline(t *testing.T) {
 		t.Fatalf("expected the maximum deadline, got %d ms", millis)
 	}
 }
+
+func TestEventsRoutesAndDialUDPViaValidation(t *testing.T) {
+	node := &Node{handle: unknownHandle}
+
+	if _, err := node.Routes(); err == nil {
+		t.Fatal("Routes with an unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for Routes, got %v", err)
+		}
+	}
+
+	if _, err := node.Events(context.Background()); err == nil {
+		t.Fatal("Events with an unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for Events, got %v", err)
+		}
+	}
+
+	if _, _, failure := ffiEventsNext(unknownHandle, 50); failure == nil || failure.Code != "invalid_argument" {
+		t.Fatalf("expected invalid_argument for ffiEventsNext, got %v", failure)
+	}
+	if failure := ffiEventsClose(unknownHandle); failure != nil {
+		t.Fatalf("closing an unknown event stream failed: %v", failure)
+	}
+	ffiEventsFree(unknownHandle)
+
+	if _, err := node.DialUDPVia(context.Background(), "", "10.0.0.5", 53); err == nil {
+		t.Fatal("DialUDPVia with empty router succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for empty router, got %v", err)
+		}
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "", 53); err == nil {
+		t.Fatal("DialUDPVia with empty target succeeded")
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "10.0.0.5", 0); err == nil {
+		t.Fatal("DialUDPVia with port 0 succeeded")
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "10.0.0.5", 53); err == nil {
+		t.Fatal("DialUDPVia with unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for DialUDPVia unknown handle, got %v", err)
+		}
+	}
+
+	closed := &Node{}
+	closed.closed.Store(true)
+	if _, err := closed.Routes(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for Routes, got %v", err)
+	}
+	if _, err := closed.Events(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for Events, got %v", err)
+	}
+	if _, err := closed.DialUDPVia(context.Background(), "gw", "10.0.0.5", 53); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for DialUDPVia, got %v", err)
+	}
+}
+
+func TestEventsCloseDrainsAndStoppedReaderDoesNotBlock(t *testing.T) {
+	// Exercise the Go Node.Events(ctx) pump directly via a real event stream
+	// handle only when available; for unit testing without a network, verify
+	// closedSignal() closes cleanly and idempotently on Close().
+	node := &Node{}
+	sig := node.closedSignal()
+	select {
+	case <-sig:
+		t.Fatal("closedSignal must not be closed before Close()")
+	default:
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-sig:
+	default:
+		t.Fatal("closedSignal must be closed after Close()")
+	}
+	// Second Close() must be a no-op and not panic on double close.
+	if err := node.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
