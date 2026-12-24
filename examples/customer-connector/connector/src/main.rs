@@ -454,8 +454,17 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 /// Explicit paths (containing a parent directory component or path separator)
 /// bypass `PATH` lookup and succeed only when they refer to an existing file.
 /// Bare binary names are searched across non-empty entries in `path_env`,
-/// returning the first existing executable file.
+/// returning the first existing executable file (falling back to the platform
+/// executable suffix such as `.exe` on Windows when no extension is given).
 fn resolve_binary(path: &std::path::Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    resolve_binary_with_exe_suffix(path, path_env, std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_binary_with_exe_suffix(
+    path: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+    exe_suffix: &str,
+) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
@@ -465,6 +474,13 @@ fn resolve_binary(path: &std::path::Path, path_env: Option<&std::ffi::OsStr>) ->
             .then(|| path.to_path_buf());
     }
     let path_env = path_env?;
+    let name_with_suffix = if !exe_suffix.is_empty() && path.extension().is_none() {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(exe_suffix);
+        Some(name)
+    } else {
+        None
+    };
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() {
             continue;
@@ -472,6 +488,12 @@ fn resolve_binary(path: &std::path::Path, path_env: Option<&std::ffi::OsStr>) ->
         let candidate = dir.join(path);
         if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+        if let Some(ref suffixed_name) = name_with_suffix {
+            let suffixed = dir.join(suffixed_name);
+            if is_executable_file(&suffixed) {
+                return Some(suffixed);
+            }
         }
     }
     None
@@ -549,7 +571,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_binary;
+    use super::{resolve_binary, resolve_binary_with_exe_suffix};
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,14 +645,16 @@ mod tests {
         let expected = dir.path().join("latchet");
         write_file(&expected, true);
 
-        let mut path_env = OsString::from(":");
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut path_env = OsString::from(sep);
         path_env.push(dir.path());
-        path_env.push(":");
+        path_env.push(sep);
         assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
 
         // Empty PATH entries must not fall back to searching the current directory.
+        let empty_only = format!("{sep}{sep}{sep}");
         assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(""))), None);
-        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(":::"))), None);
+        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(&empty_only))), None);
     }
 
     #[test]
@@ -687,6 +711,41 @@ mod tests {
         assert_eq!(
             resolve_binary(Path::new("latchet"), Some(&invalid_only)),
             Some(dir_with_non_exec.path().join("latchet"))
+        );
+    }
+
+    #[test]
+    fn resolves_bare_binary_with_exe_suffix() {
+        let dir1 = TempDir::new("exe-1");
+        let dir2 = TempDir::new("exe-2");
+        std::fs::create_dir(dir1.path().join("latchet")).expect("create subdir");
+        let expected = dir1.path().join("latchet.exe");
+        write_file(&expected, true);
+        write_file(&dir2.path().join("latchet"), true);
+
+        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).expect("join paths");
+
+        // Bare name resolves to `latchet.exe` in the earlier PATH directory,
+        // skipping a directory named `latchet`.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet"), Some(&path_env), ".exe"),
+            Some(expected.clone())
+        );
+        // Explicit `.exe` extension still resolves without doubling the suffix.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet.exe"), Some(&path_env), ".exe"),
+            Some(expected)
+        );
+        // Empty suffix does not fall back to `.exe`, so it finds `dir2/latchet`.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet"), Some(&path_env), ""),
+            Some(dir2.path().join("latchet"))
+        );
+        // A bare name that already has an extension does not append `.exe`.
+        write_file(&dir1.path().join("latchet.cmd.exe"), true);
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet.cmd"), Some(&path_env), ".exe"),
+            None
         );
     }
 }
