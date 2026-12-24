@@ -7,9 +7,10 @@ use std::time::Instant;
 use serde_json::json;
 
 use latchet_policy::{
-    compile, diff, explain, explain_with_publication, first_run_policy, reachability, run_tests,
-    suggest, test_outcomes, validate_apply, validate_draft, IngressSummary, NodeInfo,
-    ObservedAccess, PolicyDiff, PolicyError, PolicyLimits, ReachEntry, WarningKind, GATEWAY_TAG,
+    compile, compile_applied, diff, explain, explain_with_publication, first_run_policy,
+    reachability, run_tests, suggest, test_outcomes, validate_apply, validate_draft,
+    IngressSummary, NodeInfo, ObservedAccess, PolicyDiff, PolicyError, PolicyLimits, ReachEntry,
+    WarningKind, GATEWAY_TAG,
 };
 use latchet_proto::control::EventResult;
 use latchet_proto::errors::ErrorCode;
@@ -2167,6 +2168,10 @@ fn diff_allows_replacing_an_over_limit_stored_policy() {
         compile(&over_limit, &nodes, NOW),
         Err(PolicyError::InvalidPolicy { .. })
     ));
+    let applied = compile_applied(&over_limit, &nodes, NOW)
+        .expect("compile_applied must compile an already-stored over-limit policy");
+    assert_eq!(applied.allowed(nodes[0].id, nodes[1].id).len(), 320);
+    assert_eq!(applied.allowed(nodes[2].id, nodes[0].id).len(), 192);
 
     // A corrected replacement policy can be diffed against the over-limit
     // stored policy so an operator is never locked out of proposing a fix.
@@ -2401,5 +2406,82 @@ fn randomised_per_pair_port_limit_matches_brute_force_oracle() {
     assert!(
         accepted_merged_overlap > 0,
         "randomised test must cover overlapping rules merging within bound"
+    );
+}
+
+#[test]
+fn identical_port_lists_across_many_rules_deduplicate_in_bound_check() {
+    // 500 nodes and 1000 rules sharing the same 64 non-adjacent TCP ports:
+    // raw total is 64,000 > 256, but the distinct port-list total is 64 <= 256,
+    // so compile must accept it without merging the same list per class pair.
+    let nodes: Vec<NodeInfo> = (0..500usize)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[30] = (i >> 8) as u8;
+            id[31] = (i & 0xff) as u8;
+            let tag = format!("g{}", i % 25);
+            NodeInfo {
+                id: NodeId::from_bytes(id),
+                name: NodeName::parse(&format!("node-{i:03}")).unwrap(),
+                tags: vec![Tag::parse(&tag).unwrap()],
+                scope: None,
+            }
+        })
+        .collect();
+    let shared_ports = non_adjacent_tcp_ports(1000, 64);
+    let shared_refs: Vec<&str> = shared_ports.iter().map(String::as_str).collect();
+    let mut rules = Vec::with_capacity(1000);
+    for i in 0..1000usize {
+        let src = format!("node-{:03}", i % 500);
+        let dst = format!("node-{:03}", (i * 7 + 1) % 500);
+        rules.push(rule(
+            &[&format!("node:{src}")],
+            &[&format!("node:{dst}")],
+            &shared_refs,
+        ));
+    }
+    let compiled = compile(&document(rules, vec![], vec![]), &nodes, NOW)
+        .expect("1000 rules with identical 64 ports must compile");
+    assert_eq!(compiled.allowed(nodes[0].id, nodes[1].id).len(), 64);
+
+    // When distinct port lists exceed 256 in total (5 * 64 = 320), repeated
+    // rules with identical port lists still deduplicate per class pair:
+    // pairs hitting <= 4 distinct lists pass, while a pair hitting all 5 fails.
+    let small_nodes = vec![
+        node(1, "alpha", &["a"]),
+        node(2, "beta", &["b"]),
+        node(3, "gamma", &["c"]),
+    ];
+    let p0 = non_adjacent_tcp_ports(1000, 64);
+    let p1 = non_adjacent_tcp_ports(2000, 64);
+    let p2 = non_adjacent_tcp_ports(3000, 64);
+    let p3 = non_adjacent_tcp_ports(4000, 64);
+    let p4 = non_adjacent_tcp_ports(5000, 64);
+    let r0: Vec<&str> = p0.iter().map(String::as_str).collect();
+    let r1: Vec<&str> = p1.iter().map(String::as_str).collect();
+    let r2: Vec<&str> = p2.iter().map(String::as_str).collect();
+    let r3: Vec<&str> = p3.iter().map(String::as_str).collect();
+    let r4: Vec<&str> = p4.iter().map(String::as_str).collect();
+
+    // alpha -> beta hits r0 (repeated via * -> * and tag:a -> tag:b), r1, r2, r3 = 256 ports;
+    // gamma -> beta hits r4 = 64 ports. Distinct total across policy is 320 > 256,
+    // but no single pair exceeds 256.
+    let within_bound = document(
+        vec![
+            rule(&["*"], &["*"], &r0),
+            rule(&["tag:a"], &["tag:b"], &r0),
+            rule(&["tag:a"], &["*"], &r1),
+            rule(&["*"], &["tag:b"], &r2),
+            rule(&["tag:a"], &["tag:b"], &r3),
+            rule(&["tag:c"], &["tag:b"], &r4),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&within_bound, &small_nodes, NOW)
+        .expect("repeated identical port lists on a pair must not double-count");
+    assert_eq!(
+        compiled.allowed(small_nodes[0].id, small_nodes[1].id).len(),
+        256
     );
 }

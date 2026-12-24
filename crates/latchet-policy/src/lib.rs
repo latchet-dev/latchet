@@ -23,8 +23,8 @@ mod suggest;
 mod validate;
 
 pub use engine::{
-    compile, diff, first_run_policy, reachability, run_tests, test_outcomes, TestOutcome,
-    MAX_DIFF_ENTRIES,
+    compile, compile_applied, diff, first_run_policy, reachability, run_tests, test_outcomes,
+    TestOutcome, MAX_DIFF_ENTRIES,
 };
 
 /// The pieces the compiler parity test needs to run the previous, pair-table

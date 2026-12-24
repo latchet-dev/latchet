@@ -5,7 +5,7 @@
 //! are derived from the same compiled pair table, which means a proposal diff
 //! always describes exactly what the maps would change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use latchet_proto::identity::{NodeId, NodeName};
 use latchet_proto::limits::{MAX_ALLOW_ENTRIES, MAX_INGRESS_PER_GATEWAY};
@@ -46,6 +46,22 @@ pub fn compile(
     now_unix: u64,
 ) -> Result<CompiledPolicy, PolicyError> {
     compile_inner(document, nodes, now_unix, true)
+}
+
+/// Compiles an already-applied policy without enforcing the per-pair port-range
+/// entry bound.
+///
+/// Proposals and applies still use [`compile`], which rejects any pair above
+/// `MAX_ALLOW_ENTRIES`. This entry point exists for compiling a policy that was
+/// already stored before the bound counted the last overlapping group, so a
+/// server restart can still build network maps for unaffected nodes and an
+/// operator can propose and apply a replacement.
+pub fn compile_applied(
+    document: &PolicyDocument,
+    nodes: &[NodeInfo],
+    now_unix: u64,
+) -> Result<CompiledPolicy, PolicyError> {
+    compile_inner(document, nodes, now_unix, false)
 }
 
 fn compile_inner(
@@ -183,6 +199,32 @@ fn first_class_pair_over_bound(
     groups: &[RuleGroup],
     unscoped_indices: &[usize],
 ) -> Option<(NodeId, NodeId)> {
+    // Intern identical canonical port lists across unscoped groups. Union is
+    // idempotent, so if the distinct port lists sum to at most
+    // MAX_ALLOW_ENTRIES, no pair can exceed the bound regardless of how many
+    // groups repeat them.
+    let mut port_list_ids: HashMap<&[PortSpec], usize> = HashMap::new();
+    let mut unique_ports: Vec<&[PortSpec]> = Vec::new();
+    let mut unique_total_ports = 0usize;
+    let mut group_port_ids: Vec<usize> = vec![0; groups.len()];
+    for &group_idx in unscoped_indices {
+        let ports = groups[group_idx].ports.as_slice();
+        let port_id = match port_list_ids.get(ports) {
+            Some(&id) => id,
+            None => {
+                let id = unique_ports.len();
+                port_list_ids.insert(ports, id);
+                unique_ports.push(ports);
+                unique_total_ports = unique_total_ports.saturating_add(ports.len());
+                id
+            }
+        };
+        group_port_ids[group_idx] = port_id;
+    }
+    if unique_total_ports <= MAX_ALLOW_ENTRIES {
+        return None;
+    }
+
     let mut src_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
     let mut dst_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
     for &group_idx in unscoped_indices {
@@ -214,6 +256,9 @@ fn first_class_pair_over_bound(
     let mut dst_classes: Vec<(Vec<usize>, Vec<NodeId>)> = dst_by_groups.into_iter().collect();
     dst_classes.sort_unstable_by_key(|(_, nodes)| nodes[0]);
 
+    let mut seen_stamp: Vec<u64> = vec![0; unique_ports.len()];
+    let mut stamp: u64 = 0;
+    let mut matched_port_ids: Vec<usize> = Vec::new();
     let mut best_witness: Option<(NodeId, NodeId)> = None;
     for (src_groups, src_nodes) in &src_classes {
         if best_witness.is_some_and(|(best_src, _)| src_nodes[0] > best_src) {
@@ -228,7 +273,16 @@ fn first_class_pair_over_bound(
             if best_witness.is_some_and(|best| witness >= best) {
                 continue;
             }
-            if class_pair_exceeds_bound(groups, src_groups, dst_groups) {
+            stamp += 1;
+            if class_pair_exceeds_bound(
+                &group_port_ids,
+                &unique_ports,
+                src_groups,
+                dst_groups,
+                &mut seen_stamp,
+                stamp,
+                &mut matched_port_ids,
+            ) {
                 best_witness = Some(witness);
             }
         }
@@ -238,11 +292,19 @@ fn first_class_pair_over_bound(
 
 /// True when the canonical union of ports across all unscoped groups shared by
 /// `src_groups` and `dst_groups` exceeds `MAX_ALLOW_ENTRIES`.
+///
+/// Identical port lists are skipped via `seen_stamp` so repeated rules with the
+/// same port set are merged at most once per class pair.
 fn class_pair_exceeds_bound(
-    groups: &[RuleGroup],
+    group_port_ids: &[usize],
+    unique_ports: &[&[PortSpec]],
     src_groups: &[usize],
     dst_groups: &[usize],
+    seen_stamp: &mut [u64],
+    stamp: u64,
+    matched_port_ids: &mut Vec<usize>,
 ) -> bool {
+    matched_port_ids.clear();
     let mut raw_total = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
     while i < src_groups.len() && j < dst_groups.len() {
@@ -250,9 +312,11 @@ fn class_pair_exceeds_bound(
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
-                raw_total = raw_total.saturating_add(groups[src_groups[i]].ports.len());
-                if raw_total > MAX_ALLOW_ENTRIES {
-                    break;
+                let port_id = group_port_ids[src_groups[i]];
+                if seen_stamp[port_id] != stamp {
+                    seen_stamp[port_id] = stamp;
+                    matched_port_ids.push(port_id);
+                    raw_total = raw_total.saturating_add(unique_ports[port_id].len());
                 }
                 i += 1;
                 j += 1;
@@ -263,17 +327,8 @@ fn class_pair_exceeds_bound(
         return false;
     }
     let mut specs = Vec::with_capacity(raw_total);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < src_groups.len() && j < dst_groups.len() {
-        match src_groups[i].cmp(&dst_groups[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                specs.extend_from_slice(groups[src_groups[i]].ports.as_slice());
-                i += 1;
-                j += 1;
-            }
-        }
+    for &port_id in matched_port_ids.iter() {
+        specs.extend_from_slice(unique_ports[port_id]);
     }
     AllowList::canonicalise(specs).len() > MAX_ALLOW_ENTRIES
 }
@@ -489,7 +544,7 @@ pub fn diff(
     // Skip the per-pair port bound on `before` so an already-stored over-limit
     // policy (for example one accepted before the bound counted the last
     // overlapping group) can still be diffed and replaced by a valid `after`.
-    let before = compile_inner(before, nodes, now_unix, false)?;
+    let before = compile_applied(before, nodes, now_unix)?;
     let after = compile(after, nodes, now_unix)?;
     // The pairs are streamed source by source: for each source either document
     // mentions, the two destination walks are merged online in destination
