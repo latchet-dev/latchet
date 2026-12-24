@@ -20,20 +20,20 @@
 //! policy, relays and lock material therefore starts each class from the
 //! predecessor's entries of the records that did not change.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use latchet_proto::control::LENGTH_PREFIX_LEN;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{NodeId, Tag};
+use latchet_proto::identity::NodeId;
 use latchet_proto::limits::{MAX_CONTROL_FRAME, MAX_NETMAP_PEERS, MAX_NETMAP_REASSEMBLY};
-use latchet_proto::names::{validate_names, NameEntry, NameSource, NameTarget, MAX_NAME_TARGETS};
+use latchet_proto::names::validate_names;
 use latchet_proto::netmap::{NetmapError, Peer, RelayId};
 
 use super::{
-    buffers, encode_map_event, frame_push, netmap_too_large, MapCredentials, NetmapContext,
-    NodeRecord, NodeSource,
+    buffers, encode_map_event, frame_push, netmap_too_large, visible_names, MapCredentials,
+    NetmapContext, NodeRecord, NodeSource,
 };
 use crate::{NetmapKind, NetmapPush};
 
@@ -60,20 +60,6 @@ struct ClassEntries {
     /// What the class sees of each node, filled on first use by whichever
     /// receiver asks first.
     slots: Vec<OnceLock<Slot>>,
-    /// Whether distinct members of this class have outbound access to each
-    /// other.
-    intra_out: bool,
-    /// Outbound-visible targets for every custom name definition, sorted by
-    /// name and filled once per class and snapshot.
-    names: OnceLock<Vec<CachedName>>,
-}
-
-/// Precomputed class-level targets for one `NameDef`.
-struct CachedName {
-    /// Position of the definition in `MapInputs::names`.
-    def_index: usize,
-    /// Up to `MAX_NAME_TARGETS` outbound-visible class targets, sorted by key.
-    targets: Vec<NodeId>,
 }
 
 /// One node as a class sees it.
@@ -234,8 +220,30 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         // its validation; the entries were validated when they were encoded.
         // A node with routes has no class, so the route check against the peer
         // list, which this map does not carry, never runs here.
-        let mut map = self.assemble(node, Vec::new(), map_relays, credentials, false)?;
-        let names = self.receiver_names(&class, own, node);
+        let mut map = self.assemble(node, Vec::new(), map_relays, credentials, Vec::new())?;
+        let names = visible_names(
+            self.inputs.names,
+            node.id,
+            node.tags,
+            class
+                .order
+                .iter()
+                .copied()
+                .filter(|&position| Some(position) != own)
+                .filter(|&position| {
+                    matches!(
+                        class.slots[position].get(),
+                        Some(Slot::Entry {
+                            allow_out: true,
+                            ..
+                        })
+                    )
+                })
+                .map(|position| {
+                    let peer = self.nodes[position].netmap_node();
+                    (peer.id, peer.tags)
+                }),
+        );
         if !names.is_empty() {
             validate_names(&names)
                 .map_err(|error| map_invalid(&NetmapError::from(error).to_string()))?;
@@ -293,145 +301,6 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         })
     }
 
-    /// Computes the class-wide outbound-visible targets for every custom name
-    /// definition once per class and snapshot.
-    fn build_class_names(&self, class: &ClassEntries, own: Option<usize>) -> Vec<CachedName> {
-        let mut visible_keys: HashSet<NodeId> = HashSet::with_capacity(class.order.len());
-        let mut by_tag: HashMap<&Tag, Vec<NodeId>> = HashMap::new();
-        for &position in &class.order {
-            // The receiver that initializes this cache skipped its own slot in
-            // the peer loop; its outbound visibility to the rest of the class
-            // is decided by whether the class has intra-class outbound access.
-            let allow_out = if Some(position) == own {
-                class.intra_out
-            } else {
-                matches!(
-                    class.slots[position].get(),
-                    Some(Slot::Entry {
-                        allow_out: true,
-                        ..
-                    })
-                )
-            };
-            if !allow_out {
-                continue;
-            }
-            let peer = self.nodes[position].netmap_node();
-            visible_keys.insert(peer.id);
-            for tag in peer.tags {
-                by_tag.entry(tag).or_default().push(peer.id);
-            }
-        }
-        // Only the smallest MAX_NAME_TARGETS ids per tag can ever survive the
-        // per-name cap after unioning with other sources.
-        for ids in by_tag.values_mut() {
-            ids.sort_unstable();
-            ids.dedup();
-            ids.truncate(MAX_NAME_TARGETS);
-        }
-        let mut cached: Vec<CachedName> = self
-            .inputs
-            .names
-            .iter()
-            .enumerate()
-            .map(|(def_index, def)| {
-                let mut targets: BTreeSet<NodeId> = BTreeSet::new();
-                for source in &def.targets {
-                    match source {
-                        NameSource::Node { key } => {
-                            if visible_keys.contains(key) {
-                                targets.insert(*key);
-                            }
-                        }
-                        NameSource::Tag { tag } => {
-                            if let Some(ids) = by_tag.get(tag) {
-                                targets.extend(ids.iter().copied());
-                            }
-                        }
-                    }
-                }
-                CachedName {
-                    def_index,
-                    targets: targets.into_iter().take(MAX_NAME_TARGETS).collect(),
-                }
-            })
-            .collect();
-        cached.sort_by(|left, right| {
-            self.inputs.names[left.def_index]
-                .name
-                .cmp(&self.inputs.names[right.def_index].name)
-        });
-        cached
-    }
-
-    /// Resolves one receiver's custom names from the class cache, merging the
-    /// receiver itself when the class lacks intra-class outbound access.
-    fn receiver_names(
-        &self,
-        class: &ClassEntries,
-        own: Option<usize>,
-        node: NodeRecord<'_>,
-    ) -> Vec<NameEntry> {
-        if self.inputs.names.is_empty() {
-            return Vec::new();
-        }
-        let cached = class
-            .names
-            .get_or_init(|| self.build_class_names(class, own));
-        let mut entries = Vec::with_capacity(cached.len());
-        for item in cached {
-            let def = &self.inputs.names[item.def_index];
-            let matches_self = !class.intra_out
-                && def.targets.iter().any(|source| match source {
-                    NameSource::Node { key } => *key == node.id,
-                    NameSource::Tag { tag } => node.tags.contains(tag),
-                });
-            if !matches_self {
-                if item.targets.is_empty() {
-                    continue;
-                }
-                entries.push(NameEntry {
-                    name: def.name.clone(),
-                    targets: item
-                        .targets
-                        .iter()
-                        .map(|&key| NameTarget::Node { key })
-                        .collect(),
-                });
-                continue;
-            }
-            let mut targets = Vec::with_capacity((item.targets.len() + 1).min(MAX_NAME_TARGETS));
-            match item.targets.binary_search(&node.id) {
-                Ok(_) => {
-                    targets.extend(item.targets.iter().map(|&key| NameTarget::Node { key }));
-                }
-                Err(pos) if pos < MAX_NAME_TARGETS => {
-                    targets.extend(
-                        item.targets[..pos]
-                            .iter()
-                            .map(|&key| NameTarget::Node { key }),
-                    );
-                    targets.push(NameTarget::Node { key: node.id });
-                    let remaining = MAX_NAME_TARGETS - targets.len();
-                    targets.extend(
-                        item.targets[pos..]
-                            .iter()
-                            .take(remaining)
-                            .map(|&key| NameTarget::Node { key }),
-                    );
-                }
-                Err(_) => {
-                    targets.extend(item.targets.iter().map(|&key| NameTarget::Node { key }));
-                }
-            }
-            entries.push(NameEntry {
-                name: def.name.clone(),
-                targets,
-            });
-        }
-        entries
-    }
-
     /// Encodes one entry for a class, within the snapshot's byte budget.
     fn encode_slot(
         &self,
@@ -466,9 +335,6 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         node: NodeRecord<'_>,
     ) -> Option<Arc<ClassEntries>> {
         let groups = self.inputs.compiled.view_class(node.id)?;
-        let intra_out = groups
-            .iter()
-            .any(|&(_, is_source, is_destination)| is_source && is_destination);
         let key = ClassKey { groups };
         let mut classes = shared
             .classes
@@ -515,12 +381,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
                 }
             }
         }
-        let class = Arc::new(ClassEntries {
-            order,
-            slots,
-            intra_out,
-            names: OnceLock::new(),
-        });
+        let class = Arc::new(ClassEntries { order, slots });
         classes.insert(key, Arc::clone(&class));
         Some(class)
     }
