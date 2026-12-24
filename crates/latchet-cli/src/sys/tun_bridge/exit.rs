@@ -363,6 +363,17 @@ pub struct ExitRules {
     problem: Option<String>,
 }
 
+/// The route the system would use for an address now.
+fn looked_up(address: Ipv4Addr, runner: &dyn CommandRunner) -> Option<BsdRoute> {
+    let output = runner
+        .run(
+            "route",
+            &strings(&["-n", "get", "-inet", &address.to_string()]),
+        )
+        .ok()?;
+    BsdRoute::parse(&output.stdout).filter(|_| output.success)
+}
+
 impl ExitRules {
     /// Plans the routing for the device with this host's route tool; nothing
     /// is installed yet.
@@ -538,7 +549,8 @@ impl ExitRules {
                     .split
                     .bypass
                     .first()
-                    .is_some_and(|address| self.needs_bypass(*address, runner)))
+                    .and_then(|address| looked_up(*address, runner))
+                    .is_some_and(|route| self.in_tunnel_path(&route)))
     }
 
     /// True when the installed routing no longer does its job: on Linux
@@ -813,17 +825,12 @@ impl ExitRules {
     /// True when the address would leave through the default route or this
     /// device; anything more specific already keeps it out of the tunnel.
     fn needs_bypass(&self, address: Ipv4Addr, runner: &dyn CommandRunner) -> bool {
-        let Ok(output) = runner.run(
-            "route",
-            &strings(&["-n", "get", "-inet", &address.to_string()]),
-        ) else {
-            return false;
-        };
-        let Some(route) = BsdRoute::parse(&output.stdout).filter(|_| output.success) else {
+        let Some(route) = looked_up(address, runner) else {
             return false;
         };
         // The clone of the default route for an address in use looks like a
-        // route of its own, and is gone once the halves are installed.
+        // route of its own, and can vanish at any time. It may also stay in
+        // front of the lasting route after that one is added.
         let clone_of_default = route.cloned
             && match &self.split.next_hop {
                 Some(NextHop::Gateway(gateway)) => {
@@ -832,8 +839,12 @@ impl ExitRules {
                 Some(NextHop::Interface(name)) => route.interface.as_ref() == Some(name),
                 None => false,
             };
-        clone_of_default
-            || route.destination == "default"
+        clone_of_default || self.in_tunnel_path(&route)
+    }
+
+    /// True for the default route, the two halves and this device.
+    fn in_tunnel_path(&self, route: &BsdRoute) -> bool {
+        route.destination == "default"
             || HALVES
                 .iter()
                 .any(|half| half.split('/').next() == Some(route.destination.as_str()))
@@ -1418,6 +1429,11 @@ mod tests {
                 "route -n add -inet -net 0.0.0.0/1 -interface utun5",
             ]
         );
+        // Some versions keep answering with the clone afterwards. That is not
+        // a move to another network, so nothing is installed again.
+        assert!(!rules.moved(&recorder));
+        rules.set(true, &transport, &recorder);
+        assert!(take(&recorder).is_empty());
     }
 
     /// A second daemon on the host leaves the first one's exit routing alone:
