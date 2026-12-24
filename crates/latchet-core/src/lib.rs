@@ -26,6 +26,7 @@ pub mod dataplane;
 pub mod discovery;
 #[doc(hidden)]
 pub mod egress;
+mod foreign;
 #[doc(hidden)]
 pub mod gateway;
 #[cfg(feature = "daemon")]

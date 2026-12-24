@@ -258,6 +258,27 @@ impl SessionTable {
         self.inner.key_of(net, node).and_then(SourceAddr::from_key)
     }
 
+    /// The source address of a node of another network that the session at
+    /// `sender` may send to because of a share.
+    pub fn foreign_address_of(&self, sender: &SourceAddr, node: NodeId) -> Option<SourceAddr> {
+        self.inner
+            .foreign_key_of(&sender.into_key(), node)
+            .and_then(SourceAddr::from_key)
+    }
+
+    /// Finds the session of a node shared into the network an 8-byte transit
+    /// identifier stands for, and that network.
+    pub fn foreign_address_by_transit_net(
+        &self,
+        sender_network: RelayNetworkId,
+        node: NodeId,
+    ) -> Option<(NetworkId, SourceAddr)> {
+        let (net, key) = self
+            .inner
+            .foreign_key_by_transit_net(sender_network, node)?;
+        Some((net, SourceAddr::from_key(key)?))
+    }
+
     /// Finds the unique session for `node` matching an 8-byte transit network identifier.
     pub fn address_by_node_and_transit_net(
         &self,

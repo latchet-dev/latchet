@@ -680,6 +680,8 @@ struct Compile {
     /// The compiled policy to build maps from.
     policy: Arc<CompiledPolicy>,
     policy_generation: u64,
+    /// The generation of the nodes and their tags it was computed from.
+    selector_generation: u64,
     /// When a lagging compile may be retried, in UNIX milliseconds.
     ///
     /// Only set when the cache answered with a compile that is older than the
@@ -1774,6 +1776,7 @@ impl Server {
         Ok(Compile {
             policy: compiled,
             policy_generation: key.policy_generation,
+            selector_generation: key.selector_generation,
             lagging_until_ms: None,
         })
     }
@@ -1807,6 +1810,7 @@ impl Server {
             return Some(Compile {
                 policy: Arc::clone(&entry.compiled),
                 policy_generation: key.policy_generation,
+                selector_generation: entry.key.selector_generation,
                 lagging_until_ms: None,
             });
         }
@@ -1827,6 +1831,7 @@ impl Server {
                 return Some(Compile {
                     policy: Arc::clone(&entry.compiled),
                     policy_generation: key.policy_generation,
+                    selector_generation: entry.key.selector_generation,
                     lagging_until_ms: Some(retry_time(remaining)),
                 });
             }
@@ -4897,6 +4902,7 @@ impl Server {
             lock,
             ticket_lifetime_secs,
             names,
+            compile_due_ms,
         ) = {
             let guard = self.lock();
             // Applying a new document while compilation runs must not label
@@ -4939,6 +4945,11 @@ impl Server {
                 guard.lock.clone(),
                 guard.config.ticket_lifetime_secs,
                 map_names(&guard, &guard.policy_document),
+                // A node that joined after the compile was taken is hidden as
+                // by a deferred one, and this version is not built again.
+                compile.lagging_until_ms.or_else(|| {
+                    (guard.selector_generation != compile.selector_generation).then(unix_millis)
+                }),
             )
         };
         let snapshot = Arc::new(NetmapSnapshot {
@@ -4984,7 +4995,7 @@ impl Server {
         *cache = Some(Arc::clone(&snapshot));
         // The reaper retries a lagging compile even on an idle network.
         self.compile_due_ms
-            .store(compile.lagging_until_ms.unwrap_or(0), Ordering::Relaxed);
+            .store(compile_due_ms.unwrap_or(0), Ordering::Relaxed);
         Some(snapshot)
     }
 
@@ -5131,7 +5142,14 @@ impl Server {
             // contains this node, and the next wake-up sends it.
             return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
         }
-        let Some(delivery) = netmap::delivery(snapshot.version, request) else {
+        if snapshot.compiled.selector_input(node_id).is_none() {
+            // The compile is older than this node, so its map would show no
+            // peer at all, and a start that waits for the first map would
+            // return a node that cannot find anyone. The deferred compile
+            // wakes the connection when it is done.
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+        }
+        let Some(delivery) = netmap::delivery(snapshot.version, 0, request) else {
             return Ok(None);
         };
         let lock_ms = checked.elapsed().as_secs_f64() * 1000.0;
@@ -7745,6 +7763,7 @@ mod tests {
             udp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("udp")],
             tcp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("tcp")],
             region: "default".to_owned(),
+            shared: false,
         };
         server
             .register_embedded_relay(entry(7301, 1))
@@ -9325,6 +9344,7 @@ mod tests {
             force_full,
             last_version,
             route_standby: true,
+            shared_peers: false,
         }
     }
 
@@ -9725,6 +9745,7 @@ mod tests {
             udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
             tcp: Vec::new(),
             region: "default".to_owned(),
+            shared: false,
         });
         assert!(change_is_full(&base, &relays, 0));
 
@@ -9860,6 +9881,22 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidPolicy);
         assert!(
             error.message.contains("more than one router"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// This server has one network, so nothing can be shared into it.
+    #[test]
+    fn a_rule_for_a_shared_node_is_refused() {
+        let (directory, _report) = initialized("shared-selector");
+        let server = Server::open(&directory).expect("open");
+        let error = server
+            .propose(br#"{"rules":[{"src":["*"],"dst":["shared:db-acme"],"ports":["tcp:5432"]}],"tests":[],"endpoints":[]}"#)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPolicy);
+        assert!(
+            error.message.contains("shared:db-acme"),
             "{}",
             error.message
         );
@@ -10008,6 +10045,7 @@ mod tests {
                 udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
+                shared: false,
             })
             .expect("relay");
         rebuild_snapshot(&server);
@@ -10740,6 +10778,64 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_the_compile_does_not_know_yet_gets_no_map_instead_of_an_empty_one() {
+        // A start returns once the first map is applied, so a map without the
+        // peers the node may reach makes the first dial fail with `not_found`.
+        let (directory, server) = loaded_server("first-map-lag", 4);
+        server.compile_threshold_nanos.store(1, Ordering::Relaxed);
+        server.netmap_for(node_key(1)).expect("warm map");
+        add_node(&server, 5);
+        rebuild_snapshot(&server);
+        let request = || delta_request(true, false, 0);
+        let error = server
+            .netmap_push(node_key(5), request())
+            .await
+            .expect_err("the compile lags");
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        let due = server.compile_due_ms.load(Ordering::Relaxed);
+        assert!(due > 0, "the wait must end on an idle network too");
+        while unix_millis() < due {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.reap().expect("reap");
+        let push = server
+            .netmap_push(node_key(5), request())
+            .await
+            .expect("push")
+            .expect("map");
+        let PushEvent::Netmap(map) = push_event(&push) else {
+            panic!("the first push is a whole map");
+        };
+        assert_eq!(map.peers.len(), 4);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_node_that_joins_between_the_compile_and_the_snapshot_is_not_forgotten() {
+        let (directory, server) = loaded_server("compile-gap", 4);
+        let compile = server.compiled().expect("compile");
+        add_node(&server, 5);
+        server.compile_due_ms.store(0, Ordering::Relaxed);
+        server.build_netmap_snapshot(compile).expect("snapshot");
+        assert!(
+            server.compile_due_ms.load(Ordering::Relaxed) > 0,
+            "nothing else would build this version again"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    fn add_node(server: &Server, index: u32) {
+        let mut guard = server.lock();
+        guard.nodes.push(test_node_record(
+            node_key(index),
+            &format!("node-{index:05}"),
+        ));
+        guard.selector_generation += 1;
+        guard.netmap_version += 1;
+        server.publish_netmap_version(&guard);
+    }
+
     #[test]
     fn concurrent_map_builds_overlap() {
         // Reproducer for the serialised control plane: every map build used to
@@ -11417,6 +11513,7 @@ mod tests {
                 udp: vec![latchet_proto::ip::EndpointAddr::parse("127.0.0.1:7301").expect("addr")],
                 tcp: Vec::new(),
                 region: "local".to_owned(),
+                shared: false,
             })
             .expect("relay");
         let register = |pair: u8, name: &str| {

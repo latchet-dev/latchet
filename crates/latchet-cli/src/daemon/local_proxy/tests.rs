@@ -26,6 +26,7 @@ fn peer(name: &str, last: u8) -> Peer {
         allow_out: AllowList::default(),
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 
@@ -111,6 +112,25 @@ fn short_service_names_stay_inside_the_proxy() {
         .exact
         .iter()
         .any(|name| name == "web"));
+}
+
+/// Another network chooses that name, and it may be one of a real host.
+#[test]
+fn a_name_from_another_network_is_not_private() {
+    let mut map = map();
+    let mut foreign = peer("intranet-prod", 4);
+    foreign.shared = true;
+    map.peers.push(foreign);
+    let listed = |map: &Netmap| {
+        PrivateNames::from_netmap(map)
+            .exact
+            .contains(&"intranet-prod".to_owned())
+    };
+    assert!(!is_private(&map, "intranet-prod") && !listed(&map));
+    // This node may connect to it as well.
+    map.peers[2].allow_out =
+        AllowList::canonicalise(vec![latchet_proto::policy::PortSpec::tcp(22)]);
+    assert!(is_private(&map, "intranet-prod") && listed(&map));
 }
 
 #[test]

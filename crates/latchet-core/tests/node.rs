@@ -365,6 +365,7 @@ fn sample_netmap() -> Netmap {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: RelayTicket {

@@ -90,6 +90,7 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
             lock: None,
             offers: Default::default(),
             paused: false,
+            shared: false,
         });
     }
     let ticket_payload = latchet_proto::netmap::RelayTicketPayload::new(
@@ -188,6 +189,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
         udp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
         tcp: vec![],
         region: "us".to_owned(),
+        shared: false,
     };
     let r2 = Relay {
         id: RelayId::parse("r2").unwrap(),
@@ -195,6 +197,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
         udp: vec![EndpointAddr::parse("198.51.100.2:7301").unwrap()],
         tcp: vec![],
         region: "eu".to_owned(),
+        shared: false,
     };
     let relays = [r1.clone(), r2.clone()];
     let offer = MultihopOffer {
@@ -426,4 +429,854 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             .unwrap()
             .paused
     );
+}
+
+/// Two networks, built the way the hosted service builds them.
+mod sharing {
+    use super::*;
+    use std::cell::Cell;
+
+    use latchet_policy::{compile, NodeInfo};
+    use latchet_proto::limits::{MAX_NETMAP_PEERS, MAX_SHARED_PEERS, MAX_SHARED_RELAYS};
+    use latchet_proto::netmap::RelayTicketPayload;
+    use latchet_proto::policy::{AllowList, PolicyDocument};
+
+    use super::super::foreign::{added_relays, viewer_home_relay};
+
+    const NOW: u64 = 1_760_000_000;
+
+    #[derive(Clone)]
+    struct Node {
+        id: NodeId,
+        name: NodeName,
+        tags: Vec<Tag>,
+        endpoints: Vec<Endpoint>,
+        home_relay: Option<RelayId>,
+        services: Vec<Service>,
+        offers: Offers,
+    }
+
+    impl NodeSource for Node {
+        fn netmap_node(&self) -> NodeRecord<'_> {
+            NodeRecord {
+                id: self.id,
+                name: &self.name,
+                tags: &self.tags,
+                expires_at: None,
+                endpoints: &self.endpoints,
+                home_relay: self.home_relay.as_ref(),
+                services: &self.services,
+                online: true,
+                paused: false,
+                offers: &self.offers,
+            }
+        }
+    }
+
+    /// A row of a node table: a member or a node shared into the network.
+    #[derive(Clone)]
+    enum Row {
+        Own(Node),
+        Foreign(ForeignNode),
+    }
+
+    impl NodeSource for Row {
+        fn netmap_node(&self) -> NodeRecord<'_> {
+            match self {
+                Row::Own(node) => node.netmap_node(),
+                Row::Foreign(node) => node.netmap_node(),
+            }
+        }
+    }
+
+    fn id(seed: u32) -> NodeId {
+        let mut bytes = [0x5a; 32];
+        bytes[..4].copy_from_slice(&seed.to_be_bytes());
+        NodeId::from_slice(&bytes).unwrap()
+    }
+
+    fn name(text: &str) -> NodeName {
+        NodeName::parse(text).unwrap()
+    }
+
+    fn relay(text: &str, key: u8) -> Relay {
+        serde_json::from_value(serde_json::json!({
+            "id": text,
+            "key": id(u32::from(key) + 5_000_000),
+            "udp": ["198.51.100.1:7301"],
+            "tcp": [],
+            "region": "eu",
+        }))
+        .unwrap()
+    }
+
+    fn node(seed: u32, text: &str, home: Option<&str>) -> Node {
+        Node {
+            id: id(seed),
+            name: name(text),
+            tags: vec![Tag::parse("svc").unwrap()],
+            endpoints: serde_json::from_value(serde_json::json!([
+                {"addr": format!("203.0.113.{}:41641", seed % 250 + 1), "kind": "reflexive"}
+            ]))
+            .unwrap(),
+            home_relay: home.map(|text| RelayId::parse(text).unwrap()),
+            services: serde_json::from_value(serde_json::json!([
+                {"port": 22, "proto": "tcp", "available": true},
+                {"port": 5432, "proto": "tcp", "available": true},
+            ]))
+            .unwrap(),
+            offers: Offers::default(),
+        }
+    }
+
+    fn ports(range: &str) -> AllowList {
+        serde_json::from_value(serde_json::json!([format!("tcp:{range}")])).unwrap()
+    }
+
+    struct Side {
+        network: Network,
+        relays: Vec<Relay>,
+        rows: Vec<Row>,
+        index: HashMap<NodeId, usize>,
+        compiled: latchet_policy::CompiledPolicy,
+        version: u64,
+    }
+
+    impl Side {
+        fn new(
+            seed: u8,
+            suffix: &str,
+            relays: Vec<Relay>,
+            rows: Vec<Row>,
+            scope: &AllowList,
+            rules: serde_json::Value,
+        ) -> Self {
+            let mut infos = Vec::new();
+            for row in &rows {
+                match row {
+                    Row::Own(node) => {
+                        infos.push(NodeInfo::new(node.id, node.name.clone(), node.tags.clone()))
+                    }
+                    Row::Foreign(node) => {
+                        let record = node.netmap_node();
+                        infos.push(NodeInfo::foreign(
+                            record.id,
+                            record.name.clone(),
+                            scope.clone(),
+                        ));
+                    }
+                }
+            }
+            let policy: PolicyDocument = serde_json::from_value(serde_json::json!({
+                "rules": rules, "tests": [], "endpoints": [], "routes": []
+            }))
+            .unwrap();
+            let compiled = compile(&policy, &infos, NOW).unwrap();
+            Self {
+                network: Network {
+                    id: NetworkId::from_slice(&[seed; 16]).unwrap(),
+                    suffix: suffix.to_owned(),
+                },
+                relays,
+                index: rows
+                    .iter()
+                    .enumerate()
+                    .map(|(position, row)| (row.netmap_node().id, position))
+                    .collect(),
+                rows,
+                compiled,
+                version: 10,
+            }
+        }
+
+        fn context(&self) -> NetmapContext<'_, Row> {
+            NetmapContext::new(
+                &self.rows,
+                &self.index,
+                MapInputs {
+                    relays: &self.relays,
+                    network: &self.network,
+                    compiled: &self.compiled,
+                    version: self.version,
+                    now: NOW,
+                    lock: None,
+                    names: &[],
+                },
+            )
+        }
+
+        fn credentials(&self, node: NodeId, shared_into: &[NetworkId]) -> MapCredentials {
+            let mut payload = RelayTicketPayload::new(node, self.network.id, NOW + 3600);
+            if !shared_into.is_empty() {
+                payload = payload.shared_into(shared_into.to_vec());
+            }
+            MapCredentials {
+                relay_ticket: RelayTicket::from_raw(
+                    &serde_json::to_vec(&payload).unwrap(),
+                    &[0u8; 64],
+                ),
+                server_key_next: None,
+                route_standby: false,
+            }
+        }
+    }
+
+    fn payload(push: &NetmapPush) -> Vec<u8> {
+        let mut decoder = latchet_proto::control::FrameDecoder::new();
+        for frame in &push.frames {
+            decoder.push(frame).unwrap();
+        }
+        decoder.next_frame().unwrap().unwrap()
+    }
+
+    fn decode(push: &NetmapPush) -> Netmap {
+        match PushEvent::decode(&payload(push)).unwrap() {
+            PushEvent::Netmap(map) => {
+                map.validate().unwrap();
+                *map
+            }
+            other => panic!("expected a map, got {other:?}"),
+        }
+    }
+
+    const S: u32 = 1;
+    const R: u32 = 100;
+
+    /// `db` of network X (relays `ra`), shared with network Y (relays `rb`).
+    fn two_networks() -> (Side, Side) {
+        let scope = ports("5432");
+        let x_relays = vec![relay("ra", 1)];
+        let y_relays = vec![relay("rb", 2)];
+        let shared = node(S, "db", Some("ra"));
+        let x = Side::new(
+            1,
+            "acme.latchet.net",
+            x_relays.clone(),
+            vec![
+                Row::Own(shared.clone()),
+                Row::Own(node(2, "web", Some("ra"))),
+                // Takes the first name the foreign node would get.
+                Row::Own(node(3, "app-lab", Some("ra"))),
+            ],
+            &scope,
+            serde_json::json!([
+                {"src": ["node:web"], "dst": ["node:db"], "ports": ["tcp:22"]}
+            ]),
+        );
+        let receiver = ReceiverRelays {
+            relays: &y_relays,
+            dedicated: &|_| false,
+            supports: &|_| true,
+        };
+        let mut shared_relays = x_relays;
+        shared_relays.extend(added_relays(&shared_relays, &[receiver]));
+        let foreign = ForeignNode::new(
+            shared.netmap_node(),
+            name("db-acme"),
+            &scope,
+            viewer_home_relay(shared.home_relay.as_ref(), &shared_relays, &y_relays),
+        );
+        let y = Side::new(
+            2,
+            "lab.latchet.net",
+            y_relays,
+            vec![
+                Row::Own(node(R, "app", Some("rb"))),
+                Row::Own(node(101, "idle", Some("rb"))),
+                Row::Foreign(foreign),
+            ],
+            &scope,
+            serde_json::json!([
+                {"src": ["node:app"], "dst": ["shared:db-acme"], "ports": ["tcp:5432", "tcp:22"]}
+            ]),
+        );
+        (x, y)
+    }
+
+    fn view(x: &Side, y: &Side) -> SharedView {
+        SharedView::new(
+            &SharedNode {
+                network: &x.network.id,
+                relays: &x.relays,
+                home_relay: Some(&RelayId::parse("ra").unwrap()),
+                own_peers: 2,
+            },
+            |name| x.rows.iter().any(|row| row.netmap_node().name == name),
+            vec![ActiveShare {
+                label: network_label(&y.network.suffix),
+                relays: ReceiverRelays {
+                    relays: &y.relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: y.context().shared_sources(id(S), |_| 0),
+            }],
+        )
+    }
+
+    #[test]
+    fn both_sides_of_a_share_see_exactly_each_other() {
+        let (x, y) = two_networks();
+        let view = view(&x, &y);
+        let state = ReceiverState {
+            active: true,
+            home_relay: Some(RelayId::parse("rb").unwrap()),
+            left_out: BTreeSet::new(),
+        };
+        assert_eq!(view.receivers, std::slice::from_ref(&state));
+        let own = x
+            .context()
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
+            .unwrap();
+        let shared = push_with_shared(own, &view, x.version + 4).unwrap();
+        assert_eq!(shared.receivers, [state]);
+        let push = shared.push;
+        assert_eq!(push.version, 14);
+        let map = decode(&push);
+        assert_eq!(map.version, 14);
+        let names: Vec<(&str, bool)> = map
+            .peers
+            .iter()
+            .map(|peer| (peer.name.as_str(), peer.shared))
+            .collect();
+        // `idle` has no rule, and `app-lab` was taken.
+        assert_eq!(names, [("app-lab-2", true), ("web", false)]);
+        let r = &map.peers[0];
+        assert_eq!(r.key, id(R));
+        assert_eq!(r.allow_in, ports("5432"));
+        assert!(r.allow_out.is_empty() && r.services.is_empty() && r.tags.is_empty());
+        assert_eq!(r.ip6, node_ip6(&x.network.id, &id(R)));
+        assert_eq!(r.home_relay, Some(RelayId::parse("rb").unwrap()));
+        let relays: Vec<(&str, bool)> = map
+            .relays
+            .iter()
+            .map(|relay| (relay.id.as_str(), relay.shared))
+            .collect();
+        assert_eq!(relays, [("ra", false), ("rb", true)]);
+
+        // What R gets has nothing a released node does not know.
+        let push = y
+            .context()
+            .push_full(id(R), y.credentials(id(R), &[]))
+            .unwrap();
+        assert!(!String::from_utf8(payload(&push))
+            .unwrap()
+            .contains("shared"));
+        let map = decode(&push);
+        assert_eq!(map.peers.len(), 1);
+        let s = &map.peers[0];
+        assert_eq!((s.key, s.name.as_str()), (id(S), "db-acme"));
+        assert_eq!(s.ip6, node_ip6(&y.network.id, &id(S)));
+        assert_eq!(s.allow_out, ports("5432"));
+        assert!(s.allow_in.is_empty() && s.tags.is_empty());
+        let services: Vec<u16> = s.services.iter().map(|service| service.port).collect();
+        assert_eq!(services, [5432], "a service outside the scope was listed");
+        assert_eq!(s.offers, Offers::default());
+        // R does not have S's home relay, but S has been given R's.
+        assert_eq!(s.home_relay, Some(RelayId::parse("rb").unwrap()));
+
+        // Nobody else in either network notices.
+        let idle = y
+            .context()
+            .push_full(id(101), y.credentials(id(101), &[]))
+            .unwrap();
+        assert!(decode(&idle).peers.is_empty());
+        let web = x
+            .context()
+            .push_full(id(2), x.credentials(id(2), &[]))
+            .unwrap();
+        assert_eq!(decode(&web).peers.len(), 1);
+    }
+
+    #[test]
+    fn a_node_that_did_not_declare_gets_the_map_it_got_before() {
+        let (x, _) = two_networks();
+        let plain = x
+            .context()
+            .push_full(id(S), x.credentials(id(S), &[]))
+            .unwrap();
+        let own = x.context().build(id(S), x.credentials(id(S), &[])).unwrap();
+        let empty = push_with_shared(own, &SharedView::default(), x.version)
+            .unwrap()
+            .push;
+        assert_eq!(payload(&plain), payload(&empty));
+        let text = String::from_utf8(payload(&plain)).unwrap();
+        assert!(!text.contains("shared") && !text.contains("\"xn\""));
+    }
+
+    #[test]
+    fn nodes_shared_with_each_other_are_one_entry() {
+        let scope = ports("5432");
+        let (x, y) = two_networks();
+        // `app` of Y is shared into X as well, where `db` may reach it.
+        let Row::Own(app) = &y.rows[0] else {
+            unreachable!()
+        };
+        let mut rows = x.rows.clone();
+        rows.push(Row::Foreign(ForeignNode::new(
+            app.netmap_node(),
+            name("app-of-lab"),
+            &scope,
+            None,
+        )));
+        let x = Side::new(
+            1,
+            "acme.latchet.net",
+            x.relays.clone(),
+            rows,
+            &scope,
+            serde_json::json!([
+                {"src": ["node:db"], "dst": ["shared:app-of-lab"], "ports": ["tcp:5432"]}
+            ]),
+        );
+        let view = view(&x, &y);
+        let own = x
+            .context()
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
+            .unwrap();
+        let map = decode(&push_with_shared(own, &view, 11).unwrap().push);
+        assert_eq!(map.peers.len(), 1);
+        let peer = &map.peers[0];
+        assert_eq!(peer.name.as_str(), "app-of-lab");
+        assert!(peer.shared);
+        assert_eq!(peer.allow_in, ports("5432"));
+        assert_eq!(peer.allow_out, ports("5432"));
+    }
+
+    #[test]
+    fn foreign_names_carry_the_network_and_fit_a_label() {
+        assert_eq!(network_label("acme.latchet.net"), "acme");
+        assert_eq!(
+            network_label("a-very-long-network-name.example"),
+            "a-very-long-network"
+        );
+        let free = |_: &NodeName| false;
+        assert_eq!(foreign_name(&name("db"), "acme", free).as_str(), "db-acme");
+        let taken = |name: &NodeName| matches!(name.as_str(), "db-acme" | "db-acme-2");
+        assert_eq!(
+            foreign_name(&name("db"), "acme", taken).as_str(),
+            "db-acme-3"
+        );
+        let long = name(&"a".repeat(63));
+        let first = foreign_name(&long, "acme", free);
+        assert_eq!(first.as_str().len(), 63);
+        assert!(first.as_str().ends_with("a-acme"));
+        let second = foreign_name(&long, "acme", |name| *name == first);
+        assert_eq!(second.as_str().len(), 63);
+        assert!(second.as_str().ends_with("a-acme-2"));
+        // A cut must not leave two hyphens or a leading one behind.
+        let cut = name(&format!("{}-{}", "a".repeat(57), "b".repeat(5)));
+        let cut = foreign_name(&cut, "acme", free);
+        assert_eq!(cut.as_str(), format!("{}-acme", "a".repeat(57)));
+    }
+
+    #[test]
+    fn relays_are_matched_by_key() {
+        let x = [relay("ra", 1), relay("rb", 2)];
+        let y = [relay("eu", 2), relay("us", 1)];
+        let home = |text: &str| RelayId::parse(text).unwrap();
+        assert_eq!(
+            viewer_home_relay(Some(&home("ra")), &x, &y),
+            Some(home("us"))
+        );
+        // Without a home in common: the lowest id the viewer has in common.
+        assert_eq!(viewer_home_relay(None, &x, &y), Some(home("eu")));
+        assert_eq!(
+            viewer_home_relay(Some(&home("ra")), &x, &[relay("z", 9)]),
+            None
+        );
+    }
+
+    fn sources(first: u32, count: u32) -> Vec<SharedSource> {
+        (first..first + count)
+            .map(|seed| SharedSource {
+                id: id(seed),
+                registered_at: u64::from(seed),
+                name: name(&format!("n{seed}")),
+                endpoints: Vec::new(),
+                home_relay: None,
+                online: true,
+                paused: false,
+                allow: ports("5432"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_relay_is_added_only_where_none_is_in_common() {
+        let own = [relay("ra", 1)];
+        let network = NetworkId::from_slice(&[1; 16]).unwrap();
+        let build = |lists: &[Vec<Relay>], dedicated: &dyn Fn(&Relay) -> bool| {
+            let shares = lists
+                .iter()
+                .map(|relays| ActiveShare {
+                    label: "lab",
+                    relays: ReceiverRelays {
+                        relays,
+                        dedicated,
+                        supports: &|_| true,
+                    },
+                    sources: sources(10, 1),
+                })
+                .collect();
+            let node = SharedNode {
+                network: &network,
+                relays: &own,
+                home_relay: None,
+                own_peers: 0,
+            };
+            SharedView::new(&node, |_| false, shares)
+                .relays
+                .iter()
+                .map(|relay| relay.id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(build(&[vec![relay("other", 1)]], &|_| false).is_empty());
+        // The public one, even when the dedicated one sorts first.
+        let mixed = vec![relay("a-own", 3), relay("z-public", 4)];
+        assert_eq!(
+            build(std::slice::from_ref(&mixed), &|relay| relay.id.as_str()
+                == "a-own"),
+            ["z-public"]
+        );
+        // One relay serves two networks that both have it.
+        assert_eq!(build(&[mixed.clone(), mixed], &|_| false), ["a-own"]);
+        // A different relay under an id the node already uses is of no use.
+        assert!(build(&[vec![relay("ra", 9)]], &|_| false).is_empty());
+        let many: Vec<Vec<Relay>> = (0..12)
+            .map(|index| vec![relay(&format!("r{index:02}"), 20 + index)])
+            .collect();
+        assert_eq!(build(&many, &|_| false).len(), MAX_SHARED_RELAYS);
+    }
+
+    #[test]
+    fn room_for_foreign_peers_is_divided_between_shares() {
+        let network = NetworkId::from_slice(&[1; 16]).unwrap();
+        let relays = [relay("ra", 1)];
+        let build = |own_peers| {
+            let share = |first, count| ActiveShare {
+                label: "lab",
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: sources(first, count),
+            };
+            SharedView::new(
+                &SharedNode {
+                    network: &network,
+                    relays: &relays,
+                    home_relay: None,
+                    own_peers,
+                },
+                |_| false,
+                vec![share(1_000, 3_000), share(9_000, 10)],
+            )
+        };
+        let view = build(0);
+        assert_eq!(view.peers.len(), MAX_SHARED_PEERS);
+        assert_eq!(
+            view.receivers[0].left_out.len(),
+            3_010 - MAX_SHARED_PEERS,
+            "each share lists its own nodes"
+        );
+        assert!(view.receivers[1].left_out.is_empty());
+        // Building again keeps the same nodes.
+        assert_eq!(build(0), view);
+        let crowded = build(MAX_NETMAP_PEERS - 5);
+        assert_eq!(crowded.peers.len(), 5);
+        assert!(build(MAX_NETMAP_PEERS).peers.is_empty());
+    }
+
+    #[test]
+    fn a_node_left_out_does_not_see_the_shared_node() {
+        let (_, y) = two_networks();
+        let left_out = LeftOut::from([(id(S), BTreeSet::from([id(R)]))]);
+        let context = y.context().with_left_out(&left_out);
+        let map = decode(
+            &context
+                .push_full_shared(&SharedPeers::new(), id(R), y.credentials(id(R), &[]))
+                .unwrap(),
+        );
+        assert!(map.peers.is_empty());
+    }
+
+    #[test]
+    fn a_node_that_loses_its_room_is_told_in_a_delta() {
+        let (_, y) = two_networks();
+        let rows: Vec<std::sync::Arc<Row>> =
+            y.rows.iter().cloned().map(std::sync::Arc::new).collect();
+        let context = |rows, version| {
+            NetmapContext::new(
+                rows,
+                &y.index,
+                MapInputs {
+                    relays: &y.relays,
+                    network: &y.network,
+                    compiled: &y.compiled,
+                    version,
+                    now: NOW,
+                    lock: None,
+                    names: &[],
+                },
+            )
+        };
+        let step = SnapshotVersion {
+            valid_second: None,
+            policy_generation: 1,
+            key_switch: None,
+        };
+        let left_out = LeftOut::from([(id(S), BTreeSet::from([id(R)]))]);
+        let before = context(&rows, 10);
+        let after = context(&rows, 11).with_left_out(&left_out);
+        let quiet = change_between(Some((&before, step)), &context(&rows, 11), step, 0);
+        assert_eq!(quiet.records(), 0);
+        let change = change_between(Some((&before, step)), &after, step, 0);
+        assert_eq!(change.records(), 1);
+        let mut log = ChangeLog::new();
+        // The first step on record never links to an earlier one.
+        log.record(change_between(None, &before, step, 0));
+        log.record(change);
+        assert!(log.chain(10, 11).unwrap().touches(id(S)));
+        // And back, when the room returns.
+        let after = context(&rows, 12);
+        let left = context(&rows, 11).with_left_out(&left_out);
+        assert_eq!(
+            change_between(Some((&left, step)), &after, step, 0).records(),
+            1
+        );
+    }
+
+    /// The view of a node with the relay `x`, shared with networks that have
+    /// these relays and one node each.
+    fn view_with(
+        receivers: &[&[Relay]],
+        supports: &dyn Fn(&Relay) -> bool,
+        dedicated: &dyn Fn(&Relay) -> bool,
+    ) -> SharedView {
+        let shares = receivers
+            .iter()
+            .zip(0..)
+            .map(|(relays, position)| ActiveShare {
+                label: "lab",
+                relays: ReceiverRelays {
+                    relays,
+                    dedicated,
+                    supports,
+                },
+                sources: sources(10 + position, 1),
+            })
+            .collect();
+        SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &[relay("x", 1)],
+                home_relay: Some(&RelayId::parse("x").unwrap()),
+                own_peers: 0,
+            },
+            |_| false,
+            shares,
+        )
+    }
+
+    #[test]
+    fn ending_one_share_changes_the_state_of_another() {
+        let first = [relay("b", 3)];
+        let second = [relay("a", 2), relay("b", 3)];
+        let home = |view: &SharedView, position: usize| {
+            let state = &view.receivers[position];
+            assert!(state.active);
+            state.home_relay.clone().unwrap()
+        };
+        let both = view_with(&[&first, &second], &|_| true, &|_| false);
+        assert_eq!(home(&both, 1).as_str(), "b");
+        // Without the first share its relay goes, and the second network has
+        // to hear of the relay that replaces it.
+        let rest = view_with(&[&second], &|_| true, &|_| false);
+        assert_eq!(home(&rest, 0).as_str(), "a");
+    }
+
+    #[test]
+    fn only_a_relay_that_supports_sharing_is_added() {
+        let mixed = [relay("a-old", 2), relay("b-new", 3)];
+        let old = [relay("c-old", 4)];
+        let supports = |relay: &Relay| !relay.id.as_str().ends_with("-old");
+        // Support comes before the preference for a public relay.
+        let dedicated = |relay: &Relay| relay.id.as_str() == "b-new";
+        let view = view_with(&[&old, &mixed], &supports, &dedicated);
+        let added: Vec<&str> = view.relays.iter().map(|relay| relay.id.as_str()).collect();
+        assert_eq!(added, ["b-new"]);
+        // The share without a usable relay is inactive, the other one is not.
+        assert_eq!(view.receivers[0], ReceiverState::default());
+        assert!(view.receivers[1].active);
+        assert_eq!(view.peers.len(), 1);
+        assert_eq!(view.peers[0].key, id(11));
+        // A relay of the node's own network that refuses its ticket stops all.
+        let view = view_with(&[&mixed], &|relay| relay.id.as_str() != "x", &|_| false);
+        assert!(!view.receivers[0].active && view.peers.is_empty());
+    }
+
+    #[test]
+    fn a_locked_network_keeps_its_map_without_the_shares() {
+        let (x, y) = two_networks();
+        let view = view(&x, &y);
+        let policy = latchet_proto::b64::encode(b"policy");
+        let mut inputs = x.context().inputs;
+        inputs.lock = Some(LockMaterial {
+            network_key: id(9),
+            signed_policy: &policy,
+            members: &[],
+            revoked_grants: &[],
+            revoked_nodes: &[],
+        });
+        let context = NetmapContext::new(&x.rows, &x.index, inputs);
+        let own = context.build(id(S), x.credentials(id(S), &[])).unwrap();
+        let shared = push_with_shared(own, &view, 11).unwrap();
+        assert_eq!(shared.receivers, [ReceiverState::default()]);
+        let map = decode(&shared.push);
+        assert_eq!((map.version, map.peers.len()), (11, 1));
+        assert_eq!(map.relays, x.relays);
+    }
+
+    #[test]
+    fn peers_the_caller_added_stay_and_what_does_not_fit_is_reported() {
+        let (x, y) = two_networks();
+        let mut view = view(&x, &y);
+        let mut own = x
+            .context()
+            .build(id(S), x.credentials(id(S), &[y.network.id]))
+            .unwrap();
+        // Peers the caller adds after the build, large enough together to leave
+        // too little room for the foreign one.
+        let mut edge = own.peers[0].clone();
+        edge.key = id(500);
+        edge.name = name("a-edge");
+        edge.ip6 = node_ip6(&x.network.id, &edge.key);
+        own.peers.push(edge.clone());
+        let pushed = push_with_shared(own.clone(), &view, 11).unwrap();
+        let names: Vec<String> = decode(&pushed.push)
+            .peers
+            .iter()
+            .map(|peer| peer.name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, ["a-edge", "app-lab-2", "web"]);
+        assert!(pushed.receivers[0].left_out.is_empty());
+
+        let ports: Vec<_> = (0..latchet_proto::limits::MAX_ALLOW_ENTRIES)
+            .map(|index| format!("tcp:{}", 10_001 + 2 * index))
+            .collect();
+        let long: AllowList = serde_json::from_value(ports.into()).unwrap();
+        // Large entries first, then small ones into what they leave.
+        let mut seed = 10_000;
+        for allow in [long.clone(), edge.allow_in.clone()] {
+            edge.allow_in = allow;
+            let entry = serde_json::to_vec(&edge).unwrap().len() + 1;
+            let used = encode_map_event(&own).unwrap().len();
+            for _ in 0..(MAX_NETMAP_REASSEMBLY - used) / entry {
+                seed += 1;
+                edge.key = id(seed);
+                edge.name = name(&format!("e{seed}"));
+                edge.ip6 = node_ip6(&x.network.id, &edge.key);
+                own.peers.push(edge.clone());
+            }
+        }
+        view.peers[0].allow_in = long;
+        let pushed = push_with_shared(own.clone(), &view, 11).unwrap();
+        assert_eq!(
+            pushed.push.bytes / 1_000_000,
+            MAX_NETMAP_REASSEMBLY / 1_000_000
+        );
+        assert_eq!(pushed.receivers[0].left_out, BTreeSet::from([id(R)]));
+        assert!(pushed.receivers[0].active);
+    }
+
+    #[test]
+    fn the_earliest_registered_nodes_keep_their_place() {
+        let relays = [relay("x", 1)];
+        let mut late = sources(10, 2);
+        late[0].registered_at = 200;
+        late[1].registered_at = 100;
+        let view = SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &relays,
+                home_relay: None,
+                own_peers: MAX_NETMAP_PEERS - 1,
+            },
+            |_| false,
+            vec![ActiveShare {
+                label: "lab",
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: late,
+            }],
+        );
+        assert_eq!(view.peers[0].key, id(11));
+        assert_eq!(view.receivers[0].left_out, BTreeSet::from([id(10)]));
+
+        let (_, y) = two_networks();
+        let sources = y.context().shared_sources(id(S), |node| {
+            assert_eq!(node, id(R));
+            7
+        });
+        assert_eq!(sources[0].registered_at, 7);
+    }
+
+    #[test]
+    fn a_thousand_names_that_collide_are_numbered_in_a_few_tries_each() {
+        let relays = [relay("x", 1)];
+        // The label leaves room for 42 bytes of the name, 40 with a number:
+        // the last two differ so that the first tries do not collide.
+        let mut same = sources(10, 1_000);
+        for (index, source) in same.iter_mut().enumerate() {
+            let tail = format!("{:02x}", index % 256);
+            source.name = name(&format!("{}{tail}{index:04}", "a".repeat(40)));
+        }
+        let tries = Cell::new(0);
+        let view = SharedView::new(
+            &SharedNode {
+                network: &NetworkId::from_slice(&[1; 16]).unwrap(),
+                relays: &relays,
+                home_relay: None,
+                own_peers: 0,
+            },
+            |_| {
+                tries.set(tries.get() + 1);
+                false
+            },
+            vec![ActiveShare {
+                label: "abcdefghijklmnopqrst",
+                relays: ReceiverRelays {
+                    relays: &relays,
+                    dedicated: &|_| false,
+                    supports: &|_| true,
+                },
+                sources: same,
+            }],
+        );
+        let names: BTreeSet<&NodeName> = view.peers.iter().map(|peer| &peer.name).collect();
+        assert_eq!(names.len(), 1_000);
+        assert!(tries.get() <= 2_000, "{} tries", tries.get());
+    }
+
+    #[test]
+    fn a_node_ahead_of_its_network_never_gets_a_delta() {
+        let request = |last_version| NetmapRequest {
+            first_map: false,
+            force_full: false,
+            last_version,
+            route_standby: false,
+            shared_peers: true,
+        };
+        // Version 10 of the network with a lead of 5 was sent as 15; the
+        // network's own version 15 is another map.
+        assert_eq!(delivery(20, 5, &request(15)).unwrap().delta_base, None);
+        assert_eq!(delivery(20, 0, &request(15)).unwrap().delta_base, Some(15));
+        assert!(delivery(10, 5, &request(15)).is_none());
+        assert!(delivery(11, 5, &request(15)).is_some());
+    }
 }

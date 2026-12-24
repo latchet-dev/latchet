@@ -537,6 +537,24 @@ the maps of this connection. Parameters: `{}`. Result: `{}`.
 
 Errors: `invalid_params`, `unknown_method` (from older servers).
 
+### 6.15 `accept_shared_peers`
+
+Tells the control plane that this node understands peers of other networks
+([Sharing a node](sharing.md)). Parameters: `{}`. Result: `{}`.
+
+* A node calls it once per connection, before `watch_netmap`, and does not wait
+  for the answer.
+* Only a connection that called it receives a peer or relay marked `shared`, or
+  a relay ticket with `xn`.
+* The control plane remembers the declaration for the node. `watch_netmap` on a
+  connection that did not call it clears it. A call that failed is not a missing
+  call: the control plane tries to record it again at `watch_netmap`.
+* The declaration shares nothing. Only an administrator can share a node.
+* A control plane that serves one network, like `latchet-server`, and an older
+  one answer `unknown_method` and keep the connection open.
+
+Errors: `invalid_params`, `unknown_method`.
+
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
 create public ingress.

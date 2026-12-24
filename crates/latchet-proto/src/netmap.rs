@@ -21,7 +21,7 @@ use crate::limits::{
     MAX_ENDPOINTS_PER_PEER, MAX_INGRESS_CIDRS, MAX_INGRESS_ENDPOINTS, MAX_MULTIHOP_OFFERS,
     MAX_MULTIHOP_SHARE, MAX_NETMAP_DELTA_ENTRIES, MAX_NETMAP_PARTS, MAX_NETMAP_PART_PAYLOAD,
     MAX_NETMAP_PEERS, MAX_NETMAP_REASSEMBLY, MAX_NETMAP_RELAYS, MAX_SERVICES_PER_NODE,
-    MAX_TAGS_PER_NODE, MAX_TICKET_PAYLOAD,
+    MAX_SHARED_NETWORKS, MAX_TAGS_PER_NODE, MAX_TICKET_PAYLOAD,
 };
 use crate::names::{node_ip6, parse_suffix, validate_names, NameEntry, NameError};
 use crate::policy::{AllowList, PortSpec, Proto};
@@ -315,6 +315,13 @@ pub struct Peer {
     /// Present only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// True when the peer is registered in another network and reaches this
+    /// node only because this node is shared into that network.
+    ///
+    /// Present only when true, and only on a connection that called
+    /// `accept_shared_peers`: a release without this member rejects the map.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl Peer {
@@ -337,6 +344,9 @@ impl Peer {
     /// so it validates every entry through this method.
     pub fn validate(&self) -> Result<(), NetmapError> {
         validate_tags(&self.tags)?;
+        if self.shared && !(self.tags.is_empty() && self.offers.is_empty()) {
+            return Err(NetmapError::SharedPeer);
+        }
         if !self.offers.is_canonical() {
             return Err(NetmapError::OffersNotCanonical);
         }
@@ -522,6 +532,12 @@ pub struct Relay {
     pub tcp: Vec<EndpointAddr>,
     /// Operator label.
     pub region: String,
+    /// True when this relay serves the other network of a share, not this one.
+    ///
+    /// Present only when true. The node connects to it only so that shared
+    /// peers can reach it there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// This node's relay ticket.
@@ -556,6 +572,12 @@ pub struct RelayTicketPayload {
     /// Constraint profile for multihop, allowed only when mh is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cp: Option<u8>,
+    /// The other networks the node is shared into, sorted by their text form.
+    ///
+    /// A release without this claim rejects the whole ticket, so the control
+    /// plane adds it only when every relay in the node's map knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xn: Option<Vec<NetworkId>>,
 }
 
 impl RelayTicketPayload {
@@ -568,7 +590,18 @@ impl RelayTicketPayload {
             aud: None,
             mh: None,
             cp: None,
+            xn: None,
         }
+    }
+
+    /// Names the other networks the node is shared into, in the only form a
+    /// relay accepts.
+    pub fn shared_into(mut self, mut networks: Vec<NetworkId>) -> Self {
+        networks.retain(|network| *network != self.net);
+        networks.sort_by_key(NetworkId::to_text);
+        networks.dedup();
+        self.xn = (!networks.is_empty()).then_some(networks);
+        self
     }
 
     /// Encodes the ticket payload to strict wire JSON.
@@ -698,6 +731,15 @@ pub fn valid_relay_pool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// True when the `xn` claim of a ticket for `net` is in its only valid form.
+fn valid_shared_networks(net: NetworkId, shared: &[NetworkId]) -> bool {
+    (1..=MAX_SHARED_NETWORKS).contains(&shared.len())
+        && !shared.contains(&net)
+        && shared
+            .windows(2)
+            .all(|pair| pair[0].to_text() < pair[1].to_text())
+}
+
 impl<'de> Deserialize<'de> for RelayTicketPayload {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // A missing member is optional, but JSON null is not a claim value.
@@ -719,6 +761,8 @@ impl<'de> Deserialize<'de> for RelayTicketPayload {
             mh: Option<bool>,
             #[serde(default, deserialize_with = "present")]
             cp: Option<u8>,
+            #[serde(default, deserialize_with = "present")]
+            xn: Option<Vec<NetworkId>>,
         }
 
         let Wire {
@@ -728,6 +772,7 @@ impl<'de> Deserialize<'de> for RelayTicketPayload {
             aud,
             mh,
             cp,
+            xn,
         } = Wire::deserialize(deserializer)?;
         if aud.as_ref().is_some_and(|pools| {
             !(1..=4).contains(&pools.len()) || !pools.iter().all(|pool| valid_relay_pool_name(pool))
@@ -739,6 +784,12 @@ impl<'de> Deserialize<'de> for RelayTicketPayload {
                 "constraint profile requires multihop",
             ));
         }
+        if xn
+            .as_ref()
+            .is_some_and(|shared| !valid_shared_networks(net, shared))
+        {
+            return Err(serde::de::Error::custom("invalid relay ticket xn claim"));
+        }
         Ok(Self {
             node,
             net,
@@ -746,6 +797,7 @@ impl<'de> Deserialize<'de> for RelayTicketPayload {
             aud,
             mh,
             cp,
+            xn,
         })
     }
 }
@@ -1049,6 +1101,18 @@ impl Netmap {
         Ok(map)
     }
 
+    /// The peers whose names this machine may give to its other programs, in
+    /// the hosts file, a resolver or a proxy rule.
+    ///
+    /// Another network chooses the name of a shared peer, and this node can
+    /// open nothing there unless `allow_out` says so. Its name would only take
+    /// the place of a real host.
+    pub fn named_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers
+            .iter()
+            .filter(|peer| !peer.shared || !peer.allow_out.is_empty())
+    }
+
     /// Encodes a map. Callers are the server and tests; the result is not
     /// validated here because the server validates before sending.
     pub fn encode(&self) -> Vec<u8> {
@@ -1148,6 +1212,7 @@ impl Netmap {
                 }
             }
         }
+        self.validate_shared_peers()?;
         let mut previous_id: Option<&RelayId> = None;
         for relay in &self.relays {
             if let Some(previous) = previous_id {
@@ -1207,6 +1272,39 @@ impl Netmap {
             return Err(NetmapError::TicketNetMismatch);
         }
         self.relay_ticket.signature()?;
+        Ok(())
+    }
+
+    /// Checks that a shared peer has no role beyond opening connections here.
+    ///
+    /// Routes, custom names and public ingress belong to this node's own
+    /// network, and the signed policy of a locked network knows no shares.
+    fn validate_shared_peers(&self) -> Result<(), NetmapError> {
+        let shared: HashSet<NodeId> = self
+            .peers
+            .iter()
+            .filter(|peer| peer.shared)
+            .map(|peer| peer.key)
+            .collect();
+        if shared.is_empty() {
+            return Ok(());
+        }
+        let routes_out = self.self_node.routes_out.iter().flatten();
+        let routes_in = self.self_node.routes_in.iter().flatten();
+        let named = routes_out
+            .flat_map(|route| std::iter::once(&route.via).chain(&route.standby))
+            .chain(routes_in.flat_map(|route| &route.src))
+            .chain(self.endpoints.iter().map(|endpoint| &endpoint.target))
+            .any(|key| shared.contains(key))
+            || self
+                .names
+                .iter()
+                .flatten()
+                .flat_map(|entry| &entry.targets)
+                .any(|target| shared.contains(&target.node()));
+        if named || self.lock_policy.is_some() {
+            return Err(NetmapError::SharedPeer);
+        }
         Ok(())
     }
 
@@ -1563,6 +1661,9 @@ pub enum NetmapError {
     /// A custom name points at a node that is not in the map.
     #[error("a custom name points at a node that is not visible in the map")]
     NameTargetUnknown,
+    /// A shared peer has a role only a node of this network may have.
+    #[error("a shared peer has a role that only a node of this network may have")]
+    SharedPeer,
     /// A delta's version pair is not a step forward.
     #[error("a delta needs 1 <= base < version <= 2^53-1")]
     DeltaVersion,
@@ -1654,6 +1755,7 @@ mod tests {
                 allow_in: AllowList::canonicalise(vec![PortSpec::tcp(5432)]),
                 allow_out: AllowList::empty(),
                 lock: None, offers: Default::default(), paused: false,
+                shared: false,
             }],
             relays: vec![Relay {
                 id: RelayId::parse("r1").unwrap(),
@@ -1661,6 +1763,7 @@ mod tests {
                 udp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
                 tcp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
                 region: "default".to_owned(),
+                shared: false,
             }],
             relay_ticket: RelayTicket::from_raw(
                 br#"{"node":"1111111111111111111111111111111111111111111111111111111111111111","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}"#,
@@ -1705,6 +1808,7 @@ mod tests {
             lock: None,
             offers: Default::default(),
             paused: false,
+            shared: false,
         });
         assert_eq!(map.validate(), Err(NetmapError::PeersNotSorted));
 
@@ -1947,6 +2051,7 @@ mod tests {
             lock: None,
             offers: Default::default(),
             paused: false,
+            shared: false,
         }
     }
 
@@ -2299,6 +2404,7 @@ mod tests {
             udp: vec![EndpointAddr::parse("198.51.100.2:7301").unwrap()],
             tcp: Vec::new(),
             region: "east".to_owned(),
+            shared: false,
         };
         map.relays.push(r2);
         let r1_wire = relay_wire_id(map.relays[0].key);
@@ -2424,5 +2530,178 @@ mod tests {
         assert_eq!(map.validate(), Ok(()));
         let round_tripped = Netmap::decode(&map.encode()).unwrap();
         assert!(round_tripped.peers[0].paused);
+    }
+
+    /// What a release without node sharing sends and reads. A map without
+    /// shares must stay these bytes, or older nodes reject it.
+    #[test]
+    fn a_map_without_shares_is_written_as_before() {
+        let map = sample_map();
+        let node = "11".repeat(32);
+        let peer = "22".repeat(32);
+        let relay = "33".repeat(32);
+        let ticket = b64::encode(&map.relay_ticket.payload_bytes().unwrap());
+        let sig = b64::encode(&[0x44; 64]);
+        let expected = format!(
+            r#"{{"version":42,"network":{{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal"}},"self":{{"key":"{node}","name":"api","ip6":"{}","tags":["svc"],"expires_at":null}},"peers":[{{"key":"{peer}","name":"db","ip6":"{}","tags":["db"],"online":true,"endpoints":[{{"addr":"203.0.113.9:41000","kind":"reflexive"}}],"home_relay":"r1","services":[{{"proto":"tcp","port":5432}}],"allow_in":["tcp:5432"],"allow_out":[]}}],"relays":[{{"id":"r1","key":"{relay}","udp":["198.51.100.1:7301"],"tcp":["198.51.100.1:7301"],"region":"default"}}],"relay_ticket":{{"payload":"{ticket}","sig":"{sig}"}},"endpoints":[],"server_time":1760000000}}"#,
+            map.self_node.ip6, map.peers[0].ip6,
+        );
+        assert_eq!(String::from_utf8(map.encode()).unwrap(), expected);
+        assert_eq!(
+            String::from_utf8(
+                RelayTicketPayload::new(key(0x11), map.network.id, 1_760_003_600)
+                    .encode()
+                    .unwrap()
+            )
+            .unwrap(),
+            format!(r#"{{"node":"{node}","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}}"#)
+        );
+    }
+
+    fn shared_map() -> Netmap {
+        let mut map = sample_map();
+        map.peers[0].tags.clear();
+        map.peers[0].services.clear();
+        map.peers[0].shared = true;
+        map
+    }
+
+    #[test]
+    fn a_shared_peer_has_no_role_in_this_network() {
+        let map = shared_map();
+        assert_eq!(map.validate(), Ok(()));
+        assert_eq!(Netmap::decode(&map.encode()).unwrap(), map);
+        let refused = |map: &Netmap| assert_eq!(map.validate(), Err(NetmapError::SharedPeer));
+
+        let mut bad = map.clone();
+        bad.peers[0].tags = vec![Tag::parse("db").unwrap()];
+        refused(&bad);
+        let mut bad = map.clone();
+        bad.peers[0].offers = Offers::with_router(true);
+        refused(&bad);
+
+        let ports = AllowList::canonicalise(vec![PortSpec::tcp(443)]);
+        let targets = vec![crate::routes::RouteTarget::parse("10.0.0.0/8").unwrap()];
+        let route_out = |via: u8, standby: Vec<NodeId>| RouteOut {
+            name: "lan".to_owned(),
+            via: key(via),
+            targets: targets.clone(),
+            ports: ports.clone(),
+            standby,
+        };
+        let mut own = plain_peer(0x55, "gw");
+        own.ip6 = ip6_of(&own.key);
+        let mut with_own = map.clone();
+        with_own.peers.push(own);
+        with_own.self_node.routes_out = Some(vec![route_out(0x55, vec![])]);
+        assert_eq!(with_own.validate(), Ok(()));
+        let mut bad = with_own.clone();
+        bad.self_node.routes_out = Some(vec![route_out(0x22, vec![])]);
+        refused(&bad);
+        let mut bad = with_own.clone();
+        bad.self_node.routes_out = Some(vec![route_out(0x55, vec![key(0x22)])]);
+        refused(&bad);
+
+        let mut bad = map.clone();
+        bad.self_node.routes_in = Some(vec![RouteIn {
+            name: "lan".to_owned(),
+            src: vec![key(0x22)],
+            targets: targets.clone(),
+            ports: ports.clone(),
+        }]);
+        refused(&bad);
+        let mut bad = map.clone();
+        bad.names = Some(vec![NameEntry {
+            name: "wiki.example.com".to_owned(),
+            targets: vec![crate::names::NameTarget::Node { key: key(0x22) }],
+        }]);
+        refused(&bad);
+        let mut bad = map.clone();
+        bad.endpoints = vec![IngressEndpoint {
+            name: "web".to_owned(),
+            listen: PortSpec::tcp(443),
+            target: key(0x22),
+            port: PortSpec::tcp(80),
+            allow_cidrs: vec![Ipv4Cidr::parse("0.0.0.0/0").unwrap()],
+            expires_at: None,
+        }];
+        refused(&bad);
+        let mut bad = map.clone();
+        bad.lock_policy = Some(b64::encode(b"policy"));
+        refused(&bad);
+    }
+
+    #[test]
+    fn a_delta_refuses_a_shared_peer_with_a_role() {
+        let mut peer = plain_peer(0x22, "db");
+        peer.tags.clear();
+        peer.shared = true;
+        let mut delta = NetmapDelta {
+            base: 1,
+            version: 2,
+            upsert: vec![peer],
+            remove: vec![],
+        };
+        assert_eq!(delta.validate(), Ok(()));
+        delta.upsert[0].offers = Offers::with_router(true);
+        assert_eq!(delta.validate(), Err(NetmapError::SharedPeer));
+    }
+
+    #[test]
+    fn a_shared_relay_is_marked() {
+        let mut map = shared_map();
+        map.relays[0].shared = true;
+        let text = String::from_utf8(map.encode()).unwrap();
+        assert!(
+            text.contains(r#""region":"default","shared":true"#),
+            "{text}"
+        );
+        assert_eq!(Netmap::decode(text.as_bytes()).unwrap(), map);
+    }
+
+    #[test]
+    fn the_shared_network_claim_has_one_valid_form() {
+        let own = NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap();
+        let ticket = RelayTicketPayload::new(key(0x11), own, 1_760_003_600);
+        let others: Vec<NetworkId> = (0..=MAX_SHARED_NETWORKS as u8)
+            .map(|seed| NetworkId::from_bytes([seed.wrapping_mul(31); 16]))
+            .collect();
+        let mut listed = others[..MAX_SHARED_NETWORKS].to_vec();
+        listed.push(own);
+        listed.push(others[0]);
+        let mut full = ticket.clone().shared_into(listed);
+        let claim = full.xn.clone().unwrap();
+        assert_eq!(claim.len(), MAX_SHARED_NETWORKS);
+        // The widest ticket there is must still fit.
+        full.aud = Some(vec!["p".repeat(32); 4]);
+        full.mh = Some(true);
+        full.cp = Some(u8::MAX);
+        full.exp = MAX_NETMAP_VERSION;
+        let bytes = full.encode().unwrap();
+        assert!(bytes.len() <= MAX_TICKET_PAYLOAD, "{}", bytes.len());
+        assert_eq!(RelayTicketPayload::decode(&bytes).unwrap(), full);
+        assert_eq!(ticket.clone().shared_into(vec![own]).xn, None);
+
+        let base = String::from_utf8(ticket.encode().unwrap()).unwrap();
+        let with = |claim: &str| {
+            let text = format!(r#"{},"xn":{claim}}}"#, base.strip_suffix('}').unwrap());
+            RelayTicketPayload::decode(text.as_bytes())
+        };
+        let (low, high) = (claim[0], claim[1]);
+        assert!(with(&format!(r#"["{low}","{high}"]"#)).is_ok());
+        for bad in [
+            "null".to_owned(),
+            "[]".to_owned(),
+            format!(r#""{low}""#),
+            format!(r#"["{high}","{low}"]"#),
+            format!(r#"["{low}","{low}"]"#),
+            format!(r#"["{own}"]"#),
+            r#"["short"]"#.to_owned(),
+        ] {
+            assert!(with(&bad).is_err(), "{bad}");
+        }
+        let mut long = others;
+        long.sort_by_key(NetworkId::to_text);
+        assert!(with(&serde_json::to_string(&long).unwrap()).is_err());
     }
 }

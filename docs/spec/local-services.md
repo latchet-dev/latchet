@@ -38,6 +38,7 @@ Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
 |---|---|---|---|
 | `0xE0` | peer node name | peer's assigned node name as UTF-8 (`1..=63` bytes) | 1 |
 | `0xE1` | peer tag | one peer tag as UTF-8 (`1..=63` bytes) | `0..=16` (one per tag, in netmap order) |
+| `0xE2` | peer of another network | `0x01` | 1 when the peer is a node of another network ([Sharing a node](sharing.md)), otherwise absent |
 
 A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
 TLV types as required by PROXY protocol version 2. Maximum `length` is
@@ -48,6 +49,7 @@ TLV types as required by PROXY protocol version 2. Maximum `length` is
 
 The source address, node name, and tags in the header reflect the peer identity
 authenticated at the QUIC session layer and validated in the network map; peers
-cannot spoof TLV fields on the wire. Local services MUST still enforce whatever
+cannot spoof TLV fields on the wire. A name does not say which network the peer
+belongs to, so a service that grants access by name MUST check for `0xE2`. Local services MUST still enforce whatever
 application authentication or loopback isolation they require, because the header
 is unauthenticated once written onto a local loopback socket.

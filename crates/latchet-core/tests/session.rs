@@ -27,7 +27,7 @@ use latchet_proto::policy::{AllowList, PortSpec, Proto};
 #[cfg(feature = "router")]
 use latchet_proto::routes::{RouteIn, RouteTarget, ViaTarget};
 #[cfg(feature = "router")]
-use latchet_proto::session::{StreamHeader, StreamStatus};
+use latchet_proto::session::{StreamHeader, StreamStatus, UdpDatagram};
 use latchet_proto::session::{CLOSE_DUPLICATE_CONNECTION, STREAM_RESERVED_L3, STREAM_TCP_CONNECT};
 use quinn::{RecvStream, SendStream};
 use ring::digest;
@@ -139,6 +139,7 @@ fn build_map(
             allow_out: AllowList::canonicalise(plan.allow_out.clone()),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
@@ -494,7 +495,22 @@ async fn read_status(recv: &mut RecvStream) -> u8 {
 }
 
 #[cfg(feature = "router")]
+struct RoutedUdp {
+    pair: AcceptorAndRaw,
+    backend: tokio::net::UdpSocket,
+    conn: PeerConn,
+    send: SendStream,
+    recv: RecvStream,
+}
+
+#[cfg(feature = "router")]
 async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, AcceptorAndRaw) {
+    let mut routed = open_routed_udp(cross_org, switched_off).await;
+    (read_status(&mut routed.recv).await, routed.pair)
+}
+
+#[cfg(feature = "router")]
+async fn open_routed_udp(cross_org: bool, switched_off: bool) -> RoutedUdp {
     let pair = acceptor_and_raw(NodePlan::new("router")).await;
     let source = NodeId::from_bytes(pair.raw.key());
     let backend = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -545,14 +561,20 @@ async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, Acceptor
         pair.acceptor.layer.set_router(false);
     }
     let conn = pair.raw.connect(pair.acceptor.id()).await;
-    let (mut send, mut recv) = conn.open_bi().await.expect("open routed stream");
+    let (mut send, recv) = conn.open_bi().await.expect("open routed stream");
     let header = StreamHeader::UdpAssocVia {
         port,
         target: ViaTarget::Ip(Ipv4Addr::LOCALHOST),
     }
     .encode();
     write_header(&mut send, &header).await;
-    (read_status(&mut recv).await, pair)
+    RoutedUdp {
+        pair,
+        backend,
+        conn,
+        send,
+        recv,
+    }
 }
 
 #[cfg(feature = "router")]
@@ -560,6 +582,36 @@ async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, Acceptor
 async fn routed_udp_passes_on_an_ordinary_router() {
     let (status, _) = routed_udp_status(false, false).await;
     assert_eq!(status, StreamStatus::Success.as_byte());
+}
+
+#[cfg(feature = "router")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_forwards_a_datagram_sent_right_before_the_association_ends() {
+    // Which task the end wakes first is up to the scheduler, so one pass
+    // proves little.
+    for _ in 0..20 {
+        let mut routed = open_routed_udp(false, false).await;
+        assert_eq!(
+            read_status(&mut routed.recv).await,
+            StreamStatus::Success.as_byte()
+        );
+        // The first association of a connection has flow id 0.
+        assert_eq!(read_status(&mut routed.recv).await, 0);
+        let frame = UdpDatagram::new(0, false, None, b"one-shot")
+            .and_then(|frame| frame.encode())
+            .expect("frame");
+        routed.conn.send_datagram(&frame).expect("send");
+        routed
+            .send
+            .reset(quinn::VarInt::from_u32(0))
+            .expect("reset");
+        let mut buffer = [0u8; 16];
+        let read = timeout(Duration::from_secs(5), routed.backend.recv(&mut buffer))
+            .await
+            .expect("the datagram was lost")
+            .expect("receive");
+        assert_eq!(&buffer[..read], b"one-shot");
+    }
 }
 
 #[cfg(feature = "router")]
@@ -1222,6 +1274,48 @@ async fn udp_association_carries_datagrams_both_ways() {
         .expect("reply");
     assert_eq!(&reply[..], b"pong");
     server.await.expect("server task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_datagram_sent_right_before_a_close_is_delivered() {
+    let server = || NodePlan::new("server").allow_in(vec![udp(5002)]);
+    let client = || {
+        NodePlan::new("client")
+            .allow_out(vec![udp(5002)])
+            .peer_services(vec![service(Proto::Udp, 5002)])
+    };
+    // The end of the association and the datagram wake different tasks, and
+    // each runtime layout orders them differently.
+    for pair in [
+        start_pair(server(), client()).await,
+        start_pair_on_planes(server(), client()).await,
+    ] {
+        let mut listener = pair.a.layer.listen_udp(5002).expect("listen udp");
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let accepting = tokio::spawn(async move {
+            while let Ok((association, _peer)) = listener.accept().await {
+                let first = association.recv().await;
+                tx.send(first.map(|data| data.len())).expect("report");
+            }
+        });
+        // The larger one needs several QUIC packets.
+        for size in [8, 10_000] {
+            for round in 0..50 {
+                let association = timeout(STEP, pair.b.layer.associate_udp(pair.a.id(), 5002))
+                    .await
+                    .expect("associate timed out")
+                    .expect("associate");
+                association.send(&vec![7; size]).expect("send");
+                drop(association);
+                let length = timeout(STEP, received.recv())
+                    .await
+                    .expect("receive timed out")
+                    .expect("server task");
+                assert_eq!(length, Some(size), "round {round}");
+            }
+        }
+        accepting.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

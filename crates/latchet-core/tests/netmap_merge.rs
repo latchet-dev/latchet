@@ -116,6 +116,7 @@ fn peer(index: u32, name: &str) -> Peer {
         allow_out: ports,
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 

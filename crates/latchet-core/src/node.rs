@@ -848,6 +848,7 @@ struct Inner {
     access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
+    foreign: Arc<crate::foreign::ForeignPeers>,
     applied: AtomicU64,
     map_version: watch::Sender<u64>,
     control: Mutex<Option<ControlHandle>>,
@@ -1499,6 +1500,7 @@ impl Node {
                 connection,
                 registered: RwLock::new(None),
                 netmap: RwLock::new(None),
+                foreign: Arc::default(),
                 applied: AtomicU64::new(0),
                 map_version,
                 control: Mutex::new(None),
@@ -2271,6 +2273,7 @@ impl Node {
             receiver,
             read(&self.inner.data_plane).clone(),
             self.inner.session_admission.clone(),
+            Some(self.inner.foreign.clone()),
         )
         .map_err(session_error)?;
         let node = self.downgrade();
@@ -3341,16 +3344,41 @@ impl fmt::Debug for EventStream {
 }
 
 /// Applies what the control client produces to the node's shared state.
-async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
-    while let Some(event) = events.recv().await {
+///
+/// The node may keep running after the control client ended for good, so the
+/// time of foreign peers is watched until they are gone.
+async fn dispatch_loop(inner: Arc<Inner>, events: mpsc::Receiver<ControlEvent>) {
+    dispatch_events(&inner, events).await;
+    while let Some(wait) = inner.foreign.next_check() {
+        if inner.is_stopped() {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+        drop_expired_peers(&inner);
+    }
+}
+
+async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
+    loop {
+        let check = inner.foreign.next_check();
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = tokio::time::sleep(check.unwrap_or_default()), if check.is_some() => {
+                drop_expired_peers(inner);
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            return;
+        };
         if inner.is_stopped() {
             return;
         }
         match event {
-            ControlEvent::State(state) => on_control_state(&inner, state),
+            ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
-                if let Err(error) = on_registered(&inner, &result) {
+                if let Err(error) = on_registered(inner, &result) {
                     if let Some(admission) = &inner.session_admission {
                         admission.pause();
                     }
@@ -3358,11 +3386,11 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => on_netmap(&inner, map),
+            ControlEvent::Netmap(map) => on_netmap(inner, map),
             ControlEvent::NetmapRejected(error) => {
-                on_netmap_rejected(&inner, error);
+                on_netmap_rejected(inner, error);
             }
-            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
+            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
                 let update = *update;
@@ -3508,6 +3536,14 @@ pub(crate) fn verify_locked_netmap(
     admission: &crate::session::SessionAdmission,
     map: &mut Netmap,
 ) -> Result<(), ErrorObject> {
+    // The lock cannot vouch for a node that its admission key never signed.
+    if crate::foreign::has_foreign(map) {
+        admission.pause();
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The network map of a locked network names a node of another network.",
+        ));
+    }
     lock.apply_to_map(map, unix_now()).map_err(|reject| {
         admission.pause();
         reject.to_error()
@@ -3516,7 +3552,10 @@ pub(crate) fn verify_locked_netmap(
 
 fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     let version = map.version;
-    if version <= inner.applied.load(Ordering::Acquire) {
+    let applied = inner.applied.load(Ordering::Acquire);
+    // Foreign peers that were dropped come back with the next map, which has
+    // the same version when nothing changed in the meantime.
+    if version < applied || (version == applied && !inner.foreign.dropped()) {
         debug!(version, "ignoring a network map that is not newer");
         return;
     }
@@ -3567,12 +3606,8 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             );
         }
     }
-    // The sink list is cloned so that a sink cannot deadlock the node by
-    // registering another sink while it is being called.
-    let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
-    for sink in sinks {
-        sink.apply_netmap(&map);
-    }
+    let map = inner.foreign.admit(map);
+    feed_sinks(inner, &map);
     // Keep cached registration metadata and saved node state in sync when a
     // network-wide setting such as the domain suffix changes while online.
     let updated_registration = {
@@ -3609,6 +3644,37 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         admission.resume_after(version, lock);
     }
     drop(network_lock);
+    inner.map_version.send_replace(version);
+    inner.emit(NodeEvent::NetmapApplied { version });
+}
+
+fn feed_sinks(inner: &Inner, map: &Arc<Netmap>) {
+    // The sink list is cloned so that a sink cannot deadlock the node by
+    // registering another sink while it is being called.
+    let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
+    for sink in sinks {
+        sink.apply_netmap(map);
+    }
+}
+
+/// Takes the peers of other networks out of the applied map when their time is
+/// over. The version stays: this is not a change the control plane made.
+fn drop_expired_peers(inner: &Arc<Inner>) {
+    // Held as in `on_netmap`, so a sink added meanwhile sees the result.
+    let _lock = write(&inner.lock);
+    let Some(applied) = read(&inner.netmap).clone() else {
+        return;
+    };
+    let Some(map) = inner.foreign.expire(&applied) else {
+        return;
+    };
+    let version = map.version;
+    warn!(
+        version,
+        "no network map arrived before the relay ticket expired; dropping the peers of other networks"
+    );
+    feed_sinks(inner, &map);
+    *write(&inner.netmap) = Some(map);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
 }
@@ -4350,6 +4416,7 @@ mod tests {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         };
         let mut map = Netmap {
             version: 1,
@@ -4448,6 +4515,7 @@ mod tests {
                     },
                     lock: None,
                     offers: Default::default(),
+                    shared: false,
                 })
                 .collect(),
             relays: vec![],

@@ -23,6 +23,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [Sharing a node](sharing.md) | Sharing one node into another network: the share, policy, network maps, names, relays, security |
 | [Multi-replica services](multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](errors.md) | Complete wire error code table and numeric code mappings |
 
@@ -42,7 +43,7 @@ literally in the fields that use them.
 | relay | Forwards opaque packets between nodes that cannot reach each other directly |
 | peer relay | An eligible daemon node that forwards opaque packets for its own network over its existing data-plane UDP socket |
 | node | A process that joined the network through the SDK or the daemon |
-| peer | Another node in the same network, as seen by a node |
+| peer | Another node, as seen by a node. It is of the same network unless one of the two is shared ([Sharing a node](sharing.md)) |
 | NodeId | A node's identity: its ed25519 public key |
 | control channel | The mTLS/TCP connection from a node to the server |
 | session | The QUIC connection between two nodes |

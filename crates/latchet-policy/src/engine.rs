@@ -38,6 +38,8 @@ pub const MAX_DIFF_ENTRIES: usize = 100_000;
 /// contributes exactly one implicit permission per active entry, gateway to
 /// target on the target port, as its own group. A group whose port union would
 /// exceed the per-pair entry bound is rejected, exactly as the pair form was.
+/// A shared destination always forms a group of its own, because its ports are
+/// cut down to what is shared.
 pub fn compile(
     document: &PolicyDocument,
     nodes: &[NodeInfo],
@@ -47,14 +49,24 @@ pub fn compile(
     let mut grouped: BTreeMap<(Vec<NodeId>, Vec<NodeId>), Vec<PortSpec>> = BTreeMap::new();
     for rule in &document.rules {
         let sources = index.resolve_rule(&rule.src)?;
-        let destinations = index.resolve_rule(&rule.dst)?;
-        if sources.is_empty() || destinations.is_empty() {
+        let (shared, destinations): (Vec<_>, Vec<_>) = index
+            .resolve_rule(&rule.dst)?
+            .into_iter()
+            .partition(|node| node.is_foreign());
+        if sources.is_empty() {
             continue;
         }
-        let key = (
-            sources.iter().map(|node| node.id).collect::<Vec<_>>(),
-            destinations.iter().map(|node| node.id).collect::<Vec<_>>(),
-        );
+        let sources: Vec<NodeId> = sources.iter().map(|node| node.id).collect();
+        for node in shared {
+            grouped
+                .entry((sources.clone(), vec![node.id]))
+                .or_default()
+                .extend_from_slice(&rule.ports);
+        }
+        if destinations.is_empty() {
+            continue;
+        }
+        let key = (sources, destinations.iter().map(|node| node.id).collect());
         grouped
             .entry(key)
             .or_default()
@@ -75,7 +87,16 @@ pub fn compile(
     let routes = compile_routes(document, &index)?;
     let mut groups = Vec::with_capacity(grouped.len());
     for ((sources, destinations), specs) in grouped {
-        let ports = AllowList::canonicalise(specs);
+        let mut ports = AllowList::canonicalise(specs);
+        let scope = match destinations.as_slice() {
+            [only] => index.by_id(*only).and_then(|node| node.scope.as_ref()),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            ports = PortRanges::from_allow_list(Some(&ports))
+                .intersect(&PortRanges::from_allow_list(Some(scope)))
+                .to_allow_list();
+        }
         if ports.is_empty() {
             continue;
         }
@@ -84,7 +105,11 @@ pub fn compile(
         // groups would allow with more ranges than the bound is refused with
         // the same message. The scan is over the pairs the groups cover, never
         // over the whole node set.
-        let over_pair = if ports.len() > MAX_ALLOW_ENTRIES {
+        let over_pair = if scope.is_some() {
+            // However many groups cover the pair, their union stays inside the
+            // scope, which is far below the bound.
+            None
+        } else if ports.len() > MAX_ALLOW_ENTRIES {
             first_self_pair(&sources, &destinations)
         } else {
             first_pair_over_bound(&sources, &destinations, &groups)
@@ -629,8 +654,9 @@ fn route_summaries(
 
 /// Runs the document's self tests.
 ///
-/// Tests are evaluated against the rules only: publication and the implicit
-/// ingress permission are not part of what a test asserts. A test is strict so
+/// Tests are evaluated against the rules only: publication, the implicit
+/// ingress permission and the scope of a share are not part of what a test
+/// asserts. A test is strict so
 /// that it cannot hide half a policy: an allow test needs every matching pair
 /// to be allowed, a deny test needs every matching pair to be denied. Pairs of
 /// a node with itself are skipped because policy does not govern local access.
@@ -687,7 +713,7 @@ pub fn test_outcomes(
                 let allowed = document
                     .rules
                     .iter()
-                    .any(|rule| rule.matches(&source.ident(), &destination.ident(), proto, port));
+                    .any(|rule| source.may_reach(destination, rule, proto, port));
                 any_allowed |= allowed;
                 all_allowed &= allowed;
             }

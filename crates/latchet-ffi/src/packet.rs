@@ -504,8 +504,7 @@ fn config_block(
 /// The full names of the node's peers in a network map, as the pinned table
 /// keys them.
 fn peer_names(map: &latchet_proto::netmap::Netmap) -> Vec<String> {
-    map.peers
-        .iter()
+    map.named_peers()
         .map(|peer| {
             format!(
                 "{}.{}",
@@ -1244,6 +1243,17 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn names_from_another_network_get_no_address() {
+        let (_, _, mut map) = latchet_tun::dns::block_fixture();
+        assert_eq!(
+            peer_names(&map),
+            ["db.latchet.internal", "web.latchet.internal"]
+        );
+        map.peers[0].shared = true;
+        assert_eq!(peer_names(&map), ["web.latchet.internal"]);
+    }
 
     /// Registers an attached interface whose one task behaves like the packet
     /// loop: it runs `body` over and over, the way the loop calls the write

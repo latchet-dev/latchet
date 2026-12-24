@@ -843,7 +843,7 @@ impl DirectPath {
                 peer.key,
                 MapPeer {
                     endpoints: sanitize_endpoints(&peer.endpoints),
-                    home_relay: peer.home_relay.clone(),
+                    home_relay: super::home_relay_of(netmap, peer).cloned(),
                 },
             );
         }
@@ -3048,6 +3048,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
@@ -3125,6 +3126,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {

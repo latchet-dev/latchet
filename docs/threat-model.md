@@ -274,6 +274,34 @@ removal of the parent. Give a delegable key only to an orchestrator that must
 create sandboxes, and treat a compromise of that node as a compromise of every
 child it created.
 
+### 6.3 A node shared into another network
+
+An administrator can share chosen ports of one node with another network of the
+same control plane ([Sharing a node](spec/sharing.md)). What changes:
+
+- **Nodes of the other network become clients of those ports.** Which of them is
+  decided by the other network's policy, so a compromised node there reaches the
+  shared ports as if it were allowed by name. It reaches nothing else: not the
+  node's other ports, its routes, or another node of the network.
+- **The shared node cannot open anything in the other network**, even when it is
+  compromised. It learns the keys, names, online state and addresses of the
+  nodes that may reach it, and they learn its own.
+- **The mark, not the name, tells them apart.** A service that grants access by
+  peer name or by "any member of my network" has to check `shared` in the peer
+  information or TLV `0xE2` in the PROXY header.
+- **The other network chooses the names of its nodes.** The shared node keeps
+  them out of the hosts file, its resolver and the local proxy's rules, unless
+  it may connect to that node, so they cannot stand in for a real host.
+- **The end of a share is enforced by the shared node alone.** Without a
+  connection to the control plane it drops every node of another network when its
+  relay ticket expires, at most one hour later.
+- **A relay forwards between the two networks** only for a ticket that names the
+  other one. A relay that ignores this gains nothing: the node accepts a session
+  only from a key in its map.
+- **A compromised control plane** can share a node like it can add one
+  (section 3). A node of a locked network refuses a map that names a node of
+  another network.
+
 ## 7. A compromised local process, SDK or host
 
 - **Same process as the SDK.** An attacker who can run code in the process

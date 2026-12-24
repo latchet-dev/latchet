@@ -75,6 +75,12 @@ pub(super) struct Session {
     /// True once the node asked for standby routers: only such a node accepts
     /// the `standby` member in its route list.
     pub(super) route_standby: bool,
+    /// True once the node declared `accept_shared_peers`, whether or not the
+    /// server could record it.
+    shared_peers_declared: bool,
+    /// True once the server recorded that declaration: only such a node
+    /// accepts a peer or a relay marked as shared.
+    shared_peers: bool,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -171,6 +177,8 @@ impl Session {
             wake_limit: crate::peer_relay::WakeRateLimiter::default(),
             peer_relay_capable: false,
             route_standby: false,
+            shared_peers_declared: false,
+            shared_peers: false,
             force_full: false,
             stages: Stages::new(),
         }
@@ -283,6 +291,7 @@ impl<H: Handler> ControlServer<H> {
         };
 
         let mut netmap_version = self.handler.subscribe(&network);
+        let mut lead = NodeLead::new(self.handler.subscribe_node(&network, session.key));
         let mut access_updates = self
             .handler
             .subscribe_access_requests(&network, session.key);
@@ -290,14 +299,21 @@ impl<H: Handler> ControlServer<H> {
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
+        // A failed build has used up the notification that asked for it.
+        let mut retry_at: Option<Instant> = None;
+        let mut failed_builds = 0u32;
         loop {
             if session.map_requested && building.is_none() {
-                let wanted = *netmap_version.borrow_and_update();
+                if session.shared_peers && lead.updates.is_none() {
+                    lead.updates = self.handler.subscribe_node(&network, session.key);
+                }
+                let wanted = *netmap_version.borrow_and_update() + lead.current();
                 let wants_map = session.watching || session.force_full;
                 let request = NetmapRequest {
                     first_map: wants_map && session.first_map,
                     force_full: session.force_full,
                     route_standby: session.route_standby,
+                    shared_peers: session.shared_peers,
                     // Until the node watches, check membership without sending a map.
                     last_version: if wants_map {
                         session.last_sent_netmap
@@ -319,6 +335,7 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = false;
                 session.force_full = false;
                 push_at = None;
+                retry_at = None;
             }
             // Complete frames are handled before waiting for more input.
             match session.decoder.next_frame() {
@@ -371,6 +388,12 @@ impl<H: Handler> ControlServer<H> {
                     building = None;
                     let (push, wanted, first_map, force_full) = result;
                     let version = push.as_ref().ok().and_then(|push| push.as_ref()).map(|push| push.version);
+                    if push.is_err() {
+                        retry_at = Some(Instant::now() + build_retry_delay(&session.key, failed_builds));
+                        failed_builds = failed_builds.saturating_add(1);
+                    } else {
+                        failed_builds = 0;
+                    }
                     self.write_netmap(session, push).await?;
                     if network_closed {
                         return Err(ConnectionError::Closed);
@@ -390,13 +413,14 @@ impl<H: Handler> ControlServer<H> {
                     }
                 }
                 _ = async {
-                    match push_at {
+                    match push_at.into_iter().chain(retry_at).min() {
                         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                         None => wait_forever().await,
                     }
                 } => {
                     debug!(node = %short_key(&session.key), "map push timer fired");
                     push_at = None;
+                    retry_at = None;
                     session.map_requested = true;
                 }
                 changed = netmap_version.changed(), if !network_closed => {
@@ -405,8 +429,9 @@ impl<H: Handler> ControlServer<H> {
                         network_closed = true;
                         building = None;
                         session.map_requested = true;
-                    } else if {
-                        let seen = *netmap_version.borrow_and_update();
+                    } else {
+                        let lead_before = lead.value;
+                        let seen = *netmap_version.borrow_and_update() + lead.current();
                         debug!(
                             node = %short_key(&session.key),
                             version = seen,
@@ -416,18 +441,25 @@ impl<H: Handler> ControlServer<H> {
                             building = building.is_some(),
                             "map version changed"
                         );
-                        seen > session.last_sent_netmap
-                    } && push_at.is_none() && !session.map_requested
-                    {
-                        // Wait for a burst of changes without holding up control replies.
-                        let connections = self.connections.lock().map(|map| map.len()).unwrap_or(0);
-                        push_at = Some(Instant::now()
-                            + self.config.netmap_push_delay_for(
-                                connections,
-                                self.handler.netmap_build_estimate(),
-                                self.handler.netmap_build_workers(),
-                            ));
+                        if session.map_requested {
+                            // The map about to be built carries the change.
+                        } else if lead.value > lead_before {
+                            // Reading the lead here takes its wake as well.
+                            push_at = Some(self.push_soon(push_at));
+                        } else if seen > session.last_sent_netmap && push_at.is_none() {
+                            // Wait for a burst of changes without holding up control replies.
+                            let connections = self.connections.lock().map(|map| map.len()).unwrap_or(0);
+                            push_at = Some(Instant::now()
+                                + self.config.netmap_push_delay_for(
+                                    connections,
+                                    self.handler.netmap_build_estimate(),
+                                    self.handler.netmap_build_workers(),
+                                ));
+                        }
                     }
+                }
+                () = lead.raised(), if !network_closed && !session.map_requested => {
+                    push_at = Some(self.push_soon(push_at));
                 }
                 // Only push access_request_update after watch_netmap has been answered,
                 // because 0.2.x nodes reject push events arriving before watch_netmap.
@@ -463,6 +495,15 @@ impl<H: Handler> ControlServer<H> {
                 }
             }
         }
+    }
+
+    /// When to push after this one node was woken, given a push already due.
+    ///
+    /// That is often to take access away, so the window that spares a whole
+    /// network is not used.
+    fn push_soon(&self, due: Option<Instant>) -> Instant {
+        let soon = Instant::now() + self.config.netmap_push_delay;
+        due.map_or(soon, |at| at.min(soon))
     }
 
     async fn handle_register(
@@ -768,12 +809,38 @@ impl<H: Handler> ControlServer<H> {
                 session.respond(Response::ok(id)).await?;
                 Ok(())
             }
+            Method::AcceptSharedPeers => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                session.shared_peers_declared = true;
+                match self.handler.set_shared_peers(session.key, true).await {
+                    Ok(()) => {
+                        session.shared_peers = true;
+                        session.respond(Response::ok(id)).await?;
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
             Method::WatchNetmap => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session
                         .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
                         .await?;
                     return Ok(());
+                }
+                if !session.shared_peers {
+                    // A declaration that could not be recorded gets a second
+                    // try: the node sends it once, and taking it for a missing
+                    // one would withdraw the node's shares. A failure to clear
+                    // only delays what other networks see.
+                    let declared = session.shared_peers_declared;
+                    let recorded = self.handler.set_shared_peers(session.key, declared).await;
+                    session.shared_peers = declared && recorded.is_ok();
                 }
                 session.watching = true;
                 if session.stages.watch.is_none() {
@@ -1139,6 +1206,44 @@ impl<H: Handler> ControlServer<H> {
     }
 }
 
+/// How far one node's map versions are ahead of its network's.
+struct NodeLead {
+    updates: Option<tokio::sync::watch::Receiver<u64>>,
+    /// The highest lead seen. Kept when the sender goes away: the versions
+    /// already sent do not become smaller.
+    value: u64,
+}
+
+impl NodeLead {
+    fn new(updates: Option<tokio::sync::watch::Receiver<u64>>) -> Self {
+        Self { updates, value: 0 }
+    }
+
+    fn current(&mut self) -> u64 {
+        if let Some(updates) = &mut self.updates {
+            self.value = self.value.max(*updates.borrow_and_update());
+        }
+        self.value
+    }
+
+    /// Waits until the lead grows.
+    async fn raised(&mut self) {
+        loop {
+            let before = self.value;
+            let open = match &mut self.updates {
+                Some(updates) => updates.changed().await.is_ok(),
+                None => false,
+            };
+            if !open {
+                wait_forever::<()>().await;
+            }
+            if self.current() > before {
+                return;
+            }
+        }
+    }
+}
+
 /// How many times one push waits for a snapshot the node is not in yet.
 ///
 /// The map build serves a snapshot that may be a little older than the newest
@@ -1149,6 +1254,14 @@ const PUSH_RETRIES: u32 = 3;
 
 /// Wait between two attempts of one push.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Wait before a build that failed is tried again: one second at first, a
+/// minute at most, and up to half as long again, by node, so that the nodes of
+/// a server whose database was away do not all come back in the same moment.
+pub(super) fn build_retry_delay(key: &NodeKey, failures: u32) -> Duration {
+    let base = Duration::from_secs(60.min(1 << failures.min(6)));
+    base + base * u32::from(key[0]) / 512
+}
 
 /// A burst/refill rate limiter.
 pub(super) struct RateLimiter {

@@ -196,6 +196,8 @@ A build without cgo has these differences:
 - It refuses a [locked network](../spec/lock.md): `Up` fails with `unsupported`,
   for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
+- It cannot be [shared into another network](../spec/sharing.md). It can
+  reach a node that another network shares with its own.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or
   `unknown` when the build did not record one.
 

@@ -34,6 +34,9 @@ pub struct Session<O> {
     last_seen_ms: u64,
     expires_at: u64,
     multihop: (bool, Option<u8>),
+    /// The other networks the node is shared into, and the expiry of the ticket
+    /// that said so.
+    shared_into: (u64, Box<[NetworkId]>),
     rates: SessionRates,
     out: O,
 }
@@ -54,6 +57,7 @@ impl<O> Session<O> {
             last_seen_ms: now_ms,
             expires_at,
             multihop: (false, None),
+            shared_into: (0, Box::default()),
             rates: SessionRates::new(limits),
             out,
         }
@@ -79,6 +83,20 @@ impl<O> Session<O> {
     /// Multihop entitlement and optional constraint profile from the ticket.
     pub fn multihop(&self) -> (bool, Option<u8>) {
         self.multihop
+    }
+
+    /// Applies the networks a ticket says the node is shared into, unless a
+    /// ticket that expires later already said otherwise: an older ticket must
+    /// not bring an ended share back.
+    pub fn set_shared_into(&mut self, ticket_expires_at: u64, networks: Vec<NetworkId>) {
+        if ticket_expires_at >= self.shared_into.0 {
+            self.shared_into = (ticket_expires_at, networks.into_boxed_slice());
+        }
+    }
+
+    /// True when the node is shared into this other network.
+    pub fn is_shared_into(&self, network: NetworkId) -> bool {
+        self.shared_into.1.contains(&network)
     }
 
     /// Authenticated `(network, node)` identity from the verified ticket.
@@ -181,6 +199,49 @@ impl<O> SessionTable<O> {
         self.by_identity.get(&(net, node)).copied()
     }
 
+    /// Finds the session of `node` in another network that the session at
+    /// `sender` may send to, because one of the two nodes is shared into the
+    /// network of the other.
+    ///
+    /// Only for a destination [`key_of`](Self::key_of) does not find: within
+    /// one network no share is ever needed.
+    pub fn foreign_key_of(&self, sender: &SourceKey, node: NodeId) -> Option<SourceKey> {
+        let from = self.by_source.get(sender)?;
+        self.by_node
+            .get(&node)?
+            .iter()
+            .find(|(net, key)| {
+                from.is_shared_into(*net)
+                    || self
+                        .by_source
+                        .get(key)
+                        .is_some_and(|to| to.is_shared_into(from.net))
+            })
+            .map(|&(_, key)| key)
+    }
+
+    /// Finds the session of a node that is shared into the network an 8-byte
+    /// transit identifier stands for, and that network.
+    ///
+    /// Only for a destination
+    /// [`key_by_node_and_transit_net`](Self::key_by_node_and_transit_net) does
+    /// not find.
+    pub fn foreign_key_by_transit_net(
+        &self,
+        sender_network: RelayNetworkId,
+        node: NodeId,
+    ) -> Option<(NetworkId, SourceKey)> {
+        self.by_node.get(&node)?.iter().find_map(|(_, key)| {
+            self.by_source
+                .get(key)?
+                .shared_into
+                .1
+                .iter()
+                .find(|net| relay_network_id(**net) == sender_network)
+                .map(|net| (*net, *key))
+        })
+    }
+
     /// Finds the unique session for `node` matching an 8-byte transit network identifier.
     pub fn key_by_node_and_transit_net(
         &self,
@@ -222,6 +283,9 @@ impl<O> SessionTable<O> {
             .filter(|previous| previous.identity() == identity)
         {
             std::mem::swap(&mut session.rates, &mut previous.rates);
+            if previous.shared_into.0 > session.shared_into.0 {
+                std::mem::swap(&mut session.shared_into, &mut previous.shared_into);
+            }
         }
         self.by_source.insert(key, session);
         self.by_identity.insert(identity, key);

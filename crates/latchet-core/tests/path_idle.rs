@@ -56,6 +56,7 @@ fn peer(index: usize) -> Peer {
         allow_out: AllowList::canonicalise(Vec::new()),
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 

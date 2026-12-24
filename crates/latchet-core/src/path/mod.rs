@@ -25,7 +25,7 @@ use latchet_proto::control::{
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::limits::MAX_PEER_RELAY_PAYLOAD;
-use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, RelayId};
+use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, Peer, RelayId};
 use latchet_proto::path::{classify, DatagramClass};
 use latchet_proto::relay::{
     Nonce, RelayMessage, RELAY_AUTH, RELAY_AUTH_ERR, RELAY_AUTH_OK, RELAY_CHALLENGE, RELAY_HELLO,
@@ -197,6 +197,9 @@ pub enum PathError {
 struct PeerPath {
     /// Relay the peer chose, from the network map.
     home_relay: Option<RelayId>,
+    /// True for a node of another network, which is reached directly or
+    /// through its home relay only.
+    shared: bool,
     /// Path currently in use, once the direct path exists.
     kind: Option<PathKind>,
     /// Measured round trip of the current path.
@@ -254,7 +257,10 @@ struct RelayHandle {
 impl RelayHandle {
     /// True when this client still reaches the relay as the map describes it.
     fn serves(&self, relay: &latchet_proto::netmap::Relay) -> bool {
-        self.entry.key == relay.key && self.entry.udp == relay.udp && self.entry.tcp == relay.tcp
+        self.entry.key == relay.key
+            && self.entry.udp == relay.udp
+            && self.entry.tcp == relay.tcp
+            && self.entry.shared == relay.shared
     }
 
     /// True when the relay session is authenticated over UDP and carrying datagrams.
@@ -387,7 +393,7 @@ pub struct PathLayer {
     announce_pending: AtomicBool,
     /// When a check last saw the network change, or the host reported it.
     changed_at: Mutex<Option<std::time::Instant>>,
-    ticket: Arc<Mutex<Option<latchet_proto::netmap::RelayTicket>>>,
+    ticket: watch::Sender<Option<latchet_proto::netmap::RelayTicket>>,
     home: watch::Sender<Option<RelayId>>,
     observed: Mutex<HashMap<RelayId, EndpointAddr>>,
     candidates: RwLock<Vec<Endpoint>>,
@@ -922,7 +928,7 @@ impl PathLayer {
             network_notify: Notify::new(),
             announce_pending: AtomicBool::new(false),
             changed_at: Mutex::new(None),
-            ticket: Arc::new(Mutex::new(None)),
+            ticket: watch::channel(None).0,
             home,
             observed: Mutex::new(HashMap::new()),
             candidates: RwLock::new(Vec::new()),
@@ -1149,10 +1155,13 @@ impl PathLayer {
             peers = netmap.peers.len(),
             "applying a network map to the path layer"
         );
-        {
-            let mut ticket = self.ticket.lock().expect("ticket");
-            *ticket = Some(netmap.relay_ticket.clone());
-        }
+        self.ticket.send_if_modified(|ticket| {
+            let changed = ticket.as_ref() != Some(&netmap.relay_ticket);
+            if changed {
+                *ticket = Some(netmap.relay_ticket.clone());
+            }
+            changed
+        });
         // Index the relay addresses first: a relay client spawned below may send
         // its HELLO immediately, and the CHALLENGE arrives back at this layer.
         // If the source is not known yet, the answer is dropped and the whole
@@ -1167,7 +1176,8 @@ impl PathLayer {
             let mut peers = self.peers.lock().expect("peer table");
             for peer in &netmap.peers {
                 let path = peers.entry(*peer.key.as_bytes()).or_default();
-                path.home_relay = peer.home_relay.clone();
+                path.home_relay = home_relay_of(&netmap, peer).cloned();
+                path.shared = peer.shared;
             }
             let known: Vec<PeerKey> = peers.keys().copied().collect();
             for key in known {
@@ -1261,7 +1271,9 @@ impl PathLayer {
         let mut platform = Vec::with_capacity(netmap.relays.len());
         for relay in &netmap.relays {
             #[cfg(feature = "daemon")]
-            platform.push((relay.id.clone(), relay.key));
+            if !relay.shared {
+                platform.push((relay.id.clone(), relay.key));
+            }
             for addr in &relay.udp {
                 if let Some(addr) = to_socket_addr(*addr) {
                     sources.push((relay.id.clone(), addr));
@@ -1360,7 +1372,7 @@ impl PathLayer {
                 seed: self.seed,
                 server_keys: Arc::clone(&self.server_keys),
                 udp: self.udp.clone(),
-                ticket: self.ticket.clone(),
+                ticket: self.ticket.subscribe(),
                 socket: self.socket(),
                 actions: actions_rx,
                 activity: Arc::clone(&inbound),
@@ -2124,7 +2136,9 @@ impl PathLayer {
             let mut observed = HashMap::new();
             {
                 let relays = self.relays.lock().expect("relay table");
-                for (id, handle) in relays.iter() {
+                // A relay that is only there for peers of another network is
+                // neither a home nor a witness of this node's address.
+                for (id, handle) in relays.iter().filter(|(_, handle)| !handle.entry.shared) {
                     let state = *handle.state.borrow();
                     if let relay_client::State::Ready {
                         observed: addr,
@@ -2155,7 +2169,8 @@ impl PathLayer {
                 let current = self.home.borrow().clone();
                 if current
                     .as_ref()
-                    .is_some_and(|id| self.relay_handle(id).is_some())
+                    .and_then(|id| self.relay_handle(id))
+                    .is_some_and(|handle| !handle.entry.shared)
                 {
                     next = current;
                 }
@@ -2263,6 +2278,7 @@ impl PathLayer {
             let relays = self.relays.lock().expect("relay table");
             relays
                 .iter()
+                .filter(|(_, handle)| !handle.entry.shared)
                 .map(|(id, handle)| {
                     let (udp_ready, rtt_us) = match *handle.state.borrow() {
                         relay_client::State::Ready {
@@ -2290,7 +2306,12 @@ impl PathLayer {
             let peers = self.peers.lock().expect("peer table");
             peers
                 .iter()
-                .map(|(&peer, path)| (peer, path.home_relay.clone()))
+                .map(|(&peer, path)| {
+                    // Without a home relay the router never picks, and leaves,
+                    // a multihop path: the exit relay would refuse it.
+                    let home_relay = path.home_relay.clone().filter(|_| !path.shared);
+                    (peer, home_relay)
+                })
                 .collect()
         };
         let connected_keys: Vec<PeerKey> = self
@@ -2583,20 +2604,38 @@ impl PathLayer {
             .map(|h| h.stats())
     }
 
+    /// True for a peer of another network, which never takes part in peer relays.
+    fn is_foreign(&self, peer: NodeId) -> bool {
+        self.peers
+            .lock()
+            .expect("peer table")
+            .get(peer.as_bytes())
+            .is_some_and(|path| path.shared)
+    }
+
     /// Snapshot of verified direct peer paths and whether at least one platform relay uses UDP,
     /// for control-plane `report_paths`.
     pub fn direct_paths_report(&self) -> (Vec<DirectPeerPath>, bool) {
-        let direct_peers = self
+        let mut direct_peers = self
             .direct
             .lock()
             .expect("direct path")
             .verified_direct_paths();
+        {
+            // The report plans peer relays, which never serve another network.
+            let peers = self.peers.lock().expect("peer table");
+            direct_peers.retain(|path| {
+                peers
+                    .get(path.peer.as_bytes())
+                    .is_none_or(|known| !known.shared)
+            });
+        }
         let udp_relay_ok = self
             .relays
             .lock()
             .expect("relay table")
             .values()
-            .any(RelayHandle::is_ready);
+            .any(|handle| !handle.entry.shared && handle.is_ready());
         (direct_peers, udp_relay_ok)
     }
 
@@ -2610,6 +2649,9 @@ impl PathLayer {
         payload: &[u8],
     ) -> bool {
         let first = payload.first().copied().unwrap_or(0);
+        if matches!(classify(first), DatagramClass::Relay) && self.is_foreign(src) {
+            return true;
+        }
         // 1. Node-to-relay frames (0x20, 0x23, 0x26, 0x29) destined for our daemon peer-relay host.
         if matches!(
             first,
@@ -2900,12 +2942,20 @@ impl PathLayer {
                 }
             }
         }
+        {
+            let peers = lock_unpoison(&self.peers);
+            inputs.retain(|input| {
+                peers
+                    .get(input.peer.as_bytes())
+                    .is_none_or(|path| !path.shared)
+            });
+        }
         let mut ready_platform_relays: Vec<RelayId> = Vec::new();
         let mut platform_meta: [(bool, Option<f64>); latchet_proto::limits::MAX_NETMAP_RELAYS] =
             [(false, None); latchet_proto::limits::MAX_NETMAP_RELAYS];
         {
             let relays = lock_unpoison(&self.relays);
-            for (id, handle) in relays.iter() {
+            for (id, handle) in relays.iter().filter(|(_, handle)| !handle.entry.shared) {
                 if let relay_client::State::Ready { rtt, transport, .. } = *handle.state.borrow() {
                     let idx = ready_platform_relays.len();
                     ready_platform_relays.push(id.clone());
@@ -3463,6 +3513,14 @@ impl PathLayer {
     }
 }
 
+/// The relay a peer is reached through. A relay marked as shared serves only
+/// peers of another network, whatever a map says about one of this network.
+fn home_relay_of<'a>(netmap: &'a Netmap, peer: &'a Peer) -> Option<&'a RelayId> {
+    let home = peer.home_relay.as_ref()?;
+    let foreign_only = |relay: &latchet_proto::netmap::Relay| relay.shared && relay.id == *home;
+    (peer.shared || !netmap.relays.iter().any(foreign_only)).then_some(home)
+}
+
 /// Keepalive interval for a power mode given a NAT measurement and the relay's
 /// reported session idle limit.
 fn relay_keepalive_secs_for(measurement: Option<nat_lifetime::Measurement>) -> u64 {
@@ -4004,6 +4062,7 @@ mod tests {
                 udp: vec![EndpointAddr::new(Ipv4Addr::LOCALHOST, 7301)],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
+                shared: false,
             }],
             relay_ticket: RelayTicket {
                 payload: "AA".to_owned(),
@@ -4045,6 +4104,7 @@ mod tests {
             allow_out: AllowList::default(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         });
         netmap
     }
@@ -4291,6 +4351,7 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             });
         }
         (netmap, keys)
@@ -4606,6 +4667,43 @@ mod tests {
         layer.update_netmap(netmap);
         let third = layer.relay_handle(&id).expect("relay client");
         assert!(!second.actions.same_channel(&third.actions));
+    }
+
+    /// A relay of another network serves its peers and nothing else, and a peer
+    /// of another network never takes part in peer relays.
+    #[tokio::test]
+    async fn relays_and_peers_of_another_network_are_kept_apart() {
+        let layer = layer_with_candidates();
+        let (mut netmap, keys) = many_peers(2);
+        let mut foreign_relay = netmap.relays[0].clone();
+        foreign_relay.id = RelayId::parse("r2").unwrap();
+        foreign_relay.key = NodeId::from_bytes([0x5a; 32]);
+        foreign_relay.shared = true;
+        netmap.relays.push(foreign_relay);
+        let foreign = RelayId::parse("r2").unwrap();
+        netmap.peers[0].home_relay = Some(foreign.clone());
+        netmap.peers[1].home_relay = Some(foreign.clone());
+        netmap.peers[1].shared = true;
+        assert_eq!(super::home_relay_of(&netmap, &netmap.peers[0]), None);
+        assert_eq!(
+            super::home_relay_of(&netmap, &netmap.peers[1]),
+            Some(&foreign)
+        );
+
+        layer.update_netmap(netmap.clone());
+        assert!(!layer.is_foreign(keys[0]) && layer.is_foreign(keys[1]));
+        let first = layer.relay_handle(&foreign).expect("relay client");
+
+        // The same relay, once it is the network's own, gets a session that
+        // may become the home.
+        netmap.relays[1].shared = false;
+        layer.update_netmap(netmap.clone());
+        let second = layer.relay_handle(&foreign).expect("relay client");
+        assert!(!first.actions.same_channel(&second.actions));
+        assert_eq!(
+            super::home_relay_of(&netmap, &netmap.peers[0]),
+            Some(&foreign)
+        );
     }
 
     #[tokio::test]

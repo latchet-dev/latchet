@@ -94,8 +94,16 @@ the receiver), not because the receiver might not understand them.
 Additive client-to-server methods and server push events added within version 2
 (see `request_access`, `list_access_requests`, and `access_request_update` in
 [Control channel](control.md) section 7.5, `accept_route_standby` in [Control
-channel](control.md) section 6.14, and `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
+channel](control.md) section 6.14, `accept_shared_peers` in [Control
+channel](control.md) section 6.15, and `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
 and `peer_relay_punch` in [Peer relay](peer-relay.md) section 5 and section 11)
 degrade without breaking the connection: an older server answers an unknown
 method with `unknown_method` and keeps the connection open, and an older node
 ignores an unknown event name.
+
+Members added within version 2 that an older node would reject are sent only to
+a node that declared it understands them: `standby` after
+`accept_route_standby`, and `shared` and the ticket claim `xn` after
+`accept_shared_peers`. An older relay rejects a ticket with `xn`, so the control
+plane issues one only when every relay in that node's map supports it
+([Sharing a node](sharing.md) section 6).

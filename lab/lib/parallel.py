@@ -98,7 +98,7 @@ TOPOLOGIES = [
     ("ad", "",
         "direct-forged-liveness direct-upload-loss exit-icmp exit-traceroute full-tunnel hole-punch "
         "mtu-partial-blackhole router-runtime"),
-    ("ad", "node_a2", "relay-dnat"),
+    ("ad", "node_a2", "node-sharing relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
     ("ade", "", "pmtu-df policed-upload"),
     ("ad", "node_standby", "peer-relay-policy peer-relay-selection"),

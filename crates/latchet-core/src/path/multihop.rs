@@ -188,8 +188,12 @@ impl MultihopRouter {
         if ticket_mh {
             if let Some(offers) = netmap.multihop_offers.as_deref() {
                 let net_wire = relay_network_id(netmap.network.id);
-                let map_relays: HashSet<RelayWireId> =
-                    netmap.relays.iter().map(|r| relay_wire_id(r.key)).collect();
+                let map_relays: HashSet<RelayWireId> = netmap
+                    .relays
+                    .iter()
+                    .filter(|relay| !relay.shared)
+                    .map(|relay| relay_wire_id(relay.key))
+                    .collect();
                 for offer in offers {
                     if offer.entry != offer.exit
                         && map_relays.contains(&offer.entry)
@@ -202,7 +206,13 @@ impl MultihopRouter {
             }
         }
 
-        let visible: HashSet<PeerKey> = netmap.peers.iter().map(|p| *p.key.as_bytes()).collect();
+        // A peer of another network never has a multihop route.
+        let visible: HashSet<PeerKey> = netmap
+            .peers
+            .iter()
+            .filter(|peer| !peer.shared)
+            .map(|peer| *peer.key.as_bytes())
+            .collect();
         let mut inner = self.inner.lock().expect("multihop state");
         let RouterInner {
             entitled,
@@ -679,6 +689,7 @@ mod tests {
             )],
             tcp: Vec::new(),
             region: "region".to_owned(),
+            shared: false,
         }
     }
 
@@ -700,6 +711,7 @@ mod tests {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }
     }
 

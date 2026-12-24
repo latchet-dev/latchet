@@ -55,6 +55,7 @@
   "nat-asymmetric": 104000,
   "network-restricted": 172000,
   "node-sdk": 182000,
+  "node-sharing": 92000,
   "packet-abi": 299000,
   "path-candidates": 101000,
   "peer-relay-chain": 107000,

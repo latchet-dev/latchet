@@ -157,10 +157,16 @@ pub struct NetmapRequest {
     /// answered a resync request).
     pub force_full: bool,
     /// The newest map version the connection has written. A delta is the change
-    /// since exactly this version.
+    /// since exactly this version. It counts in the node's own versions (see
+    /// [`Handler::subscribe_node`]).
     pub last_version: u64,
     /// True when the node asked for the standby routers of its routes.
     pub route_standby: bool,
+    /// True when the node declared `accept_shared_peers` on this connection.
+    ///
+    /// Without it the map must not carry a shared peer or relay, or a ticket
+    /// with `xn`: a release that does not know them rejects the whole map.
+    pub shared_peers: bool,
 }
 
 /// The state the control listener needs from the server.
@@ -313,6 +319,44 @@ pub trait Handler: Send + Sync + 'static {
 
     /// Subscribes to map versions for the network returned by registration.
     fn subscribe(&self, network: &NetworkId) -> watch::Receiver<u64>;
+
+    /// Records whether the node understands peers and relays of other networks
+    /// (`accept_shared_peers`), which decides whether it can be shared.
+    ///
+    /// Called with `true` when a connection declares it, and with `false` when
+    /// a connection starts watching without having declared it: that node was
+    /// downgraded. Neither a register nor a disconnect says anything about it.
+    /// Both must be cheap when nothing changes: every older node takes the
+    /// second call on every connection and every newer one the first, which is
+    /// repeated once when it fails. The default answers the method
+    /// as an older server does.
+    fn set_shared_peers(
+        &self,
+        _key: NodeKey,
+        _accepts: bool,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes to how far this node's map versions are ahead of the
+    /// network's.
+    ///
+    /// The version of every map sent to the node is the network's version plus
+    /// this lead. Raising the lead wakes this one node, with a version above
+    /// every earlier one, and leaves the rest of its network alone. The lead
+    /// never falls, not even when a share ends or the server restarts, or the
+    /// node would ignore the maps that follow. Raise it together
+    /// with the change it announces or after it; [`netmap::push_with_shared`]
+    /// says in which order to read them.
+    ///
+    /// Asked once after registration and, while the answer is `None`, again
+    /// when the node declares `accept_shared_peers`. `None` means a lead of
+    /// zero. It is not asked again after that, so a node that declared must get
+    /// `Some` even when it is not shared, or the connection would not notice a
+    /// share that begins later.
+    fn subscribe_node(&self, _network: &NetworkId, _key: NodeKey) -> Option<watch::Receiver<u64>> {
+        None
+    }
 
     /// The current network map for a registered node, encoded for the wire.
     /// Returns `NodeRemoved` or `NodeExpired` if the connection must end.

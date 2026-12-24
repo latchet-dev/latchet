@@ -317,10 +317,16 @@ pub enum Selector {
     Tag(Tag),
     /// One named node.
     Node(NodeName),
+    /// One node of another network that is shared into this one.
+    ///
+    /// Valid only as the destination of a rule or a test, because a shared
+    /// node never opens connections into this network. The other selectors
+    /// never match a shared node.
+    Shared(NodeName),
 }
 
 impl Selector {
-    /// Parses "*", "tag:name" or "node:name".
+    /// Parses "*", "tag:name", "node:name" or "shared:name".
     pub fn parse(text: &str) -> Result<Self, SelectorError> {
         if text == "*" {
             return Ok(Selector::Any);
@@ -335,15 +341,22 @@ impl Selector {
                 .map(Selector::Node)
                 .map_err(|_| SelectorError::InvalidNodeName);
         }
+        if let Some(name) = text.strip_prefix("shared:") {
+            return NodeName::parse(name)
+                .map(Selector::Shared)
+                .map_err(|_| SelectorError::InvalidNodeName);
+        }
         Err(SelectorError::Syntax)
     }
 
-    /// True when the selector applies to the identity.
+    /// True when the selector applies to the identity of a node registered in
+    /// this network, which a shared node is not.
     pub fn matches(&self, ident: &NodeIdent<'_>) -> bool {
         match self {
             Selector::Any => true,
             Selector::Tag(tag) => ident.tags.contains(tag),
             Selector::Node(name) => ident.name == name,
+            Selector::Shared(_) => false,
         }
     }
 }
@@ -354,6 +367,7 @@ impl fmt::Display for Selector {
             Selector::Any => f.write_str("*"),
             Selector::Tag(tag) => write!(f, "tag:{tag}"),
             Selector::Node(name) => write!(f, "node:{name}"),
+            Selector::Shared(name) => write!(f, "shared:{name}"),
         }
     }
 }
@@ -380,7 +394,7 @@ impl<'de> Deserialize<'de> for Selector {
             type Value = Selector;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("*, tag:name or node:name")
+                f.write_str("*, tag:name, node:name or shared:name")
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Selector, E> {
@@ -395,8 +409,8 @@ impl<'de> Deserialize<'de> for Selector {
 /// Why a selector was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SelectorError {
-    /// The text does not have the *, tag: or node: shape.
-    #[error("selector must be *, tag:<t> or node:<name>")]
+    /// The text does not have the *, tag:, node: or shared: shape.
+    #[error("selector must be *, tag:<t>, node:<name> or shared:<name>")]
     Syntax,
     /// The tag part is not a valid tag.
     #[error("selector tag is not valid")]
@@ -1221,6 +1235,12 @@ impl PolicyDocument {
                 if seen_sources.contains(&selector) {
                     return Err(PolicyError::RouteSourceDuplicate { index });
                 }
+                if matches!(selector, Selector::Shared(_)) {
+                    return Err(PolicyError::SharedSelector {
+                        place: "route",
+                        index,
+                    });
+                }
                 seen_sources.push(selector);
             }
         }
@@ -1273,6 +1293,12 @@ impl PolicyDocument {
                     if seen.contains(&selector) {
                         return Err(PolicyError::DuplicateEntry { index, field });
                     }
+                    if field == "src" && matches!(selector, Selector::Shared(_)) {
+                        return Err(PolicyError::SharedSelector {
+                            place: "rule",
+                            index,
+                        });
+                    }
                     seen.push(selector);
                 }
             }
@@ -1294,6 +1320,12 @@ impl PolicyDocument {
             }
         }
         for (index, test) in self.tests.iter().enumerate() {
+            if matches!(test.src, Selector::Shared(_)) {
+                return Err(PolicyError::SharedSelector {
+                    place: "test",
+                    index,
+                });
+            }
             if !test.port.is_single_port() {
                 return Err(PolicyError::TestPortNotSingle { index });
             }
@@ -1545,6 +1577,14 @@ pub enum PolicyError {
         index: usize,
         /// Field name.
         field: &'static str,
+    },
+    /// A shared node is named as a source.
+    #[error("{place} {index} uses a shared:<name> selector in src; a shared node can only be a destination")]
+    SharedSelector {
+        /// What kind of entry names it: rule, test or route.
+        place: &'static str,
+        /// Index of that entry.
+        index: usize,
     },
     /// A self test uses a range or the wildcard instead of one port.
     #[error("test {index} port must be a single tcp:<port> or udp:<port>")]
@@ -2339,5 +2379,74 @@ mod tests {
         });
         let bad_doc: PolicyDocument = serde_json::from_value(rule_doc).unwrap();
         assert!(bad_doc.validate().is_err());
+    }
+
+    #[test]
+    fn a_shared_node_is_only_ever_a_destination() {
+        let shared = Selector::parse("shared:nas-acme").unwrap();
+        assert_eq!(shared.to_string(), "shared:nas-acme");
+        assert!(Selector::parse("shared:").is_err());
+        assert!(Selector::parse("shared:Nas").is_err());
+        let name = NodeName::parse("nas-acme").unwrap();
+        assert!(!shared.matches(&NodeIdent {
+            name: &name,
+            tags: &[],
+        }));
+
+        let base = serde_json::json!({
+            "rules": [{"src": ["*"], "dst": ["shared:nas-acme"], "ports": ["*"]}],
+            "tests": [{"src": "*", "dst": "shared:nas-acme", "port": "tcp:1", "expect": "allow"}],
+            "endpoints": [],
+        });
+        let parse = |value: &serde_json::Value| {
+            PolicyDocument::parse_json(&serde_json::to_vec(value).unwrap())
+        };
+        assert!(parse(&base).is_ok());
+        let mut bad = base.clone();
+        bad["rules"][0]["src"] = serde_json::json!(["shared:nas-acme"]);
+        assert!(matches!(
+            parse(&bad),
+            Err(PolicyError::SharedSelector {
+                place: "rule",
+                index: 0
+            })
+        ));
+        let mut bad = base.clone();
+        bad["tests"][0]["src"] = serde_json::json!("shared:nas-acme");
+        assert!(matches!(
+            parse(&bad),
+            Err(PolicyError::SharedSelector {
+                place: "test",
+                index: 0
+            })
+        ));
+        let route = |via: &str, src: &str| {
+            serde_json::json!([{
+                "name": "lan", "via": via, "targets": ["10.0.0.0/8"],
+                "ports": ["tcp:443"], "src": [src],
+            }])
+        };
+        let mut bad = base.clone();
+        bad["routes"] = route("node:gw", "shared:nas-acme");
+        assert!(matches!(
+            parse(&bad),
+            Err(PolicyError::SharedSelector {
+                place: "route",
+                index: 0
+            })
+        ));
+        bad["routes"] = route("shared:nas-acme", "*");
+        assert!(parse(&bad).is_err());
+        for (gateway, target) in [
+            ("shared:nas-acme", "node:web"),
+            ("node:gw", "shared:nas-acme"),
+        ] {
+            let mut bad = base.clone();
+            bad["endpoints"] = serde_json::json!([{
+                "name": "web", "gateway": gateway, "listen": "tcp:443", "target": target,
+                "port": "tcp:80", "allow_cidrs": ["0.0.0.0/0"], "expires_at": null,
+            }]);
+            assert!(parse(&bad).is_err());
+        }
     }
 }

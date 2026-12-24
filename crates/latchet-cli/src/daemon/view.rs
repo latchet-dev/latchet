@@ -197,6 +197,9 @@ pub struct StatusView {
     pub map_version: u64,
     /// Number of visible peers.
     pub peers: usize,
+    /// How many of them are nodes of other networks this node is shared with.
+    #[serde(default)]
+    pub shared_peers: usize,
     /// Number of ports this daemon publishes.
     pub published: usize,
     /// Whether every TCP port is published, besides the ports counted above.
@@ -370,6 +373,9 @@ pub struct PeerView {
     pub tun_addr: Option<String>,
     /// Tags the network granted the peer.
     pub tags: Vec<String>,
+    /// True for a node of another network that this node is shared with.
+    #[serde(default)]
+    pub shared: bool,
     /// Whether the peer holds a control connection.
     pub online: bool,
     /// Whether the peer is intentionally paused in silent power mode.
@@ -869,6 +875,7 @@ pub fn status_view(
             && publications.forwards_ready(),
         map_version: status.map_version,
         peers: status.peers.len(),
+        shared_peers: status.peers.iter().filter(|peer| peer.peer.shared).count(),
         published: publications.published_ports().len(),
         all_tcp: publications.all_tcp().is_some(),
         state_dir: state_dir.display().to_string(),
@@ -931,6 +938,7 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
                     .iter()
                     .map(|tag| tag.as_str().to_owned())
                     .collect(),
+                shared: peer.shared,
                 online,
                 paused: peer.paused,
                 path: path.as_ref().map(path_text),

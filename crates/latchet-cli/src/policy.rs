@@ -154,7 +154,13 @@ pub fn explain(
                     .iter()
                     .any(|service| service.proto == proto.as_str() && service.port == number);
                 let published = listed || (proto == Proto::Tcp && in_all_tcp(number));
-                let mut reason = if allows {
+                let mut reason = if peer.shared {
+                    format!(
+                        "{} is a node of another network, which {} reach this node on {port} through the share.",
+                        peer.name,
+                        if allows { "may" } else { "may not" }
+                    )
+                } else if allows {
                     format!(
                         "The network policy lets {} reach this node on {port}.",
                         peer.name
@@ -546,13 +552,19 @@ impl VisibleNode {
     }
 }
 
+/// The peers this network's policy is about. What a node of another network may
+/// reach here is that network's policy within the ports this node shares.
+fn own_peers(map: &Netmap) -> impl Iterator<Item = &Peer> {
+    map.peers.iter().filter(|peer| !peer.shared)
+}
+
 fn visible_nodes(map: &Netmap) -> Vec<VisibleNode> {
     let mut nodes = Vec::with_capacity(map.peers.len() + 1);
     nodes.push(VisibleNode {
         name: map.self_node.name.clone(),
         tags: map.self_node.tags.clone(),
     });
-    for peer in &map.peers {
+    for peer in own_peers(map) {
         nodes.push(VisibleNode {
             name: peer.name.clone(),
             tags: peer.tags.clone(),
@@ -642,7 +654,7 @@ fn diff_against_netmap(
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut truncated = false;
-    for (index, peer) in map.peers.iter().enumerate() {
+    for (index, peer) in own_peers(map).enumerate() {
         let peer_index = index + 1;
         let peer_name = peer.name.as_str().to_owned();
         let self_name = map.self_node.name.as_str().to_owned();
@@ -910,6 +922,73 @@ mod tests {
         assert_eq!(merged, vec![(Proto::Tcp, 100, 300), (Proto::Udp, 53, 53)]);
     }
 
+    /// `*` in a draft means the nodes of this network. A node this one is
+    /// shared with is neither tested nor listed as a change.
+    #[test]
+    fn a_draft_says_nothing_about_nodes_of_other_networks() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let peer = |seed: u8, name: &str, shared: bool| Peer {
+            key: NodeId::from_bytes([seed; 32]),
+            name: NodeName::parse(name).unwrap(),
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_bytes([seed; 32])),
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            home_relay: None,
+            endpoints: Vec::new(),
+            services: Vec::new(),
+            allow_in: AllowList::canonicalise(vec![PortSpec::tcp(5432)]),
+            allow_out: AllowList::default(),
+            lock: None,
+            offers: Default::default(),
+            shared,
+        };
+        let own = NodeId::from_bytes([1u8; 32]);
+        let map = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: own,
+                name: NodeName::parse("db").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &own),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![peer(2, "app-lab", true), peer(3, "web", false)],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: Vec::new(),
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let document = PolicyDocument::parse_json(
+            br#"{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["tcp:22"]}], "tests": [], "endpoints": [], "routes": []}"#,
+        )
+        .unwrap();
+        let nodes = visible_nodes(&map);
+        assert_eq!(nodes.len(), 2);
+        let diff = diff_against_netmap(&document, &map, &nodes);
+        let named = |entries: &[DiffEntryView]| {
+            entries
+                .iter()
+                .map(|entry| format!("{} {}", entry.src, entry.dst))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named(&diff.added), ["db web", "web db"]);
+        assert_eq!(named(&diff.removed), ["web db"]);
+    }
+
     #[test]
     fn a_removed_range_splits_the_remaining_one() {
         let ranges = subtract(&[(Proto::Tcp, 8000, 8100)], &[(Proto::Tcp, 8050, 8060)]);
@@ -1017,6 +1096,7 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {

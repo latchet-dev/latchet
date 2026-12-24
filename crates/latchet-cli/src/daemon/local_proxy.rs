@@ -100,7 +100,7 @@ impl PrivateNames {
         names
             .exact
             .push(map.self_node.name.as_str().to_ascii_lowercase());
-        for peer in &map.peers {
+        for peer in map.named_peers() {
             names.exact.push(peer.name.as_str().to_ascii_lowercase());
         }
         for entry in map.names.as_deref().unwrap_or_default() {
@@ -191,7 +191,7 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
         host == name || (!suffix.is_empty() && host == format!("{name}.{suffix}"))
     };
     if is_node(map.self_node.name.as_str())
-        || map.peers.iter().any(|peer| is_node(peer.name.as_str()))
+        || map.named_peers().any(|peer| is_node(peer.name.as_str()))
     {
         return true;
     }

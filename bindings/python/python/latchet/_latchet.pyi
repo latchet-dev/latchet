@@ -30,6 +30,7 @@ class PeerInfo:
     name: str
     tags: list[str]
     ip6: str
+    shared: bool
     def as_dict(self) -> dict[str, Any]: ...
 
 class PeerStatus:

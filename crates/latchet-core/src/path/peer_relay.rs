@@ -803,19 +803,19 @@ impl PeerRelayManager {
     pub fn on_netmap(&mut self, netmap: &Netmap) {
         self.local_net = Some(netmap.network.id);
         self.known_peers.clear();
-        for p in &netmap.peers {
+        // Peer relays never serve another network, so its nodes stay unknown.
+        for p in netmap.peers.iter().filter(|peer| !peer.shared) {
             self.known_peers.push(p.key);
         }
         sort_node_ids(&mut self.known_peers);
-        let plats_same = self.known_platform_relays.len() == netmap.relays.len()
-            && self
-                .known_platform_relays
-                .iter()
-                .zip(netmap.relays.iter())
-                .all(|(a, b)| a == &b.id);
+        let own_relays = || netmap.relays.iter().filter(|relay| !relay.shared);
+        let plats_same = self
+            .known_platform_relays
+            .iter()
+            .eq(own_relays().map(|relay| &relay.id));
         if !plats_same {
             let old_plats = std::mem::take(&mut self.known_platform_relays);
-            for r in &netmap.relays {
+            for r in own_relays() {
                 self.known_platform_relays.push(r.id.clone());
             }
             let remap = |slot: &mut u16| -> bool {
@@ -2960,6 +2960,7 @@ mod tests {
                 allow_in: AllowList::default(),
                 allow_out: AllowList::default(),
                 lock: None,
+                shared: false,
             }],
             relays: if with_r1 {
                 vec![Relay {
@@ -2968,6 +2969,7 @@ mod tests {
                     udp: vec![],
                     tcp: vec![],
                     region: "default".to_owned(),
+                    shared: false,
                 }]
             } else {
                 vec![]

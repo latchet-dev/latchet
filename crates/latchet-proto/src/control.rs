@@ -192,6 +192,9 @@ pub enum Method {
     PeerRelayWake,
     /// Ask for the standby routers of each route in the maps of this connection.
     AcceptRouteStandby,
+    /// Say that this node understands peers and relays of other networks, so
+    /// it can be shared.
+    AcceptSharedPeers,
 }
 
 impl Method {
@@ -213,6 +216,7 @@ impl Method {
         Method::ReportPaths,
         Method::PeerRelayWake,
         Method::AcceptRouteStandby,
+        Method::AcceptSharedPeers,
     ];
 
     /// The wire name.
@@ -234,6 +238,7 @@ impl Method {
             Method::ReportPaths => "report_paths",
             Method::PeerRelayWake => "peer_relay_wake",
             Method::AcceptRouteStandby => "accept_route_standby",
+            Method::AcceptSharedPeers => "accept_shared_peers",
         }
     }
 
@@ -256,6 +261,7 @@ impl Method {
             "report_paths" => Some(Method::ReportPaths),
             "peer_relay_wake" => Some(Method::PeerRelayWake),
             "accept_route_standby" => Some(Method::AcceptRouteStandby),
+            "accept_shared_peers" => Some(Method::AcceptSharedPeers),
             _ => None,
         }
     }
