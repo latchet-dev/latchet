@@ -2,8 +2,8 @@ apiVersion: v2
 name: latchet-operator
 description: Kubernetes operator for Latchet Services, LoadBalancer, and cluster egress proxies
 type: application
-version: 0.2.5
-appVersion: "0.2.5"
+version: 0.2.6
+appVersion: "0.2.6"
 home: https://latchet.dev
 sources:
   - https://github.com/latchet-dev/latchet

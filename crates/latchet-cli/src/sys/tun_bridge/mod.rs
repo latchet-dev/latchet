@@ -114,7 +114,7 @@ impl Attachment {
     }
 }
 
-/// The socket mark the daemon uses with --exit-node when no --bypass-mark is
+/// The socket mark the daemon uses with an exit node when no --bypass-mark is
 /// given; it also numbers the routing table of the exit node.
 pub const EXIT_MARK: u32 = 0x4c54;
 
@@ -266,10 +266,10 @@ pub fn system_stack_available() -> bool {
 /// `system_stack` selects the rewrite mode and needs the platform's own TCP
 /// stack to terminate the connections; without it the userspace stack runs.
 /// The answerer always runs on the block's DNS address; `dns` connects it to
-/// the system resolver and serves it on the extra addresses. `exit_mark` is
-/// the socket mark of the daemon when the traffic no other route claims should
-/// go through an exit node. `state_dir` keeps the chosen block and the address
-/// seed across restarts; without one both are chosen anew on every start.
+/// the system resolver and serves it on the extra addresses. `exit`
+/// says whether the traffic no other route claims should go through an exit
+/// node. `state_dir` keeps the chosen block and the address seed across
+/// restarts; without one both are chosen anew on every start.
 /// `given_up` are the blocks this daemon already gave up while it ran; they are
 /// not chosen again.
 ///
@@ -338,8 +338,9 @@ pub struct TunSettings {
     pub system_stack: bool,
     /// Control plane host name or address.
     pub control_host: Option<String>,
-    /// The daemon's socket mark with an exit node.
-    pub exit_mark: Option<u32>,
+    /// Whether this machine's traffic goes through an exit node; it can change
+    /// while the bridge runs.
+    pub exit: Arc<exit::ExitSwitch>,
     /// Where the block and the address seed are kept.
     pub state_dir: Option<PathBuf>,
 }

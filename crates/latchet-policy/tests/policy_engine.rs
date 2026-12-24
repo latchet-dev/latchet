@@ -1620,17 +1620,15 @@ fn a_route_needs_a_registered_router_and_never_loops() {
     let compiled = compile(&policy, &nodes[1..], NOW).expect("compile without the router");
     assert!(compiled.routes().is_empty());
 
-    // A route whose src matches the router itself would loop.
-    let looping = vec![
+    // A tag the router carries too leaves the router out of the sources.
+    let tagged = vec![
         node(10, "connector1", &["router", "saas"]),
         node(11, "vendor1", &["saas"]),
     ];
-    let error = compile(&policy, &looping, NOW).unwrap_err();
-    assert!(
-        error.message().contains("through itself"),
-        "{}",
-        error.message()
-    );
+    validate_draft(&policy, &tagged, &PolicyLimits::default(), NOW)
+        .expect("a tag may match the router");
+    let compiled = compile(&policy, &tagged, NOW).expect("a tag may match the router");
+    assert_eq!(compiled.routes()[0].sources, vec![node_id(11)]);
 
     // A src that matches no node yet is valid and compiles to nothing.
     let empty_src = route_document(vec![route_spec(
@@ -1755,7 +1753,49 @@ fn standby_routers_serve_the_route_and_follow_the_preference_order() {
 }
 
 #[test]
-fn a_standby_router_must_be_registered_distinct_and_not_a_source() {
+fn everyone_may_use_an_exit_and_its_routers_are_left_out() {
+    let nodes = standby_nodes();
+    let exit = |via: &str| {
+        route_document(vec![route_spec(
+            "exit",
+            via,
+            &["0.0.0.0/0"],
+            &["*", "icmp"],
+            &["*"],
+        )])
+    };
+    let both = exit("connector1,connector2");
+    validate_draft(&both, &nodes, &PolicyLimits::default(), NOW).expect("everyone may use an exit");
+    let compiled = compile(&both, &nodes, NOW).unwrap();
+    assert_eq!(compiled.routes()[0].sources, vec![node_id(11), node_id(12)]);
+    for router in [10, 13] {
+        assert!(compiled.routes_out_for(node_id(router)).is_empty());
+        assert_eq!(compiled.routes_in_for(node_id(router)).len(), 1);
+    }
+
+    // The explanation agrees with what the nodes get.
+    let answer = |source: &str| {
+        explain(&both, &nodes, source, "1.1.1.1", "tcp:443")
+            .unwrap()
+            .allowed
+    };
+    assert!(!answer("node:connector1") && !answer("node:connector2"));
+    assert!(answer("*"));
+
+    // With one router the other node is a source like any other.
+    let compiled = compile(&exit("connector1"), &nodes, NOW).unwrap();
+    assert_eq!(
+        compiled.routes()[0].sources,
+        vec![node_id(11), node_id(12), node_id(13)]
+    );
+
+    // A network of only routers has nobody to route for.
+    let compiled = compile(&both, &nodes[..2], NOW).unwrap();
+    assert!(compiled.routes().is_empty());
+}
+
+#[test]
+fn a_standby_router_must_be_registered_distinct_and_not_named_as_a_source() {
     let nodes = standby_nodes();
     let limits = PolicyLimits::default();
     let unknown = standby_route("connector1,connector9");
@@ -1766,29 +1806,26 @@ fn a_standby_router_must_be_registered_distinct_and_not_a_source() {
         error.message()
     );
 
-    let looping = vec![
-        node(10, "connector1", &[]),
-        node(13, "connector2", &["saas"]),
-        node(11, "vendor1", &["saas"]),
-    ];
-    let error = validate_draft(
-        &standby_route("connector1,connector2"),
-        &looping,
-        &limits,
-        NOW,
-    )
-    .unwrap_err();
-    assert!(
-        error.message().contains("through itself"),
-        "{}",
-        error.message()
-    );
-    let error = compile(&standby_route("connector1,connector2"), &looping, NOW).unwrap_err();
-    assert!(
-        error.message().contains("through itself"),
-        "{}",
-        error.message()
-    );
+    // Naming a router of the route as its source is a mistake, standby or not.
+    for named in ["node:connector1", "node:connector2"] {
+        let looping = route_document(vec![route_spec(
+            "crm-db",
+            "connector1,connector2",
+            &["10.20.0.5"],
+            &["tcp:5432"],
+            &["*", named],
+        )]);
+        for error in [
+            validate_draft(&looping, &nodes, &limits, NOW).unwrap_err(),
+            compile(&looping, &nodes, NOW).unwrap_err(),
+        ] {
+            assert!(
+                error.message().contains("through itself"),
+                "{}",
+                error.message()
+            );
+        }
+    }
 
     let twice = standby_route("connector1,connector1");
     assert!(validate_draft(&twice, &nodes, &limits, NOW).is_err());
