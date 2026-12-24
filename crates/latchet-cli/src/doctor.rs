@@ -1376,21 +1376,36 @@ fn path_check(
         })
         .collect();
     if !relayed_past_probing.is_empty() {
-        let all_udp: Vec<String> = snapshot
-            .relays
+        let all_no_direct_candidates = relayed_past_probing
             .iter()
-            .flat_map(|relay| relay.udp.iter().cloned())
-            .collect();
-        let relay_ports = extract_udp_ports(&all_udp);
-        let hint = if relay_ports.is_empty() {
-            String::from(
-                "Allow outbound UDP for relay and direct peer-to-peer traffic in your firewall or NAT, then run latchet doctor again.",
-            )
+            .all(|peer| peer.fallback_reason.as_deref() == Some("no_direct_candidates"));
+        let hint = if all_no_direct_candidates {
+            if relayed_past_probing.len() == 1 {
+                String::from(
+                    "The peer has not published a direct address; run latchet doctor on that peer to check its network.",
+                )
+            } else {
+                String::from(
+                    "Those peers have not published direct addresses; run latchet doctor on them to check their networks.",
+                )
+            }
         } else {
-            format!(
-                "Allow outbound {} and ephemeral UDP ports for direct peer-to-peer traffic in your firewall or NAT, then run latchet doctor again.",
-                format_port_list(&relay_ports)
-            )
+            let all_udp: Vec<String> = snapshot
+                .relays
+                .iter()
+                .flat_map(|relay| relay.udp.iter().cloned())
+                .collect();
+            let relay_ports = extract_udp_ports(&all_udp);
+            if relay_ports.is_empty() {
+                String::from(
+                    "Allow outbound UDP for relay and direct peer-to-peer traffic in your firewall or NAT, then run latchet doctor again.",
+                )
+            } else {
+                format!(
+                    "Allow outbound {} and ephemeral UDP ports for direct peer-to-peer traffic in your firewall or NAT, then run latchet doctor again.",
+                    format_port_list(&relay_ports)
+                )
+            }
         };
         let detail = if relayed_past_probing.len() == 1 {
             String::from("1 peer is using a managed relay instead of a direct UDP path.")
@@ -4272,6 +4287,89 @@ mod tests {
                 peer: String::from("db"),
                 reason: String::from("udp_blocked"),
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn path_check_uses_peer_hint_for_no_direct_candidates() {
+        let relay = fake_relay().await;
+        let relay_port = relay.rsplit_once(':').expect("relay port").1.to_owned();
+
+        // 1. Single peer with no_direct_candidates -> Warn, hint points to peer, not local outbound UDP.
+        let mut single = peer("db", Some("relay:r1"), &[]);
+        single.fallback_reason = Some(String::from("no_direct_candidates"));
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(registered(), vec![single], vec![relay_view(&relay)]),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(result.ok, "warn must keep Report.ok true: {result:?}");
+        let path = find(&result, "path");
+        assert_eq!(path.verdict, Verdict::Warn, "{path:?}");
+        assert!(
+            path.hint.contains("not published a direct address"),
+            "hint should explain peer has no published address: {path:?}"
+        );
+        assert!(
+            !path.hint.contains("Allow outbound") && !path.hint.contains(&relay_port),
+            "hint must not suggest opening outbound UDP on this host: {path:?}"
+        );
+
+        // 2. Multiple peers all with no_direct_candidates -> plural peer hint, no local UDP hint.
+        let mut p1 = peer("db", Some("relay:r1"), &[]);
+        p1.fallback_reason = Some(String::from("no_direct_candidates"));
+        let mut p2 = peer("api", Some("relay:r1"), &[]);
+        p2.fallback_reason = Some(String::from("no_direct_candidates"));
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(registered(), vec![p1, p2], vec![relay_view(&relay)]),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let path = find(&result, "path");
+        assert_eq!(path.verdict, Verdict::Warn, "{path:?}");
+        assert!(
+            path.hint.contains("not published direct addresses"),
+            "plural hint should explain peers have no published addresses: {path:?}"
+        );
+        assert!(
+            !path.hint.contains("Allow outbound") && !path.hint.contains(&relay_port),
+            "hint must not suggest opening outbound UDP on this host: {path:?}"
+        );
+
+        // 3. Mixed peers (no_direct_candidates + hole_punch_timeout) -> local UDP hint still applies.
+        let mut no_addr = peer("db", Some("relay:r1"), &[]);
+        no_addr.fallback_reason = Some(String::from("no_direct_candidates"));
+        let mut timed_out = peer("api", Some("relay:r1"), &[]);
+        timed_out.fallback_reason = Some(String::from("hole_punch_timeout"));
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![no_addr, timed_out],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let path = find(&result, "path");
+        assert_eq!(path.verdict, Verdict::Warn, "{path:?}");
+        assert!(
+            path.hint.contains("Allow outbound") && path.hint.contains(&relay_port),
+            "mixed reasons should keep outbound UDP hint for peers that need it: {path:?}"
         );
     }
 
