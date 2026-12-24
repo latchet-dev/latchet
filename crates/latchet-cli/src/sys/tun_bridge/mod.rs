@@ -744,9 +744,15 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         task.abort();
         let _ = task.await;
-        tokio::net::UdpSocket::bind(address)
-            .await
-            .expect("the address is free right after the abort");
+        // A child process that another test starts holds a copy of every socket
+        // until it runs its program, so the address may be busy for a moment.
+        // The silent upstream would keep it busy for far longer.
+        let mut attempts = 0;
+        while let Err(error) = tokio::net::UdpSocket::bind(address).await {
+            attempts += 1;
+            assert!(attempts < 50, "the address is still in use: {error}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[test]

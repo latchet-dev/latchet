@@ -346,17 +346,23 @@ for check in report.get('checks', []):
 " 2>/dev/null)"
 if [ "$egress" = ok ]; then pass_step "doctor-egress"; else fail_step "doctor-egress" "tun-egress verdict [$egress]"; fi
 
-client sh -c 'for pref in 32710 32705 32700; do while ip -4 rule del pref $pref 2>/dev/null; do :; done; done'
-gone="$(exit_rules)"
+# The daemon can put the rules back before another command could see them gone,
+# so its own log line is the proof that they were missing.
+deleted="$(client sh -c 'ip -4 rule del pref 32710 && ip -4 rule del pref 32700 && echo yes' 2>&1 | tr -d '\r')"
 rules=""
+noticed=""
 for _ in $(seq 1 50); do
     rules="$(exit_rules)"
-    [ "$(printf '%s\n' "$rules" | grep -c .)" = 2 ] && break
+    noticed="$(client grep -c "another program removed the exit node's routing rules" /tmp/ft-client.log 2>/dev/null | tr -d '\r')"
+    [ "$(printf '%s\n' "$rules" | grep -c .)" = 2 ] && [ "${noticed:-0}" -ge 1 ] && break
     sleep 0.5
 done
 source_back="$(http_source)"
-if [ -z "$gone" ] && [ "$source_back" = "$EXIT_WAN" ]; then pass_step "rules-return"; else
-    fail_step "rules-return" "removed=[$gone] rules=[$rules] the public host saw [$source_back]"
+if [ "$deleted" = yes ] && [ "$(printf '%s\n' "$rules" | grep -c .)" = 2 ] \
+    && [ "${noticed:-0}" -ge 1 ] && [ "$source_back" = "$EXIT_WAN" ]; then
+    pass_step "rules-return"
+else
+    fail_step "rules-return" "deleted=[$deleted] noticed=[$noticed] rules=[$rules] the public host saw [$source_back]"
 fi
 
 # --- Off ---------------------------------------------------------------------

@@ -138,6 +138,11 @@ the exit node, so allow `udp:53` in the route. A resolver on this machine, such
 as systemd-resolved, passes queries on; what counts is the server it uses, which
 `resolvectl status` shows.
 
+If a proxy on your router answers DNS with fake-ip addresses (`198.18.0.0/15`),
+only that proxy can reach them. Sites opened by name then do not load through
+the exit node, and `latchet status` says so. Set this machine's DNS server to a
+public one, such as `1.1.1.1`.
+
 **IPv6.** The exit route covers IPv4 only. IPv6 traffic leaves through the
 normal network, outside the tunnel. Turn it off while the tunnel is up:
 

@@ -363,6 +363,17 @@ pub struct ExitRules {
     problem: Option<String>,
 }
 
+/// The route the system would use for an address now.
+fn looked_up(address: Ipv4Addr, runner: &dyn CommandRunner) -> Option<BsdRoute> {
+    let output = runner
+        .run(
+            "route",
+            &strings(&["-n", "get", "-inet", &address.to_string()]),
+        )
+        .ok()?;
+    BsdRoute::parse(&output.stdout).filter(|_| output.success)
+}
+
 impl ExitRules {
     /// Plans the routing for the device with this host's route tool; nothing
     /// is installed yet.
@@ -538,7 +549,8 @@ impl ExitRules {
                     .split
                     .bypass
                     .first()
-                    .is_some_and(|address| self.needs_bypass(*address, runner)))
+                    .and_then(|address| looked_up(*address, runner))
+                    .is_some_and(|route| self.in_tunnel_path(&route)))
     }
 
     /// True when the installed routing no longer does its job: on Linux
@@ -813,15 +825,25 @@ impl ExitRules {
     /// True when the address would leave through the default route or this
     /// device; anything more specific already keeps it out of the tunnel.
     fn needs_bypass(&self, address: Ipv4Addr, runner: &dyn CommandRunner) -> bool {
-        let Ok(output) = runner.run(
-            "route",
-            &strings(&["-n", "get", "-inet", &address.to_string()]),
-        ) else {
+        let Some(route) = looked_up(address, runner) else {
             return false;
         };
-        let Some(route) = BsdRoute::parse(&output.stdout).filter(|_| output.success) else {
-            return false;
-        };
+        // The clone of the default route for an address in use looks like a
+        // route of its own, and can vanish at any time. It may also stay in
+        // front of the lasting route after that one is added.
+        let clone_of_default = route.cloned
+            && match &self.split.next_hop {
+                Some(NextHop::Gateway(gateway)) => {
+                    route.gateway.as_deref() == Some(gateway.to_string().as_str())
+                }
+                Some(NextHop::Interface(name)) => route.interface.as_ref() == Some(name),
+                None => false,
+            };
+        clone_of_default || self.in_tunnel_path(&route)
+    }
+
+    /// True for the default route, the two halves and this device.
+    fn in_tunnel_path(&self, route: &BsdRoute) -> bool {
         route.destination == "default"
             || HALVES
                 .iter()
@@ -1318,6 +1340,8 @@ mod tests {
 
     const DEFAULT_ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n";
     const VIA_DEFAULT: &str = "   route to: 10.9.120.103\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n";
+    const CLONED: &str = "   route to: 198.18.64.202\ndestination: 198.18.64.202\n    gateway: 172.20.10.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF,GLOBAL>\n";
+    const LAN_CLONE: &str = "   route to: 172.20.10.21\ndestination: 172.20.10.21\n  interface: en0\n      flags: <UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF>\n";
     const ON_LAN: &str = "   route to: 172.20.10.20\ndestination: 172.20.10.0\n       mask: 255.255.255.0\n  interface: en0\n";
 
     /// macOS: the transport addresses the default route carries get a host
@@ -1375,6 +1399,41 @@ mod tests {
             ]
         );
         assert!(!record.exists());
+    }
+
+    /// macOS keeps a host route of its own for every address in use, cloned
+    /// from the default route. It vanishes with the halves, so the connection
+    /// to the control server that is open while the switch moves needs a
+    /// lasting one. A neighbour on the LAN has such a clone too and needs none.
+    #[test]
+    fn macos_does_not_rely_on_the_cloned_route_of_an_open_connection() {
+        let recorder = Recorder {
+            lookups: vec![
+                ("default", DEFAULT_ROUTE),
+                ("198.18.64.202", CLONED),
+                ("172.20.10.21", LAN_CLONE),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules =
+            ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record_path("cloned"), &recorder);
+        let transport = [
+            Ipv4Addr::new(198, 18, 64, 202),
+            Ipv4Addr::new(172, 20, 10, 21),
+        ];
+        rules.set(true, &transport, &recorder);
+        assert_eq!(
+            take(&recorder)[..2],
+            [
+                "route -n add -inet -host 198.18.64.202 172.20.10.1",
+                "route -n add -inet -net 0.0.0.0/1 -interface utun5",
+            ]
+        );
+        // Some versions keep answering with the clone afterwards. That is not
+        // a move to another network, so nothing is installed again.
+        assert!(!rules.moved(&recorder));
+        rules.set(true, &transport, &recorder);
+        assert!(take(&recorder).is_empty());
     }
 
     /// A second daemon on the host leaves the first one's exit routing alone:

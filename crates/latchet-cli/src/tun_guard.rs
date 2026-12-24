@@ -261,6 +261,7 @@ impl TunGuard {
         let checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
+            fake_ip: facts.as_ref().is_some_and(|facts| facts.fake_ip.is_some()),
             ..TunChecks::default()
         };
         let device = spec.device.clone();
@@ -506,6 +507,7 @@ impl TunGuard {
                     lost,
                     leak6,
                     control,
+                    fake_ip,
                 } = round;
                 guard.learn_control(control);
                 if egress.state == EgressState::Error {
@@ -524,6 +526,7 @@ impl TunGuard {
                     checks.egress = egress;
                     checks.conflicts = conflicts;
                     checks.ipv6_disabled = ipv6_disabled;
+                    checks.fake_ip = fake_ip;
                 }
                 if let Some(reason) = lost {
                     warn!(block = %guard.block, %reason, "the local address block is no longer usable on this host");
@@ -605,6 +608,8 @@ struct Round {
     leak6: Option<String>,
     /// The control server's addresses, empty when the lookup failed.
     control: Vec<Ipv4Addr>,
+    /// The system resolver answers with fake-ip addresses.
+    fake_ip: bool,
 }
 
 /// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
@@ -674,6 +679,7 @@ fn round(inputs: &RoundInputs) -> Round {
         ipv6_disabled,
         lost: taken.or(leaked),
         leak6,
+        fake_ip: facts.as_ref().is_some_and(|facts| facts.fake_ip.is_some()),
         control: facts.map(|facts| facts.control).unwrap_or_default(),
     }
 }
@@ -989,6 +995,7 @@ mod tests {
             lost: lost.map(str::to_owned),
             leak6: leak6.map(str::to_owned),
             control: Vec::new(),
+            fake_ip: false,
         }
     }
 

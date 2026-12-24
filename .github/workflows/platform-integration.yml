@@ -256,6 +256,36 @@ jobs:
       - name: Build the CLI and the control server
         run: cargo build --locked -p latchet-cli -p latchet-server
 
+      # An address in use has a host route the system cloned from the default
+      # route. The exit node replaces it with a lasting one, which this checks
+      # against the real routing table.
+      # The system keeps a cloned host route for every address in use. A host
+      # route added next to it must win over a wider route that is added later,
+      # which is what the exit node relies on for its own connections. The
+      # second address shows that the wider route does take traffic.
+      - name: A host route keeps an open connection out of a wider route
+        run: |
+          set -euo pipefail
+          A=1.1.1.1
+          OTHER=1.1.2.2
+          GW="$(route -n get -inet default | awk '/gateway:/ {print $2}')"
+          IF="$(route -n get -inet default | awk '/interface:/ {print $2}')"
+          leaves_by() { route -n get -inet "$1" | awk '/interface:/ {print $2}'; }
+          curl -sS -o /dev/null --max-time 20 "http://$A/"
+          route -n get -inet "$A" | tee before.txt
+          grep -q WASCLONED before.txt || { echo "::error::the system no longer clones host routes"; exit 1; }
+          trap 'sudo route -n delete -inet -net 1.1.0.0/16 -interface lo0 || true; sudo route -n delete -inet -host "$A" "$GW" || true' EXIT
+          sudo route -n add -inet -host "$A" "$GW"
+          sudo route -n add -inet -net 1.1.0.0/16 -interface lo0
+          for _ in 1 2 3 4 5; do
+            route -n get -inet "$A"
+            netstat -rnf inet | grep -E '^1\.1' || true
+            [ "$(leaves_by "$OTHER")" = lo0 ] || { echo "::error::the wider route is not in use"; exit 1; }
+            [ "$(leaves_by "$A")" = "$IF" ] || { echo "::error::$A left the physical interface"; exit 1; }
+            curl -sS -o /dev/null --max-time 20 "http://$A/"
+            sleep 2
+          done
+
       # The hosted runner has passwordless sudo, which TUN mode needs. One node
       # (db) publishes a web service; the other runs with --tun --dns and
       # reaches it by the bare name db. After the daemon stops, neither the

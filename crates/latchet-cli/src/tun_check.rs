@@ -169,6 +169,10 @@ pub struct TunChecks {
     /// themselves get every name, the others get the hosts file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub libc_skips_resolver: bool,
+    /// True when the system resolver answers with placeholder addresses that
+    /// only a proxy on this machine or its network can reach.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fake_ip: bool,
 }
 
 /// The checks one bridge keeps current for status and doctor.

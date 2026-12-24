@@ -283,8 +283,11 @@ native_base = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACH
 for rel in native_base:
     copy_file(rel, f"native/{rel}")
 
-def unit_test_file(rel):
-    # Only `#[cfg(test)]` modules live in these; a build from the archive never reads them.
+def unused_in_build(rel):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
+        return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
 
 go_crates = (
@@ -301,7 +304,7 @@ all_tracked = [
     if raw
 ]
 for rel in all_tracked:
-    if not any(rel.startswith(prefix) for prefix in go_crates) or unit_test_file(rel):
+    if not any(rel.startswith(prefix) for prefix in go_crates) or unused_in_build(rel):
         continue
     parts = rel.split("/")
     # Keep Cargo.toml, build.rs, README.md, src/**, and include/** only (no tests/).
@@ -310,7 +313,7 @@ for rel in all_tracked:
 # The workspace patches crates.io crates with local copies; without them the
 # [patch] path is missing and Cargo refuses to build the archive.
 for rel in all_tracked:
-    if rel.startswith("third_party/") and not unit_test_file(rel):
+    if rel.startswith("third_party/") and not unused_in_build(rel):
         copy_file(rel, f"native/{rel}")
 
 exp.select_workspace(dst / "native")
@@ -330,6 +333,13 @@ root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
 exp = importlib.util.module_from_spec(exp_spec)
 exp_spec.loader.exec_module(exp)
+def unused_in_build(rel):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
+        return True
+    return rel.endswith("/tests.rs") or "/src/tests/" in rel
+
 sdk_crates = ("crates/latchet/", "crates/latchet-core/", "crates/latchet-proto/", "crates/latchet-sys/")
 base_files = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "NOTICE", "README.md")
 tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).split(b"\0")
@@ -337,6 +347,8 @@ for raw in tracked:
     if not raw:
         continue
     rel = raw.decode()
+    if unused_in_build(rel):
+        continue
     if rel in base_files:
         out = dst / rel
         out.parent.mkdir(parents=True, exist_ok=True)

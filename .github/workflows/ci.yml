@@ -108,6 +108,8 @@ jobs:
           cd bindings/go
           go vet ./...
           CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Go and Rust source archives stay within their size limits
+        run: scripts/build-sdk-packages.sh --only go,rust --out "$RUNNER_TEMP/sdk-archives"
 
   python-musl:
     name: Python musllinux wheel (Alpine)

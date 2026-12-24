@@ -193,7 +193,17 @@ unsafe fn options_in(options: *const LatchetOptions) -> Result<LatchetOptions, F
     // is a u32 at offset zero; an unaligned read makes no layout assumption.
     let size = unsafe { options.cast::<u32>().read_unaligned() } as usize;
     let known = std::mem::size_of::<LatchetOptions>();
-    if size < std::mem::size_of::<u32>() || size > MAX_OPTIONS_SIZE {
+    // A size that ends inside a member would leave part of a pointer behind.
+    let ends_at_member = [
+        std::mem::offset_of!(LatchetOptions, flags),
+        std::mem::offset_of!(LatchetOptions, join_token),
+        std::mem::offset_of!(LatchetOptions, state_dir),
+        std::mem::offset_of!(LatchetOptions, name),
+        std::mem::offset_of!(LatchetOptions, timeout_ms),
+        std::mem::offset_of!(LatchetOptions, shutdown_timeout_ms),
+    ]
+    .contains(&size);
+    if !(ends_at_member || (known..=MAX_OPTIONS_SIZE).contains(&size)) {
         return Err(FfiError::argument(
             format!("options.size is {size}, which is not a size of latchet_options."),
             "Set options.size to sizeof(latchet_options) before the call.",
@@ -2104,6 +2114,12 @@ mod tests {
         // SAFETY: the size is rejected before any byte past the structure is
         // read.
         assert!(unsafe { options_in(&options) }.is_err());
+        // Ten bytes end two bytes into the join key pointer.
+        for size in [1, 10, std::mem::size_of::<LatchetOptions>() - 1] {
+            options.size = size as u32;
+            // SAFETY: as above.
+            assert!(unsafe { options_in(&options) }.is_err(), "size {size}");
+        }
         // SAFETY: a null pointer is rejected.
         assert!(unsafe { options_in(std::ptr::null()) }.is_err());
     }
