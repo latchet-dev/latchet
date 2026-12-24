@@ -63,6 +63,15 @@ pub enum Verdict {
     Fail,
 }
 
+/// Structured relay fallback reason for one peer in JSON doctor output.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerFallbackReason {
+    /// Peer name.
+    pub peer: String,
+    /// Stable snake_case fallback reason identifier (for example `hole_punch_timeout`).
+    pub reason: String,
+}
+
 /// One check result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Check {
@@ -77,6 +86,9 @@ pub struct Check {
     pub message: String,
     /// What to do about it.
     pub hint: String,
+    /// Structured relay fallback reasons for peers, omitted when none apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_reasons: Vec<PeerFallbackReason>,
 }
 
 impl Check {
@@ -87,6 +99,7 @@ impl Check {
             code: None,
             message,
             hint,
+            fallback_reasons: Vec::new(),
         }
     }
 
@@ -98,6 +111,11 @@ impl Check {
         Self::new(name, Verdict::Warn, message, hint)
     }
 
+    fn with_fallback_reasons(mut self, fallback_reasons: Vec<PeerFallbackReason>) -> Self {
+        self.fallback_reasons = fallback_reasons;
+        self
+    }
+
     fn fail(name: &str, code: ErrorCode, message: String) -> Self {
         Self {
             name: name.to_owned(),
@@ -105,6 +123,7 @@ impl Check {
             code: Some(code.as_str().to_owned()),
             message,
             hint: code.hint().to_owned(),
+            fallback_reasons: Vec::new(),
         }
     }
 
@@ -115,6 +134,7 @@ impl Check {
             code: Some(code.as_str().to_owned()),
             message,
             hint,
+            fallback_reasons: Vec::new(),
         }
     }
 }
@@ -335,6 +355,14 @@ impl DiagnosticReport {
                 code: check.code.as_deref().map(redact_sensitive_text),
                 message: redact_sensitive_text(&check.message),
                 hint: redact_sensitive_text(&check.hint),
+                fallback_reasons: check
+                    .fallback_reasons
+                    .iter()
+                    .map(|entry| PeerFallbackReason {
+                        peer: redact_sensitive_text(&entry.peer),
+                        reason: redact_sensitive_text(&entry.reason),
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -881,7 +909,12 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     let relay = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
     let relay_down = relay.verdict == Verdict::Fail;
     checks.push(relay);
-    checks.push(path_check(&inputs.snapshot, mapped, relay_down));
+    checks.push(path_check(
+        &inputs.snapshot,
+        mapped,
+        relay_down,
+        proxy.as_ref(),
+    ));
     checks.push(policy_check(&inputs.snapshot, mapped));
     checks.push(services_check(&inputs.snapshot, mapped, prober).await);
     for target in &inputs.targets {
@@ -948,6 +981,7 @@ fn token_check(inputs: &Inputs) -> Check {
                 code: Some(code.clone()),
                 message: message.clone(),
                 hint,
+                fallback_reasons: Vec::new(),
             }
         }
     }
@@ -981,6 +1015,7 @@ fn control_check(snapshot: &DoctorSnapshot) -> Check {
                     } else {
                         error.hint.clone()
                     },
+                    fallback_reasons: Vec::new(),
                 }
             } else {
                 Check::warn(
@@ -1011,6 +1046,7 @@ fn control_check(snapshot: &DoctorSnapshot) -> Check {
                     } else {
                         error.hint.clone()
                     },
+                    fallback_reasons: Vec::new(),
                 }
             } else {
                 Check::fail(
@@ -1235,7 +1271,12 @@ async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
     }).await.map_err(|_| String::from("no answer in time"))?
 }
 
-fn path_check(snapshot: &DoctorSnapshot, registered: bool, relay_down: bool) -> Check {
+fn path_check(
+    snapshot: &DoctorSnapshot,
+    registered: bool,
+    relay_down: bool,
+    proxy: Option<&ProxySettings>,
+) -> Check {
     if !registered {
         return Check::warn(
             "path",
@@ -1276,36 +1317,55 @@ fn path_check(snapshot: &DoctorSnapshot, registered: bool, relay_down: bool) -> 
             String::from("Paths are chosen when traffic starts; open a connection and run latchet doctor again."),
         );
     }
+    let has_proxy = proxy.is_some();
     let described: Vec<String> = established
         .iter()
-        .map(|peer| {
-            let reason = peer
-                .fallback_reason
-                .as_deref()
-                .map(|reason| format!(" [{reason}]"))
-                .unwrap_or_default();
-            match (&peer.path, peer.rtt_ms) {
-                (Some(path), Some(rtt)) => {
-                    format!("{} {path} {rtt} ms{}{reason}", peer.name, kx_text(peer))
-                }
-                (Some(path), None) => format!("{} {path}{}{reason}", peer.name, kx_text(peer)),
-                (None, _) => peer.name.clone(),
-            }
+        .map(|peer| match (&peer.path, peer.rtt_ms) {
+            (Some(path), Some(rtt)) => format!("{} {path} {rtt} ms{}", peer.name, kx_text(peer)),
+            (Some(path), None) => format!("{} {path}{}", peer.name, kx_text(peer)),
+            (None, _) => peer.name.clone(),
         })
         .collect();
-    let summary = format!(
+    let fallback_reasons: Vec<PeerFallbackReason> = established
+        .iter()
+        .filter_map(|peer| {
+            peer.fallback_reason
+                .as_ref()
+                .map(|reason| PeerFallbackReason {
+                    peer: peer.name.clone(),
+                    reason: reason.clone(),
+                })
+        })
+        .collect();
+    let mut summary = format!(
         "{} of {} online peers have an established path: {}.",
         established.len(),
         online.len(),
         described.join(", ")
     );
     let over_relay = |peer: &&PeerView| peer.path.as_deref().is_some_and(is_managed_relay_path);
+    if has_proxy {
+        if established.iter().any(over_relay) {
+            summary.push_str(" Traffic uses TCP through the outbound proxy.");
+        }
+    } else {
+        for peer in &established {
+            if let Some(reason) = peer.fallback_reason.as_deref() {
+                summary.push(' ');
+                summary.push_str(&fallback_reason_sentence(&peer.name, reason));
+            }
+        }
+    }
     if relay_down && established.iter().any(over_relay) {
         return Check::warn(
             "path",
             format!("{summary} The relay did not answer, so the paths over it may no longer work."),
             String::from("Fix the relay check above first."),
-        );
+        )
+        .with_fallback_reasons(fallback_reasons);
+    }
+    if has_proxy {
+        return Check::ok("path", summary).with_fallback_reasons(fallback_reasons);
     }
     let relayed_past_probing: Vec<&PeerView> = established
         .iter()
@@ -1340,9 +1400,25 @@ fn path_check(snapshot: &DoctorSnapshot, registered: bool, relay_down: bool) -> 
                 relayed_past_probing.len()
             )
         };
-        return Check::warn("path", format!("{summary} {detail}"), hint);
+        return Check::warn("path", format!("{summary} {detail}"), hint)
+            .with_fallback_reasons(fallback_reasons);
     }
-    Check::ok("path", summary)
+    Check::ok("path", summary).with_fallback_reasons(fallback_reasons)
+}
+
+fn fallback_reason_sentence(peer: &str, reason: &str) -> String {
+    match reason {
+        "udp_blocked" => format!("For {peer}, outbound UDP is blocked."),
+        "direct_blackhole" => format!("For {peer}, the direct path stopped passing traffic."),
+        "direct_send_error" => format!("For {peer}, this host refused direct UDP packets."),
+        "hole_punch_timeout" => format!("For {peer}, a direct UDP connection timed out."),
+        "no_direct_candidates" => format!("For {peer}, no direct address is available to try."),
+        "initial_probing" => format!("For {peer}, Latchet is still trying a direct path."),
+        other => format!(
+            "For {peer}, traffic fell back to a relay ({}).",
+            other.replace('_', " ")
+        ),
+    }
 }
 
 fn is_managed_relay_path(path: &str) -> bool {
@@ -3570,6 +3646,7 @@ mod tests {
                     hint: format!(
                         "Check {mac_home_prefix}.latchet/node.key, /home/bob/.latchet/state.json, C:\\Users\\carol\\AppData\\Local\\Latchet, Bearer my-secret-jwt, http://alice:s3cr3t@127.0.0.1:8080, key {secret_hex}, and {pem}."
                     ),
+                    fallback_reasons: Vec::new(),
                 },
                 Check::ok("path", String::from("1 of 1 peer uses a relay.")),
             ],
@@ -4046,9 +4123,10 @@ mod tests {
         let relay = fake_relay().await;
         let relay_port = relay.rsplit_once(':').expect("relay port").1.to_owned();
 
-        // 1. Peer stuck on managed relay with fallback_reason -> Warn with reason + port hint.
-        let mut stuck = peer("db", Some("relay-tcp:r1"), &[]);
-        stuck.fallback_reason = Some(String::from("udp_blocked"));
+        // 1. Peer stuck on managed relay with fallback_reason -> Warn with plain-sentence reason,
+        // port hint, and structured snake_case reason preserved for --json.
+        let mut stuck = peer("db", Some("relay:r1"), &[]);
+        stuck.fallback_reason = Some(String::from("hole_punch_timeout"));
         let result = report(
             Inputs {
                 mode: String::from("daemon"),
@@ -4062,10 +4140,36 @@ mod tests {
         assert!(result.ok, "warn must keep Report.ok true: {result:?}");
         let path = find(&result, "path");
         assert_eq!(path.verdict, Verdict::Warn, "{path:?}");
-        assert!(path.message.contains("udp_blocked"), "{path:?}");
+        assert!(
+            path.message
+                .contains("For db, a direct UDP connection timed out."),
+            "text output must use plain sentences: {path:?}"
+        );
+        assert!(
+            !path.message.contains("hole_punch_timeout"),
+            "text output must not print internal reason names: {path:?}"
+        );
         assert!(path.hint.contains(&relay_port), "{path:?}");
+        assert_eq!(
+            path.fallback_reasons,
+            vec![PeerFallbackReason {
+                peer: String::from("db"),
+                reason: String::from("hole_punch_timeout"),
+            }]
+        );
+        let json = serde_json::to_value(&result).expect("report json");
+        let path_json = json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == "path")
+            .expect("path check in json");
+        assert_eq!(
+            path_json["fallback_reasons"],
+            serde_json::json!([{"peer": "db", "reason": "hole_punch_timeout"}])
+        );
 
-        // 2. Peer still in initial_probing on managed relay -> Ok.
+        // 2. Peer still in initial_probing on managed relay -> Ok with plain sentence, structured name in JSON.
         let mut probing = peer("db", Some("relay:r1"), &[]);
         probing.fallback_reason = Some(String::from("initial_probing"));
         let result = report(
@@ -4081,6 +4185,94 @@ mod tests {
         assert!(result.ok);
         let path = find(&result, "path");
         assert_eq!(path.verdict, Verdict::Ok, "{path:?}");
+        assert!(
+            path.message
+                .contains("For db, Latchet is still trying a direct path."),
+            "{path:?}"
+        );
+        assert!(
+            !path.message.contains("initial_probing"),
+            "text output must not print internal reason names: {path:?}"
+        );
+        assert_eq!(
+            path.fallback_reasons,
+            vec![PeerFallbackReason {
+                peer: String::from("db"),
+                reason: String::from("initial_probing"),
+            }]
+        );
+
+        // 3. Direct peer -> Ok and fallback_reasons omitted from JSON.
+        let direct = peer("db", Some("direct"), &[]);
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(registered(), vec![direct], vec![relay_view(&relay)]),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(result.ok);
+        let path = find(&result, "path");
+        assert_eq!(path.verdict, Verdict::Ok, "{path:?}");
+        let json = serde_json::to_value(&result).expect("report json");
+        let path_json = json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == "path")
+            .expect("path check in json");
+        assert!(
+            path_json.get("fallback_reasons").is_none(),
+            "empty fallback_reasons must be omitted in JSON: {path_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_check_passes_without_udp_hint_when_outbound_proxy_configured() {
+        let relay = fake_relay().await;
+        let mut relayed = peer("db", Some("relay-tcp:r1"), &[]);
+        relayed.fallback_reason = Some(String::from("udp_blocked"));
+        let mut snap = snapshot(registered(), vec![relayed], vec![relay_view(&relay)]);
+        snap.outbound_proxy = Some(String::from("http://127.0.0.1:8080"));
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let path = find(&result, "path");
+        assert_eq!(
+            path.verdict,
+            Verdict::Ok,
+            "TCP relay is expected with an outbound proxy: {path:?}"
+        );
+        assert!(
+            path.hint.is_empty(),
+            "must not suggest opening UDP ports when an outbound proxy is configured: {path:?}"
+        );
+        assert!(
+            path.message
+                .contains("Traffic uses TCP through the outbound proxy."),
+            "{path:?}"
+        );
+        assert!(
+            !path.message.contains("udp_blocked"),
+            "text output must not print internal reason names: {path:?}"
+        );
+        assert_eq!(
+            path.fallback_reasons,
+            vec![PeerFallbackReason {
+                peer: String::from("db"),
+                reason: String::from("udp_blocked"),
+            }]
+        );
     }
 
     #[test]
