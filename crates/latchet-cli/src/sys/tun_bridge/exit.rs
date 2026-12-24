@@ -5,15 +5,23 @@
 //! own default route wins, and installing it with a small one would also capture
 //! the daemon's transport and every more specific route the host has.
 //!
-//! On Linux the daemon uses policy routing instead, with two rules placed just
+//! On Linux the daemon uses policy routing instead, with rules placed just
 //! before the main table's own rule:
 //!
 //! 1. the main table, but none of its default routes (`suppress_prefixlength
 //!    0`): the LAN, other VPNs and every other specific route keep their path;
-//! 2. every packet without the daemon's socket mark goes to a table whose only
-//!    route is the default route into the TUN device.
+//! 2. packets from an address this machine has on the interface of its default
+//!    route use the main table: replies to connections from outside and the
+//!    connections that were open before;
+//! 3. every other packet without the daemon's socket mark goes to a table whose
+//!    only route is the default route into the TUN device.
 //!
-//! Packets of the daemon itself carry the mark, skip both rules and leave
+//! A new outgoing connection has no source address when the kernel first looks
+//! for its route, so it passes rule 2, enters the device and gets the device's
+//! address. Rule 2 also answers the reverse lookup of strict reverse path
+//! filtering, which asks for the way back from the machine's own address.
+//!
+//! Packets of the daemon itself carry the mark, skip rule 3 and leave
 //! through the host's default route. Rules of other software with a smaller
 //! preference number are evaluated first and keep priority.
 //!
@@ -38,12 +46,16 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::sys::host_net::{parse_netstat_routes, BsdRoute};
-use crate::tun::{CommandRunner, RouteTool};
+use crate::tun::{CommandOutput, CommandRunner, RouteTool};
 
 /// The routing table that holds the default route into the TUN device.
 pub const EXIT_TABLE: u32 = super::EXIT_MARK;
 /// Preference of the rule that lets the main table's specific routes win.
 pub const PREF_SPECIFIC: u32 = 32700;
+/// Preference of the rules that keep the machine's own addresses reachable.
+pub const PREF_SOURCE: u32 = 32705;
+/// Most addresses with such a rule: the kernel walks the rules one by one.
+pub const MAX_SOURCES: usize = 64;
 /// Preference of the rule that sends unmarked traffic to [EXIT_TABLE].
 pub const PREF_TUNNEL: u32 = 32710;
 /// Where macOS records the host routes that keep the transport out of the
@@ -184,6 +196,8 @@ impl ExitNode {
             };
         if !settled || due {
             self.apply(map, transport, runner);
+        } else {
+            self.rules.follow_addresses(runner);
         }
     }
 
@@ -339,6 +353,8 @@ pub struct ExitRules {
     mark: u32,
     tool: RouteTool,
     installed: bool,
+    /// Linux: the addresses that have a [PREF_SOURCE] rule.
+    sources: Vec<Ipv4Addr>,
     split: Split,
     /// Why the routing that was asked for is not in place.
     problem: Option<String>,
@@ -373,6 +389,7 @@ impl ExitRules {
             mark,
             tool,
             installed: false,
+            sources: Vec::new(),
             split: Split {
                 record,
                 ..Split::default()
@@ -384,7 +401,10 @@ impl ExitRules {
             return rules;
         }
         match tool {
-            RouteTool::Ip => rules.remove_policy(runner),
+            RouteTool::Ip => {
+                rules.sources = source_rules(runner);
+                rules.remove_policy(runner);
+            }
             RouteTool::Bsd => rules.remove_recorded(runner),
             // The exit node setting is refused where there is no exit routing.
             RouteTool::Netsh => {}
@@ -464,7 +484,9 @@ impl ExitRules {
         }
         match self.tool {
             RouteTool::Ip => {
-                if !self.installed {
+                if self.installed {
+                    self.follow_addresses(runner);
+                } else {
                     self.install_policy(runner);
                 }
             }
@@ -516,7 +538,46 @@ impl ExitRules {
         bypass
     }
 
+    /// Linux: gives a new address of this machine its rule and takes back the
+    /// rule of one that is gone. Without a default route the rules stay: the
+    /// link may come back with the same address.
+    fn follow_addresses(&mut self, runner: &dyn CommandRunner) {
+        if self.tool != RouteTool::Ip || !self.installed {
+            return;
+        }
+        let now = match host_sources(&self.device, runner) {
+            Ok(now) if now.is_empty() || now == self.sources => return,
+            Ok(now) => now,
+            Err(error) => {
+                warn!(%error, "this machine's addresses could not be read");
+                return;
+            }
+        };
+        let mut kept = Vec::new();
+        for address in &now {
+            if self.sources.contains(address) {
+                kept.push(*address);
+                continue;
+            }
+            match run(runner, "ip", &source_rule("add", *address)) {
+                Ok(()) => kept.push(*address),
+                Err(error) => warn!(%error, "connections to a new address may not be answered"),
+            }
+        }
+        for address in self.sources.iter().filter(|old| !now.contains(old)) {
+            let _ = run(runner, "ip", &source_rule("del", *address));
+        }
+        self.sources = kept;
+    }
+
     fn install_policy(&mut self, runner: &dyn CommandRunner) {
+        self.sources = match host_sources(&self.device, runner) {
+            Ok(sources) => sources,
+            Err(error) => {
+                self.fail(format!("this machine's addresses could not be read, and without them connections from outside would stop working: {error}"));
+                return;
+            }
+        };
         for args in self.add_commands() {
             if let Err(error) = run(runner, "ip", &args) {
                 self.fail(format!("its routing rules could not be installed: {error}"));
@@ -532,17 +593,19 @@ impl ExitRules {
         );
     }
 
-    fn remove_policy(&self, runner: &dyn CommandRunner) {
+    fn remove_policy(&mut self, runner: &dyn CommandRunner) {
         // Each command fails harmlessly when its rule or route is not there.
         for args in self.remove_commands() {
             let _ = run(runner, "ip", &args);
         }
+        self.sources.clear();
     }
 
-    /// The `ip` arguments that install the rules, in order.
-    pub fn add_commands(&self) -> Vec<Vec<String>> {
+    /// The `ip` arguments that install the rules. The tunnel rule is the last:
+    /// before it nothing changes its path.
+    fn add_commands(&self) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
-        vec![
+        let mut commands = vec![
             strings(&[
                 "route",
                 "replace",
@@ -562,35 +625,38 @@ impl ExitRules {
                 "suppress_prefixlength",
                 "0",
             ]),
-            strings(&[
-                "rule",
-                "add",
-                "pref",
-                &PREF_TUNNEL.to_string(),
-                "not",
-                "fwmark",
-                &format!("{:#x}", self.mark),
-                "table",
-                &table,
-            ]),
-        ]
+        ];
+        commands.extend(self.sources.iter().map(|from| source_rule("add", *from)));
+        commands.push(strings(&[
+            "rule",
+            "add",
+            "pref",
+            &PREF_TUNNEL.to_string(),
+            "not",
+            "fwmark",
+            &format!("{:#x}", self.mark),
+            "table",
+            &table,
+        ]));
+        commands
     }
 
-    /// The `ip` arguments that remove the rules again, in order.
-    pub fn remove_commands(&self) -> Vec<Vec<String>> {
+    /// The `ip` arguments that remove the rules again, the tunnel rule first.
+    fn remove_commands(&self) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
-        vec![
-            strings(&[
-                "rule",
-                "del",
-                "pref",
-                &PREF_TUNNEL.to_string(),
-                "not",
-                "fwmark",
-                &format!("{:#x}", self.mark),
-                "table",
-                &table,
-            ]),
+        let mut commands = vec![strings(&[
+            "rule",
+            "del",
+            "pref",
+            &PREF_TUNNEL.to_string(),
+            "not",
+            "fwmark",
+            &format!("{:#x}", self.mark),
+            "table",
+            &table,
+        ])];
+        commands.extend(self.sources.iter().map(|from| source_rule("del", *from)));
+        commands.extend([
             strings(&[
                 "rule",
                 "del",
@@ -610,7 +676,8 @@ impl ExitRules {
                 "table",
                 &table,
             ]),
-        ]
+        ]);
+        commands
     }
 
     fn install_split(&mut self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
@@ -832,10 +899,88 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
+/// The `ip` arguments that add or delete the rule of one own address.
+fn source_rule(action: &str, address: Ipv4Addr) -> Vec<String> {
+    strings(&[
+        "rule",
+        action,
+        "pref",
+        &PREF_SOURCE.to_string(),
+        "from",
+        &address.to_string(),
+        "table",
+        "main",
+    ])
+}
+
+/// The addresses with a [PREF_SOURCE] rule, which a killed daemon leaves
+/// behind. They are listed as `32705: from 192.0.2.7 lookup main`.
+fn source_rules(runner: &dyn CommandRunner) -> Vec<Ipv4Addr> {
+    let listed = read(runner, &["rule", "show"]).unwrap_or_default();
+    let prefix = format!("{PREF_SOURCE}:");
+    listed
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .filter_map(|rule| word_after(rule, "from")?.parse().ok())
+        .collect()
+}
+
+/// The addresses this machine has on the interfaces of its default routes,
+/// without `device`, which another program may have made the default.
+fn host_sources(device: &str, runner: &dyn CommandRunner) -> std::io::Result<Vec<Ipv4Addr>> {
+    // One line per route, or per next hop of a route with several.
+    let routes = read(runner, &["route", "show", "default"])?;
+    let mut interfaces: Vec<&str> = Vec::new();
+    for name in routes.lines().filter_map(|line| word_after(line, "dev")) {
+        if name != device && !interfaces.contains(&name) {
+            interfaces.push(name);
+        }
+    }
+    let mut found = Vec::new();
+    for name in interfaces {
+        let addresses = read(runner, &["addr", "show", "dev", name])?;
+        for address in addresses
+            .lines()
+            .filter_map(|line| word_after(line, "inet"))
+            .filter_map(|word| word.split('/').next()?.parse().ok())
+        {
+            if !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    if found.len() > MAX_SOURCES {
+        warn!(
+            addresses = found.len(),
+            "connections from outside only keep working on the first {MAX_SOURCES} addresses"
+        );
+        found.truncate(MAX_SOURCES);
+    }
+    Ok(found)
+}
+
+fn word_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut words = line.split_whitespace();
+    words.find(|word| *word == key)?;
+    words.next()
+}
+
+fn read(runner: &dyn CommandRunner, args: &[&str]) -> std::io::Result<String> {
+    checked(runner, "ip", &strings(args)).map(|output| output.stdout)
+}
+
 fn run(runner: &dyn CommandRunner, program: &str, args: &[String]) -> std::io::Result<()> {
+    checked(runner, program, args).map(|_| ())
+}
+
+fn checked(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[String],
+) -> std::io::Result<CommandOutput> {
     let output = runner.run(program, args)?;
     if output.success {
-        return Ok(());
+        return Ok(output);
     }
     Err(std::io::Error::other(format!(
         "{program} {} failed: {}",
@@ -850,7 +995,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::tun::CommandOutput;
     use latchet_proto::routes::RouteOut;
 
     #[derive(Default)]
@@ -971,7 +1115,10 @@ mod tests {
     /// removes exactly what it installed.
     #[test]
     fn the_rules_follow_the_exit_route_and_are_removed_again() {
-        let recorder = Recorder::default();
+        let recorder = Recorder {
+            lookups: vec![("default", "")],
+            ..Recorder::default()
+        };
         let mut rules = linux(&recorder, 0x4c54);
         // Leftovers of an earlier run are cleared first.
         assert_eq!(take(&recorder).len(), 3);
@@ -1001,12 +1148,134 @@ mod tests {
         assert!(!rules.installed());
     }
 
+    const HOST: [(&str, &str); 2] = [
+        (
+            "default",
+            "default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.7 metric 100\ndefault dev latchet0 metric 900\n",
+        ),
+        (
+            "eth0",
+            "2: eth0@if9: <BROADCAST,UP> mtu 1500\n    link/ether 02:42:ac:1e:00:28 brd ff:ff:ff:ff:ff:ff\n    inet 192.0.2.7/24 brd 192.0.2.255 scope global eth0\n    inet 198.51.100.8 peer 198.51.100.1/32 scope global secondary eth0\n    inet6 fe80::1/64 scope link\n",
+        ),
+    ];
+
+    /// Someone connected from outside keeps the connection: the machine's own
+    /// addresses get their rules before anything enters the tunnel and lose
+    /// them after. The address of the TUN device never gets one.
+    #[test]
+    fn own_addresses_stay_reachable_while_the_exit_is_on() {
+        let recorder = Recorder {
+            lookups: HOST.to_vec(),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 7);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        let calls = take(&recorder);
+        assert_eq!(
+            calls[2..4],
+            [
+                "ip rule add pref 32705 from 192.0.2.7 table main",
+                "ip rule add pref 32705 from 198.51.100.8 table main",
+            ]
+        );
+        assert!(calls[4].starts_with("ip rule add pref 32710"));
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        rules.set(false, &[], &recorder);
+        let calls = take(&recorder);
+        assert!(calls[0].starts_with("ip rule del pref 32710"));
+        assert_eq!(
+            calls[1..3],
+            [
+                "ip rule del pref 32705 from 192.0.2.7 table main",
+                "ip rule del pref 32705 from 198.51.100.8 table main",
+            ]
+        );
+        assert_eq!(calls.len(), 5, "{calls:?}");
+    }
+
+    /// A new lease or a second address gets its rule while the exit is on, and
+    /// only the difference is changed. A link that is down for a moment, or a
+    /// failed lookup, takes nothing away.
+    #[test]
+    fn the_address_rules_follow_the_machine() {
+        let mut recorder = Recorder {
+            lookups: HOST.to_vec(),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 7);
+        rules.set(true, &[], &recorder);
+        take(&recorder);
+        rules.follow_addresses(&recorder);
+        assert!(take(&recorder).is_empty());
+
+        recorder.lookups[1].1 = "    inet 198.51.100.8/24\n    inet 203.0.113.5/24\n";
+        rules.follow_addresses(&recorder);
+        assert_eq!(
+            take(&recorder),
+            [
+                "ip rule add pref 32705 from 203.0.113.5 table main",
+                "ip rule del pref 32705 from 192.0.2.7 table main",
+            ]
+        );
+        recorder.lookups[0].1 = "";
+        rules.follow_addresses(&recorder);
+        recorder.lookups.clear();
+        rules.follow_addresses(&recorder);
+        assert!(take(&recorder).is_empty());
+    }
+
+    /// The rules of a killed daemon name addresses the machine may no longer
+    /// have, so the next start reads them from the system.
+    #[test]
+    fn address_rules_of_a_killed_daemon_are_removed() {
+        let recorder = Recorder {
+            lookups: vec![(
+                "show",
+                "0:\tfrom all lookup local\n32705:\tfrom 192.0.2.99 lookup main\n32766:\tfrom all lookup main\n",
+            )],
+            ..Recorder::default()
+        };
+        linux(&recorder, 7);
+        let removed: Vec<String> = take(&recorder)
+            .into_iter()
+            .filter(|line| line.contains("32705"))
+            .collect();
+        assert_eq!(
+            removed,
+            ["ip rule del pref 32705 from 192.0.2.99 table main"]
+        );
+    }
+
+    /// Without knowing the machine's addresses the switch could lock its user
+    /// out, so nothing is installed. A machine with many has a bounded list.
+    #[test]
+    fn unknown_addresses_stop_the_switch_and_many_are_bounded() {
+        let recorder = Recorder::default();
+        let mut rules = linux(&recorder, 7);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        assert!(!rules.installed() && rules.problem.is_some());
+        assert!(take(&recorder).is_empty());
+
+        let many: String = (0..200)
+            .map(|n| format!("inet 198.51.100.{n}/24\n"))
+            .collect();
+        let recorder = Recorder {
+            lookups: vec![HOST[0], ("eth0", Box::leak(many.into_boxed_str()))],
+            ..Recorder::default()
+        };
+        let found = host_sources("latchet0", &recorder).expect("addresses");
+        assert_eq!(found.len(), MAX_SOURCES);
+    }
+
     /// Half-installed rules would send traffic to an empty table or skip the
     /// specific routes, so a failure removes everything again.
     #[test]
     fn a_failed_rule_leaves_nothing_behind() {
         let recorder = Recorder {
             fail_on: Some("rule add pref 32710"),
+            lookups: vec![("default", "")],
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 7);
@@ -1102,7 +1371,10 @@ mod tests {
     #[test]
     fn linux_removes_exit_routing_whose_device_is_gone() {
         let recorder = Recorder {
-            lookups: vec![("19540", "default dev latchet0 scope link \n")],
+            lookups: vec![
+                ("19540", "default dev latchet0 scope link \n"),
+                ("default", ""),
+            ],
             ..Recorder::default()
         };
         let mut rules = ExitRules::with_tool(
