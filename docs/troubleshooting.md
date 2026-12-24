@@ -665,22 +665,27 @@ limit of the delegable key.
 and another rule or route makes the destination visible to the source (otherwise
 the dial reports [`not_found`](#not_found)). A routed dial also reports it when no route of this node covers the target and
 port. A cross-organization connector also returns `policy_denied` when its gate
-refuses a routed request because no valid doubly signed authorization covers the
-source node's key, target and port, because the connector has not been given the
-file yet, because the authorization's `not_after` has passed (enforced on the
-connector's own clock with no grace window), or because one side published a
-revocation covering the authorization or vendor node key.
+refuses a routed request: no valid doubly signed authorization covers the source
+node's key, target and port (including when the file has not been delivered or
+was ignored because of an invalid structure, signature, network id or version),
+the authorization's `not_after` has passed (enforced on the connector's own
+clock with no grace window), one side published a revocation covering the
+authorization or vendor node key, the authorization's concurrent stream limit
+(`max_streams`) or new-stream rate limit (`max_new_streams_per_sec`) is
+exhausted, or the request is UDP to a routed address.
 
 **How to confirm.** Run `latchet events --json`; denied accesses appear with
 result `denied`. Check the active rules on the **Access** tab of the panel (or,
 on a self-hosted server, run
 `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
 `latchet doctor --json` reports a policy that relates this node to no peer. For
-a cross-organization connector, read the connector's local log line for the same
-time: it names the denial reason and, when one matched, the authorization id.
-Compare the authorization's `not_after` with the connector's current time, and
-check the revocation lists in the connector's revocation directory and their
-`list_version` against the connector's local log.
+a cross-organization connector, run it with `RUST_LOG=debug` to log gate
+refusals: the debug line reports the reason as `Subject` or `Limit` with no
+authorization id, and does not distinguish missing, expired or revoked. Check
+the authorization files in the connector's directory, compare each `not_after`
+with the connector's current time, and inspect the revocation lists in the
+connector's `customer/` and `vendor/` subdirectories and their `list_version`
+against `cross-org-state.json`.
 
 **What to do.** A standalone `doctor` check stops its node when it finishes.
 Ask an administrator for access. If the node that needs access runs a daemon,
@@ -693,7 +698,10 @@ the port and the source node's public key, then place it in the connector's
 authorization directory. An expired authorization cannot be renewed in place, so
 issue a new one with a valid time window before it is needed. If a revocation
 caused the denial, find out which side revoked and why; restoring access needs
-both sides to sign a new authorization.
+both sides to sign a new authorization. If `Limit` caused the denial, reduce
+concurrent streams or the connection rate (or issue a new authorization with
+higher limits); for UDP, use TCP because cross-organization authorizations cover
+only TCP services.
 
 ### `ambiguous_route`
 
@@ -1010,25 +1018,27 @@ ingress entries in this network.
 ### `invalid_argument`
 
 **When it appears.** A command line or SDK argument was rejected: an unknown
-value, an out-of-range number or a flag that does not apply. Cross-organization
-gate loading, object verification and approval-log recording also return
-`invalid_argument` when an authorization or revocation file has bad structure, a
-missing or invalid signature, a version at or below one already accepted,
-network ids that do not match the connector, missing or malformed pinned public
-key files, or more persisted revocation entries than the connector allows.
+value, an out-of-range number or a flag that does not apply. For
+cross-organization access, `invalid_argument` comes only from signing or
+recording an invalid object, and from loading the connector at startup (missing
+or malformed pinned public keys, unreadable directory, corrupt state file, or
+more persisted revocation entries than the connector allows). The connector
+silently ignores authorization and revocation files with an invalid structure,
+signature, network id or version, and discards reload errors after startup.
 
 **How to confirm.** Run the command with `--help` and compare the accepted
-values with what you passed. The message names the argument or failure. For
-cross-organization authorization or revocation files, compare the two public
-keys pinned on the connector or control plane with the origin of the file, check
-that the file was not edited after signing, and verify the connector directory
-contents.
+values with what you passed. The message names the argument or failure. When
+signing, recording, or starting a cross-organization connector fails, check the
+pinned public key files, the connector directory and `cross-org-state.json`, and
+verify that signed objects were not edited after signing.
 
 **What to do.** Pass a documented value and retry. For a rejected
-cross-organization file, have the sender re-sign the object and deliver it
-again; never edit a signed object by hand. If the connector exceeded its
-persisted revocation limit, contact both authorization publishers to provision a
-new connector and reissue the grants that should stay active.
+cross-organization object during signing or recording, have the sender re-sign
+the object and deliver it again; never edit a signed object by hand. For a
+connector startup failure, fix the pinned key files, directory or state file; if
+the connector exceeded its persisted revocation limit, contact both
+authorization publishers to provision a new connector and reissue the grants
+that should stay active.
 
 ### `not_running`
 

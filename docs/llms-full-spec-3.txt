@@ -686,11 +686,19 @@ signatures under their pinned customer/vendor public keys before appending
 `CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
 ([Approval log](spec/approvals.md) section 2).
 
-Routed requests denied by the cross-organization connector gate (for example,
-missing, expired, or revoked authorizations) return `policy_denied` on the wire
-and log the detailed denial reason locally on the connector. Object
-verification, connector gate load, and persisted revocation limit failures
-return `invalid_argument`. Both codes are defined in [Error codes](spec/errors.md).
+Routed requests refused by the cross-organization connector return
+`policy_denied` on the wire: missing, expired, or revoked authorizations,
+exhausted concurrent stream (`max_streams`) or new-stream rate
+(`max_new_streams_per_sec`) limits, and UDP requests to a routed address. For a
+gate refusal, the connector logs only at debug level (`RUST_LOG=debug`) with
+the reason `Subject` or `Limit` and no authorization id.
+
+The connector silently ignores authorization and revocation files with an
+invalid structure, signature, network id, or version, and discards reload
+errors after startup. `invalid_argument` is returned only when signing or
+recording fails, or when loading the connector at startup fails (pinned keys,
+directory, state file, or persisted revocation limit). Both codes are defined
+in [Error codes](spec/errors.md).
 
 ## 7. Names of the other organization
 
