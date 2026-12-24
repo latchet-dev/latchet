@@ -622,4 +622,3 @@ In-memory data store that speaks RESP.
 
 - There is no per-key authorization in the network layer: a peer allowed on 6379 gets the whole database, including FLUSHALL and CONFIG SET. Use Redis ACLs and a dedicated user for each allowed client.
 - Keep Sentinel, the cluster bus and the metrics exporter off the published port list.
-

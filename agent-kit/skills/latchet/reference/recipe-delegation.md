@@ -95,10 +95,10 @@ above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
 | Symptom | Cause | Fix |
 |---|---|---|
 | `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
-| `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | <!-- agent-only -->ask the human to create a delegable key; do not work around it<!-- /agent-only --><!-- human-only create a delegable key on the server --> |
+| `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | ask the administrator for a delegable key; do not work around it |
 | `delegation_tag_denied` (self-hosted) | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
 | `delegation_ttl_denied` (self-hosted) | the lifetime exceeds the scope | ask for a shorter lifetime |
-| `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or <!-- agent-only -->ask the human to raise the scope<!-- /agent-only --><!-- human-only raise the delegation scope on the server --> |
+| `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or ask the administrator for a key with a higher `--delegable-max-children` |
 | the child disappears while the task is still running | `node_ttl_seconds` expired, or a self-hosted orchestrator stopped | set `node_ttl_seconds` long enough for the task, and keep a self-hosted orchestrator alive |
 | the key appeared in a log or a commit | it was passed as an argument or printed | ask the administrator to revoke and replace the key. On a self-hosted server, the administrator removes the orchestrator to drop its children before replacing the key |
 
@@ -129,8 +129,8 @@ latchet-server --data /var/lib/latchet admin key create --tags orchestrator --re
 The administrator reviews the scope before passing `--yes-delegable`. Without that flag the command
 prompts on a terminal and rejects non-interactive runs. The holder can only
 narrow three limits: tags (`delegation_tag_denied`), child lifetime
-(`delegation_ttl_denied`) and live children (`delegation_limit`). State the
-consequences when proposing a delegable key: revoking the key does not remove an
+(`delegation_ttl_denied`) and live children (`delegation_limit`). Know what a delegable key
+means: revoking the key does not remove an
 already-joined orchestrator, and removing the orchestrator removes all of its
 children.<!-- agent-only --> See [Guardrails](guardrails.md).<!-- /agent-only -->
 

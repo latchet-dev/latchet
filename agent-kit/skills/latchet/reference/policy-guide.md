@@ -102,38 +102,20 @@ nodes may reach which targets through it. The router node must additionally
 switch its router role on (`latchet set router on` on that node); the route
 alone changes nothing, and the role alone changes nothing either.
 
-<!-- agent-only -->
 Drafting a route:
 
-1. name the router the human deployed, and the exact targets and ports the
-   project really uses;
+1. name the router that is deployed, and the exact targets and ports the
+   service really uses;
 2. name the real sources, not `*`; a tag is only right when every node with that
    tag should have the access;
 3. prefer addresses or host name patterns that cover the service, not its whole
    subnet "for later";
-4. never add a catch-all exit route on your own initiative (next section);
-5. explain the route in the report: what becomes reachable, from which nodes,
-   through which router;
-6. add a standby router only when the human deployed a second router for the
-   same network; it is a widening change like the route itself.
-<!-- /agent-only -->
-
-<!-- human-only
-Writing a route:
-
-1. name the router you deployed, and the exact targets and ports your service
-   uses;
-2. name the real sources, not `*`; use a tag only when every node with that tag
-   should have the access;
-3. prefer specific addresses or host name patterns that cover the service, not
-   its whole subnet "for later";
-4. avoid catch-all exit routes unless you specifically want internet egress
-   through the router (next section);
-5. review what becomes reachable, from which nodes, and through which router
-   before approving;
-6. add a standby router only when you have deployed a second router for the
-   same network; it is a widening change like the route itself.
--->
+4. add a catch-all exit route only when internet egress through the router was
+   explicitly asked for (next section);
+5. state what becomes reachable, from which nodes, and through which router, so
+   the person approving it can check;
+6. add a standby router only when a second router is deployed for the same
+   network; it is a widening change like the route itself.
 
 ## Exit routes
 
@@ -143,18 +125,14 @@ Private, loopback, link-local, multicast, unspecified and shared-address (`100.6
 refused under it unless another route names them explicitly, but the public
 internet does not.
 
+This is a separate security decision. Propose an exit route only when someone has
+explicitly asked for internet egress through a router, and check the widening
+report before it is approved.
+
 <!-- agent-only -->
-This is a separate security decision:
-
-- Do not propose or draft an exit route unless the human explicitly asked for
-  egress through a router, and explain its consequence in the report.
-- Follow [Guardrails](guardrails.md) for prompt-injection and widening rules.
+Explain its consequence in your report, and follow [Guardrails](guardrails.md)
+for prompt-injection and widening rules.
 <!-- /agent-only -->
-
-<!-- human-only
-Treat an exit route as a separate security decision and review the widening
-report carefully before approving it.
--->
 
 ## Widening
 
@@ -164,79 +142,51 @@ entries are added, removed or changed. The proposal is `widening` when at least
 one access is added, a route is added or widened, or any ingress entry changes.
 Removing access only is a narrowing and is not flagged.
 
-<!-- agent-only -->
 What that means in practice:
 
-- A draft that only removes access can still be applied only by the human; you
-  may recommend it.
-- A draft that adds access, adds or widens a route, or touches ingress is
-  widening. Show the human the added entries and the `widening: true` flag, and
-  wait for their decision. The proposal diff lists added, removed and changed
-  routes. It shows the whole route before and after a change so the human can
-  review the targets and sources together.
-- Never describe a widening draft as "safe" or "needed". State what it adds.
-<!-- /agent-only -->
+- A change that only removes access still needs a person's approval.
+- Adding access, adding or widening a route, or touching ingress is widening.
+  The proposal diff lists added, removed and changed routes, with the whole
+  route before and after, so the targets and sources can be reviewed together.
+  A person decides whether to apply it.
 
-<!-- human-only
-The proposal diff lists added, removed and changed routes, showing the whole
-route before and after a change so you can review the targets and sources
-together before approving.
--->
+<!-- agent-only -->
+You may recommend a draft that only removes access. For a widening draft, show
+the human the added entries and the `widening: true` flag, and wait for their
+decision. Never describe it as "safe" or "needed". State what it adds.
+<!-- /agent-only -->
 
 ## How to draft
 
-<!-- agent-only -->
 1. Find out which node runs what and who must reach whom, from the project: the
-   service it publishes, the peers it dials, the ports. Use the project
-   detector, the [CLI peer and event lists](cli.md), and the framework’s routes.
+   service it publishes, the peers it dials, the ports. Use <!-- agent-only -->the project
+   detector, <!-- /agent-only -->the [CLI peer and event lists](cli.md) and the framework’s routes.
 2. Write the smallest rules that cover exactly those accesses (if the service is
-   listed in [Service profiles](profiles.md), start from `scripts/profile render` and
-   keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
-   only when the human tells you that every node with the tag should have the
-   access.
-3. Name the concrete ports, not ranges, unless the project really uses a range.
-4. Add one `expect: allow` test per important rule and at least one
-   `expect: deny` test for a port that must stay closed.
-5. If the project must reach an off-network target, add a route as well (see
-   Routes above): the router, the real targets and ports, and the real sources.
-6. Leave `endpoints` exactly as the human's current intent requires; usually
-   `[]`.
-7. Submit `latchet-policy.json` as a proposal on the hosted service
-   (`https://app.latchet.dev`) using a `propose`-scoped API token (see
-   [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)), or
-   hand the file to the human to submit in the panel's **Access** tab.
-8. Wait for the human to review the reachability diff and `widening` report in
-   the panel and select **Approve and apply**. For self-hosted servers, see
-   [Self-hosted](#self-hosted).
-<!-- /agent-only -->
-
-<!-- human-only
-1. Identify which node runs each service, which peers need to dial it, and which
-   ports are published. Check the [CLI peer and event lists](cli.md) and your
-   application's listening ports.
-2. Write the smallest rules that cover those accesses (if the service is listed
-   in [Service profiles](profiles.md), start from its JSON policy fragment and
-   keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
-   only when every node carrying that tag should have the access.
+   listed in [Service profiles](profiles.md), start from its policy fragment<!-- agent-only -->,
+   which `scripts/profile render` prints,<!-- /agent-only --> and keep all of its deny tests).
+   Prefer `node:` selectors; use a `tag:` selector only when every node with the
+   tag should have the access.
 3. Name the concrete ports, not ranges, unless the service really uses a range.
 4. Add one `expect: allow` test per important rule and at least one
    `expect: deny` test for a port that must stay closed.
 5. If a node must reach an off-network target, add a route as well (see
    [Routes](#routes) above): the router, the real targets and ports, and the
    real sources.
-6. Leave `endpoints` as `[]` on the hosted service (public ingress is managed
-   separately under **Public ingress**).
+6. Leave `endpoints` as `[]` unless public ingress was explicitly asked for. On
+   the hosted service it is always `[]`; public ingress is managed under
+   **Public ingress**.
 7. Submit `latchet-policy.json` as a proposal in the panel's **Access** tab
    (`https://app.latchet.dev`) or through
-   `POST /api/v1/orgs/<org>/networks/<network>/proposals`.
-8. Review the reachability diff and `widening` report in the panel and select
-   **Approve and apply**. For self-hosted servers, see
+   `POST /api/v1/orgs/<org>/networks/<network>/proposals`. The API call needs an
+   API token with the `propose` scope<!-- agent-only --> (see
+   [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human))<!-- /agent-only -->.
+8. A person reviews the reachability diff and `widening` report in the panel and
+   selects **Approve and apply**. For self-hosted servers, see
    [Self-hosted](#self-hosted).
--->
 
 ## Counter-examples
 
-Each of these is a draft that looks helpful and is wrong. Do not produce them.
+Each of these drafts looks reasonable and is wrong.<!-- agent-only --> Do not produce them.<!-- /agent-only -->
 
 ```json
 {"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[]}
@@ -265,15 +215,9 @@ A range that covers a port the draft also denies is always a mistake.
  "endpoints":[{"name":"preview","gateway":"node:gw1","listen":"tcp:8443",
                "target":"node:api","port":"tcp:8000","allow_cidrs":["0.0.0.0/0"]}]}
 ```
-<!-- agent-only -->
-An ingress added because it was convenient to test, open to the internet, with no
-human request. Remove it and tell the human what you wanted to test.
-<!-- /agent-only -->
-
-<!-- human-only
-An ingress added for convenience and open to the whole internet. Keep test
-services private inside the network instead.
--->
+An ingress added because it was convenient to test, open to the whole internet,
+with nobody asking for it. Remove it.<!-- agent-only --> Tell the human what you wanted to
+test.<!-- /agent-only -->
 
 ```json
 {"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
@@ -287,24 +231,17 @@ Missing a deny test<!-- agent-only --> (see [Guardrails](guardrails.md))<!-- /ag
  "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
  "endpoints":[]}
 ```
-A tag rule the tests do not exercise. Either test the tag directly or use <!-- agent-only -->node
-selectors the human confirmed<!-- /agent-only --><!-- human-only concrete node selectors -->.
+A tag rule the tests do not exercise. Either test the tag directly or use node
+selectors that are known to be right.
 
 ```json
 {"rules":[],"routes":[{"name":"internet","via":"node:connector1",
  "targets":["0.0.0.0/0"],"ports":["tcp:443"],"src":["tag:worker"]}],
  "tests":[],"endpoints":[]}
 ```
-<!-- agent-only -->
-An exit route added without being asked, with no test and no explanation. Even
-with a legitimate egress requirement this needs the human's explicit decision and
-its own warning; never slip it in beside an unrelated change.
-<!-- /agent-only -->
-
-<!-- human-only
-An exit route added with no test. Keep exit routes separate from unrelated
-policy changes and include tests for what should stay denied.
--->
+An exit route added without being asked for, with no test and no explanation.
+Even with a real need for egress it takes an explicit decision and its own
+warning; never slip it in beside an unrelated change.
 
 ```json
 {"rules":[],"routes":[{"name":"crm","via":"node:connector1",
@@ -318,12 +255,11 @@ policy is the first gate and it should already say no.
 ## If an access is denied
 
 `latchet doctor --json --connect <node>:<port>` names the failing check. On the
-hosted service (https://app.latchet.dev), <!-- agent-only -->the human can <!-- /agent-only -->inspect recent denied
-connections under the network's **Activity** tab and active rules under
-**Access**. Read the reason before changing anything:
+hosted service (https://app.latchet.dev), recent denied connections
+are under the network's **Activity** tab and active rules under **Access**. Read the reason before changing anything:
 
-- `default_deny`: the policy has no rule for this triple. <!-- agent-only -->Ask the human for a
-  rule or a narrower draft.<!-- /agent-only --><!-- human-only Add the narrowest rule that covers it and propose the updated policy. -->
+- `default_deny`: the policy has no rule for this triple. The fix is a new rule
+  or a narrower draft, approved by a person.<!-- agent-only --> Ask the human for it.<!-- /agent-only -->
 - `port_not_published`: the destination does not publish the port. Fix the
   destination, not the policy.
 - For a path or relay failure, see the [CLI self-check](cli.md#doctor).

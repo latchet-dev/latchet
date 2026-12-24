@@ -57,10 +57,9 @@ version it has accepted, so an older one is refused after a restart.
 
 ## 3. Sign an authorization
 
-The `customer-connector` program used below is documented in
-`examples/customer-connector/README.md` and built from
-`examples/customer-connector/connector` (using
-`examples/customer-connector/connector/build.sh`).
+The `customer-connector` program used below is in
+`examples/customer-connector/connector`. Build it with
+`examples/customer-connector/connector/build.sh`.
 
 ```sh
 # The body: build it once from a JSON draft.
@@ -117,7 +116,6 @@ customer-connector revocation --draft rev.json --out rev.corev \
 Put the signed list into the connector's `customer/` or `vendor/`
 subdirectory. It takes effect once the file arrives; a lower list version is
 refused, and narrowing means signing a new authorization.
-
 
 ## Security rules
 

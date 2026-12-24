@@ -689,49 +689,56 @@ def error_codes_page(*, for_agents=False):
     return "".join(parts)
 
 
-def filter_audience(text, source):
-    """Strip agent-only blocks and unwrap human-only blocks for published docs."""
-    opens = text.count("<!-- agent-only -->")
-    closes = text.count("<!-- /agent-only -->")
-    if opens != closes:
-        raise SystemExit(
-            f"{source}: unmatched agent-only markers ({opens} open, {closes} close)"
-        )
-    if not opens and "<!-- human-only" not in text:
+AGENT_OPEN = "<!-- agent-only -->"
+AGENT_CLOSE = "<!-- /agent-only -->"
+# Also matches misspelled markers, which would otherwise publish their content.
+AUDIENCE_MARKER = re.compile(r"<!--[\s/]*(?:agent|human)[\s_-]*only[^\n]*?(?:-->|$)", re.I | re.M)
+
+
+def check_audience(text, source):
+    """Stops on a marker that is misspelled, nested or unpaired."""
+    expected = AGENT_OPEN
+    for match in AUDIENCE_MARKER.finditer(text):
+        if match[0] != expected:
+            line = text.count("\n", 0, match.start()) + 1
+            raise SystemExit(f"{source}:{line}: unexpected audience marker {match[0]!r}, expected {expected!r}")
+        expected = AGENT_CLOSE if expected == AGENT_OPEN else AGENT_OPEN
+    if expected == AGENT_CLOSE:
+        raise SystemExit(f"{source}: unclosed {AGENT_OPEN}")
+
+
+def filter_audience(text, source, *, for_agents=False):
+    """Drop agent-only blocks for readers; drop only the markers for agents."""
+    check_audience(text, source)
+    if for_agents:
+        for marker in (AGENT_OPEN, AGENT_CLOSE):
+            text = text.replace(marker + "\n", "").replace(marker, "")
         return text
-    # Strip block-level agent-only blocks along with one surrounding blank line when present.
-    text = re.sub(
-        r"(?ms)(?:\n^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*(?=\n\n)|"
-        r"^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*\n\n|"
-        r"^[ \t]*<!-- agent-only -->\n.*?^[ \t]*<!-- /agent-only -->[ \t]*\n?)",
-        "",
-        text,
-    )
-    text = re.sub(r"(?s)<!-- agent-only -->.*?<!-- /agent-only -->", "", text)
-    text = re.sub(
-        r"(?ms)^[ \t]*<!-- human-only\n(.*?)\n[ \t]*-->[ \t]*$",
-        r"\1",
-        text,
-    )
-    text = re.sub(r"<!-- human-only (.*?) -->", r"\1", text)
-    if "<!-- agent-only" in text or "<!-- /agent-only" in text or "<!-- human-only" in text:
-        raise SystemExit(f"{source}: unclosed or malformed audience marker remained after filtering")
-    return text
+    block = AGENT_OPEN + "\n.*?" + AGENT_CLOSE + "\n"
+    # A block between blank lines takes one of them with it.
+    text = re.sub(r"(?ms)(?<=\n\n)^" + block + r"\n", "", text)
+    text = re.sub(r"(?ms)^" + block, "", text)
+    text = re.sub("(?s)" + AGENT_OPEN + ".*?" + AGENT_CLOSE, "", text)
+    return text.rstrip("\n") + "\n"
 
 
-def reference_content(name, ref_texts=None):
+def reference_content(name, ref_texts=None, *, for_agents=False):
     """The text of one reference page; profiles, error-codes and footprint blocks are generated."""
     if name == "profiles.md":
-        return profiles_page(for_agents=False)
+        return profiles_page(for_agents=for_agents)
     if name == "error-codes.md":
-        return error_codes_page(for_agents=False)
+        return error_codes_page(for_agents=for_agents)
     if ref_texts is not None and name in ref_texts:
         return ref_texts[name]
     return read(REFERENCE_DIR + "/" + name)
 
 
-def generated_pages(ref_texts=None):
-    """Remap links from the skill layout to the documentation layout."""
+def generated_pages(ref_texts=None, *, for_agents=False):
+    """Remap links from the skill layout to the documentation layout.
+
+    for_agents gives the reference pages as agents read them, for the full-text
+    files: with agent-only blocks and without the wording changes for readers.
+    """
     source_to_page = {
         AGENT: "AGENT.md",
         SKILL: "skill/SKILL.md",
@@ -742,12 +749,13 @@ def generated_pages(ref_texts=None):
     reader_wording = read_json("scripts/reader-wording.json")
     for source, page in source_to_page.items():
         if page.startswith("reference/"):
-            text = reference_content(posixpath.basename(source), ref_texts)
-            text = filter_audience(text, source)
+            text = reference_content(posixpath.basename(source), ref_texts, for_agents=for_agents)
+            text = filter_audience(text, source, for_agents=for_agents)
         else:
             text = read(source)
 
-        for instruction, wording in reader_wording.get(posixpath.basename(source), {}).items():
+        wordings = {} if for_agents else reader_wording.get(posixpath.basename(source), {})
+        for instruction, wording in wordings.items():
             text = text.replace(instruction, wording)
 
         def link(match):
@@ -1525,7 +1533,8 @@ def outputs(staging=False):
     # and the files the render tool reads stay one source.
     files[PROFILES_PAGE] = profiles_page(for_agents=True)
     files[REFERENCE_DIR + "/error-codes.md"] = error_codes_page(for_agents=True)
-    full_outputs, listing = full_text_parts(files, ref_texts)
+    agent_pages = generated_pages(ref_texts, for_agents=True)
+    full_outputs, listing = full_text_parts({**files, **agent_pages}, ref_texts)
     files[page_source("llms.txt")] = build_llms_txt(listing, data, ref_texts)
     files.update(full_outputs)
     if not staging:

@@ -145,7 +145,7 @@ deny test:
 }
 ```
 
-Submit the draft as a proposal under **Access** in the panel or through the API, review the diff, and select **Approve and apply** (see [Policy guide](policy-guide.md#widening)).
+Submit the draft as a proposal under **Access** in the panel or through the API. A person reviews the diff and selects **Approve and apply** (see [Policy guide](policy-guide.md#how-to-draft)).
 
 ## 6. Verify
 
@@ -175,6 +175,6 @@ no join key or node state.
 | `undefined reference to 'fstat64'` (or `open64`, `mmap64`) when linking | the build image uses musl (Alpine) | build on a glibc image such as `golang:1.25-bookworm` |
 | `exec /app: no such file or directory` at start | the runtime image has no glibc (Alpine, `scratch`) | run on `debian:bookworm-slim` or another glibc image |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
-| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | add a rule for this source, destination and port under **Access** |
+| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | add a rule for this source, destination and port and have it approved; do not widen the bind or add a tunnel |
 | `port_not_published` | the destination does not publish the port | publish it on the destination, or dial the port it does serve |
 | the node changes name after a restart | no `StateDir`, so the identity is new each time | give the process a state directory outside the repository |

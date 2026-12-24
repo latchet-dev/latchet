@@ -54,7 +54,7 @@ exec latchet up --router --name connector1 --state-dir /var/lib/latchet/connecto
 
 ## Draft the route
 
-The customer's administrator proposes and applies the policy, not you. Write the
+The customer's administrator proposes and applies the policy. Write the
 draft with the narrowest targets that cover the services:
 
 ```json
@@ -72,8 +72,7 @@ draft with the narrowest targets that cover the services:
 }
 ```
 
-
-Review each part before proposing it:
+Check each part before the draft is proposed:
 
 - **targets**: the exact hosts, subnets or host name patterns the vendor needs.
   A whole `10.20.0.0/24` is only right when the vendor really addresses hosts

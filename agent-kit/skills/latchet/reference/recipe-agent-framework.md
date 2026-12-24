@@ -114,7 +114,8 @@ let base = format!("http://{}", forward.local_addr());
 ## Targets outside the network: let the proxy use the route
 
 When the model endpoint is inside a customer's network and reached through a
-connector node, write the route in the policy <!-- agent-only -->(the human approves it)<!-- /agent-only --><!-- human-only (and approve it under **Access**) --> and keep
+connector node, write the route in the policy, have a person
+approve it under **Access**, and keep
 the framework pointed at the endpoint's host name:
 
 ```python
@@ -140,8 +141,9 @@ through the named router.
   framework instead.
 - Do not add a direct `http://<public address>` fallback when the in-network call
   fails. A failure is a policy, route or publication problem; report it.
-- Never add a public ingress so a framework can reach a service from outside. <!-- agent-only -->If
-  the endpoint must be reachable from elsewhere, that is the human's decision.<!-- /agent-only --><!-- human-only Only add a public ingress when the endpoint is intentionally exposed outside the network. -->
+- Add a public ingress only when the service is meant to be reachable from
+  outside the network, not to get a framework working.<!-- agent-only --> That is the human's
+  decision.<!-- /agent-only -->
 
 ## Policy
 
@@ -170,7 +172,7 @@ an off-network endpoint, the access is a route instead of a rule; see
 | Symptom | Cause | Fix |
 |---|---|---|
 | `connect error` from the framework | the framework did not receive the proxy or the forward stopped | pass the proxy object or keep the forward handle alive for the client's lifetime |
-| a 403, `policy_denied` or `not_found` | no rule for caller → endpoint on the port | <!-- agent-only -->ask the human for a rule<!-- /agent-only --><!-- human-only add a rule for the caller and port under **Access** --> |
+| a 403, `policy_denied` or `not_found` | no rule for caller → endpoint on the port | add a rule for the caller and port; a person approves it |
 | `not_found` or a refused request through the proxy | the target is neither a member nor covered by a route | use a member name, or ask for a route; do not point the framework at the host network |
 | TLS errors on a plain in-network endpoint | the client forces `https://` | the endpoint is plain HTTP inside the network; use `http://` |
 | proxy 407 | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |
