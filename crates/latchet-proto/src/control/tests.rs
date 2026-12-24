@@ -1292,3 +1292,36 @@ fn peer_relay_punch_validates_kind_and_filters_unsafe_addrs() {
         assert!(bad_punch.validate().is_err(), "{bad} must be rejected");
     }
 }
+
+#[test]
+fn an_update_is_offered_only_for_a_newer_full_release() {
+    for (candidate, current, newer) in [
+        ("0.2.8", "0.2.7", true),
+        ("0.10.0", "0.9.9", true),
+        ("0.2.7", "0.2.7-rc.1", true),
+        ("0.2.7", "0.2.7", false),
+        ("0.2.6", "0.2.7", false),
+        ("0.2.8-rc.1", "0.2.7", false),
+        ("0.2", "0.1.0", false),
+    ] {
+        assert_eq!(
+            is_newer_release(candidate, current),
+            newer,
+            "{candidate} after {current}"
+        );
+    }
+    for bad in [
+        "",
+        "latest",
+        "0.2.7;reboot",
+        "0.2.7-",
+        "0.2.7 ",
+        "+0.2.7",
+        "0..7",
+        "0.2.7.1",
+        "0.2.7-\u{1b}[31m",
+    ] {
+        assert!(!is_release_version(bad), "{bad:?}");
+    }
+    assert!(is_release_version("0.2.7-rc.1"));
+}

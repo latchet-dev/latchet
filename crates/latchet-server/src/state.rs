@@ -6346,6 +6346,7 @@ fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, 
         notice: None,
         control_endpoints: advertised,
         network_name: None,
+        latest_version: Some(latchet_proto::naming::PRODUCT_VERSION.to_owned()),
     })
 }
 

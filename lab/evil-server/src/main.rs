@@ -542,6 +542,7 @@ impl MultihopHub {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         })
     }
 
@@ -926,6 +927,7 @@ async fn connection(
                     notice: None,
                     control_endpoints: None,
                     network_name: None,
+                    latest_version: None,
                 };
                 let response = Response::ok_with(id, &result).map_err(|error| error.to_string())?;
                 write_response(&mut write_half, response).await?;
