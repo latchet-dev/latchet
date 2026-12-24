@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::server_key::NextServerKey;
 use latchet_proto::control::Response;
