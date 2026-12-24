@@ -760,7 +760,6 @@ private final class LifecycleEventPuller<S: Sendable>: @unchecked Sendable {
     private var subscription: S?
     private var previous: Status?
     private var wasDown = false
-    private var lastWallMs: Int64 = 0
     private var pending: [NodeEvent] = []
     private var finished = false
 
@@ -807,7 +806,6 @@ private final class LifecycleEventPuller<S: Sendable>: @unchecked Sendable {
                 }
                 subscription = opened
                 let initial = try await fetchStatus()
-                lastWallMs = nowMs()
                 previous = initial
                 pending.append(.stateChanged(previous: nil, state: initial.state, status: initial))
                 if initial.state == "reconnecting" {
@@ -829,6 +827,9 @@ private final class LifecycleEventPuller<S: Sendable>: @unchecked Sendable {
         while !Task.isCancelled {
             var timedOut = false
             var raw: String?
+            // Take the wall-clock timestamp right before the native wait so
+            // work in the caller's loop body never counts as a process freeze.
+            let startedMs = nowMs()
             do {
                 raw = try await withTaskCancellationHandler {
                     try await nextRaw(sub, waitMs)
@@ -857,9 +858,7 @@ private final class LifecycleEventPuller<S: Sendable>: @unchecked Sendable {
                 throw error
             }
 
-            let now = nowMs()
-            let elapsed = now - lastWallMs
-            lastWallMs = now
+            let elapsed = nowMs() - startedMs
             // Wall time keeps running while the process is frozen; a monotonic clock may not.
             let resumed = elapsed > gapMs
             if resumed {

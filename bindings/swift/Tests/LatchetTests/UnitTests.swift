@@ -217,6 +217,78 @@ final class UnitTests: XCTestCase {
         }
     }
 
+    func testLifecycleEventStreamDoesNotEmitResumedOnSlowLoopBody() async throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var step = 0
+            var clockMs: Int64 = 1_000
+
+            func nextStep() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                let current = step
+                step += 1
+                return current
+            }
+
+            func advance(by ms: Int64) {
+                lock.lock()
+                clockMs += ms
+                lock.unlock()
+            }
+
+            func now() -> Int64 {
+                lock.lock()
+                defer { lock.unlock() }
+                return clockMs
+            }
+        }
+
+        let state = State()
+        let initial = try Status(
+            json: #"{"state":"registered","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":0,"delay_ms":0,"code":null}"#
+        )
+        let reconnecting = try Status(
+            json: #"{"state":"reconnecting","node_id":"id","name":"me","ip6":"fd00::1","network":null,"map_version":1,"peers":[],"stats":{},"attempt":1,"delay_ms":500,"code":"network"}"#
+        )
+        let statusIndex = State()
+        let stream = Node.makeEventStream(
+            interval: 0.25,
+            subscribe: { 1 },
+            next: { _, _ in
+                switch state.nextStep() {
+                case 0:
+                    state.advance(by: 10)
+                    return #"{"kind":"control","state":"reconnecting","attempt":1,"delay_ms":500,"code":"network"}"#
+                case 1:
+                    state.advance(by: 250)
+                    throw LatchetError(status: 3, json: #"{"code":"timeout","message":"idle","hint":""}"#)
+                default:
+                    return nil
+                }
+            },
+            closeStream: { _ in },
+            fetchStatus: {
+                statusIndex.nextStep() == 0 ? initial : reconnecting
+            },
+            isNodeClosed: { false },
+            nowMs: { state.now() }
+        )
+
+        var collected: [NodeEvent] = []
+        for try await event in stream {
+            collected.append(event)
+            // Simulate a slow caller loop body taking longer than gapMs (5s).
+            state.advance(by: 10_000)
+        }
+
+        XCTAssertFalse(
+            collected.contains { if case .resumed = $0 { return true } else { return false } },
+            "a slow loop body between waits must not be reported as .resumed: \(collected)"
+        )
+        XCTAssertEqual(collected.count, 3)
+    }
+
     func testLifecycleEventStreamRefreshesStatusAfterLaggedEvent() async throws {
         final class State: @unchecked Sendable {
             private let lock = NSLock()

@@ -516,7 +516,6 @@ class Node internal constructor(
             val gap = maxOf(waitMs.toLong() * 5, 5_000L)
             var previous: Status? = null
             var wasDown = false
-            var last = nowMs()
             try {
                 val initial = try {
                     fetchStatus()
@@ -532,6 +531,7 @@ class Node internal constructor(
 
                 while (!isNodeClosed()) {
                     var timedOut = false
+                    val started = nowMs()
                     val bytes = try {
                         next(subscription, waitMs)
                     } catch (e: LatchetException) {
@@ -544,9 +544,7 @@ class Node internal constructor(
                         }
                     }
 
-                    val now = nowMs()
-                    val elapsed = now - last
-                    last = now
+                    val elapsed = nowMs() - started
                     val resumed = elapsed > gap
                     if (resumed) {
                         emit(NodeEvent.Resumed(maxOf(0L, elapsed - waitMs)))

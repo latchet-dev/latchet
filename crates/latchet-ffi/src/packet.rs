@@ -965,6 +965,7 @@ fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
 /// Waits for a map change or a three-second status heartbeat.
 /// Call on a worker thread with the last map version seen by the host.
 /// On return, read status and apply the packet configuration if it changed.
+/// Returns a non-zero status once the node has stopped.
 #[no_mangle]
 pub extern "C" fn latchet_packet_wait(node: LatchetNode, version: u64) -> i32 {
     call(std::ptr::null_mut(), || {
@@ -972,10 +973,26 @@ pub extern "C" fn latchet_packet_wait(node: LatchetNode, version: u64) -> i32 {
         let mut events = node.events();
         // Subscribe before comparing so updates during settings installation
         // or before this wait cannot slip through.
-        if node.status().map_version == version {
-            runtime()?.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+        let status = node.status();
+        if matches!(status.state, latchet::ConnectionState::Stopped) {
+            return Err(FfiError::protocol(latchet::Error::new(
+                latchet::ErrorCode::Cancelled,
+                "The node has stopped.",
+            )));
+        }
+        if status.map_version == version {
+            let ended = runtime()?.block_on(async {
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(3), events.recv()).await,
+                    Ok(None)
+                )
             });
+            if ended {
+                return Err(FfiError::protocol(latchet::Error::new(
+                    latchet::ErrorCode::Cancelled,
+                    "The node has stopped.",
+                )));
+            }
         }
         Ok(())
     })

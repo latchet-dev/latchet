@@ -242,6 +242,62 @@ class UnitTest {
     }
 
     @Test
+    fun lifecycleEventFlowDoesNotEmitResumedOnSlowCollectorBody() = runBlocking {
+        val statusCalls = AtomicInteger(0)
+        val step = AtomicInteger(0)
+        val now = java.util.concurrent.atomic.AtomicLong(1_000L)
+        val initialStatus = Status(
+            state = "registered",
+            nodeId = "id",
+            name = "me",
+            ip6 = "fd00::1",
+            network = null,
+            mapVersion = 1,
+            peers = emptyList(),
+            stats = NodeStats(0, 0, 0, 0, 0),
+            attempt = 0,
+            delayMs = 0,
+            code = null,
+        )
+        val reconnectingStatus = initialStatus.copy(state = "reconnecting", attempt = 1, delayMs = 500, code = "network")
+
+        val collected = mutableListOf<NodeEvent>()
+        Node.eventFlow(
+            intervalMs = 250L,
+            subscribe = { 1L },
+            next = { _, _ ->
+                when (step.getAndIncrement()) {
+                    0 -> {
+                        now.addAndGet(10L)
+                        """{"kind":"control","state":"reconnecting","attempt":1,"delay_ms":500,"code":"network"}""".toByteArray()
+                    }
+                    1 -> {
+                        now.addAndGet(250L)
+                        throw LatchetException(STATUS_TIMEOUT, """{"code":"timeout","message":"idle","hint":""}""".toByteArray())
+                    }
+                    else -> null
+                }
+            },
+            closeStream = {},
+            fetchStatus = {
+                if (statusCalls.getAndIncrement() == 0) initialStatus else reconnectingStatus
+            },
+            isNodeClosed = { false },
+            nowMs = { now.get() },
+        ).collect { event ->
+            collected.add(event)
+            // Simulate a slow collector body taking longer than gap (5s).
+            now.addAndGet(10_000L)
+        }
+
+        assertTrue(
+            collected.none { it is NodeEvent.Resumed },
+            "a slow collector body must not emit Resumed: $collected",
+        )
+        assertEquals(3, collected.size)
+    }
+
+    @Test
     fun lifecycleEventFlowRefreshesStatusAfterLaggedEvent() = runBlocking {
         val statusCalls = AtomicInteger(0)
         val step = AtomicInteger(0)

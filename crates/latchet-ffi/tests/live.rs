@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_control::{Config as ControlConfig, ControlServer, Handler, NetmapPush, NetmapRequest};
 use latchet_core::tls::{Identity, NodeKey};
+#[cfg(feature = "packet")]
+use latchet_ffi::latchet_packet_wait;
 use latchet_ffi::{
     latchet_dial_udp_via, latchet_events_free, latchet_events_next, latchet_events_subscribe,
     latchet_listen, latchet_listener_free, latchet_node_free, latchet_routes_json,
@@ -138,10 +140,13 @@ impl Handler for MiniControlHandler {
         params: SetEndpointsParams,
     ) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
+        let mut endpoints = params.candidates;
+        endpoints.sort_by_key(|e| (e.kind.rank(), e.addr));
+        endpoints.dedup_by_key(|e| (e.kind.rank(), e.addr));
         {
             let mut st = self.state.lock().unwrap();
             if let Some(node) = st.nodes.get_mut(&node_id) {
-                node.endpoints = params.candidates;
+                node.endpoints = endpoints;
             }
         }
         self.bump();
@@ -154,10 +159,13 @@ impl Handler for MiniControlHandler {
         params: SetServicesParams,
     ) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
+        let mut services = params.services;
+        services.sort_by_key(|s| (s.proto, s.port));
+        services.dedup_by_key(|s| (s.proto, s.port));
         {
             let mut st = self.state.lock().unwrap();
             if let Some(node) = st.nodes.get_mut(&node_id) {
-                node.services = params.services;
+                node.services = services;
             }
         }
         self.bump();
@@ -578,6 +586,17 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
             .any(|k| k == "path" || k == "netmap" || k == "connection"),
         "expected at least one live node event, saw: {seen_kinds:?}"
     );
+
+    #[cfg(feature = "packet")]
+    {
+        // After shutdown, latchet_packet_wait must return a non-zero error
+        // status rather than STATUS_OK so a caller loop exits instead of spinning.
+        let status = latchet_packet_wait(client, 0);
+        assert_ne!(
+            status, STATUS_OK,
+            "latchet_packet_wait must not return STATUS_OK after shutdown"
+        );
+    }
 
     unsafe {
         latchet_events_free(events_handle);
