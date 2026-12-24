@@ -27,6 +27,7 @@ def load(name, filename):
 
 sync = load("site_sync", "site-sync.py")
 postbuild = load("site_postbuild", "site-postbuild.py")
+gendocs = load("gen_docs", "gen-docs.py")
 DIST = os.path.join(sync.ROOT, "target", "site")
 FRONT = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 
@@ -44,6 +45,28 @@ def run_sync(**kwargs):
     kwargs.setdefault("site_dir", site)
     sync.sync(**kwargs)
     return site
+
+
+class AudienceTests(unittest.TestCase):
+    OPEN, CLOSE = "<!-- agent-only -->", "<!-- /agent-only -->"
+
+    def test_readers_lose_agent_blocks_and_agents_lose_only_markers(self):
+        text = f"a {self.OPEN}inline{self.CLOSE}.\n\n{self.OPEN}\nblock\n{self.CLOSE}\n\nz\n"
+        self.assertEqual(gendocs.filter_audience(text, "x"), "a .\n\nz\n")
+        self.assertEqual(gendocs.filter_audience(text, "x", for_agents=True), "a inline.\n\nblock\n\nz\n")
+
+    def test_bad_markers_stop_the_generation(self):
+        for text in (
+            f"{self.OPEN}\nx\n",
+            f"x\n{self.CLOSE}\n",
+            f"{self.OPEN}\n{self.OPEN}\nx\n{self.CLOSE}\n{self.CLOSE}\n",
+            "<!--agent-only-->\nx\n<!--/agent-only-->\n",
+            "<!-- Agent-Only -->\nx\n",
+            "<!-- human-only\nx\n-->\n",
+        ):
+            for for_agents in (False, True):
+                with self.subTest(text=text), self.assertRaises(SystemExit):
+                    gendocs.filter_audience(text, "x", for_agents=for_agents)
 
 
 class CheckTests(unittest.TestCase):

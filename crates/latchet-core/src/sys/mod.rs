@@ -14,11 +14,11 @@
 //! Windows uses protected access control lists in place of POSIX modes.
 
 use std::collections::HashSet;
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 use std::time::Duration;
 
 #[cfg(feature = "daemon")]
@@ -34,7 +34,7 @@ pub(crate) struct Ipv6AddressFlags {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo sent from this host.
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpEchoOutcome {
     /// Round-trip time measured by this host.
@@ -44,7 +44,7 @@ pub struct IcmpEchoOutcome {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo or TTL-limited traceroute probe.
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmpProbeOutcome {
     /// The target itself answered with an ICMP echo reply.

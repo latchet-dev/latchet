@@ -38,7 +38,7 @@ libc = { workspace = true }
 default = []
 # Opt-in public ingress gateway server support for C ABI callers.
 gateway = ["latchet/gateway"]
-packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state"]
+packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state", "latchet-core/routed-icmp"]
 # Smaller flow tables for a memory-constrained packet tunnel provider.
 packet-extension = ["packet", "latchet-core/packet-extension"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.

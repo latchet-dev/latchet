@@ -55,6 +55,9 @@ request which applies (ask one concrete question only if it is still unclear):
 
 ## Where to read next
 
+Read [Guardrails](reference/guardrails.md) before changing anything. Its limits apply to every
+task below.
+
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](reference/workflow.md) |

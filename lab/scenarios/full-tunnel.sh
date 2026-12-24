@@ -348,7 +348,7 @@ while client pgrep -f '[l]atchet up --name ftclient' >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.25
 done
-left_rules="$(exit_rules)"
+left_rules="$(client ip -4 rule show 2>/dev/null | grep -E '^327(00|05|10):')"
 left_table="$(client ip -4 route show table "$TABLE" 2>/dev/null | tr -d '\r')"
 vpn_after="$(client ip -4 route get "$VPN_HOST" 2>/dev/null | head -1)"
 if [ -z "$left_rules" ] && [ -z "$left_table" ] && printf '%s' "$vpn_after" | grep -q 'dev ftvpn0'; then
