@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Pre-commit checks for latchet: formatting, license split, version parity,
+# and staged secret scanning. Enable with: make install-hooks
+set -euo pipefail
+
+require_cmd() {
+    local cmd="$1"
+    local hint="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        printf 'pre-commit: %s is not installed. %s\n' "$cmd" "$hint" >&2
+        exit 1
+    fi
+}
+
+require_cmd cargo "Install Rust from rust-toolchain.toml via rustup (see AGENTS.md)."
+require_cmd make "Install GNU Make from your system package manager."
+require_cmd python3 "Install Python 3.11 or newer."
+require_cmd gitleaks "Install gitleaks (see scripts/check.Dockerfile or https://github.com/gitleaks/gitleaks)."
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if ! cargo fmt --all -- --check; then
+    echo "pre-commit: formatting check failed. Run 'make fmt' (or 'cargo fmt --all') to fix." >&2
+    exit 1
+fi
+
+make licenses
+make versions
+
+if ! gitleaks git --staged --config .gitleaks.toml --no-banner --redact .; then
+    echo "pre-commit: staged secret scan failed. Remove the secret before committing." >&2
+    exit 1
+fi

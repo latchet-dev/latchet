@@ -135,6 +135,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 
 | Command | What it does |
 |---|---|
+| `make install-hooks` | point Git `core.hooksPath` to tracked `.githooks/` (`pre-commit`, `commit-msg`, `pre-push`) |
 | `make all` | build every crate and run every test |
 | `make check` | the gate a pull request must pass (see the `Makefile`) |
 | `make fmt`, `make clippy`, `make test`, `make deny` | single steps |

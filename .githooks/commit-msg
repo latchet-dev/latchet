@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Commit-msg check for latchet: require a DCO Signed-off-by trailer.
+# Enable with: make install-hooks
+set -euo pipefail
+
+msg_file="${1:-}"
+if [[ -z "$msg_file" || ! -f "$msg_file" ]]; then
+    echo "commit-msg: missing commit message file argument." >&2
+    exit 1
+fi
+
+if ! grep -qE '^Signed-off-by:[[:space:]]+.+[[:space:]]+<[^[:space:]<>]+@[^[:space:]<>]+>[[:space:]]*$' "$msg_file"; then
+    cat >&2 <<'EOF'
+commit-msg: missing Signed-off-by trailer.
+Every commit must include a Developer Certificate of Origin sign-off (see CONTRIBUTING.md).
+Run 'git commit -s' (or 'git commit --amend -s') to add the Signed-off-by line.
+EOF
+    exit 1
+fi

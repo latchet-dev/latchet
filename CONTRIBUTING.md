@@ -10,8 +10,20 @@ people and agents alike.
 
 ## Before you open a pull request
 
-1. Keep each pull request to one change, and say why it is needed.
-2. Run `make check` from the repository root and fix what it reports. It needs
+1. Enable the tracked Git hooks right after cloning:
+
+   ```sh
+   make install-hooks
+   ```
+
+   This sets `git config core.hooksPath .githooks`. The hooks enforce:
+
+   - `pre-commit`: `cargo fmt --all -- --check`, `make licenses`, `make versions`, and staged secret scanning with `gitleaks`.
+   - `commit-msg`: the `Signed-off-by` DCO trailer.
+   - `pre-push`: GitHub noreply author and committer emails, commit signatures, and `make lint-public`.
+
+2. Keep each pull request to one change, and say why it is needed.
+3. Run `make check` from the repository root and fix what it reports. It needs
    the tools listed in [AGENTS.md](AGENTS.md#build-and-check); without them,
    run it in the check image:
 
@@ -20,10 +32,10 @@ people and agents alike.
    docker run --rm -v "$PWD:/src" -w /src latchet-check make check
    ```
 
-3. If the change touches the control channel, the relay or the data path, run
+4. If the change touches the control channel, the relay or the data path, run
    the container lab too (`lab/build-image.sh`, then `lab/run-all.sh`, then
    `lab/down.sh`) and add a scenario under `lab/scenarios/` for a bug fix.
-4. List in the pull request the checks you ran and the ones you could not run.
+5. List in the pull request the checks you ran and the ones you could not run.
 
 The CI runs the same `make check`, the binding tests and the Windows and macOS
 integration tests on every pull request.

@@ -1,24 +1,28 @@
 # Build and verification entry points. Run from the repository root.
 #
-#   make all        build everything and run every test
-#   make check      the full gate a pull request must pass: license split,
-#                   public-content lint, docs site, vendored crates, size
-#                   budgets, versions, formatting, clippy, dependency policy,
-#                   tests, Windows cross-build
-#   make windows    cross-build the Windows targets (needs cargo-xwin)
-#   make android    cross-build the Android targets (needs the NDK; see
-#                   scripts/android-build.sh)
-#   make lab-image  build the lab container image
-#   make lab-up     start the lab topology
-#   make lab-all    run the lab and write target/lab-work-1/lab.json by default
-#   make bench      run the performance measurement
+#   make all           build everything and run every test
+#   make install-hooks configure git core.hooksPath to use tracked .githooks/
+#   make check         the full gate a pull request must pass: license split,
+#                      public-content lint, docs site, vendored crates, size
+#                      budgets, versions, formatting, clippy, dependency policy,
+#                      tests, Windows cross-build
+#   make windows       cross-build the Windows targets (needs cargo-xwin)
+#   make android       cross-build the Android targets (needs the NDK; see
+#                      scripts/android-build.sh)
+#   make lab-image     build the lab container image
+#   make lab-up        start the lab topology
+#   make lab-all       run the lab and write target/lab-work-1/lab.json by default
+#   make bench         run the performance measurement
 #
 # scripts/check.Dockerfile is an image with every tool make check needs.
 CARGO ?= cargo
 
-.PHONY: all build test check fmt fmt-check clippy deny windows android lab-image lab-up lab-down lab-all bench clean
+.PHONY: all install-hooks build test check fmt fmt-check clippy deny windows android lab-image lab-up lab-down lab-all bench clean
 
 all: build test
+
+install-hooks:
+	git config core.hooksPath .githooks
 
 build:
 	$(CARGO) build --workspace --all-targets
