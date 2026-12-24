@@ -113,6 +113,7 @@ fn compile_inner(
     let mut groups = Vec::with_capacity(grouped.len());
     let mut unscoped_indices = Vec::new();
     let mut unscoped_total_ports = 0usize;
+    let mut open_scope_ports: BTreeMap<NodeId, BTreeSet<PortSpec>> = BTreeMap::new();
     for ((sources, destinations), specs) in grouped {
         let mut ports = AllowList::canonicalise(specs);
         let scope = match destinations.as_slice() {
@@ -127,7 +128,30 @@ fn compile_inner(
         if ports.is_empty() {
             continue;
         }
-        // Scoped foreign destinations stay bounded by their share scope, so
+        // A scope of every port bounds nothing, and this network's rules end up
+        // in the map of a node in another network, which must stay valid
+        // whatever the policy says. No pair's list is longer than the number of
+        // different ranges in all rules for that node.
+        if let (Some(scope), [only]) = (scope, destinations.as_slice()) {
+            if scope.allows_all_tcp_udp() {
+                let known = open_scope_ports.entry(*only).or_default();
+                let added = ports
+                    .as_slice()
+                    .iter()
+                    .filter(|port| !known.contains(port))
+                    .count();
+                if known.len() + added > MAX_ALLOW_ENTRIES {
+                    if enforce_port_bound {
+                        if let Some((src, dst)) = first_non_self_pair(&sources, &destinations) {
+                            return Err(pair_over_bound_error(&index, src, dst)?);
+                        }
+                    }
+                    continue;
+                }
+                known.extend(ports.as_slice().iter().copied());
+            }
+        }
+        // Other foreign destinations stay bounded by their share scope, so
         // only unscoped groups participate in the per-pair entry bound check.
         if enforce_port_bound && scope.is_none() {
             if ports.len() > MAX_ALLOW_ENTRIES {

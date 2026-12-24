@@ -47,7 +47,7 @@ accepts, changes or ends one.
 |---|---|
 | `id` | Random identifier for the administration interface; never part of the link |
 | `X`, `S` | Sharer network and shared node |
-| `ports` | Scope: `1..64` single ports, each `tcp:<port>` or `udp:<port>` |
+| `ports` | Scope: `1..64` single ports, each `tcp:<port>` or `udp:<port>`, or `*` alone for every port `S` publishes |
 | `secret_hash` | `SHA-256` of the link secret; deleted when the share is accepted or ends |
 | `link_expires_at` | 7 days after creation |
 | `expires_at` | Optional end of the share |
@@ -57,9 +57,11 @@ accepts, changes or ends one.
 
 * `ports` defaults to the single ports `S` publishes when the share is created.
   It is a snapshot: a port published later is not shared until the sharer adds
-  it. Ranges and `*` MUST be refused, because a node can publish every local
-  port at once. A shared port stays shared when another service on `S` uses it
-  later.
+  it. A shared port stays shared when another service on `S` uses it later.
+* `*` follows what `S` publishes: a port published later is reachable for `Y`
+  too, also through `latchet expose add all`. It MUST be chosen explicitly, and
+  an interface that offers it says so. `S` still refuses every port it does not
+  publish. Port ranges MUST be refused.
 * The secret is 16 bytes from the operating system CSPRNG. It is carried in the
   fragment of the link and sent only in a request body, so it does not reach
   access logs. The control plane finds the share by the hash of the secret.
@@ -230,6 +232,10 @@ The receiving network chooses the names of foreign peers. `S` MUST NOT offer the
 name of a foreign peer with an empty `allow_out` to the rest of its machine: not
 in the hosts file, a resolver, or the rules of its local proxy.
 
+When the scope is `*`, the rules of `Y` for `S` may name at most 256 different
+ports and ranges. A policy above that is refused, and rules above it that were
+applied before the scope became `*` have no effect.
+
 `S` MUST NOT use multihop toward a foreign peer.
 
 ### 4.4 Delivery
@@ -368,7 +374,7 @@ network label of the foreign node.
 
 | Limit | Value |
 |---|---|
-| ports per share | 64 |
+| ports per share, unless it is `*` | 64 |
 | receiving networks per node | 8 |
 | unaccepted links per network | 64 |
 | accepted shares per network, in each direction | 256 |
