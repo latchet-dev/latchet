@@ -126,9 +126,16 @@ jobs:
           printf '%s' "$output" | grep -q 'OK (1 test)'
       - name: Measure (power modes and network recovery)
         if: ${{ inputs.suite == 'lifecycle' || inputs.suite == 'all' }}
+        env:
+          WINDOW_SECONDS: ${{ inputs.window_seconds }}
         run: |
           set -o pipefail
-          bindings/kotlin/lab/android-dev-suite.sh "${{ inputs.window_seconds }}" 2>&1 | tee "$RUNNER_TEMP/android-lifecycle.log"
+          WINDOW_SECONDS="${WINDOW_SECONDS:-600}"
+          if [[ ! "$WINDOW_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid window_seconds: %s. Pass a positive integer.\n' "$WINDOW_SECONDS" >&2
+            exit 1
+          fi
+          bindings/kotlin/lab/android-dev-suite.sh "$WINDOW_SECONDS" 2>&1 | tee "$RUNNER_TEMP/android-lifecycle.log"
           {
             echo "### Android emulator power and recovery"
             echo '```'
