@@ -26,10 +26,12 @@ jobs:
         with:
           components: clippy
           targets: aarch64-unknown-linux-gnu,riscv64gc-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: bindings/go/go.sum
       - name: Cross toolchains for the arm64 and riscv64 archives
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu
       - name: Header is current
@@ -61,10 +63,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: bindings/go/go.sum
       - name: Vet and build for every platform
         run: |
           cd bindings/go
@@ -112,7 +116,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: bindings/go/go.sum
       - name: Tests
         shell: bash
         run: |
@@ -126,10 +131,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: bindings/go/go.sum
       - name: Header is current
         run: scripts/gen-ffi-header.sh --check
       - name: Build the archive for this Mac
@@ -157,6 +164,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the static library
         run: cargo build --release --target x86_64-pc-windows-msvc -p latchet-ffi
       - name: Find the system libraries the archive needs
@@ -209,6 +217,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the archive
         run: bindings/go/build.sh
       - name: Sizes of the base and the packet archive
@@ -238,6 +247,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          key: reproduce-registry
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: go-lib-linux_amd64
@@ -258,7 +271,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
-          cache: false
+          cache: true
+          cache-dependency-path: bindings/go/go.sum
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: go-lib-*

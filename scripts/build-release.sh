@@ -103,9 +103,11 @@ in_build_image() {
     if [ -n "$commit" ]; then
         flags+=(-e "LATCHET_BUILD_COMMIT=$commit")
     fi
+    local cargo_registry="${BUILD_IMAGE_CARGO_REGISTRY:-latchet-cargo-registry}"
+    local cargo_git="${BUILD_IMAGE_CARGO_GIT:-latchet-cargo-git}"
     docker run --rm -v "$ROOT":/work -w /work \
-        -v latchet-cargo-registry:/usr/local/cargo/registry \
-        -v latchet-cargo-git:/usr/local/cargo/git \
+        -v "$cargo_registry:/usr/local/cargo/registry" \
+        -v "$cargo_git:/usr/local/cargo/git" \
         -e CARGO_TARGET_DIR="$target_dir" \
         ${flags[@]+"${flags[@]}"} -e RELEASE_COPY_DIR="${RELEASE_COPY_DIR:-}" \
         -e CARGO_TERM_COLOR=never "$image" "$@"

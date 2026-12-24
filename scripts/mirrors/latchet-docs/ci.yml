@@ -27,9 +27,18 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Cache gitleaks binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/public-tools
+          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-v8.24.3
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          GOBIN="$RUNNER_TEMP/public-tools" go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          if [ ! -x "$RUNNER_TEMP/public-tools/gitleaks" ]; then
+            GOBIN="$RUNNER_TEMP/public-tools" go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          fi
           echo "$RUNNER_TEMP/public-tools" >> "$GITHUB_PATH"
       - run: make check
