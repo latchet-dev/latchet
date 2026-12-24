@@ -16,6 +16,16 @@ set -uo pipefail
 
 VERSION="${1:?usage: scripts/verify-release.sh VERSION [GO_VERSION]}"
 GO_VERSION="${2:-$VERSION}"
+SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+validate_version() {
+    local label="$1" value="$2"
+    if [[ "$value" == *$'\n'* || ! "$value" =~ $SEMVER_RE ]]; then
+        printf 'verify-release: invalid %s: %s (expected semantic version such as 0.2.6 or 0.2.6-rc.1)\n' "$label" "$value" >&2
+        exit 1
+    fi
+}
+validate_version VERSION "$VERSION"
+validate_version GO_VERSION "$GO_VERSION"
 GET="${LATCHET_GET:-https://get.latchet.dev}"
 DOCS="${LATCHET_DOCS:-https://docs.latchet.dev}"
 APP="${LATCHET_APP:-https://app.latchet.dev}"
@@ -26,6 +36,28 @@ check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else
 body_is() { [ "$(curl -fsS --max-time 20 "$1")" = "$2" ]; }
 has() { curl -fsS --max-time 20 -o /dev/null "$1"; }
 json_field() { curl -fsS --max-time 20 "$1" | python3 -c "import json,sys; d=json.load(sys.stdin); print($2)"; }
+body_has_line() {
+    local body
+    body="$(curl -fsS --max-time 20 "$1")" || return 1
+    grep -Fqx -- "$2" <<<"$body"
+}
+body_contains() {
+    local body
+    body="$(curl -fsS --max-time 20 "$1")" || return 1
+    grep -Fq -- "$2" <<<"$body"
+}
+bodies_equal() {
+    local a b
+    a="$(curl -fsS --max-time 20 "$1")" || return 1
+    b="$(curl -fsS --max-time 20 "$2")" || return 1
+    [ "$a" = "$b" ]
+}
+sha256_matches() {
+    local sums_url="$1" file_url="$2" name="$3" want got
+    want="$(curl -fsS --max-time 20 "$sums_url" | awk -v name="$name" '$2 == name {print $1}')" || return 1
+    got="$(curl -fsS --max-time 20 "$file_url" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 1
+    [ -n "$want" ] && [ "$want" = "$got" ]
+}
 
 # Registries.
 for crate in latchet-proto latchet-core latchet; do
@@ -61,37 +93,34 @@ fi
 # Go: the proxy's latest is this release, and a program links against it the way a user builds.
 [ "$(json_field https://proxy.golang.org/latchet.dev/latchet/@latest 'd["Version"]')" = "v$GO_VERSION" ] \
     && ok "Go proxy latest is v$GO_VERSION" || bad "Go proxy latest is v$GO_VERSION"
-check "go get latchet.dev/latchet@v$GO_VERSION builds and links" docker run --rm golang:1.24 sh -c "
+check "go get latchet.dev/latchet@v$GO_VERSION builds and links" docker run --rm golang:1.24 sh -c '
     mkdir /t && cd /t && go mod init t >/dev/null 2>&1 &&
-    printf 'package main\nimport (\"fmt\"; _ \"latchet.dev/latchet\")\nfunc main(){fmt.Println(1)}\n' > main.go &&
-    go get latchet.dev/latchet@v$GO_VERSION && go build -o x . && ./x"
+    printf "package main\nimport (\"fmt\"; _ \"latchet.dev/latchet\")\nfunc main(){fmt.Println(1)}\n" > main.go &&
+    go get "latchet.dev/latchet@v$1" && go build -o x . && ./x' _ "$GO_VERSION"
 
 # Download site: the root points at this release, and its versioned copies exist.
 if [ "${SKIP_SITES:-0}" != 1 ]; then
 check "$GET/latest is $VERSION" body_is "$GET/latest" "$VERSION"
-check "$GET/VERSION names $VERSION" sh -c "curl -fsS '$GET/VERSION' | grep -qx 'version $VERSION'"
-check "$GET/provenance.json is $VERSION" sh -c "curl -fsS '$GET/provenance.json' | grep -q '\"version\": \"$VERSION\"'"
-check "$GET/SHA256SUMS equals $VERSION/SHA256SUMS" sh -c "[ \"\$(curl -fsS '$GET/SHA256SUMS')\" = \"\$(curl -fsS '$GET/$VERSION/SHA256SUMS')\" ]"
+check "$GET/VERSION names $VERSION" body_has_line "$GET/VERSION" "version $VERSION"
+check "$GET/provenance.json is $VERSION" body_contains "$GET/provenance.json" "\"version\": \"$VERSION\""
+check "$GET/SHA256SUMS equals $VERSION/SHA256SUMS" bodies_equal "$GET/SHA256SUMS" "$GET/$VERSION/SHA256SUMS"
 for file in SHA256SUMS.sig VERSION provenance.json k8s.yaml; do
     check "$GET/$VERSION/$file" has "$GET/$VERSION/$file"
 done
 # Releases up to 0.2.5 were published without an SBOM.
 if python3 -c 'import sys; sys.exit(tuple(map(int, sys.argv[1].split("-")[0].split("."))) <= (0, 2, 5))' "$VERSION"; then
     sbom="latchet-$VERSION.cdx.json"
-    check "$GET/$VERSION/$sbom matches its SHA256SUMS line" sh -c "
-        want=\$(curl -fsS '$GET/$VERSION/SHA256SUMS' | awk -v name='$sbom' '\$2 == name {print \$1}') &&
-        got=\$(curl -fsS '$GET/$VERSION/$sbom' | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') &&
-        [ -n \"\$want\" ] && [ \"\$want\" = \"\$got\" ]"
+    check "$GET/$VERSION/$sbom matches its SHA256SUMS line" sha256_matches "$GET/$VERSION/SHA256SUMS" "$GET/$VERSION/$sbom" "$sbom"
     check "$GET/$sbom" has "$GET/$sbom"
 fi
 check "$GET/sdk/$VERSION/SHA256SUMS" has "$GET/sdk/$VERSION/SHA256SUMS"
 check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
-check "get.sh installs $VERSION" sh -c "curl -fsS '$GET/get.sh' | grep -q 'SHA256SUMS'"
+check "get.sh installs $VERSION" body_contains "$GET/get.sh" 'SHA256SUMS'
 
 # Docs site.
 # The install page pins the Go module to the release; llms.txt only names the
 # version the footprint was measured on.
-check "$DOCS/reference/install-sdk.md pins $VERSION" sh -c "curl -fsS '$DOCS/reference/install-sdk.md' | grep -q 'latchet.dev/latchet@v$VERSION'"
+check "$DOCS/reference/install-sdk.md pins $VERSION" body_contains "$DOCS/reference/install-sdk.md" "latchet.dev/latchet@v$VERSION"
 
 # Hosted panel: nodes older than the release get an update prompt only once the
 # panel recommends it.

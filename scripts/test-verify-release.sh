@@ -1,0 +1,228 @@
+#!/bin/sh
+# Regression tests for scripts/go-module-version.sh and scripts/verify-release.sh.
+# Verifies valid semver handling (including the 0.2.0 -> 0.2.1 mapping and
+# prerelease suffixes), rejection of malformed and shell-metacharacter inputs,
+# positional argument passing to docker sh -c, and literal dot matching.
+# Usage: sh scripts/test-verify-release.sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+pass() { printf 'PASS %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; failures=$((failures + 1)); }
+
+# 1. scripts/go-module-version.sh: valid inputs and mappings.
+gmv_ok() {
+    label=$1; input=$2; want=$3
+    if got=$(sh "$here/go-module-version.sh" "$input" 2>&1) && [ "$got" = "$want" ]; then
+        pass "go-module-version: $label"
+    else
+        fail "go-module-version: $label: got '${got:-}', expected '$want'"
+    fi
+}
+
+gmv_ok 'plain semver' '0.2.6' '0.2.6'
+gmv_ok 'leading v' 'v0.2.6' '0.2.6'
+gmv_ok 'prerelease' '0.2.6-rc.1' '0.2.6-rc.1'
+gmv_ok 'leading v prerelease' 'v0.2.6-rc.1' '0.2.6-rc.1'
+gmv_ok 'mapped 0.2.0 -> 0.2.1' '0.2.0' '0.2.1'
+gmv_ok 'mapped v0.2.0 -> 0.2.1' 'v0.2.0' '0.2.1'
+
+# 2. scripts/go-module-version.sh: invalid inputs and metacharacter payloads.
+pwn="$work/pwn"
+gmv_bad() {
+    label=$1; input=$2
+    rm -f "$pwn"
+    rc=0
+    out=$(sh "$here/go-module-version.sh" "$input" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] && [ ! -e "$pwn" ]; then
+        pass "go-module-version rejects: $label"
+    else
+        fail "go-module-version rejects: $label: rc=$rc pwn=$([ -e "$pwn" ] && echo yes || echo no) out=$out"
+    fi
+}
+
+nl='
+'
+gmv_bad 'empty string' ''
+gmv_bad 'double leading v' 'vv0.2.6'
+gmv_bad 'missing patch' '0.2'
+gmv_bad 'trailing dash' '0.2.6-'
+gmv_bad 'semicolon injection' "0.2.6;touch $pwn"
+gmv_bad 'command substitution' "0.2.6\$(touch $pwn)"
+gmv_bad 'backtick injection' "0.2.6\`touch $pwn\`"
+gmv_bad 'single-quote injection' "0.2.6' && touch $pwn #"
+gmv_bad 'double-quote injection' "0.2.6\" && touch $pwn #"
+gmv_bad 'newline second version' "0.2.6${nl}0.2.7"
+gmv_bad 'newline injection' "0.2.6${nl}touch $pwn"
+
+# 3. scripts/verify-release.sh: rejects invalid VERSION and GO_VERSION before
+#    calling any external command.
+mkdir -p "$work/tripwire"
+for tool in curl docker gh; do
+    cat > "$work/tripwire/$tool" <<'TRIP'
+#!/bin/sh
+: > "$TRIP_HIT"
+exit 1
+TRIP
+    chmod +x "$work/tripwire/$tool"
+done
+
+vr_bad() {
+    label=$1; ver=$2; gover=${3:-}
+    rm -f "$pwn" "$work/trip-hit"
+    rc=0
+    if [ -n "$gover" ]; then
+        out=$(env PATH="$work/tripwire:$PATH" TRIP_HIT="$work/trip-hit" bash "$here/verify-release.sh" "$ver" "$gover" 2>&1) || rc=$?
+    else
+        out=$(env PATH="$work/tripwire:$PATH" TRIP_HIT="$work/trip-hit" bash "$here/verify-release.sh" "$ver" 2>&1) || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && [ ! -e "$pwn" ] && [ ! -e "$work/trip-hit" ]; then
+        pass "verify-release rejects: $label"
+    else
+        fail "verify-release rejects: $label: rc=$rc pwn=$([ -e "$pwn" ] && echo yes || echo no) trip=$([ -e "$work/trip-hit" ] && echo yes || echo no) out=$out"
+    fi
+}
+
+vr_bad 'leading v in VERSION' 'v0.2.6'
+vr_bad 'leading v in GO_VERSION' '0.2.6' 'v0.2.6'
+vr_bad 'semicolon in VERSION' "0.2.6;touch $pwn"
+vr_bad 'command substitution in VERSION' "0.2.6\$(touch $pwn)"
+vr_bad 'single-quote in VERSION' "0.2.6' && touch $pwn #"
+vr_bad 'double-quote in VERSION' "0.2.6\" && touch $pwn #"
+vr_bad 'newline in VERSION' "0.2.6${nl}touch $pwn"
+vr_bad 'semicolon in GO_VERSION' '0.2.6' "0.2.6;touch $pwn"
+vr_bad 'double-quote in GO_VERSION' '0.2.6' "0.2.6\" && touch $pwn #"
+vr_bad 'newline in GO_VERSION' '0.2.6' "0.2.6${nl}0.2.7"
+
+# 4. scripts/verify-release.sh: valid inputs with stubbed curl, docker, and gh.
+mkdir -p "$work/stub"
+sbom_body='{"bomFormat":"CycloneDX"}'
+sbom_sha=$(printf '%s' "$sbom_body" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+
+cat > "$work/stub/curl" <<'CURL'
+#!/bin/sh
+out=
+url=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift ;;
+        -A|--max-time) shift ;;
+        http*) url=$1 ;;
+    esac
+    shift
+done
+body=
+case $url in
+    https://crates.io/api/v1/crates/*)
+        body="{\"crate\":{\"max_version\":\"$FAKE_VER\"}}" ;;
+    https://pypi.org/pypi/latchet/json)
+        body="{\"info\":{\"version\":\"$FAKE_VER\"}}" ;;
+    https://pypi.org/pypi/latchet/*/json)
+        body='{"urls":[{"filename":"a-musllinux_1_2_x86_64.whl"},{"filename":"b-musllinux_1_2_aarch64.whl"},{"filename":"3"},{"filename":"4"},{"filename":"5"},{"filename":"6"},{"filename":"7"},{"filename":"8"},{"filename":"9"},{"filename":"10"}]}' ;;
+    https://registry.npmjs.org/*)
+        body='{}' ;;
+    https://proxy.golang.org/latchet.dev/latchet/@latest)
+        body="{\"Version\":\"v$FAKE_GOVER\"}" ;;
+    http://get.test/latest)
+        body="$FAKE_VER" ;;
+    http://get.test/VERSION)
+        body="${FAKE_VERSION_LINE:-version $FAKE_VER}" ;;
+    http://get.test/provenance.json)
+        body="{\"version\": \"$FAKE_VER\"}" ;;
+    http://get.test/SHA256SUMS|http://get.test/*/SHA256SUMS)
+        body="$FAKE_SBOM_SHA  latchet-$FAKE_VER.cdx.json" ;;
+    http://get.test/*/latchet-*.cdx.json)
+        body="$FAKE_SBOM_BODY" ;;
+    http://get.test/get.sh)
+        body='# SHA256SUMS' ;;
+    http://get.test/*)
+        body='ok' ;;
+    http://docs.test/reference/install-sdk.md)
+        body="go get latchet.dev/latchet@v$FAKE_VER" ;;
+    http://app.test/api/v1/meta/release)
+        body="{\"recommended_node_version\":\"$FAKE_VER\",\"docker_image\":\"ghcr.io/latchet-dev/latchet:$FAKE_VER\"}" ;;
+    *)
+        exit 22 ;;
+esac
+if [ -n "$out" ]; then
+    printf '%s' "$body" > "$out"
+else
+    printf '%s' "$body"
+fi
+CURL
+
+cat > "$work/stub/docker" <<'DOCKER'
+#!/bin/sh
+# Record the golang:1.24 invocation arguments one per line for inspection.
+if [ "${1:-}" = run ] && [ "${3:-}" = golang:1.24 ]; then
+    : > "$DOCKER_ARGS_FILE"
+    for arg in "$@"; do
+        printf '%s\n' "$arg" >> "$DOCKER_ARGS_FILE"
+    done
+fi
+exit 0
+DOCKER
+
+cat > "$work/stub/gh" <<'GH'
+#!/bin/sh
+exit 0
+GH
+
+chmod +x "$work/stub/curl" "$work/stub/docker" "$work/stub/gh"
+
+# Happy path with SKIP_SITES=0.
+rm -f "$work/docker-args"
+if out=$(env PATH="$work/stub:$PATH" \
+    LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
+    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
+    DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
+    bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1); then
+    pass 'verify-release accepts valid 0.2.6 with SKIP_SITES=0'
+else
+    fail "verify-release accepts valid 0.2.6 with SKIP_SITES=0: $out"
+fi
+
+# Confirm docker sh -c passes GO_VERSION as a positional argument after _ and
+# does not interpolate 0.2.6 into the script body.
+if [ -f "$work/docker-args" ] &&
+    grep -Fqx '0.2.6' "$work/docker-args" &&
+    grep -Fqx '_' "$work/docker-args" &&
+    grep -Fq 'latchet.dev/latchet@v$1' "$work/docker-args" &&
+    ! grep -Fq 'latchet.dev/latchet@v0.2.6' "$work/docker-args"; then
+    pass 'verify-release passes GO_VERSION positionally to docker sh -c'
+else
+    fail "verify-release docker sh -c args unexpected: $(cat "$work/docker-args" 2>/dev/null || true)"
+fi
+
+# Literal period check: 0X2X6 must NOT match 0.2.6 in $GET/VERSION.
+if env PATH="$work/stub:$PATH" \
+    LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
+    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
+    FAKE_VERSION_LINE='version 0X2X6' DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
+    bash "$here/verify-release.sh" 0.2.6 0.2.6 >/dev/null 2>&1; then
+    fail 'verify-release matched regex wildcard 0X2X6 against 0.2.6'
+else
+    pass 'verify-release uses literal dot matching for VERSION'
+fi
+
+# Mapped version 0.2.0 / 0.2.1 and prerelease 0.2.6-rc.1 with SKIP_SITES=1.
+if env PATH="$work/stub:$PATH" \
+    FAKE_VER=0.2.0 FAKE_GOVER=0.2.1 DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=1 \
+    bash "$here/verify-release.sh" 0.2.0 0.2.1 >/dev/null 2>&1; then
+    pass 'verify-release accepts mapped 0.2.0 / 0.2.1 with SKIP_SITES=1'
+else
+    fail 'verify-release failed for mapped 0.2.0 / 0.2.1 with SKIP_SITES=1'
+fi
+
+if env PATH="$work/stub:$PATH" \
+    FAKE_VER=0.2.6-rc.1 FAKE_GOVER=0.2.6-rc.1 DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=1 \
+    bash "$here/verify-release.sh" 0.2.6-rc.1 0.2.6-rc.1 >/dev/null 2>&1; then
+    pass 'verify-release accepts prerelease 0.2.6-rc.1 with SKIP_SITES=1'
+else
+    fail 'verify-release failed for prerelease 0.2.6-rc.1 with SKIP_SITES=1'
+fi
+
+[ "$failures" -eq 0 ] && echo 'verify-release tests passed'
