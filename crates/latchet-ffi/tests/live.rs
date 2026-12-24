@@ -131,6 +131,7 @@ impl Handler for MiniControlHandler {
             notice: None,
             control_endpoints: None,
             network_name: Some("ffi-live".to_owned()),
+            latest_version: None,
         })
     }
 

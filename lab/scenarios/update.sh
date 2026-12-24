@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# update: `latchet update` moves an installed node to the latest release.
+# Moves an installed node to the latest release with `latchet update`.
 #
 # The systemd container has a system install made by the installer. Its binary
 # is this build with the version number in it lowered by one, so this build is
