@@ -2114,13 +2114,13 @@ mod tests {
         // SAFETY: the size is rejected before any byte past the structure is
         // read.
         assert!(unsafe { options_in(&options) }.is_err());
-        // SAFETY: a null pointer is rejected.
         // Ten bytes end two bytes into the join key pointer.
         for size in [1, 10, std::mem::size_of::<LatchetOptions>() - 1] {
             options.size = size as u32;
             // SAFETY: as above.
             assert!(unsafe { options_in(&options) }.is_err(), "size {size}");
         }
+        // SAFETY: a null pointer is rejected.
         assert!(unsafe { options_in(std::ptr::null()) }.is_err());
     }
 
