@@ -161,10 +161,12 @@ class SyncTests(unittest.TestCase):
         by_label = {g["label"]: g for g in self.config["sidebar"]}
         reference = by_label["Reference"]
         self.assertEqual([g["label"] for g in reference["items"]], ["SDK", "CLI", "Recipes", "Guides"])
-        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 37)
+        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 35)
         self.assertEqual(reference["translations"]["zh-CN"], "\u53c2\u8003")
         self.assertEqual(reference["items"][2]["translations"]["zh-CN"], "\u793a\u4f8b")
         self.assertIn("Full text", by_label)
+        operate = {i["slug"] for i in by_label["Operate"]["items"]}
+        self.assertLessEqual({"reference/cold-standby", "reference/recipe-public-tcp-udp"}, operate)
         for group in reference["items"]:
             self.assertTrue(all(i["slug"].startswith("reference/") or i["slug"] in ("resource-usage", "c-abi", "troubleshooting") for i in group["items"]))
 
