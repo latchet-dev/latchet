@@ -317,6 +317,10 @@ pub struct NodePreferences {
     /// to `true` for compatibility with 0.2.x `node-config.json` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<bool>,
+    /// The daemon sends this machine's traffic through an exit node when an
+    /// approved route offers one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit_node: bool,
 }
 
 impl NodePreferences {
@@ -1245,6 +1249,7 @@ mod tests {
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
             relay: Some(false),
+            exit_node: true,
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);

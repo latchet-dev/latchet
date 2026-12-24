@@ -43,9 +43,9 @@ The adapter, its address and its routes exist only while the daemon runs: the
 address and routes are set for the running system only, and Windows removes
 the adapter when the daemon exits, even when it is killed. Windows TUN mode
 always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
-`--exit-node` are not available.
+the exit node are not available.
 
-To send all other traffic through an exit node, see
+To send all other traffic through an exit node, run `latchet set exit-node on`; see
 [Send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
 
 ## The local address block
@@ -1660,6 +1660,29 @@ traffic through this node but its router role is off.
 
 **What to do.** Run `latchet set router on` on the node, with no restart, if it is
 meant to be a connector, or ask the administrator to change the policy if it is not.
+
+### exit-node
+
+**When it appears.** While the `exit-node` setting is on. It carries the same
+sentence `latchet status` shows on its `exit` line.
+
+**How to confirm.** Run `latchet doctor --json`; `ok` names the router that carries
+this machine's traffic. A `warn` says why the exit node carries none or only a part of it.
+
+**What to do.** Follow the reason in the check:
+
+- No approved exit route: ask the administrator to approve a route to `0.0.0.0/0`
+  whose `src` names this node.
+- The router is not reachable or does not forward: start it, or run
+  `latchet set router on` on it.
+- TUN mode is off: run `latchet set tun on`.
+- Another VPN or proxy app takes the traffic: turn off its full tunnel or TUN mode.
+  Latchet does not change routes of other programs.
+- The daemon could not mark its own connections: it needs `CAP_NET_ADMIN`. For the
+  service on Linux, run the install script again with `--tun`.
+
+To use this machine's own connection instead, run `latchet set exit-node off`. See
+[Send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
 
 ### tun-access
 

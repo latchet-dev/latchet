@@ -587,9 +587,18 @@ pub async fn login_command(
         args.tun = true;
     }
     crate::cli::check_up_args(&args)?;
+    if args.exit_node && !args.tun {
+        let saved = if args.ephemeral {
+            state::NodePreferences::default()
+        } else {
+            state::load_preferences(&StateLocation::directory(state_dir.clone()))?
+        };
+        if !saved.tun {
+            return Err(crate::daemon::settings::exit_node_needs_tun());
+        }
+    }
     if installed_service.is_some() {
-        if args.exit_node
-            || args.bypass_mark.is_some()
+        if args.bypass_mark.is_some()
             || args.tun_userspace
             || args.dns == Some(crate::cli::DnsMode::ResolvConf)
             || args.dns_listen.is_some()
@@ -604,7 +613,7 @@ pub async fn login_command(
         {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
-                "The installed service can only take --name, --tun, --dns=auto, --local-proxy, --router, --gateway and --relay from login.",
+                "The installed service can only take --name, --tun, --exit-node, --dns=auto, --local-proxy, --router, --gateway and --relay from login.",
             )
             .with_hint("Put other options in the service start command or use --state-dir with a separate directory."));
         }
@@ -770,7 +779,12 @@ async fn register_for_installed_service(
         }
     })?;
     let location = StateLocation::directory(state_dir.clone());
-    if args.router || args.tun || args.gateway || args.local_proxy.is_some() || args.relay.is_some()
+    if args.router
+        || args.tun
+        || args.exit_node
+        || args.gateway
+        || args.local_proxy.is_some()
+        || args.relay.is_some()
     {
         let mut preferences = state::load_preferences(&location)?;
         if args.router {
@@ -778,6 +792,9 @@ async fn register_for_installed_service(
         }
         if args.tun {
             preferences.tun = true;
+        }
+        if args.exit_node {
+            preferences.exit_node = true;
         }
         if args.gateway {
             preferences.gateway = true;
