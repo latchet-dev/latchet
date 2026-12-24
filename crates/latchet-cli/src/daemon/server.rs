@@ -187,21 +187,13 @@ mod tests {
     #[tokio::test]
     async fn a_request_in_another_version_is_refused_before_any_method_runs() {
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
-        let newer = LOCAL_PROTOCOL_VERSION + 1;
-        let newer_unknown =
-            format!(r#"{{"v":{newer},"id":5,"method":"status","params":{{}},"deadline_ms":100}}"#);
-        let newer_known = format!(r#"{{"v":{newer},"id":5,"method":"down","params":{{}}}}"#);
-        let older_v2 = r#"{"v":2,"id":5,"method":"policy_draft_check","params":{}}"#.to_owned();
-        let unversioned = r#"{"id":5,"method":"down","params":{}}"#.to_owned();
         for body in [
             // A newer command, with a member this daemon does not know.
-            newer_unknown.as_bytes(),
+            br#"{"v":3,"id":5,"method":"status","params":{},"deadline_ms":100}"#.as_slice(),
             // A newer command whose request this daemon could read.
-            newer_known.as_bytes(),
-            // An older v2 command (0.2.5) talking to this daemon.
-            older_v2.as_bytes(),
+            br#"{"v":3,"id":5,"method":"down","params":{}}"#.as_slice(),
             // A command from before the version was stated.
-            unversioned.as_bytes(),
+            br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
         ] {
             let response = respond(handler.clone(), body).await;
             let error = response.error.expect("the request is refused");
@@ -233,8 +225,7 @@ mod tests {
 
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
-        let malformed = format!(r#"{{"v":{LOCAL_PROTOCOL_VERSION},"nonsense":true}}"#);
-        let response = respond(handler.clone(), malformed.as_bytes()).await;
+        let response = respond(handler.clone(), br#"{"v":2,"nonsense":true}"#).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest

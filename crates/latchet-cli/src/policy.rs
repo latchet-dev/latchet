@@ -114,8 +114,8 @@ pub struct DraftCheckView {
     /// (`unknown`) otherwise, including when a declared route or public ingress
     /// does not affect this node or is already in force.
     pub widening: Option<bool>,
-    /// Routes the draft declares.
-    #[serde(default)]
+    /// Routes the draft declares. Required, so that the answer of an older
+    /// daemon, which reported unknown widening as false, is not accepted.
     pub routes: Vec<String>,
     /// Public ingress the draft declares.
     pub endpoints: Vec<String>,
