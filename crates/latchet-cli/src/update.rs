@@ -1,0 +1,219 @@
+//! `latchet update`: replaces this program with the latest release by running
+//! the published installer, which checks the release and restarts the node.
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use latchet_proto::control::{is_newer_release, is_release_version};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::naming;
+use serde_json::json;
+
+use crate::sys::uninstall::{self as install, InstallScope};
+use crate::sys::update::{self as sys_update, Running};
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// Which installer-made install this program is. None for a container, a
+/// package or a build of one's own, which cannot update themselves.
+pub fn installed_scope() -> Option<InstallScope> {
+    let exe = std::env::current_exe().ok()?;
+    [InstallScope::System, InstallScope::User]
+        .into_iter()
+        .find(|scope| {
+            install::layout_for(*scope).is_ok_and(|layout| install::same_file(&exe, &layout.binary))
+        })
+}
+
+/// Runs `latchet update`.
+pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject> {
+    let given_base = std::env::var("LATCHET_DOWNLOAD_BASE")
+        .ok()
+        .filter(|base| !base.is_empty());
+    let base = given_base
+        .clone()
+        .unwrap_or_else(|| naming::download_base().to_owned());
+    let base = base.trim_end_matches('/');
+    if !is_web_address(base) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "LATCHET_DOWNLOAD_BASE is not a usable http:// or https:// address.",
+        )
+        .with_hint("Unset it to update from the Latchet download site."));
+    }
+    let scope = installed_scope().ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::Unsupported,
+            "This latchet was not installed by the Latchet installer, so it cannot update itself.",
+        )
+        .with_hint(format!(
+            "Update it the way it was installed; for a container, pull the new image. See {}/operator/install",
+            naming::docs_base()
+        ))
+    })?;
+    if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
+        // As the installer does, ask for the password here. A script gets an
+        // answer instead of a prompt, and sudo would drop a given address.
+        if !json && given_base.is_none() && io::stdin().is_terminal() {
+            if let Some(status) = sys_update::run_with_sudo(version.as_deref()) {
+                return Ok(match status {
+                    true => ExitCode::SUCCESS,
+                    false => ExitCode::FAILURE,
+                });
+            }
+        }
+        return Err(ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            "Updating the system-wide Latchet needs root.",
+        )
+        .with_hint("Run the command again with sudo or as root."));
+    }
+
+    let target = match version {
+        Some(version) => {
+            let version = version.trim_start_matches('v').to_owned();
+            if !is_release_version(&version) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The version is not a release number.",
+                )
+                .with_hint("Pass one such as 0.2.7, or leave --version out for the latest."));
+            }
+            (version != CURRENT).then_some(version)
+        }
+        None => {
+            let text = sys_update::fetch(&format!("{base}/VERSION"))
+                .map_err(|reason| download_error(base, &reason))?;
+            let latest = published_version(&text)
+                .ok_or_else(|| download_error(base, "the download site did not name a release"))?;
+            is_newer_release(&latest, CURRENT).then_some(latest)
+        }
+    };
+    let Some(target) = target else {
+        if json {
+            println!(
+                "{}",
+                json!({"from": CURRENT, "to": CURRENT, "updated": false})
+            );
+        } else {
+            println!("Latchet {CURRENT} is up to date.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    if !json {
+        println!(
+            "Updating Latchet {CURRENT} to {target}. The node restarts, which ends connections through it."
+        );
+    }
+    let running = sys_update::start_installer(base, &target, scope == InstallScope::User, json)
+        .map_err(|reason| download_error(base, &reason))?;
+    let finished = follow(running, json)
+        .map_err(|error| ErrorObject::new(ErrorCode::IoError, error.to_string()))?;
+    if !finished {
+        // The installer has said what went wrong.
+        if json {
+            println!(
+                "{}",
+                json!({"from": CURRENT, "to": target, "updated": false})
+            );
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    if json {
+        println!(
+            "{}",
+            json!({"from": CURRENT, "to": target, "updated": true})
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows what the installer prints until it ends, and whether it succeeded.
+fn follow(mut running: Running, json: bool) -> io::Result<bool> {
+    let mut log = match &running.log {
+        Some(path) => Some(std::fs::File::open(path)?),
+        None => None,
+    };
+    let status = loop {
+        let status = running.child.try_wait()?;
+        if let Some(log) = &mut log {
+            let mut text = Vec::new();
+            log.read_to_end(&mut text)?;
+            // A closed terminal must not stop the installer or its cleanup.
+            let _ = if json {
+                io::stderr().write_all(&text)
+            } else {
+                io::stdout()
+                    .write_all(&text)
+                    .and_then(|()| io::stdout().flush())
+            };
+        }
+        if let Some(status) = status {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(folder) = &running.folder {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    Ok(status.success())
+}
+
+fn download_error(base: &str, reason: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("Could not get the update from {base}: {reason}"),
+    )
+    .with_hint("Check the network connection, then run the command again.")
+}
+
+/// The release named by the download site's VERSION file.
+fn published_version(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("version "))
+        .map(str::trim)
+        .filter(|version| is_release_version(version))
+        .map(str::to_owned)
+}
+
+/// An address that can go on a command line and into a PowerShell literal.
+fn is_web_address(text: &str) -> bool {
+    text.strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~:/[]%".contains(&b))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_file_names_one_release() {
+        let text = "tag v0.2.7\ncommit abc\nversion 0.2.7\nbuilt 2026-12-23T08:20:25Z\n";
+        assert_eq!(published_version(text).as_deref(), Some("0.2.7"));
+        assert_eq!(published_version("<html>not found</html>"), None);
+        assert_eq!(published_version("version 0.2.7;reboot\n"), None);
+    }
+
+    #[test]
+    fn only_a_plain_web_address_is_used() {
+        assert!(is_web_address("https://get.latchet.dev"));
+        assert!(is_web_address("http://10.0.0.1:8088/real"));
+        for bad in [
+            "https://",
+            "file:///etc",
+            "-o/x",
+            "https://a/'; calc; '",
+            "https://a b",
+        ] {
+            assert!(!is_web_address(bad), "{bad}");
+        }
+    }
+}

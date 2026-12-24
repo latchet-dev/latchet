@@ -126,6 +126,61 @@ type Status struct {
 	Error *ErrorObject `json:"error"`
 }
 
+// RouteInfo is a route this node may use to reach a target outside the network.
+type RouteInfo struct {
+	Name    string   `json:"name"`
+	Via     string   `json:"via"`
+	Targets []string `json:"targets"`
+	Ports   []string `json:"ports"`
+	Standby []string `json:"standby"`
+}
+
+// NodeEvent is one live event delivered by Node.Events.
+//
+// Kind identifies the event variant: "netmap", "netmap_rejected", "control",
+// "path", "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged",
+// or "unknown". Fields not belonging to Kind remain at their zero value.
+type NodeEvent struct {
+	Kind string `json:"kind"`
+
+	// netmap
+	Version uint64 `json:"version,omitempty"`
+
+	// control
+	State   string  `json:"state,omitempty"`
+	Attempt int     `json:"attempt,omitempty"`
+	DelayMS uint64  `json:"delay_ms,omitempty"`
+	Code    *string `json:"code,omitempty"`
+	Message string  `json:"message,omitempty"`
+	Hint    string  `json:"hint,omitempty"`
+
+	// path, connection, udp_drop
+	Peer  *string `json:"peer,omitempty"`
+	Path  *string `json:"path,omitempty"`
+	RTTMs *uint32 `json:"rtt_ms,omitempty"`
+
+	// connection, ingress
+	Proto  string `json:"proto,omitempty"`
+	Port   *uint16 `json:"port,omitempty"`
+	Result string `json:"result,omitempty"`
+	TS     uint64 `json:"ts,omitempty"`
+
+	// udp_drop
+	Reason string `json:"reason,omitempty"`
+
+	// ingress
+	Ingress string `json:"ingress,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Target  string `json:"target,omitempty"`
+
+	// shutdown_incomplete
+	UndeliveredBytes uint64 `json:"undelivered_bytes,omitempty"`
+	Streams          uint64 `json:"streams,omitempty"`
+
+	// lagged
+	Missed uint64 `json:"missed,omitempty"`
+}
+
 // Node is a running member of a network.
 //
 // A Node is safe to use from several goroutines. Close stops it and releases
@@ -147,6 +202,11 @@ type Node struct {
 	udpMu        sync.Mutex
 	udpListeners map[*UDPListener]struct{}
 	udpSockets   map[*UDPSocket]struct{}
+
+	eventsMu     sync.Mutex
+	eventStreams map[uint64]struct{}
+	closedCh     chan struct{}
+	closedChDone bool
 
 	nameMu    sync.Mutex
 	localName string
@@ -300,12 +360,15 @@ func (n *Node) Close() error {
 	// below waits for the same shutdown a little longer before it releases the
 	// handle. Neither wait running out stops the shutdown itself, but an
 	// internal error (such as a caught panic) is never swallowed as success.
+	// Run shutdown before signalling event streams so unread events (including
+	// shutdown_incomplete and stopped) are delivered before the stream ends.
 	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
 		recordErr(failure)
 	}
 	if failure := ffiNodeClose(n.handle); failure != nil {
 		recordErr(failure)
 	}
+	n.signalClosed()
 	return n.closeErr
 }
 
@@ -633,6 +696,147 @@ func (n *Node) Peers() ([]PeerStatus, error) {
 		return nil, err
 	}
 	return status.Peers, nil
+}
+
+// Routes returns the routes this node may use, as the network map compiled them.
+func (n *Node) Routes() ([]RouteInfo, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	text, failure := ffiRoutes(n.handle)
+	if failure != nil {
+		return nil, failure
+	}
+	var routes []RouteInfo
+	if err := json.Unmarshal([]byte(text), &routes); err != nil {
+		return nil, fmt.Errorf("latchet: decoding the node routes: %w", err)
+	}
+	if routes == nil {
+		routes = []RouteInfo{}
+	}
+	return routes, nil
+}
+
+// Events subscribes to the node's bounded event stream.
+//
+// The returned channel receives live NodeEvent values until ctx is cancelled,
+// the node closes, or the stream ends, at which point the channel is closed.
+// A slow consumer receives a NodeEvent with Kind == "lagged" and Missed > 0.
+func (n *Node) Events(ctx context.Context) (<-chan NodeEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	handle, failure := ffiEventsSubscribe(n.handle)
+	if failure != nil {
+		return nil, failure
+	}
+	n.eventsMu.Lock()
+	if n.closed.Load() {
+		n.eventsMu.Unlock()
+		ffiEventsFree(handle)
+		return nil, ErrClosed
+	}
+	if n.eventStreams == nil {
+		n.eventStreams = make(map[uint64]struct{})
+	}
+	n.eventStreams[handle] = struct{}{}
+	n.eventsMu.Unlock()
+
+	var closeOnce sync.Once
+	closeStream := func() {
+		closeOnce.Do(func() {
+			n.eventsMu.Lock()
+			delete(n.eventStreams, handle)
+			n.eventsMu.Unlock()
+			ffiEventsFree(handle)
+		})
+	}
+
+	out := make(chan NodeEvent, 16)
+	done := make(chan struct{})
+	closedCh := n.closedSignal()
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeStream()
+		case <-done:
+		}
+	}()
+	go func() {
+		defer close(done)
+		defer closeStream()
+		defer close(out)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			payload, ended, failure := ffiEventsNext(handle, int32(maxTimeout.Milliseconds()))
+			if failure != nil {
+				if failure.Timeout() {
+					continue
+				}
+				return
+			}
+			if ended {
+				return
+			}
+			var event NodeEvent
+			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+				event = NodeEvent{Kind: "unknown"}
+			}
+			select {
+			case out <- event:
+				continue
+			default:
+			}
+			select {
+			case out <- event:
+			case <-ctx.Done():
+				return
+			case <-closedCh:
+				// The node has stopped and out is full. Give an active reader a
+				// brief grace window to drain buffered events (including stopped),
+				// without blocking forever if the reader stopped reading.
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case out <- event:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (n *Node) closedSignal() <-chan struct{} {
+	n.eventsMu.Lock()
+	defer n.eventsMu.Unlock()
+	if n.closedCh == nil {
+		n.closedCh = make(chan struct{})
+		if n.closedChDone {
+			close(n.closedCh)
+		}
+	}
+	return n.closedCh
+}
+
+func (n *Node) signalClosed() {
+	n.eventsMu.Lock()
+	if !n.closedChDone {
+		n.closedChDone = true
+		if n.closedCh != nil {
+			close(n.closedCh)
+		}
+	}
+	n.eventsMu.Unlock()
 }
 
 // Name returns the name the network assigned to this node.

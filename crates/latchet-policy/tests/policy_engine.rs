@@ -7,9 +7,10 @@ use std::time::Instant;
 use serde_json::json;
 
 use latchet_policy::{
-    compile, diff, explain, explain_with_publication, first_run_policy, reachability, run_tests,
-    suggest, test_outcomes, validate_apply, validate_draft, IngressSummary, NodeInfo,
-    ObservedAccess, PolicyDiff, PolicyError, PolicyLimits, ReachEntry, WarningKind, GATEWAY_TAG,
+    compile, compile_applied, diff, explain, explain_with_publication, first_run_policy,
+    reachability, run_tests, suggest, test_outcomes, validate_apply, validate_draft,
+    IngressSummary, NodeInfo, ObservedAccess, PolicyDiff, PolicyError, PolicyLimits, ReachEntry,
+    WarningKind, GATEWAY_TAG,
 };
 use latchet_proto::control::EventResult;
 use latchet_proto::errors::ErrorCode;
@@ -1940,4 +1941,584 @@ fn icmp_is_route_only_default_deny_and_explained_clearly() {
     assert_eq!(allowed.reason(), "route");
     assert_eq!(allowed.routes.len(), 1);
     assert!(allowed.routes[0].port_allowed);
+}
+
+// --- per-pair port bound fast path and equivalence classes ------------------
+
+fn non_adjacent_tcp_ports(start: u16, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|offset| format!("tcp:{}", start + (offset as u16) * 2))
+        .collect()
+}
+
+#[test]
+fn fast_path_accepts_multi_group_policy_within_total_port_bound() {
+    let nodes: Vec<NodeInfo> = (0..10u32)
+        .map(|i| node(i, &format!("node-{i:02}"), &["a", "b"]))
+        .collect();
+    let ports_a = non_adjacent_tcp_ports(1000, 128);
+    let ports_b = non_adjacent_tcp_ports(2000, 128);
+    let refs_a: Vec<&str> = ports_a.iter().map(String::as_str).collect();
+    let refs_b: Vec<&str> = ports_b.iter().map(String::as_str).collect();
+    // Distinct resolved node sets so they stay two groups whose combined total
+    // is exactly MAX_ALLOW_ENTRIES (256), exercising the O(G) fast path.
+    let policy = document(
+        vec![
+            rule(&["tag:a"], &["tag:a"], &refs_a),
+            rule(&["node:node-00", "node:node-01"], &["tag:b"], &refs_b),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&policy, &nodes, NOW).expect("256 total ports must compile");
+    assert_eq!(compiled.group_count(), 2);
+    assert_eq!(compiled.allowed(node_id(0), node_id(1)).len(), 256);
+    assert_eq!(compiled.allowed(node_id(2), node_id(1)).len(), 128);
+}
+
+#[test]
+fn equivalence_class_detects_overflow_across_overlapping_groups() {
+    let nodes = vec![
+        node(1, "both-src", &["a", "b"]),
+        node(2, "only-a-src", &["a"]),
+        node(3, "both-dst", &["x", "y"]),
+        node(4, "only-y-dst", &["y"]),
+    ];
+    let ports_a = non_adjacent_tcp_ports(1000, 128);
+    let ports_b = non_adjacent_tcp_ports(2000, 128);
+    let refs_a: Vec<&str> = ports_a.iter().map(String::as_str).collect();
+    let refs_b: Vec<&str> = ports_b.iter().map(String::as_str).collect();
+
+    // Exactly 256 combined ports on (both-src -> both-dst) stays valid.
+    let at_limit = document(
+        vec![
+            rule(&["tag:a"], &["tag:x"], &refs_a),
+            rule(&["tag:b"], &["tag:y"], &refs_b),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&at_limit, &nodes, NOW).expect("256 combined ports must compile");
+    assert_eq!(compiled.allowed(node_id(1), node_id(3)).len(), 256);
+
+    // Adding one more non-adjacent port pushes (both-src -> both-dst) to 257.
+    let ports_b_over = non_adjacent_tcp_ports(2000, 129);
+    let refs_b_over: Vec<&str> = ports_b_over.iter().map(String::as_str).collect();
+    let over_limit = document(
+        vec![
+            rule(&["tag:a"], &["tag:x"], &refs_a),
+            rule(&["tag:b"], &["tag:y"], &refs_b_over),
+        ],
+        vec![],
+        vec![],
+    );
+    match compile(&over_limit, &nodes, NOW) {
+        Err(PolicyError::InvalidPolicy { message }) => {
+            assert_eq!(
+                message,
+                "both-src -> both-dst compiles to more than 256 port ranges; merge the rules into larger ranges"
+            );
+        }
+        other => panic!("expected InvalidPolicy for 257 combined ports, got {other:?}"),
+    }
+
+    // Identical overlapping ports across two groups whose raw sum exceeds 256
+    // still canonicalise to <= 256 ranges and remain valid.
+    let shared_ports = non_adjacent_tcp_ports(3000, 200);
+    let shared_refs: Vec<&str> = shared_ports.iter().map(String::as_str).collect();
+    let overlapping_same = document(
+        vec![
+            rule(&["tag:a"], &["tag:x"], &shared_refs),
+            rule(&["tag:b"], &["tag:y"], &shared_refs),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled =
+        compile(&overlapping_same, &nodes, NOW).expect("identical overlapping ports must compile");
+    assert_eq!(compiled.allowed(node_id(1), node_id(3)).len(), 200);
+}
+
+#[test]
+fn singleton_self_pair_over_bound_is_not_rejected() {
+    let ports_single = non_adjacent_tcp_ports(1000, 260);
+    let refs_single: Vec<&str> = ports_single.iter().map(String::as_str).collect();
+
+    // Single group covering only (solo -> solo) has no non-self pair.
+    let solo_nodes = vec![node(1, "solo", &["self-only"])];
+    let single_group_self = document(
+        vec![rule(&["tag:self-only"], &["tag:self-only"], &refs_single)],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&single_group_self, &solo_nodes, NOW)
+        .expect("single-group self-only pair must not be rejected");
+    assert!(compiled.allowed(node_id(1), node_id(1)).is_empty());
+
+    // Multi-group slow path where `solo` is the only node in both its source
+    // and destination equivalence classes, so its >256 combined ports apply
+    // only to the self pair (solo -> solo), while non-self pairs stay <= 256.
+    let nodes = vec![
+        node(1, "solo", &["g1-src", "g1-dst", "g2-src", "g2-dst"]),
+        node(2, "peer-a", &["g1-src"]),
+        node(3, "peer-b", &["g2-dst"]),
+    ];
+    let ports_1 = non_adjacent_tcp_ports(1000, 150);
+    let ports_2 = non_adjacent_tcp_ports(2000, 150);
+    let refs_1: Vec<&str> = ports_1.iter().map(String::as_str).collect();
+    let refs_2: Vec<&str> = ports_2.iter().map(String::as_str).collect();
+    let multi_group_self = document(
+        vec![
+            rule(&["tag:g1-src"], &["tag:g1-dst"], &refs_1),
+            rule(&["tag:g2-src"], &["tag:g2-dst"], &refs_2),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&multi_group_self, &nodes, NOW)
+        .expect("multi-group singleton self-only class pair must not be rejected");
+    assert!(compiled.allowed(node_id(1), node_id(1)).is_empty());
+    assert_eq!(compiled.allowed(node_id(2), node_id(1)).len(), 150);
+    assert_eq!(compiled.allowed(node_id(1), node_id(3)).len(), 150);
+}
+
+#[test]
+fn scoped_foreign_destination_excluded_from_unscoped_bound() {
+    let scope_ports = non_adjacent_tcp_ports(4000, 64);
+    let scope = latchet_proto::policy::AllowList::canonicalise(
+        scope_ports.iter().map(|p| port(p)).collect(),
+    );
+    let mut nodes: Vec<NodeInfo> = (0..6u32)
+        .map(|i| node(i, &format!("n{i}"), &["app"]))
+        .collect();
+    nodes.push(NodeInfo::foreign(
+        node_id(100),
+        name("shared-nas"),
+        scope.clone(),
+    ));
+
+    // Six distinct groups targeting the shared foreign node would sum to
+    // 6 * 64 = 384 (> 256) if not excluded, plus an unscoped rule within bound.
+    let mut rules: Vec<Rule> = (1..6u32)
+        .map(|i| {
+            rule(
+                &["node:n0", &format!("node:n{i}")],
+                &["shared:shared-nas"],
+                &["*"],
+            )
+        })
+        .collect();
+    let local_ports = non_adjacent_tcp_ports(8000, 100);
+    let local_refs: Vec<&str> = local_ports.iter().map(String::as_str).collect();
+    rules.push(rule(&["tag:app"], &["tag:app"], &local_refs));
+
+    let compiled = compile(&document(rules, vec![], vec![]), &nodes, NOW)
+        .expect("scoped foreign destinations must be excluded from unscoped bound");
+    assert_eq!(compiled.allowed(node_id(0), node_id(100)), scope);
+    assert_eq!(compiled.allowed(node_id(0), node_id(1)).len(), 100);
+}
+
+#[test]
+fn overflow_reports_lowest_deterministic_non_self_witness_pair() {
+    // NodeIds are ordered by their little-endian index bytes in `node_id(index)`.
+    // Construct two overflowing class pairs:
+    // - Class pair A: src=[id(2), id(5)], dst=[id(2), id(4)] -> lowest non-self is (id(2), id(4))
+    // - Class pair B: src=[id(3), id(6)], dst=[id(1), id(7)] -> lowest non-self is (id(3), id(1))
+    // Globally, (id(2), id(4)) < (id(3), id(1)), even though id(1) is smaller
+    // than id(2) on the destination side and nodes are passed in scrambled order.
+    let nodes_order_1 = vec![
+        node(7, "n7", &["b-dst"]),
+        node(6, "n6", &["b-src"]),
+        node(5, "n5", &["a-src"]),
+        node(4, "n4", &["a-dst"]),
+        node(3, "n3", &["b-src"]),
+        node(2, "n2", &["a-src", "a-dst"]),
+        node(1, "n1", &["b-dst"]),
+        node(8, "extra-1", &["a-src-only"]),
+        node(9, "extra-2", &["b-src-only"]),
+    ];
+    let mut nodes_order_2 = nodes_order_1.clone();
+    nodes_order_2.reverse();
+
+    let p1 = non_adjacent_tcp_ports(1000, 150);
+    let p2 = non_adjacent_tcp_ports(2000, 150);
+    let r1: Vec<&str> = p1.iter().map(String::as_str).collect();
+    let r2: Vec<&str> = p2.iter().map(String::as_str).collect();
+
+    // Two distinct groups for A and two distinct groups for B so none exceeds
+    // 256 alone and the slow path evaluates equivalence classes.
+    let policy = document(
+        vec![
+            rule(&["tag:a-src", "tag:a-src-only"], &["tag:a-dst"], &r1),
+            rule(&["tag:a-src"], &["tag:a-dst"], &r2),
+            rule(&["tag:b-src", "tag:b-src-only"], &["tag:b-dst"], &r1),
+            rule(&["tag:b-src"], &["tag:b-dst"], &r2),
+        ],
+        vec![],
+        vec![],
+    );
+
+    let expected =
+        "n2 -> n4 compiles to more than 256 port ranges; merge the rules into larger ranges";
+    for nodes in [&nodes_order_1, &nodes_order_2] {
+        match compile(&policy, nodes, NOW) {
+            Err(PolicyError::InvalidPolicy { message }) => assert_eq!(message, expected),
+            other => panic!("expected deterministic witness error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn diff_allows_replacing_an_over_limit_stored_policy() {
+    let nodes = vec![
+        node(1, "alpha", &["a"]),
+        node(2, "beta", &["b"]),
+        node(3, "other", &[]),
+    ];
+    let p0 = non_adjacent_tcp_ports(1000, 64);
+    let p1 = non_adjacent_tcp_ports(2000, 64);
+    let p2 = non_adjacent_tcp_ports(3000, 64);
+    let p3 = non_adjacent_tcp_ports(4000, 64);
+    let p4 = non_adjacent_tcp_ports(5000, 64);
+    let r0: Vec<&str> = p0.iter().map(String::as_str).collect();
+    let r1: Vec<&str> = p1.iter().map(String::as_str).collect();
+    let r2: Vec<&str> = p2.iter().map(String::as_str).collect();
+    let r3: Vec<&str> = p3.iter().map(String::as_str).collect();
+    let r4: Vec<&str> = p4.iter().map(String::as_str).collect();
+
+    // Three `* -> *` rules (192 ports) plus two `tag:a -> tag:b` rules (128
+    // ports) give `alpha -> beta` 320 non-adjacent TCP ports. Earlier code
+    // accepted this because it omitted the last overlapping group's ports.
+    let over_limit = document(
+        vec![
+            rule(&["*"], &["*"], &r0),
+            rule(&["*"], &["*"], &r1),
+            rule(&["*"], &["*"], &r2),
+            rule(&["tag:a"], &["tag:b"], &r3),
+            rule(&["tag:a"], &["tag:b"], &r4),
+        ],
+        vec![],
+        vec![],
+    );
+    assert!(validate_apply(&over_limit, &nodes, &PolicyLimits::default(), NOW).is_ok());
+    assert!(matches!(
+        compile(&over_limit, &nodes, NOW),
+        Err(PolicyError::InvalidPolicy { .. })
+    ));
+    let applied = compile_applied(&over_limit, &nodes, NOW)
+        .expect("compile_applied must compile an already-stored over-limit policy");
+    assert_eq!(applied.allowed(nodes[0].id, nodes[1].id).len(), 320);
+    assert_eq!(applied.allowed(nodes[2].id, nodes[0].id).len(), 192);
+
+    // A corrected replacement policy can be diffed against the over-limit
+    // stored policy so an operator is never locked out of proposing a fix.
+    let narrowed = document(vec![rule(&["*"], &["*"], &r0)], vec![], vec![]);
+    let difference = diff(&over_limit, &narrowed, &nodes, NOW)
+        .expect("diff must allow replacing an over-limit stored policy");
+    assert!(difference.added.is_empty());
+    assert!(!difference.widening);
+    // alpha -> beta loses 256 ports (320 - 64); the other 5 non-self pairs
+    // each lose 128 ports (192 - 64), for 256 + 5 * 128 = 896 removed entries.
+    assert_eq!(difference.removed.len(), 256 + 5 * 128);
+
+    // Replacing with merged ranges also succeeds.
+    let merged = document(
+        vec![
+            rule(
+                &["*"],
+                &["*"],
+                &["tcp:1000-1126", "tcp:2000-2126", "tcp:3000-3126"],
+            ),
+            rule(&["tag:a"], &["tag:b"], &["tcp:4000-4126", "tcp:5000-5126"]),
+        ],
+        vec![],
+        vec![],
+    );
+    assert!(diff(&over_limit, &merged, &nodes, NOW).is_ok());
+
+    // Proposing the over-limit policy as the new target must still fail.
+    assert!(matches!(
+        diff(&narrowed, &over_limit, &nodes, NOW),
+        Err(PolicyError::InvalidPolicy { .. })
+    ));
+}
+
+#[test]
+fn randomised_per_pair_port_limit_matches_brute_force_oracle() {
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    let mut rng = Rng(0x5e7a_801e_3c59_48b1);
+    let tags = ["a", "b", "c", "d"];
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut accepted_slow_path = 0usize;
+    let mut accepted_merged_overlap = 0usize;
+
+    for case in 0..400usize {
+        let local_count = 4 + rng.range(5);
+        let mut nodes: Vec<NodeInfo> = (0..local_count)
+            .map(|i| {
+                let mut node_tags = Vec::new();
+                for &t in &tags {
+                    if rng.range(3) == 0 {
+                        node_tags.push(t);
+                    }
+                }
+                node((i + 1) as u32, &format!("n{i}"), &node_tags)
+            })
+            .collect();
+        let has_foreign = rng.range(4) == 0;
+        if has_foreign {
+            let scope = latchet_proto::policy::AllowList::canonicalise(vec![
+                port("tcp:443"),
+                port("tcp:8443"),
+                port("udp:53"),
+            ]);
+            nodes.push(NodeInfo::foreign(node_id(999), name("ext"), scope));
+        }
+
+        let rule_count = 2 + rng.range(6);
+        let mut rules = Vec::with_capacity(rule_count);
+        for _ in 0..rule_count {
+            let pick_selector = |rng: &mut Rng, allow_shared: bool| -> String {
+                let kind = rng.range(if allow_shared { 5 } else { 4 });
+                match kind {
+                    0 => "*".to_owned(),
+                    1 | 2 => format!("tag:{}", tags[rng.range(tags.len())]),
+                    3 => format!("node:n{}", rng.range(local_count)),
+                    _ => "shared:ext".to_owned(),
+                }
+            };
+            let mut src = Vec::new();
+            for _ in 0..(1 + rng.range(2)) {
+                let s = pick_selector(&mut rng, false);
+                if !src.contains(&s) {
+                    src.push(s);
+                }
+            }
+            let mut dst = Vec::new();
+            for _ in 0..(1 + rng.range(2)) {
+                let d = pick_selector(&mut rng, has_foreign);
+                if !dst.contains(&d) {
+                    dst.push(d);
+                }
+            }
+
+            // Mix disjoint non-adjacent ports, overlapping bases, and adjacent
+            // ports so cases exercise fast path, slow path, canonical merging,
+            // and true >256 overflows.
+            let stride: u16 = if rng.range(3) == 0 { 1 } else { 2 };
+            let base: u16 = match rng.range(5) {
+                0 => 1000,
+                1 => 1040,
+                2 => 1500,
+                3 => 2000,
+                _ => 3000 + (rng.range(4) as u16) * 400,
+            };
+            let count = match rng.range(4) {
+                0 => 1 + rng.range(16),
+                1 => 40 + rng.range(50),
+                2 => 80 + rng.range(60),
+                _ => 120 + rng.range(50),
+            };
+            let proto = if rng.range(5) == 0 { "udp" } else { "tcp" };
+            let ports: Vec<String> = (0..count)
+                .map(|k| format!("{proto}:{}", base + (k as u16) * stride))
+                .collect();
+            let src_refs: Vec<&str> = src.iter().map(String::as_str).collect();
+            let dst_refs: Vec<&str> = dst.iter().map(String::as_str).collect();
+            let port_refs: Vec<&str> = ports.iter().map(String::as_str).collect();
+            rules.push(rule(&src_refs, &dst_refs, &port_refs));
+        }
+        let policy = document(rules, vec![], vec![]);
+
+        // Brute-force oracle over all non-self local pairs.
+        let selector_matches = |node: &NodeInfo, sel: &Selector| -> bool {
+            match sel {
+                Selector::Shared(n) => node.is_foreign() && node.name == *n,
+                _ => {
+                    !node.is_foreign()
+                        && sel.matches(&latchet_proto::policy::NodeIdent {
+                            name: &node.name,
+                            tags: &node.tags,
+                        })
+                }
+            }
+        };
+        let mut oracle_over_limit = std::collections::BTreeSet::new();
+        let mut oracle_allowed = std::collections::BTreeMap::new();
+        let mut any_merged_overlap = false;
+        let mut raw_total_ports = 0usize;
+        for r in &policy.rules {
+            raw_total_ports += r.ports.len();
+        }
+        for src in nodes.iter().filter(|n| !n.is_foreign()) {
+            for dst in nodes.iter().filter(|n| !n.is_foreign()) {
+                if src.id == dst.id {
+                    continue;
+                }
+                let mut specs = Vec::new();
+                for r in &policy.rules {
+                    if r.src.iter().any(|s| selector_matches(src, s))
+                        && r.dst.iter().any(|d| selector_matches(dst, d))
+                    {
+                        specs.extend_from_slice(&r.ports);
+                    }
+                }
+                let raw_len = specs.len();
+                let canonical = latchet_proto::policy::AllowList::canonicalise(specs);
+                if raw_len > latchet_proto::limits::MAX_ALLOW_ENTRIES
+                    && canonical.len() <= latchet_proto::limits::MAX_ALLOW_ENTRIES
+                {
+                    any_merged_overlap = true;
+                }
+                if canonical.len() > latchet_proto::limits::MAX_ALLOW_ENTRIES {
+                    oracle_over_limit.insert((src.name.as_str(), dst.name.as_str()));
+                }
+                oracle_allowed.insert((src.id, dst.id), canonical);
+            }
+        }
+
+        match compile(&policy, &nodes, NOW) {
+            Ok(compiled) => {
+                assert!(
+                    oracle_over_limit.is_empty(),
+                    "case {case}: compile accepted a policy with over-limit pairs {oracle_over_limit:?}"
+                );
+                for ((src_id, dst_id), expected) in &oracle_allowed {
+                    assert_eq!(
+                        compiled.allowed(*src_id, *dst_id),
+                        *expected,
+                        "case {case}: allowed ports mismatch"
+                    );
+                }
+                accepted += 1;
+                if raw_total_ports > latchet_proto::limits::MAX_ALLOW_ENTRIES {
+                    accepted_slow_path += 1;
+                }
+                if any_merged_overlap {
+                    accepted_merged_overlap += 1;
+                }
+            }
+            Err(PolicyError::InvalidPolicy { message }) => {
+                assert!(
+                    !oracle_over_limit.is_empty(),
+                    "case {case}: compile rejected a policy within bound: {message}"
+                );
+                let pair_prefix = message
+                    .split(" compiles to more than ")
+                    .next()
+                    .expect("over-limit error format");
+                let (src_name, dst_name) = pair_prefix
+                    .split_once(" -> ")
+                    .expect("pair separator in error");
+                assert!(
+                    oracle_over_limit.contains(&(src_name, dst_name)),
+                    "case {case}: reported pair ({src_name} -> {dst_name}) is not over limit in oracle {oracle_over_limit:?}"
+                );
+                rejected += 1;
+            }
+            Err(other) => panic!("case {case}: unexpected error {other:?}"),
+        }
+    }
+
+    assert!(accepted > 0, "randomised test must cover accepted policies");
+    assert!(rejected > 0, "randomised test must cover rejected policies");
+    assert!(
+        accepted_slow_path > 0,
+        "randomised test must cover accepted slow-path policies"
+    );
+    assert!(
+        accepted_merged_overlap > 0,
+        "randomised test must cover overlapping rules merging within bound"
+    );
+}
+
+#[test]
+fn identical_port_lists_across_many_rules_deduplicate_in_bound_check() {
+    // 500 nodes and 1000 rules sharing the same 64 non-adjacent TCP ports:
+    // raw total is 64,000 > 256, but the distinct port-list total is 64 <= 256,
+    // so compile must accept it without merging the same list per class pair.
+    let nodes: Vec<NodeInfo> = (0..500usize)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[30] = (i >> 8) as u8;
+            id[31] = (i & 0xff) as u8;
+            let tag = format!("g{}", i % 25);
+            NodeInfo {
+                id: NodeId::from_bytes(id),
+                name: NodeName::parse(&format!("node-{i:03}")).unwrap(),
+                tags: vec![Tag::parse(&tag).unwrap()],
+                scope: None,
+            }
+        })
+        .collect();
+    let shared_ports = non_adjacent_tcp_ports(1000, 64);
+    let shared_refs: Vec<&str> = shared_ports.iter().map(String::as_str).collect();
+    let mut rules = Vec::with_capacity(1000);
+    for i in 0..1000usize {
+        let src = format!("node-{:03}", i % 500);
+        let dst = format!("node-{:03}", (i * 7 + 1) % 500);
+        rules.push(rule(
+            &[&format!("node:{src}")],
+            &[&format!("node:{dst}")],
+            &shared_refs,
+        ));
+    }
+    let compiled = compile(&document(rules, vec![], vec![]), &nodes, NOW)
+        .expect("1000 rules with identical 64 ports must compile");
+    assert_eq!(compiled.allowed(nodes[0].id, nodes[1].id).len(), 64);
+
+    // When distinct port lists exceed 256 in total (5 * 64 = 320), repeated
+    // rules with identical port lists still deduplicate per class pair:
+    // pairs hitting <= 4 distinct lists pass, while a pair hitting all 5 fails.
+    let small_nodes = vec![
+        node(1, "alpha", &["a"]),
+        node(2, "beta", &["b"]),
+        node(3, "gamma", &["c"]),
+    ];
+    let p0 = non_adjacent_tcp_ports(1000, 64);
+    let p1 = non_adjacent_tcp_ports(2000, 64);
+    let p2 = non_adjacent_tcp_ports(3000, 64);
+    let p3 = non_adjacent_tcp_ports(4000, 64);
+    let p4 = non_adjacent_tcp_ports(5000, 64);
+    let r0: Vec<&str> = p0.iter().map(String::as_str).collect();
+    let r1: Vec<&str> = p1.iter().map(String::as_str).collect();
+    let r2: Vec<&str> = p2.iter().map(String::as_str).collect();
+    let r3: Vec<&str> = p3.iter().map(String::as_str).collect();
+    let r4: Vec<&str> = p4.iter().map(String::as_str).collect();
+
+    // alpha -> beta hits r0 (repeated via * -> * and tag:a -> tag:b), r1, r2, r3 = 256 ports;
+    // gamma -> beta hits r4 = 64 ports. Distinct total across policy is 320 > 256,
+    // but no single pair exceeds 256.
+    let within_bound = document(
+        vec![
+            rule(&["*"], &["*"], &r0),
+            rule(&["tag:a"], &["tag:b"], &r0),
+            rule(&["tag:a"], &["*"], &r1),
+            rule(&["*"], &["tag:b"], &r2),
+            rule(&["tag:a"], &["tag:b"], &r3),
+            rule(&["tag:c"], &["tag:b"], &r4),
+        ],
+        vec![],
+        vec![],
+    );
+    let compiled = compile(&within_bound, &small_nodes, NOW)
+        .expect("repeated identical port lists on a pair must not double-count");
+    assert_eq!(
+        compiled.allowed(small_nodes[0].id, small_nodes[1].id).len(),
+        256
+    );
 }

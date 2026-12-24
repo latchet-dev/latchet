@@ -28,11 +28,12 @@ use latchet_proto::control::LENGTH_PREFIX_LEN;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::{MAX_CONTROL_FRAME, MAX_NETMAP_PEERS, MAX_NETMAP_REASSEMBLY};
-use latchet_proto::netmap::{Peer, RelayId};
+use latchet_proto::names::validate_names;
+use latchet_proto::netmap::{NetmapError, Peer, RelayId};
 
 use super::{
-    buffers, encode_map_event, frame_push, netmap_too_large, MapCredentials, NetmapContext,
-    NodeRecord, NodeSource,
+    buffers, encode_map_event, frame_push, netmap_too_large, visible_names, MapCredentials,
+    NetmapContext, NodeRecord, NodeSource,
 };
 use crate::{NetmapKind, NetmapPush};
 
@@ -66,8 +67,8 @@ struct ClassEntries {
 enum Slot {
     /// The class does not see the node.
     Hidden,
-    /// The encoded peer entry.
-    Entry(Arc<[u8]>),
+    /// The encoded peer entry, and whether the class has outbound access to it.
+    Entry { bytes: Arc<[u8]>, allow_out: bool },
     /// The entry does not validate; every receiver of the class fails alike.
     Invalid(String),
     /// The snapshot's byte budget was spent before this entry; receivers that
@@ -170,12 +171,6 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         let node = self
             .node(receiver)
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
-        // The names a receiver sees depend on its peer list, which this path
-        // writes after the rest of the map, so such a receiver takes the
-        // ordinary build.
-        if !self.inputs.names.is_empty() {
-            return self.push_full(receiver, credentials);
-        }
         // Receivers of one class see the same peers, unless a shared node has
         // no room for some of them.
         if self
@@ -210,7 +205,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             });
             match slot {
                 Slot::Hidden => {}
-                Slot::Entry(bytes) => {
+                Slot::Entry { bytes, .. } => {
                     length += bytes.len() + 1;
                     count += 1;
                 }
@@ -225,7 +220,35 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         // its validation; the entries were validated when they were encoded.
         // A node with routes has no class, so the route check against the peer
         // list, which this map does not carry, never runs here.
-        let map = self.assemble(node, Vec::new(), map_relays, credentials)?;
+        let mut map = self.assemble(node, Vec::new(), map_relays, credentials, Vec::new())?;
+        let names = visible_names(
+            self.inputs.names,
+            node.id,
+            node.tags,
+            class
+                .order
+                .iter()
+                .copied()
+                .filter(|&position| Some(position) != own)
+                .filter(|&position| {
+                    matches!(
+                        class.slots[position].get(),
+                        Some(Slot::Entry {
+                            allow_out: true,
+                            ..
+                        })
+                    )
+                })
+                .map(|position| {
+                    let peer = self.nodes[position].netmap_node();
+                    (peer.id, peer.tags)
+                }),
+        );
+        if !names.is_empty() {
+            validate_names(&names)
+                .map_err(|error| map_invalid(&NetmapError::from(error).to_string()))?;
+            map.names = Some(names);
+        }
         let skeleton = encode_map_event(&map)?;
         let marker = b"\"peers\":[]";
         let mut found = skeleton
@@ -257,7 +280,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             if Some(position) == own {
                 continue;
             }
-            let Some(Slot::Entry(bytes)) = class.slots[position].get() else {
+            let Some(Slot::Entry { bytes, .. }) = class.slots[position].get() else {
                 continue;
             };
             if !first {
@@ -289,6 +312,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         let Some(entry) = self.peer_entry(node, peer, relay_ids) else {
             return Slot::Hidden;
         };
+        let allow_out = !entry.allow_out.is_empty();
         let encoded = match encode_peer(&entry) {
             Ok(encoded) => encoded,
             Err(reason) => return Slot::Invalid(reason),
@@ -298,7 +322,10 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             shared.bytes.fetch_sub(size, Ordering::Relaxed);
             return Slot::OverBudget;
         }
-        Slot::Entry(Arc::from(encoded))
+        Slot::Entry {
+            bytes: Arc::from(encoded),
+            allow_out,
+        }
     }
 
     /// The class of one receiver in this snapshot, created on first use.

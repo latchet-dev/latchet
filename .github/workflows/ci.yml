@@ -1,6 +1,7 @@
 # The gate every push and pull request must pass: make check (license split,
 # public-content lint and secret scan, docs site, formatting, clippy, dependency
-# policy, tests, Windows cross-build) plus the Python, Node.js and Go bindings.
+# policy, tests, Windows cross-build) plus the Python, Node.js, Go and
+# Kotlin/JVM bindings.
 name: ci
 
 on:
@@ -114,6 +115,37 @@ jobs:
         run: |
           INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill
           python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
+
+  kotlin-jvm:
+    name: Kotlin/JVM binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Gradle 8.10.2
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION=8.10.2
+          GRADLE_SHA256=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26
+          BASE="$RUNNER_TOOL_CACHE/gradle"
+          mkdir -p "$BASE"
+          if [ ! -x "$BASE/gradle-$GRADLE_VERSION/bin/gradle" ]; then
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+            echo "$GRADLE_SHA256  $work/gradle.zip" | sha256sum -c -
+            unzip -q "$work/gradle.zip" -d "$BASE"
+          fi
+          echo "$BASE/gradle-$GRADLE_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Build Kotlin/JVM JNI library
+        run: bindings/kotlin/build.sh --jvm --debug
+      - name: Run Kotlin/JVM offline tests
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test
 
   python-musl:
     name: Python musllinux wheel (Alpine)

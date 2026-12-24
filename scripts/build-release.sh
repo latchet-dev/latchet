@@ -276,8 +276,14 @@ PY
         install -m 0644 "$ROOT/packaging/$unit" "$scratch/payload/$unit"
     fi
     archive="latchet-$os-$arch$libc.$format"
-    if [ "$target" = x86_64-unknown-linux-gnu ]; then
-        COPYFILE_DISABLE=1 tar -cf - -C "$scratch/payload" "$exe" "$unit" | gzip -9 >"$scratch/$archive"
+    if [ "$os" = linux ]; then
+        # zopfli writes ordinary gzip data that is about 3% smaller than gzip -9.
+        if ! command -v zopfli >/dev/null 2>&1; then
+            echo "zopfli is needed to pack the Linux archives; install the zopfli package" >&2
+            return 1
+        fi
+        COPYFILE_DISABLE=1 tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
+        zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     elif [ "$format" = zip ]; then
         python3 -m zipfile -c "$scratch/$archive" "$scratch/payload/$exe"
     else

@@ -778,6 +778,7 @@ Result:
 | `expires_at` | integer or null | UNIX seconds of node expiry, or null |
 | `notice` | string | Optional. One line for the person who runs the node, for example that the node's protocol version will stop being supported. A node shows it in `latchet status` (the `notice` member of `--json`). At most 512 bytes of printable characters: a notice that is longer, or contains a control character (a line break, an escape sequence), is dropped whole and shown as nothing. A self-hosted server leaves it out |
 | `network_name` | string | Optional. What people call the network, for a client to show; it can differ from the suffix and never takes part in name lookup. At most 128 bytes of printable characters, otherwise it is dropped whole. A changed name arrives with the next `register`. A self-hosted server leaves it out |
+| `latest_version` | string | Optional. The release the control plane suggests its nodes run, such as `0.2.7`. A node that runs an older one says so in `latchet status`; it never updates by itself. A value that is not a release number of at most 32 bytes, or names a pre-release, is ignored. A self-hosted server sends its own release |
 | `control_endpoints` | array of string | Optional. The control endpoints (`host:port`, validated like `u` in [Identity and credentials](spec/identity.md) section 6.1) the node keeps for reconnecting, in the order to try them. `1..5` entries; a list that is empty, too long or has an invalid entry is ignored whole |
 
 The optional members are ordinary result members: a node that does not know

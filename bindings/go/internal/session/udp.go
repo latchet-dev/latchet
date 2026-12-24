@@ -302,17 +302,21 @@ func (c *conn) deliverDatagram(data []byte) {
 func (c *conn) expireDatagrams() {
 	u := &c.udp
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	u.expiring = false
 	now := time.Now()
+	expired := 0
 	for _, flows := range u.flows {
 		for _, a := range flows {
-			c.session.drops[DropReassemblyTimeout].Add(uint64(u.assembler.expire(&a.parts, now)))
+			expired += u.assembler.expire(&a.parts, now)
 			if len(a.parts.parts) > 0 && !u.expiring {
 				u.expiring = true
 				time.AfterFunc(partialLifetime/4, c.expireDatagrams)
 			}
 		}
+	}
+	u.mu.Unlock()
+	for i := 0; i < expired; i++ {
+		c.session.dropped(DropReassemblyTimeout)
 	}
 }
 

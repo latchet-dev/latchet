@@ -427,6 +427,7 @@ impl Handler for Control {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         })
     }
 

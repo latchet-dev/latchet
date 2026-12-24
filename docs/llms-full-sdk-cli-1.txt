@@ -1239,6 +1239,7 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
+latchet update                                      # move this machine to the latest release
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -1845,6 +1846,52 @@ file (see
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
 `latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
 
+## Policy diagnostics
+
+Inspect policy decisions and validate drafts locally against the running daemon's network map:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port>          # human summary of verdict, publication, and reason
+latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
+latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
+cat latchet-policy.json | latchet policy draft-check - --json
+```
+
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. It prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+
+## Update
+
+```sh
+latchet update                                      # to the latest release
+latchet update --version 0.2.7                      # to a given release
+```
+
+It runs the published installer, which checks the release and restarts the
+node. The node keeps its identity, settings and published ports. When the latest
+release is already installed, nothing changes and the node keeps running. A
+system install needs root, so `sudo` may ask for your password; in a script, run
+the command as root.
+
+Connections through the node end when it restarts. On Linux and macOS the update
+goes on even if your SSH session is one of them; connect again after a few
+seconds.
+
+When the control plane knows a newer release, `latchet status` names it and
+prints the command (`update_available` in `--json`, absent when there is none).
+
+Only an installation made by the installer can update itself. Anything else,
+such as a container, answers `unsupported`; pull the new image there.
+
+Output of `latchet update --json`:
+
+```json
+{"from": "0.2.6", "to": "0.2.7", "updated": true}
+```
+
+`updated` is `false` when the latest release already runs, or when the installer
+failed; the command then exits with a non-zero status. What the installer prints
+goes to standard error.
+
 ## Uninstall
 
 `latchet uninstall` removes a Latchet installation on Linux, macOS, or Windows:
@@ -1995,10 +2042,6 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Ask the administrator to review the proposal digest and confirm the change. |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Ask both organizations to sign an authorization covering this node, target, and port. |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. |
-| `cross_org_expired` | The cross-organization authorization has expired. | Ask both organizations for a new authorization with a valid time window. |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Ask both organizations for a new authorization after resolving the revocation. |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Ask the administrator to narrow the policy to reduce map size. |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. |
@@ -2024,12 +2067,12 @@ says which of these interfaces are stable.
 | Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
 | UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| UDP through a router | Yes | Yes | Yes | No | No | No | Through the SOCKS5 proxy |
+| UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
 | Serve as a router | Yes | No | No | No | No | No | Yes |
 | Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
 | Mint a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
-| Stream connection events | Yes | Yes | Yes | No | Yes, polled from the node status | Yes, polled from the node status | Yes |
+| Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
 | Unix socket forwards | No | No | No | No | No | No | Yes, except on Windows |
 | PROXY protocol headers | No | No | No | No | No | No | Yes |
@@ -2053,16 +2096,16 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
 | Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
 | Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
-| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | not available | not available | not available | not available |
+| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | `DialUDPVia` | `dialUdpVia` | `dialUdpVia` | `latchet_dial_udp_via` |
 | Wait until the peer has the data | `wait_closed` | `wait_closed` | `waitClosed` | `WaitClosed` | `waitClosed` | `waitClosed` | `latchet_stream_wait_closed` |
 | Who is behind a local address | `whois` | `whois` | `whois` | `Whois` | `whois` | `whois` | `latchet_whois` |
 | Node snapshot | `status` | `status` | `status` | `Status` | `status` | `status` | `latchet_status_json` |
 | Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
-| Routes this node may use | `routes` | `routes` | `routes` | not available | not available | not available | not available |
+| Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
 | Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
-| Event stream | `events` | `events` | `events` | not available | `events` | `events`, polled from the node status | not available |
+| Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
@@ -2083,7 +2126,11 @@ success only once the node has stopped.
 
 **Events.** The event stream is bounded. A receiver that falls behind loses the
 oldest events and receives `NodeEvent::Lagged` (Rust) or a `lagged` event with
-the missed count (Python and Node.js); read node status to catch up.
+the missed count (Python, Node.js, Go, C ABI, and Kotlin/Swift `nativeEvents`);
+read node status to catch up. In Kotlin and Swift, `events` remains a lifecycle
+stream (`StateChanged`, `Reconnecting`, `Reconnected`, `Resumed`, `PeerChanged`)
+backed by the native event stream so exhaustive `when`/`switch` callers stay
+source-compatible.
 
 **UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
 `frame_too_large`.

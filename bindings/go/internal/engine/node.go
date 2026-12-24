@@ -111,6 +111,10 @@ type Node struct {
 
 	stopping sync.Once
 	stopped  chan struct{}
+
+	eventSubsMu  sync.Mutex
+	eventSubs    map[*EventStream]struct{}
+	eventsClosed bool
 }
 
 func asError(err error, fallback string) *wire.Error {
@@ -322,6 +326,7 @@ func (n *Node) setState(state State) {
 	n.state = state
 	n.wake()
 	n.mu.Unlock()
+	n.emitControlEvent(state)
 }
 
 func (n *Node) nudge() {
@@ -392,6 +397,9 @@ func (n *Node) startNetwork() *wire.Error {
 	n.applying.Lock()
 	defer n.applying.Unlock()
 	sessions := session.New(n.identity, n.record)
+	sessions.SetOnDrop(func(reason session.Drop) {
+		n.emitUdpDropEvent(reason, nil, nil, control.Now())
+	})
 	layer, err := path.New(path.Config{
 		Identity:       n.identity,
 		Proxy:          n.proxy,
@@ -399,6 +407,7 @@ func (n *Node) startNetwork() *wire.Error {
 		Authenticated:  sessions.Authenticated,
 		Flowing:        sessions.Flowing,
 		Changed:        n.nudge,
+		PathChanged:    n.emitPathEvent,
 	})
 	if err != nil {
 		return wire.Errorf(wire.CodeIoError, "The peer network could not start: %v.", err)
@@ -422,6 +431,7 @@ func (n *Node) startNetwork() *wire.Error {
 // record queues an access attempt for the network's log. The log is worth less
 // than the traffic, so a full queue loses entries.
 func (n *Node) record(event session.Event) {
+	n.emitConnectionEvent(event)
 	select {
 	case n.events <- event:
 	default:
@@ -521,6 +531,8 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 			_ = n.dir.Save(saved)
 		}
 		_ = n.dir.SaveNextKey(nil)
+	case control.MapRejected:
+		n.emitNetmapRejectedEvent(e.Err)
 	case *wire.Netmap:
 		n.apply(e)
 	}
@@ -544,6 +556,7 @@ func (n *Node) registered(e control.Registered) {
 	n.state = State{Name: Registered}
 	n.wake()
 	n.mu.Unlock()
+	n.emitControlEvent(State{Name: Registered})
 	n.save()
 	n.nudge()
 }
@@ -596,6 +609,7 @@ func (n *Node) apply(netmap *wire.Netmap) {
 	n.netmap = netmap
 	n.wake()
 	n.mu.Unlock()
+	n.emitNetmapEvent(netmap.Version)
 	if renamed {
 		n.save()
 	}
@@ -662,7 +676,9 @@ func (n *Node) shutdown() {
 	}
 	n.services.close()
 	if n.session != nil {
-		n.session.Shutdown(deadline)
+		if unacknowledged := n.session.Shutdown(deadline); unacknowledged > 0 {
+			n.emitShutdownIncompleteEvent(0, uint64(unacknowledged))
+		}
 	}
 	n.mu.Lock()
 	member := n.registration != nil && n.state.Name == Registered
@@ -684,6 +700,7 @@ func (n *Node) shutdown() {
 		n.path.Close()
 	}
 	n.setState(State{Name: Stopped})
+	n.finishEventStreams()
 	n.dir.Close()
 }
 

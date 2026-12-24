@@ -10,7 +10,7 @@ from pathlib import Path
 scenarios = {p.stem for p in Path("lab/scenarios").glob("*.sh")} - {"nat-matrix", "roam-matrix"}
 docs = {"quickstart", "release-signature", "selfhost-compose", "agent-kit", "agent-kit-evals",
         "get-script", "docker-sidecar", "docker-tun", "kubernetes", "kubernetes-operator"}
-installer = {"get-script", "get-upgrade", "reinstall", "uninstall", "quickstart", "systemd",
+installer = {"get-script", "get-upgrade", "reinstall", "uninstall", "update", "quickstart", "systemd",
              "state-rc1", "up-guard", "token-brand", "profiles", "exit-node-service"}
 bindings = {
     "python": {"python-sdk", "node-sdk", "go-sdk", "sandbox", "sandbox-delegation",

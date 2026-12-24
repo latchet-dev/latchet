@@ -146,8 +146,9 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `LAB_SLOT=20 lab/run-all.sh -j 8 [filter]` | reserve slots 20–27 for a full run. Sibling threads stay together. Dedicated measurements run alongside other scenarios. SDK memory uses up to seven slots. The first slot holds `target/lab-work-20/lab.json` and failure logs |
 | `lab/affected.sh BASE [HEAD] \| xargs -r lab/run-all.sh --exact` | run the scenarios selected by the diff on Linux |
 | `python3 lab/lib/parallel.py --update target/lab-work-20/lab.json` | update the duration table from successful runs |
-| `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh` | build a language binding |
+| `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh`, `bindings/kotlin/build.sh --jvm` | build a language binding |
 | `bindings/python/build.sh --check`, `npm --prefix bindings/node ci && bindings/node/build.sh --check` | check Rust formatting and clippy (and TypeScript types for Node.js) before building the binding |
+| `bindings/kotlin/build.sh --jvm --debug && env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test` | build the Kotlin/JVM JNI library and run its offline unit and JNI tests |
 
 Run the checks that cover your change before you push, and say in the pull
 request which checks you could not run (for example Windows, a TUN device or

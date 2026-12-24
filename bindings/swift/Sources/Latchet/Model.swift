@@ -145,6 +145,43 @@ public struct Status: Hashable, Sendable {
     }
 }
 
+/// One route advertised by a router member and visible to this node.
+public struct RouteInfo: Hashable, Sendable {
+    public let name: String
+    public let via: String
+    public let targets: [String]
+    public let ports: [String]
+    public let standby: [String]
+
+    public init(name: String, via: String, targets: [String], ports: [String], standby: [String] = []) {
+        self.name = name
+        self.via = via
+        self.targets = targets
+        self.ports = ports
+        self.standby = standby
+    }
+
+    static func parseList(json: String) throws -> [RouteInfo] {
+        guard let list = Json.array(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node route list was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        return list.map { obj in
+            RouteInfo(
+                name: obj.text("name"),
+                via: obj.text("via"),
+                targets: (obj["targets"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                ports: (obj["ports"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                standby: (obj["standby"] as? [Any])?.compactMap { $0 as? String } ?? []
+            )
+        }
+    }
+}
+
 /// What the node reports through `Node.events`.
 public enum NodeEvent: Sendable {
     /// The control connection moved to `state` (see `Status.state`); `previous` is nil for the first report.
@@ -159,6 +196,125 @@ public enum NodeEvent: Sendable {
     case resumed(pausedMs: Int)
     /// A member came online or went offline.
     case peerChanged(Peer, online: Bool)
+}
+
+/// One live event delivered by `Node.nativeEvents()`.
+///
+/// `kind` identifies the event variant: `"netmap"`, `"netmap_rejected"`,
+/// `"control"`, `"path"`, `"connection"`, `"udp_drop"`, `"ingress"`,
+/// `"shutdown_incomplete"`, `"lagged"`, or `"unknown"`. Future releases may
+/// introduce additional kinds without breaking callers.
+public struct NativeEvent: Hashable, Sendable {
+    public let kind: String
+    public let version: Int?
+    public let state: String?
+    public let attempt: Int?
+    public let delayMs: Int?
+    public let code: String?
+    public let message: String?
+    public let hint: String?
+    public let peer: String?
+    public let path: String?
+    public let rttMs: Int?
+    public let proto: String?
+    public let port: Int?
+    public let result: String?
+    public let ts: Int64?
+    public let reason: String?
+    public let ingress: String?
+    public let source: String?
+    public let target: String?
+    public let undeliveredBytes: Int64?
+    public let streams: Int?
+    public let missed: Int?
+    public let rawJSON: String
+
+    public init(
+        kind: String,
+        version: Int? = nil,
+        state: String? = nil,
+        attempt: Int? = nil,
+        delayMs: Int? = nil,
+        code: String? = nil,
+        message: String? = nil,
+        hint: String? = nil,
+        peer: String? = nil,
+        path: String? = nil,
+        rttMs: Int? = nil,
+        proto: String? = nil,
+        port: Int? = nil,
+        result: String? = nil,
+        ts: Int64? = nil,
+        reason: String? = nil,
+        ingress: String? = nil,
+        source: String? = nil,
+        target: String? = nil,
+        undeliveredBytes: Int64? = nil,
+        streams: Int? = nil,
+        missed: Int? = nil,
+        rawJSON: String = ""
+    ) {
+        self.kind = kind
+        self.version = version
+        self.state = state
+        self.attempt = attempt
+        self.delayMs = delayMs
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.peer = peer
+        self.path = path
+        self.rttMs = rttMs
+        self.proto = proto
+        self.port = port
+        self.result = result
+        self.ts = ts
+        self.reason = reason
+        self.ingress = ingress
+        self.source = source
+        self.target = target
+        self.undeliveredBytes = undeliveredBytes
+        self.streams = streams
+        self.missed = missed
+        self.rawJSON = rawJSON
+    }
+
+    static func parse(json: String) throws -> NativeEvent {
+        guard let obj = Json.object(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node event was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        let kind = obj.text("kind")
+        return NativeEvent(
+            kind: kind.isEmpty ? "unknown" : kind,
+            version: (obj["version"] as? NSNumber)?.intValue,
+            state: obj["state"] as? String,
+            attempt: (obj["attempt"] as? NSNumber)?.intValue,
+            delayMs: (obj["delay_ms"] as? NSNumber)?.intValue,
+            code: obj["code"] as? String,
+            message: obj["message"] as? String,
+            hint: obj["hint"] as? String,
+            peer: obj["peer"] as? String,
+            path: obj["path"] as? String,
+            rttMs: (obj["rtt_ms"] as? NSNumber)?.intValue,
+            proto: obj["proto"] as? String,
+            port: (obj["port"] as? NSNumber)?.intValue,
+            result: obj["result"] as? String,
+            ts: (obj["ts"] as? NSNumber)?.int64Value,
+            reason: obj["reason"] as? String,
+            ingress: obj["ingress"] as? String,
+            source: obj["source"] as? String,
+            target: obj["target"] as? String,
+            undeliveredBytes: (obj["undelivered_bytes"] as? NSNumber)?.int64Value,
+            streams: (obj["streams"] as? NSNumber)?.intValue,
+            missed: (obj["missed"] as? NSNumber)?.intValue,
+            rawJSON: json
+        )
+    }
 }
 
 /// The loopback proxy of a node.

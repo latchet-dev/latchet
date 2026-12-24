@@ -684,9 +684,21 @@ individually:
 Control planes recording authorizations or revocations verify the object
 signatures under their pinned customer/vendor public keys before appending
 `CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
-([Approval log](spec/approvals.md) section 2). Failure codes (`cross_org_missing`,
-`cross_org_invalid`, `cross_org_expired`, `cross_org_revoked`) are defined in
-[Error codes](spec/errors.md).
+([Approval log](spec/approvals.md) section 2).
+
+Routed requests refused by the cross-organization connector return
+`policy_denied` on the wire: missing, expired, or revoked authorizations,
+exhausted concurrent stream (`max_streams`) or new-stream rate
+(`max_new_streams_per_sec`) limits, and UDP requests to a routed address. For a
+gate refusal, the connector logs only at debug level (`RUST_LOG=debug`) with
+the reason `Subject` or `Limit` and no authorization id.
+
+The connector silently ignores authorization and revocation files with an
+invalid structure, signature, network id, or version, and discards reload
+errors after startup. `invalid_argument` is returned only when signing or
+recording fails, or when loading the connector at startup fails (pinned keys,
+directory, state file, or persisted revocation limit). Both codes are defined
+in [Error codes](spec/errors.md).
 
 ## 7. Names of the other organization
 
@@ -1422,10 +1434,6 @@ or client, **R** relay error mapping, **A** administration service.
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. | C |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. | C A |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. | C |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. | C |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. | C |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. | S C |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. | C A |

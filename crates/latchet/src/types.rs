@@ -370,6 +370,57 @@ impl PathKind {
     }
 }
 
+/// Why traffic to a peer is using a relay instead of a direct UDP path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FallbackReason {
+    /// Outbound UDP is blocked or forced onto TCP (relay is on TCP fallback
+    /// or an outbound proxy forces TCP).
+    UdpBlocked,
+    /// The direct path stalled on QUIC traffic and is in blackhole cooldown.
+    DirectBlackhole,
+    /// The local host refused outbound direct UDP packets.
+    DirectSendError,
+    /// Direct UDP hole-punching timed out without verifying a candidate.
+    HolePunchTimeout,
+    /// The peer has no direct candidate addresses to probe.
+    NoDirectCandidates,
+    /// Direct path probing is still in its initial phase.
+    InitialProbing,
+}
+
+impl FallbackReason {
+    /// Stable snake_case identifier for logs, JSON, and FFI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpBlocked => "udp_blocked",
+            Self::DirectBlackhole => "direct_blackhole",
+            Self::DirectSendError => "direct_send_error",
+            Self::HolePunchTimeout => "hole_punch_timeout",
+            Self::NoDirectCandidates => "no_direct_candidates",
+            Self::InitialProbing => "initial_probing",
+        }
+    }
+
+    pub(crate) fn from_core(reason: proto_netmap::FallbackReason) -> Self {
+        match reason {
+            proto_netmap::FallbackReason::UdpBlocked => Self::UdpBlocked,
+            proto_netmap::FallbackReason::DirectBlackhole => Self::DirectBlackhole,
+            proto_netmap::FallbackReason::DirectSendError => Self::DirectSendError,
+            proto_netmap::FallbackReason::HolePunchTimeout => Self::HolePunchTimeout,
+            proto_netmap::FallbackReason::NoDirectCandidates => Self::NoDirectCandidates,
+            proto_netmap::FallbackReason::InitialProbing => Self::InitialProbing,
+            _ => Self::InitialProbing,
+        }
+    }
+}
+
+impl fmt::Display for FallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The selected path to a peer and its round trip time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -378,6 +429,9 @@ pub struct PathInfo {
     pub kind: PathKind,
     /// Smoothed round trip time in milliseconds, when measured.
     pub rtt_ms: Option<u32>,
+    /// Why traffic is using a relay instead of a direct UDP path; `None` when
+    /// `kind` is [`PathKind::Direct`].
+    pub fallback_reason: Option<FallbackReason>,
 }
 
 /// What the node knows about one peer.
@@ -406,6 +460,7 @@ impl PeerStatus {
             path: status.path.map(|path| PathInfo {
                 kind: PathKind::from_core(path.kind),
                 rtt_ms: path.rtt_ms,
+                fallback_reason: path.fallback_reason.map(FallbackReason::from_core),
             }),
             kx: status.kx,
         }
@@ -732,6 +787,9 @@ pub enum NodeEvent {
         path: Option<PathKind>,
         /// Smoothed round trip time of the selected path, when measured.
         rtt_ms: Option<u32>,
+        /// Why traffic is using a relay instead of a direct UDP path; `None`
+        /// when `path` is direct or no path is established.
+        fallback_reason: Option<FallbackReason>,
     },
     /// A connection attempt this node observed.
     Connection(ConnectionEvent),
@@ -782,10 +840,16 @@ impl NodeEvent {
             core_node::NodeEvent::Control(state) => {
                 Self::Control(ConnectionState::from_core(state))
             }
-            core_node::NodeEvent::PathChanged { peer, path, rtt_ms } => Self::PathChanged {
+            core_node::NodeEvent::PathChanged {
+                peer,
+                path,
+                rtt_ms,
+                fallback_reason,
+            } => Self::PathChanged {
                 peer: NodeId::from_core(peer),
                 path: path.map(PathKind::from_core),
                 rtt_ms,
+                fallback_reason: fallback_reason.map(FallbackReason::from_core),
             },
             core_node::NodeEvent::Connection(event) => {
                 Self::Connection(ConnectionEvent::from_core(event))

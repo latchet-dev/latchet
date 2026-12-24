@@ -6402,7 +6402,9 @@ mod tests {
         assert!(lock(&registry.streams).capacity() >= 100);
         held.clear();
         assert_eq!(registry.len(), 0);
-        assert_eq!(lock(&registry.streams).capacity(), 0);
+        // Deleted slots lower the capacity a map reports, and by how much
+        // depends on its random hash seed; up to 16 the map is left as it is.
+        assert!(lock(&registry.streams).capacity() <= 16);
         assert!(state.idle_elapsed().is_some());
     }
 

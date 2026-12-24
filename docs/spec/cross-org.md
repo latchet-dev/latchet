@@ -151,9 +151,21 @@ individually:
 Control planes recording authorizations or revocations verify the object
 signatures under their pinned customer/vendor public keys before appending
 `CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
-([Approval log](approvals.md) section 2). Failure codes (`cross_org_missing`,
-`cross_org_invalid`, `cross_org_expired`, `cross_org_revoked`) are defined in
-[Error codes](errors.md).
+([Approval log](approvals.md) section 2).
+
+Routed requests refused by the cross-organization connector return
+`policy_denied` on the wire: missing, expired, or revoked authorizations,
+exhausted concurrent stream (`max_streams`) or new-stream rate
+(`max_new_streams_per_sec`) limits, and UDP requests to a routed address. For a
+gate refusal, the connector logs only at debug level (`RUST_LOG=debug`) with
+the reason `Subject` or `Limit` and no authorization id.
+
+The connector silently ignores authorization and revocation files with an
+invalid structure, signature, network id, or version, and discards reload
+errors after startup. `invalid_argument` is returned only when signing or
+recording fails, or when loading the connector at startup fails (pinned keys,
+directory, state file, or persisted revocation limit). Both codes are defined
+in [Error codes](errors.md).
 
 ## 7. Names of the other organization
 

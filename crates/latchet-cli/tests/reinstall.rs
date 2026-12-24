@@ -268,6 +268,7 @@ async fn handle_conn(
                             notice: None,
                             control_endpoints: None,
                             network_name: None,
+                            latest_version: None,
                         };
                         write_response(
                             &mut write_half,
@@ -616,6 +617,7 @@ async fn running_daemon_does_not_delete_newer_identity_on_removal() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -666,6 +668,7 @@ async fn startup_node_removed_exits_78_and_clears_stale_identity() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -798,6 +801,7 @@ async fn login_recovers_when_running_daemon_reports_node_removed() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[ControlEndpoint::parse("127.0.0.1:7300").expect("endpoint")],
     );

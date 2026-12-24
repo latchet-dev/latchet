@@ -466,7 +466,10 @@ impl RelayIndex {
                     .copied()
                     .take(latchet_proto::limits::MAX_DIRECT_PATH_PEERS),
             ) {
-                if r != client && self.hosts.contains(&position(net, r)) {
+                // A node that just left has no runtime but stays in the index
+                // until the next rebuild.
+                if r != client && runtime.contains_key(&r) && self.hosts.contains(&position(net, r))
+                {
                     ranked
                         .entry(r)
                         .and_modify(|x| *x = (*x).min(rtt))
@@ -768,6 +771,32 @@ mod tests {
             .refresh_endpoints(net, r, endpoints, None, &runtime, now)
             .unwrap();
         assert_eq!(updates[&a].candidates[0].key, r);
+    }
+
+    #[test]
+    fn a_host_that_left_before_the_next_rebuild_is_skipped() {
+        let net = NetworkId::from_bytes([1; 16]);
+        let client = node(1, vec![], "198.51.100.1:4000", EndpointKind::Reflexive);
+        let host = node(2, vec![], "198.51.100.2:4000", EndpointKind::Reflexive);
+        let (a, r) = (client.id, host.id);
+        let endpoints = client.endpoints.clone();
+        let state = |offer_host, direct_peers| RuntimeNodeState {
+            capable: true,
+            offer_host,
+            udp_relay_ok: true,
+            direct_peers,
+            ..Default::default()
+        };
+        let path = DirectPeerPath { peer: r, rtt_ms: 5 };
+        let mut runtime = HashMap::from([(a, state(false, vec![path])), (r, state(true, vec![]))]);
+        let now = Instant::now();
+        let mut index = RelayIndex::default();
+        let initial = index.rebuild(net, true, vec![client, host], &runtime, now);
+        assert_eq!(initial[&a].candidates[0].key, r);
+
+        runtime.remove(&r);
+        index.plan(net, [a], &runtime, now);
+        index.refresh_endpoints(net, a, endpoints, None, &runtime, now);
     }
 
     #[test]

@@ -241,6 +241,8 @@ pub fn frame_version(body: &[u8]) -> Result<Option<u32>, NotAFrame> {
         .map_err(|_| NotAFrame)
 }
 
+const RESTART_DAEMON_HINT: &str = "Restart the daemon so it runs the installed release: restart its service (with systemd: systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.";
+
 /// The error for a peer that speaks another version of the local protocol.
 ///
 /// `peer` is what the other side is, as the reader of the message sees it.
@@ -256,9 +258,7 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
             env!("CARGO_PKG_VERSION")
         ),
     )
-    .with_hint(
-        "Restart the daemon so it runs the installed release: restart its service (with systemd: systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
-    )
+    .with_hint(RESTART_DAEMON_HINT)
 }
 
 /// A request frame.
@@ -396,13 +396,25 @@ impl Client {
         params: Value,
     ) -> Result<T, ErrorObject> {
         let value = self.call(method, params).await?;
-        serde_json::from_value(value).map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!("The daemon sent a malformed answer: {error}."),
-            )
-        })
+        decode_answer(value)
     }
+}
+
+/// Reads the result of a call as the shape this command expects.
+///
+/// Both sides are one program, so an answer in this protocol version that does
+/// not fit comes from a daemon of another release.
+fn decode_answer<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ErrorObject> {
+    serde_json::from_value(value).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::VersionUnsupported,
+            format!(
+                "The running daemon is from another release, and this latchet {} cannot read its answer: {error}.",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .with_hint(RESTART_DAEMON_HINT)
+    })
 }
 
 /// One call on a fresh connection, for commands that need a single answer.
@@ -768,6 +780,26 @@ mod tests {
             error.hint
         );
         assert!(!error.hint.contains("latchet down"), "{}", error.hint);
+    }
+
+    /// Daemons up to 0.2.6 answered `policy_draft_check` with `widening: false`
+    /// where nothing was known, and did not list the declared routes. That
+    /// answer must be refused, not shown as "not widening".
+    #[test]
+    fn a_draft_check_answer_of_an_older_daemon_is_refused() {
+        let mut answer = serde_json::json!({
+            "valid": true, "errors": [], "tests": [],
+            "diff": { "scope": "map", "added": [], "removed": [], "truncated": false },
+            "widening": false, "endpoints": [], "notes": [],
+        });
+        let error = decode_answer::<crate::policy::DraftCheckView>(answer.clone())
+            .expect_err("an answer without the routes is refused");
+        assert_eq!(error.code, ErrorCode::VersionUnsupported);
+        assert!(error.hint.contains("systemctl restart latchet"));
+
+        answer["widening"] = Value::Null;
+        answer["routes"] = serde_json::json!([]);
+        decode_answer::<crate::policy::DraftCheckView>(answer).expect("a current answer is read");
     }
 
     /// A daemon from before the version was stated answers without one.

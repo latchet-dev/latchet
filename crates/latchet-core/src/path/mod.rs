@@ -25,7 +25,9 @@ use latchet_proto::control::{
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::limits::MAX_PEER_RELAY_PAYLOAD;
-use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, Peer, RelayId};
+use latchet_proto::netmap::{
+    Endpoint, EndpointKind, FallbackReason, Netmap, PathInfo, PathKind, Peer, RelayId,
+};
 use latchet_proto::path::{classify, DatagramClass};
 use latchet_proto::relay::{
     Nonce, RelayMessage, RELAY_AUTH, RELAY_AUTH_ERR, RELAY_AUTH_OK, RELAY_CHALLENGE, RELAY_HELLO,
@@ -726,6 +728,9 @@ impl Sender for PathLayer {
             #[cfg(feature = "daemon")]
             self.note_own_udp_send(&sent);
             self.sends.direct(&sent, 1);
+            if matches!(&sent, Err(error) if error.kind() != io::ErrorKind::WouldBlock) {
+                self.note_direct_send_error(peer);
+            }
             // Right after a network change the direct path may be the one
             // that no longer works, so small packets take the relay as well.
             let failover_dual = self.peer_relay_active.load(Ordering::Relaxed)
@@ -783,6 +788,7 @@ impl Sender for PathLayer {
                     #[cfg(feature = "daemon")]
                     self.note_own_send_congested();
                     SendCounters::add(&self.sends.direct_failed, packets);
+                    self.note_direct_send_error(peer);
                 }
                 Segmented::OnePerPacket => {
                     SendCounters::add(&self.sends.segmented_unsupported, 1);
@@ -791,6 +797,10 @@ impl Sender for PathLayer {
                         #[cfg(feature = "daemon")]
                         self.note_own_udp_send(&sent);
                         self.sends.direct(&sent, 1);
+                        if matches!(&sent, Err(error) if error.kind() != io::ErrorKind::WouldBlock)
+                        {
+                            self.note_direct_send_error(peer);
+                        }
                     }
                 }
             }
@@ -1093,10 +1103,31 @@ impl PathLayer {
         self.candidates.read().expect("candidates").clone()
     }
 
+    /// Records a local kernel error when sending a direct UDP datagram.
+    fn note_direct_send_error(&self, peer: PeerKey) {
+        if let Ok(node) = NodeId::from_slice(&peer) {
+            self.direct
+                .lock()
+                .expect("direct path")
+                .note_direct_send_error(node);
+        }
+    }
+
     /// What path is in use for one peer.
     pub fn path_info(&self, peer: PeerKey) -> Option<PathInfo> {
+        let mut direct_fallback = None;
         if self.peer_relay_active.load(Ordering::Relaxed) {
-            if let Some(info) = self.lock_peer_relay().active_path_info(peer) {
+            if let Some(mut info) = self.lock_peer_relay().active_path_info(peer) {
+                info.fallback_reason = if self.proxy.is_some() {
+                    Some(FallbackReason::UdpBlocked)
+                } else if let Ok(node) = NodeId::from_slice(&peer) {
+                    self.direct
+                        .lock()
+                        .expect("direct path")
+                        .fallback_reason(node, std::time::Instant::now())
+                } else {
+                    None
+                };
                 return Some(info);
             }
         }
@@ -1106,16 +1137,25 @@ impl PathLayer {
                 return Some(PathInfo {
                     kind: PathKind::Direct,
                     rtt_ms: direct.rtt_ms(node),
+                    fallback_reason: None,
                 });
             }
+            direct_fallback = direct.fallback_reason(node, std::time::Instant::now());
         }
         let home_relay = {
             let peers = self.peers.lock().expect("peer table");
             let path = peers.get(&peer)?;
             if let Some(kind) = path.kind.clone() {
+                let fallback_reason = match &kind {
+                    PathKind::Direct => None,
+                    PathKind::RelayTcp(_) => Some(FallbackReason::UdpBlocked),
+                    _ if self.proxy.is_some() => Some(FallbackReason::UdpBlocked),
+                    _ => direct_fallback,
+                };
                 return Some(PathInfo {
                     kind,
                     rtt_ms: path.rtt_ms,
+                    fallback_reason,
                 });
             }
             path.home_relay.clone()?
@@ -1127,6 +1167,11 @@ impl PathLayer {
             let relays = self.relays.lock().expect("relay table");
             relays.get(&home_relay).map(|handle| *handle.state.borrow())
         };
+        let relay_fallback = if self.proxy.is_some() {
+            Some(FallbackReason::UdpBlocked)
+        } else {
+            direct_fallback
+        };
         match state {
             Some(relay_client::State::Ready {
                 rtt,
@@ -1135,14 +1180,17 @@ impl PathLayer {
             }) => Some(PathInfo {
                 kind: PathKind::RelayTcp(home_relay),
                 rtt_ms: rtt.map(|rtt| rtt.as_millis() as u32),
+                fallback_reason: Some(FallbackReason::UdpBlocked),
             }),
             Some(relay_client::State::Ready { rtt, .. }) => Some(PathInfo {
                 kind: PathKind::Relay(home_relay),
                 rtt_ms: rtt.map(|rtt| rtt.as_millis() as u32),
+                fallback_reason: relay_fallback,
             }),
             _ => Some(PathInfo {
                 kind: PathKind::Relay(home_relay),
                 rtt_ms: None,
+                fallback_reason: relay_fallback,
             }),
         }
     }

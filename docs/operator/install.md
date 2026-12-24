@@ -114,7 +114,9 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 ## Running the installer again
 
-Run the installer again without `LATCHET_JOIN` to upgrade. The node keeps its identity and settings.
+To upgrade, run `latchet update` ([Update](../reference/cli.md#update)). Releases
+before 0.2.7 do not have this command: run the installer again without
+`LATCHET_JOIN`. The node keeps its identity and settings either way.
 
 After a logout, or after an administrator removed the node, run the installer
 with a new join key in `LATCHET_JOIN` to join again. A logout forgets the saved
@@ -180,7 +182,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 ```
 
 On a persistent server, run the installation command above. Then run
-`Remove-Item Env:LATCHET_JOIN`. Omit the join key on upgrades.
+`Remove-Item Env:LATCHET_JOIN`. To upgrade, run `latchet update`.
 
 For a temporary node, set `LATCHET_JOIN` to an ephemeral join key.
 

@@ -73,12 +73,17 @@ internal object Native {
     @JvmStatic external fun udpRecvFrom(listener: Long, timeoutMs: Int): NativeDatagram
     @JvmStatic external fun udpSendTo(listener: Long, peer: ByteArray, data: ByteArray)
     @JvmStatic external fun dialUdp(node: Long, target: ByteArray, port: Int, timeoutMs: Int): Long
+    @JvmStatic external fun dialUdpVia(node: Long, router: ByteArray, target: ByteArray, port: Int, timeoutMs: Int): Long
     @JvmStatic external fun udpSocketFree(socket: Long)
     @JvmStatic external fun udpSend(socket: Long, data: ByteArray)
     @JvmStatic external fun udpRecv(socket: Long, timeoutMs: Int): ByteArray?
 
     @JvmStatic external fun whois(node: Long, addr: ByteArray): ByteArray
     @JvmStatic external fun statusJson(node: Long): ByteArray
+    @JvmStatic external fun routesJson(node: Long): ByteArray
+    @JvmStatic external fun eventsSubscribe(node: Long): Long
+    @JvmStatic external fun eventsNext(stream: Long, timeoutMs: Int): ByteArray?
+    @JvmStatic external fun eventsFree(stream: Long)
     @JvmStatic external fun setPowerMode(node: Long, mode: Int)
     @JvmStatic external fun mintJoinToken(node: Long, tagsJson: ByteArray, ttlSecs: Int, maxUses: Int, timeoutMs: Int): ByteArray
 

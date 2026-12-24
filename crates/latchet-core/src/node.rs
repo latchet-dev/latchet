@@ -28,7 +28,9 @@ use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
-use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, RelayId, Service};
+use latchet_proto::netmap::{
+    Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
+};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,9 @@ pub enum NodeEvent {
         path: Option<PathKind>,
         /// Smoothed round trip time of the selected path, when measured.
         rtt_ms: Option<u32>,
+        /// Why traffic is using a relay instead of a direct UDP path; `None`
+        /// when `path` is direct or no path is established.
+        fallback_reason: Option<FallbackReason>,
     },
     /// A connection attempt this node observed.
     Connection(ConnectionEvent),
@@ -290,6 +295,8 @@ pub struct Status {
     pub control_kx: Option<String>,
     /// A line from the control plane for the person running the node.
     pub notice: Option<String>,
+    /// A release newer than this one that the control plane suggests.
+    pub update_available: Option<String>,
     /// Visible peers, in network map order.
     pub peers: Vec<PeerStatus>,
 }
@@ -1109,14 +1116,15 @@ fn report_path_changes(
                 known.remove(peer.key.as_bytes());
             }
         }
-        let (kind, rtt_ms) = match info {
-            Some(info) => (Some(info.kind), info.rtt_ms),
-            None => (None, None),
+        let (kind, rtt_ms, fallback_reason) = match info {
+            Some(info) => (Some(info.kind), info.rtt_ms, info.fallback_reason),
+            None => (None, None, None),
         };
         inner.emit(NodeEvent::PathChanged {
             peer: peer.key,
             path: kind,
             rtt_ms,
+            fallback_reason,
         });
     }
 }
@@ -1733,6 +1741,9 @@ impl Node {
                 .as_ref()
                 .and_then(RegisterResult::display_network_name),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
+            update_available: registered
+                .as_ref()
+                .and_then(|result| result.newer_version(latchet_proto::naming::PRODUCT_VERSION)),
             peers,
         }
     }
@@ -1940,6 +1951,7 @@ impl Node {
     pub fn events(&self) -> EventStream {
         EventStream {
             receiver: self.inner.events.subscribe(),
+            connection: self.inner.connection.subscribe(),
         }
     }
 
@@ -3184,6 +3196,8 @@ impl Node {
         if let Some(stop_gateway) = stop_gateway {
             stop_gateway();
         }
+        self.inner
+            .emit(NodeEvent::Control(ConnectionState::Stopped));
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
         if logout {
@@ -3308,6 +3322,7 @@ fn stopped_before_ready() -> ErrorObject {
 /// [Node::status].
 pub struct EventStream {
     receiver: broadcast::Receiver<NodeEvent>,
+    connection: watch::Receiver<ConnectionState>,
 }
 
 impl EventStream {
@@ -3327,12 +3342,34 @@ impl EventStream {
     /// Waits for the next event, or for the news that events were dropped.
     ///
     /// `Err(n)` says the receiver fell behind and the oldest `n` events are
-    /// gone. Returns `None` once the node is gone.
+    /// gone. Returns `None` once the node has stopped and all buffered events
+    /// have been drained.
     pub async fn recv_or_lag(&mut self) -> Option<Result<NodeEvent, u64>> {
-        match self.receiver.recv().await {
-            Ok(event) => Some(Ok(event)),
-            Err(broadcast::error::RecvError::Lagged(skipped)) => Some(Err(skipped)),
-            Err(broadcast::error::RecvError::Closed) => None,
+        match self.receiver.try_recv() {
+            Ok(event) => return Some(Ok(event)),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => return Some(Err(skipped)),
+            Err(broadcast::error::TryRecvError::Closed) => return None,
+            Err(broadcast::error::TryRecvError::Empty) => {}
+        }
+        if matches!(*self.connection.borrow(), ConnectionState::Stopped) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            result = self.receiver.recv() => match result {
+                Ok(event) => Some(Ok(event)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Some(Err(skipped)),
+                Err(broadcast::error::RecvError::Closed) => None,
+            },
+            _ = self.connection.wait_for(|state| matches!(state, ConnectionState::Stopped)) => {
+                match self.receiver.try_recv() {
+                    Ok(event) => Some(Ok(event)),
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => Some(Err(skipped)),
+                    Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                        None
+                    }
+                }
+            }
         }
     }
 }

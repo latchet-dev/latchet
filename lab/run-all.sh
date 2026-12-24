@@ -60,7 +60,7 @@ if [[ $phase == programs ]]; then
     exit $?
 elif [[ $phase == cli ]]; then
     build_programs gnu-cli x86_64-unknown-linux-gnu/release || exit 1
-    if selected profiles get-script get-upgrade; then
+    if selected profiles get-script get-upgrade update; then
         build_programs musl-cli x86_64-unknown-linux-musl/release || exit 1
     fi
     if selected systemd; then

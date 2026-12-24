@@ -80,6 +80,24 @@ const (
 	dropReasons
 )
 
+// String returns the canonical event reason name for this drop.
+func (d Drop) String() string {
+	switch d {
+	case DropReassemblyTimeout:
+		return "udp_reassembly_timeout"
+	case DropReassemblyLimit:
+		return "udp_reassembly_limit"
+	case DropInvalidFragment:
+		return "udp_invalid_fragment"
+	case DropSend:
+		return "udp_send_dropped"
+	case DropReceive:
+		return "udp_receive_dropped"
+	default:
+		return "unknown"
+	}
+}
+
 // Path carries the packets of the session layer. It names a peer by an address
 // that stays the same whichever way the packets take.
 type Path interface {
@@ -97,6 +115,7 @@ type Session struct {
 	identity  *identity.Identity
 	path      Path
 	event     func(Event)
+	onDrop    func(reason Drop)
 	transport *quic.Transport
 	listener  *quic.Listener
 	config    *quic.Config
@@ -411,10 +430,25 @@ func (s *Session) record(peer wire.NodeID, inbound bool, proto wire.Proto, port 
 	s.event(Event{Peer: peer, Inbound: inbound, Proto: proto, Port: port, Result: result, Time: uint64(time.Now().Unix())})
 }
 
+// SetOnDrop registers a callback invoked whenever a UDP datagram is dropped.
+func (s *Session) SetOnDrop(fn func(reason Drop)) {
+	s.mu.Lock()
+	s.onDrop = fn
+	s.mu.Unlock()
+}
+
 // Drop counts a datagram that was lost outside the session.
 func (s *Session) Drop(reason Drop) { s.dropped(reason) }
 
-func (s *Session) dropped(reason Drop) { s.drops[reason].Add(1) }
+func (s *Session) dropped(reason Drop) {
+	s.drops[reason].Add(1)
+	s.mu.Lock()
+	cb := s.onDrop
+	s.mu.Unlock()
+	if cb != nil {
+		cb(reason)
+	}
+}
 
 // Dropped returns how many datagrams were lost for a reason.
 func (s *Session) Dropped(reason Drop) uint64 { return s.drops[reason].Load() }

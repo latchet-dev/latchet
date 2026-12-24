@@ -145,12 +145,18 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_udp_recv_from`
 - `latchet_udp_send_to`
 - `latchet_dial_udp`
+- `latchet_dial_udp_via`
 - `latchet_udp_socket_close`
 - `latchet_udp_socket_free`
 - `latchet_udp_send`
 - `latchet_udp_recv`
 - `latchet_whois`
 - `latchet_status_json`
+- `latchet_routes_json`
+- `latchet_events_subscribe`
+- `latchet_events_next`
+- `latchet_events_close`
+- `latchet_events_free`
 - `latchet_set_power_mode`
 - `latchet_mint_join_token`
 

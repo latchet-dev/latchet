@@ -12,12 +12,12 @@ says which of these interfaces are stable.
 | Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
 | UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| UDP through a router | Yes | Yes | Yes | No | No | No | Through the SOCKS5 proxy |
+| UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
 | Serve as a router | Yes | No | No | No | No | No | Yes |
 | Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
 | Mint a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
-| Stream connection events | Yes | Yes | Yes | No | Yes, polled from the node status | Yes, polled from the node status | Yes |
+| Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
 | Unix socket forwards | No | No | No | No | No | No | Yes, except on Windows |
 | PROXY protocol headers | No | No | No | No | No | No | Yes |
@@ -41,16 +41,16 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
 | Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
 | Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
-| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | not available | not available | not available | not available |
+| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | `DialUDPVia` | `dialUdpVia` | `dialUdpVia` | `latchet_dial_udp_via` |
 | Wait until the peer has the data | `wait_closed` | `wait_closed` | `waitClosed` | `WaitClosed` | `waitClosed` | `waitClosed` | `latchet_stream_wait_closed` |
 | Who is behind a local address | `whois` | `whois` | `whois` | `Whois` | `whois` | `whois` | `latchet_whois` |
 | Node snapshot | `status` | `status` | `status` | `Status` | `status` | `status` | `latchet_status_json` |
 | Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
-| Routes this node may use | `routes` | `routes` | `routes` | not available | not available | not available | not available |
+| Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
 | Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
-| Event stream | `events` | `events` | `events` | not available | `events` | `events`, polled from the node status | not available |
+| Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
@@ -71,7 +71,11 @@ success only once the node has stopped.
 
 **Events.** The event stream is bounded. A receiver that falls behind loses the
 oldest events and receives `NodeEvent::Lagged` (Rust) or a `lagged` event with
-the missed count (Python and Node.js); read node status to catch up.
+the missed count (Python, Node.js, Go, C ABI, and Kotlin/Swift `nativeEvents`);
+read node status to catch up. In Kotlin and Swift, `events` remains a lifecycle
+stream (`StateChanged`, `Reconnecting`, `Reconnected`, `Resumed`, `PeerChanged`)
+backed by the native event stream so exhaustive `when`/`switch` callers stay
+source-compatible.
 
 **UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
 `frame_too_large`.
