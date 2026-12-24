@@ -3,11 +3,13 @@
 //! means what it meant without them.
 
 use latchet_policy::{
-    compile, diff, explain, explain_with_publication, first_run_policy, reachability, run_tests,
-    suggest, validate_apply, validate_draft, NodeInfo, ObservedAccess, PolicyLimits,
+    compile, compile_applied, diff, explain, explain_with_publication, first_run_policy,
+    reachability, run_tests, suggest, validate_apply, validate_draft, NodeInfo, ObservedAccess,
+    PolicyLimits,
 };
 use latchet_proto::control::EventResult;
 use latchet_proto::identity::{NodeId, NodeName, Tag};
+use latchet_proto::limits::MAX_ALLOW_ENTRIES;
 use latchet_proto::policy::{
     AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, Rule, Selector,
 };
@@ -377,4 +379,46 @@ fn a_suggestion_names_a_shared_node_as_one() {
         .tests
         .iter()
         .any(|test| test.dst == selector("shared:nas-acme") && test.expect == Expect::Deny));
+}
+
+/// The rules of the receiving network become part of the shared node's own map,
+/// so no policy may give it a list of ports that is too long to be sent.
+#[test]
+fn a_node_shared_with_every_port_never_gets_more_ranges_than_a_map_takes() {
+    let mut nodes: Vec<NodeInfo> = (0..300)
+        .map(|index| node(index, &format!("n{index}"), &["app"]))
+        .collect();
+    nodes.push(foreign(900, "nas", &["*"]));
+    let single: Vec<String> = (0..300).map(|n| format!("tcp:{}", 1000 + 2 * n)).collect();
+    let list: Vec<&str> = single.iter().map(String::as_str).collect();
+    let to_nas = |src: &str, list: &[&str]| rule(&[src], &["shared:nas"], list);
+
+    // Within the bound, and any number of rules for the same ports.
+    let fits = document(vec![
+        to_nas("node:n1", &list[..200]),
+        to_nas("node:n2", &["*"]),
+    ]);
+    let compiled = compile(&fits, &nodes, NOW).unwrap();
+    assert_eq!(compiled.allowed(id(1), id(900)).len(), 200);
+    assert_eq!(compiled.allowed(id(2), id(900)), ports(&["*"]));
+    let same = document(
+        (0..300)
+            .map(|n| to_nas(&format!("node:n{n}"), &["*"]))
+            .collect(),
+    );
+    compile(&same, &nodes, NOW).unwrap();
+
+    // Beyond it a new policy is refused, and a stored one leaves the rest out:
+    // the sharer may choose every port after the policy was written.
+    let over = document(vec![
+        to_nas("node:n1", &list[..200]),
+        to_nas("tag:app", &list[200..]),
+        rule(&["node:n1"], &["node:n2"], &["tcp:22"]),
+    ]);
+    assert!(compile(&over, &nodes, NOW).is_err());
+    let stored = compile_applied(&over, &nodes, NOW).unwrap();
+    for source in 0..300 {
+        assert!(stored.allowed(id(source), id(900)).len() <= MAX_ALLOW_ENTRIES);
+    }
+    assert_eq!(stored.allowed(id(1), id(2)), ports(&["tcp:22"]));
 }
