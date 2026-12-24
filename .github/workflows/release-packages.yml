@@ -971,10 +971,26 @@ jobs:
             echo "${pair%%:*}=$digest" >> "$GITHUB_OUTPUT"
           done
       - name: Push the packaged charts
+        id: push-charts
         if: inputs.images_from_tag == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          for chart in dist/helm/*.tgz; do
-            helm push "$chart" oci://ghcr.io/latchet-dev/charts
+          set -euo pipefail
+          for chart in latchet latchet-operator; do
+            archive="dist/helm/$chart-$VERSION.tgz"
+            [ -f "$archive" ] || { echo "missing chart archive $archive" >&2; exit 1; }
+            if ! output="$(helm push "$archive" oci://ghcr.io/latchet-dev/charts 2>&1)"; then
+              printf '%s\n' "$output" >&2
+              exit 1
+            fi
+            printf '%s\n' "$output"
+            digest="$(printf '%s\n' "$output" | tr -d '\r' | awk '/^Digest:[[:space:]]+/ {print $2; exit}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "no valid digest for $archive" >&2
+              exit 1
+            fi
+            echo "$chart=$digest" >> "$GITHUB_OUTPUT"
           done
       # Build provenance for what was just pushed, stored beside each image in
       # ghcr.io. Only this job attests: it runs after approval, never in a dry run.
@@ -1008,4 +1024,18 @@ jobs:
         with:
           subject-name: ghcr.io/latchet-dev/latchet-operator
           subject-digest: ${{ steps.push.outputs.latchet-operator }}
+          push-to-registry: true
+      - name: Attest the build provenance of the latchet Helm chart
+        if: inputs.images_from_tag == ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/charts/latchet
+          subject-digest: ${{ steps.push-charts.outputs.latchet }}
+          push-to-registry: true
+      - name: Attest the build provenance of the operator Helm chart
+        if: inputs.images_from_tag == ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/charts/latchet-operator
+          subject-digest: ${{ steps.push-charts.outputs.latchet-operator }}
           push-to-registry: true

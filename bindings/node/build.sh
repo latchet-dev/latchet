@@ -15,8 +15,9 @@
 #   aarch64-apple-darwin                                              a macOS host)
 #
 # The addon is written next to package.json as latchet-node.<platform>.node, the
-# name native.js loads. --check runs the formatting, lint and unit test checks as
-# well; --pack writes an installable npm tarball into dist/.
+# name native.js loads. --check runs the formatting, lint, unit test and
+# TypeScript type checks as well; --pack writes an installable npm tarball into
+# dist/.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -177,6 +178,15 @@ echo "addon: $(pwd)/latchet-node.$tag.node"
 
 if [ "$check" = 1 ]; then
     node --test tests/api.test.mjs
+    command -v npm >/dev/null || {
+        echo "npm is required for --check" >&2
+        exit 1
+    }
+    if [ ! -x node_modules/.bin/tsc ]; then
+        echo "node_modules/.bin/tsc is missing; run 'npm --prefix bindings/node ci' first" >&2
+        exit 1
+    fi
+    npm run check:types
 fi
 
 if [ "$pack" = 1 ]; then

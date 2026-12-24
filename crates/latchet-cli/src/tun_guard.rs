@@ -83,6 +83,10 @@ pub struct TunGuard {
     /// The fake-ip probe of this run: made at the start, and again only when
     /// the name servers or the default gateways change.
     fake_ip: Arc<host_net::FakeIpProbe>,
+    /// The control server's addresses from the last lookup that found any.
+    /// The packet loop must never look the name up itself: with an exit node
+    /// on, the answer may have to come through that very loop.
+    control: Mutex<Vec<Ipv4Addr>>,
 }
 
 /// A block given up for another one, and why.
@@ -260,6 +264,7 @@ impl TunGuard {
             ..TunChecks::default()
         };
         let device = spec.device.clone();
+        let control = facts.as_ref().map(|facts| facts.control.clone());
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
         Ok(Arc::new(Self {
@@ -279,6 +284,7 @@ impl TunGuard {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip,
+            control: Mutex::new(control.unwrap_or_default()),
         }))
     }
 
@@ -376,14 +382,15 @@ impl TunGuard {
         // The route targets are checked against the host's routes and
         // addresses only; the fake-ip answer plays no part, and its lookup
         // could hold this thread up to the probe's wait.
-        let Ok(facts) = host_net::gather(
+        let Ok(mut facts) = host_net::gather(
             &self.spec.resolv_conf,
-            self.spec.control_host.as_deref(),
+            None,
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
             return targets.to_vec();
         };
+        facts.control = self.control_addresses();
         let relays = node
             .netmap()
             .map(|map| relay_addresses(&map))
@@ -420,19 +427,38 @@ impl TunGuard {
 
     /// The addresses the daemon's own transport talks to: the control plane,
     /// the relays and the public endpoints of the peers. An exit node must not
-    /// carry them, or the tunnel would carry itself.
+    /// carry them, or the tunnel would carry itself. The ones it cannot do
+    /// without come first. It does not wait for a name lookup.
     pub fn transport_addresses(&self, map: &Netmap) -> Vec<Ipv4Addr> {
-        let mut addresses = self
-            .spec
-            .control_host
-            .as_deref()
-            .map(host_net::resolve_ipv4)
-            .unwrap_or_default();
+        let mut addresses = self.control_addresses();
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
-        addresses.sort_unstable();
-        addresses.dedup();
         addresses
+    }
+
+    fn control_addresses(&self) -> Vec<Ipv4Addr> {
+        self.control
+            .lock()
+            .map(|control| control.clone())
+            .unwrap_or_default()
+    }
+
+    /// Puts what a lookup found in front of what is known. A name server may
+    /// hand out other addresses each time, and the open connection still uses
+    /// an earlier one; a lookup that found nothing changes nothing.
+    fn learn_control(&self, found: Vec<Ipv4Addr>) {
+        if let Ok(mut known) = self.control.lock() {
+            let mut next = found;
+            next.extend(known.iter());
+            let mut seen = Vec::new();
+            next.retain(|address| {
+                let new = !seen.contains(address);
+                seen.push(*address);
+                new
+            });
+            next.truncate(MAX_CONTROL);
+            *known = next;
+        }
     }
 
     fn device_name(&self) -> String {
@@ -479,7 +505,9 @@ impl TunGuard {
                     ipv6_disabled,
                     lost,
                     leak6,
+                    control,
                 } = round;
+                guard.learn_control(control);
                 if egress.state == EgressState::Error {
                     for leak in &egress.leaks {
                         error!(
@@ -540,6 +568,9 @@ impl TunGuard {
     }
 }
 
+/// Most addresses of the control server kept in mind.
+const MAX_CONTROL: usize = 8;
+
 /// How long a conflict or leak must persist before it counts: a route that is
 /// being replaced or a lookup that raced with a link change shows up once and
 /// is gone, and giving up the block over it would drop every connection.
@@ -572,6 +603,8 @@ struct Round {
     lost: Option<String>,
     /// Why the IPv6 overlay does not enter the device, when it does not.
     leak6: Option<String>,
+    /// The control server's addresses, empty when the lookup failed.
+    control: Vec<Ipv4Addr>,
 }
 
 /// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
@@ -641,6 +674,7 @@ fn round(inputs: &RoundInputs) -> Round {
         ipv6_disabled,
         lost: taken.or(leaked),
         leak6,
+        control: facts.map(|facts| facts.control).unwrap_or_default(),
     }
 }
 
@@ -849,7 +883,22 @@ mod tests {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip: Default::default(),
+            control: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The exit node's host routes are made for the known addresses, so a
+    /// failed lookup must not make the daemon forget the control server.
+    #[test]
+    fn a_failed_lookup_keeps_the_control_addresses() {
+        let guard = bare_guard();
+        let known = vec![Ipv4Addr::new(203, 0, 113, 9)];
+        guard.learn_control(known.clone());
+        guard.learn_control(Vec::new());
+        assert_eq!(guard.control_addresses(), known);
+        let other = Ipv4Addr::new(203, 0, 113, 8);
+        guard.learn_control(vec![other, other]);
+        assert_eq!(guard.control_addresses(), [other, known[0]]);
     }
 
     /// A device that could not be given its IPv6 address is not checked for
@@ -939,6 +988,7 @@ mod tests {
             ipv6_disabled: None,
             lost: lost.map(str::to_owned),
             leak6: leak6.map(str::to_owned),
+            control: Vec::new(),
         }
     }
 

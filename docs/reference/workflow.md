@@ -1,6 +1,8 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Add Latchet to a project
 
+> **AI agent skill reference.** This page is part of the Latchet Agent Skill and describes the integration workflow for AI agents. For a developer walkthrough, start with the [Quick start](../quickstart.md) and [Policy guide](policy-guide.md).
+
 The full workflow for putting a project on a Latchet network: probe, choose the
 integration, edit, draft a policy, verify and report. Read it when the task is
 "add Latchet to this project". For one command or one API call, use the

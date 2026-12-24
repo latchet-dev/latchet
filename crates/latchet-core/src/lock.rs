@@ -1184,10 +1184,11 @@ fn local_routes(
                         name: &peer.name,
                         tags: &peer.tags,
                     };
-                    route
-                        .src
-                        .iter()
-                        .any(|selector| lock::matches_selector(selector, &ident, poisoned))
+                    !router_names.contains(&&peer.name)
+                        && route
+                            .src
+                            .iter()
+                            .any(|selector| lock::matches_selector(selector, &ident, poisoned))
                 })
                 .map(|(key, _)| *key)
                 .collect();
@@ -2583,6 +2584,18 @@ pub(crate) mod tests {
         assert_eq!(sources("node:laptop"), 0);
         assert_eq!(sources("node:desk"), 1);
         assert_eq!(sources("tag:staff"), 3);
+        // The other router of the same route is not a source of it.
+        let document: PolicyDocument = serde_json::from_str(
+            r#"{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"lan","src":["*"],"via":["node:router","node:desk"],"targets":["10.20.0.0/24"],"ports":["tcp:80"]}]}"#,
+        )
+        .expect("policy");
+        let ident = NodeIdent {
+            name: &router,
+            tags: &[],
+        };
+        let (_, incoming) = local_routes(&document, &router, &ident, &verified, &poisoned);
+        assert!(!incoming[0].src.contains(&NodeId::from_bytes([0x44; 32])));
+        assert_eq!(incoming[0].src.len(), 2);
     }
 
     #[test]

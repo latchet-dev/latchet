@@ -16,7 +16,8 @@
 #                           fail up
 #   exit-needs-tun          --exit-node without --tun is refused
 #   rules-installed         the daemon added its two policy rules and the table
-#                           route once the exit route arrived
+#                           route once the exit route arrived, and the rule of
+#                           a daemon killed with another mark is gone
 #   lan-keeps-path          the client's LAN still leaves through its interface
 #   vpn-keeps-path          the VPN's specific route still leaves through its own
 #                           interface
@@ -28,6 +29,8 @@
 #   control-registered      the control channel survives the rules
 #   no-leak-into-tun        no packet to the WAN network entered the TUN device
 #   doctor-egress           the doctor does not call the setup an error
+#   rules-return            rules another program removed, as systemd-networkd
+#                           does when it restarts, are back within seconds
 #   off-clean               after latchet down the rules and the table route are
 #                           gone and the VPN route is untouched
 #
@@ -247,6 +250,8 @@ client sh -c "ip link add ftvpn0 type dummy && ip link set ftvpn0 up && ip route
 lan_gateway="$(client ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
 
 # --- With --exit-node --------------------------------------------------------
+# What a daemon killed with another mark leaves behind; it must not survive.
+client ip -4 rule add pref 32710 not fwmark 0x1 table "$TABLE" || fail_step "leftover-rule" "could not add it"
 start_client --exit-node
 if ! wait_registered node_a "$CLIENT_STATE"; then
     fail_step "client-registered" "the client did not register"
@@ -341,6 +346,19 @@ for check in report.get('checks', []):
 " 2>/dev/null)"
 if [ "$egress" = ok ]; then pass_step "doctor-egress"; else fail_step "doctor-egress" "tun-egress verdict [$egress]"; fi
 
+client sh -c 'for pref in 32710 32705 32700; do while ip -4 rule del pref $pref 2>/dev/null; do :; done; done'
+gone="$(exit_rules)"
+rules=""
+for _ in $(seq 1 50); do
+    rules="$(exit_rules)"
+    [ "$(printf '%s\n' "$rules" | grep -c .)" = 2 ] && break
+    sleep 0.5
+done
+source_back="$(http_source)"
+if [ -z "$gone" ] && [ "$source_back" = "$EXIT_WAN" ]; then pass_step "rules-return"; else
+    fail_step "rules-return" "removed=[$gone] rules=[$rules] the public host saw [$source_back]"
+fi
+
 # --- Off ---------------------------------------------------------------------
 client "$LATCHET" --state-dir "$CLIENT_STATE" down >/dev/null 2>&1 || true
 deadline=$((SECONDS + 15))
@@ -348,7 +366,7 @@ while client pgrep -f '[l]atchet up --name ftclient' >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.25
 done
-left_rules="$(exit_rules)"
+left_rules="$(client ip -4 rule show 2>/dev/null | grep -E '^327(00|05|10):')"
 left_table="$(client ip -4 route show table "$TABLE" 2>/dev/null | tr -d '\r')"
 vpn_after="$(client ip -4 route get "$VPN_HOST" 2>/dev/null | head -1)"
 if [ -z "$left_rules" ] && [ -z "$left_table" ] && printf '%s' "$vpn_after" | grep -q 'dev ftvpn0'; then

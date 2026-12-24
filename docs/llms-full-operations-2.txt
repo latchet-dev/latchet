@@ -72,7 +72,7 @@ There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
-| `--version <version>` | Install that release, such as `0.2.5` or `v0.2.5`, instead of the latest. |
+| `--version <version>` | Install that release, such as `0.2.6` or `v0.2.6`, instead of the latest. |
 | `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -550,6 +550,8 @@ On Android 10 or later, download the [latest APK](https://get.latchet.dev/androi
 Sign in and confirm the device in your browser, scan a QR code or paste a join key. Allow the VPN when Android asks. Use the switch to disconnect and reconnect.
 
 Open a private service by its full network name in your browser. Only the local Latchet address block and private IPv4 routes use the VPN. Other names use the device’s resolver. Apps with their own encrypted DNS can bypass private name resolution. Access rules still apply.
+
+If the network has an approved [exit node](reference/recipe-full-tunnel-linux.md), the app shows **Use exit node**. Turn it on to send all IPv4 traffic through it. The local network stays reachable, and IPv6 is blocked while it is on so that nothing goes around the exit node. Site names are still looked up by the network the device is on.
 
 
 <!-- source: https://docs.latchet.dev/operator/kubernetes.md -->
@@ -1375,9 +1377,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.5 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.6 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.5
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.6
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named
@@ -1492,11 +1494,11 @@ Then [make a backup](operator/server.md#backup-and-restore) and start the new re
 data directory. With the container image:
 
 ```sh
-docker pull ghcr.io/latchet-dev/latchet-server:0.2.5
+docker pull ghcr.io/latchet-dev/latchet-server:0.2.6
 docker stop latchet-server
 docker rm latchet-server
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.5
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.6
 ```
 
 Nodes reconnect on their own. Upgrade standalone relays at the same time; they

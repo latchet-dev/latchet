@@ -2140,7 +2140,7 @@ impl SessionLayer {
     ///
     /// Fails locally without opening a stream when no route for `router`
     /// permits `icmp` to `target`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_echo_via(
         &self,
         router: NodeId,
@@ -2162,7 +2162,7 @@ impl SessionLayer {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_probe_via(
         &self,
         router: NodeId,
@@ -4026,7 +4026,7 @@ impl Inner {
         ping(&conn).await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     async fn icmp_probe_via(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -4043,7 +4043,7 @@ impl Inner {
         .await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     async fn icmp_probe_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -6008,6 +6008,24 @@ mod tests {
                 .code(),
             ErrorCode::NotFound
         );
+    }
+
+    /// An exit route carries public addresses on its ports and nothing else;
+    /// there is no direct connection to fall back to.
+    #[test]
+    fn an_exit_route_carries_covered_ports_and_refuses_the_rest() {
+        let router = NodeId::from_bytes([2; 32]);
+        let routes = [test_route("exit", router, "0.0.0.0/0")];
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert_eq!(
+                select_ip_destination(&routes, public, proto, 8080).unwrap(),
+                IpDestination::Router(router)
+            );
+            assert!(select_ip_destination(&routes, public, proto, 53).is_err());
+        }
+        let lan = Ipv4Addr::new(192, 168, 1, 1);
+        assert!(select_ip_destination(&routes, lan, Proto::Tcp, 8080).is_err());
     }
 
     #[test]

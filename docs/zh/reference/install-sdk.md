@@ -1,4 +1,4 @@
-<!-- source-sha256: f84331217e36c4e0820a76bf852d7b5d88b5a8ddaaad48e5842cfd4b2ed9f6be -->
+<!-- source-sha256: 40fd1e56fac9c86cfb636e292330c60bbf4eaff0d41b076b5d5d5811c8acf026 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -64,7 +64,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.5
+go get latchet.dev/latchet@v0.2.6
 ```
 
 `v0.2.3` 及更早版本需要 Go 1.21 和 cgo。之后的版本需要 Go 1.24，有两种构建方式，API 相同：

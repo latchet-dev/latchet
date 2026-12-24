@@ -12,9 +12,17 @@
  * calls latchet_packet_attach() with a callback, feeds inbound IP packets with
  * latchet_packet_input() and releases the interface with latchet_packet_detach().
  * latchet_packet_config_json() returns the addresses, routes, resolver address
- * and domain suffix the host has to configure. The callback runs on a library
- * thread, one packet at a time; it must not block and must not call
- * latchet_packet_detach(). One node has at most one packet interface attached.
+ * and domain suffix the host has to configure. "routes" never holds the default
+ * route. "exit" is {"via": [router names]} when an approved exit route is
+ * available, else null; only the host decides to route 0.0.0.0/0 into its
+ * interface. It must then keep the library's own sockets outside the tunnel:
+ * there is no protect hook, so an Android app excludes itself with
+ * addDisallowedApplication, and on iOS the node runs in the packet tunnel
+ * provider (not verified on a device). The interface carries IPv4 only.
+ *
+ * The write callback runs on a library thread, one packet at a time; it must not
+ * block and must not call latchet_packet_detach(). One node has at most one
+ * packet interface attached.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the
@@ -118,10 +126,12 @@ int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, siz
  * local addresses come from that block, which the library picks so that it does
  * not collide with an address already on the device, and keeps for the node
  * (in the state directory when there is one). A peer that joins adds no route.
- * A route's catch-all target is left out on purpose: installing it as the
- * host's default route would capture the control channel too, so an exit route
- * is reached through the proxy. The routed targets come from the node's
- * current network map, so the host should call it again after the map changes.
+ * A route's catch-all target is never listed. When an approved route offers
+ * one, exit is {"via": [router names, preferred first]}, otherwise null;
+ * it says nothing about whether those routers are online. See the module
+ * documentation for what a host must do before it routes 0.0.0.0/0 here. The
+ * routed targets and exit come from the node's current network map, so the
+ * host should call it again after the map changes.
  *
  * While an interface is attached the block is the one it runs on: the call
  * does not choose again and writes nothing, even when the device moved to a
