@@ -420,6 +420,85 @@ fn parse_args() -> Result<Options, ExitCode> {
     Ok(options)
 }
 
+fn is_bare_binary_name(path: &std::path::Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+        && !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&byte| std::path::is_separator(byte as char))
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves a binary path for spawning the `latchet` daemon.
+///
+/// Explicit paths (containing a parent directory component or path separator)
+/// bypass `PATH` lookup and succeed only when they refer to an existing file.
+/// Bare binary names are searched across non-empty entries in `path_env`,
+/// returning the first existing executable file (falling back to the platform
+/// executable suffix such as `.exe` on Windows when no extension is given).
+fn resolve_binary(path: &std::path::Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    resolve_binary_with_exe_suffix(path, path_env, std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_binary_with_exe_suffix(
+    path: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+    exe_suffix: &str,
+) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if !is_bare_binary_name(path) {
+        return std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| path.to_path_buf());
+    }
+    let path_env = path_env?;
+    let name_with_suffix = if !exe_suffix.is_empty() && path.extension().is_none() {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(exe_suffix);
+        Some(name)
+    } else {
+        None
+    };
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(path);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        if let Some(ref suffixed_name) = name_with_suffix {
+            let suffixed = dir.join(suffixed_name);
+            if is_executable_file(&suffixed) {
+                return Some(suffixed);
+            }
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|arg| arg == "body").unwrap_or(false) {
@@ -434,14 +513,15 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(code) => return code,
     };
-    if !options.latchet.exists() {
+    let Some(latchet) = resolve_binary(&options.latchet, std::env::var_os("PATH").as_deref())
+    else {
         eprintln!(
-            "customer-connector: the latchet binary {} does not exist; pass --latchet",
+            "customer-connector: the latchet binary {} was not found on PATH or at the given path; install it on PATH or pass --latchet <path>",
             options.latchet.display()
         );
         return ExitCode::from(2);
-    }
-    let mut command = std::process::Command::new(&options.latchet);
+    };
+    let mut command = std::process::Command::new(&latchet);
     command.arg("up").arg("--router").arg("--cross-org-dir").arg(&options.cross_org_dir);
     command.arg("--state-dir").arg(&options.state_dir);
     if let Some(name) = &options.name {
@@ -486,5 +566,186 @@ fn main() -> ExitCode {
             eprintln!("customer-connector: the daemon could not start: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_binary, resolve_binary_with_exe_suffix};
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "customer-connector-test-{}-{}-{id}",
+                std::process::id(),
+                label
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, executable: bool) {
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write test file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+
+    #[test]
+    fn resolves_bare_binary_from_path() {
+        let dir1 = TempDir::new("bare-1");
+        let dir2 = TempDir::new("bare-2");
+        let expected = dir2.path().join("latchet");
+        write_file(&expected, true);
+
+        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).expect("join paths");
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+    }
+
+    #[test]
+    fn missing_binary_on_path_or_missing_path_env_returns_none() {
+        let dir = TempDir::new("missing");
+        let path_env = std::env::join_paths([dir.path()]).expect("join paths");
+
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), None);
+        assert_eq!(resolve_binary(Path::new("latchet"), None), None);
+        assert_eq!(resolve_binary(Path::new(""), Some(&path_env)), None);
+    }
+
+    #[test]
+    fn skips_empty_path_entries() {
+        let dir = TempDir::new("empty-entries");
+        let expected = dir.path().join("latchet");
+        write_file(&expected, true);
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut path_env = OsString::from(sep);
+        path_env.push(dir.path());
+        path_env.push(sep);
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+
+        // Empty PATH entries must not fall back to searching the current directory.
+        let empty_only = format!("{sep}{sep}{sep}");
+        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(""))), None);
+        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(&empty_only))), None);
+    }
+
+    #[test]
+    fn explicit_path_bypasses_path_lookup() {
+        let dir = TempDir::new("explicit");
+        let path_bin_dir = TempDir::new("explicit-path-env");
+        write_file(&path_bin_dir.path().join("latchet"), true);
+        let path_env = std::env::join_paths([path_bin_dir.path()]).expect("join paths");
+
+        let explicit_file = dir.path().join("custom-latchet");
+        write_file(&explicit_file, true);
+        assert_eq!(
+            resolve_binary(&explicit_file, Some(&path_env)),
+            Some(explicit_file.clone())
+        );
+
+        let missing_explicit = dir.path().join("latchet");
+        assert_eq!(resolve_binary(&missing_explicit, Some(&path_env)), None);
+
+        // An explicit path pointing to a directory must be rejected.
+        assert_eq!(resolve_binary(dir.path(), Some(&path_env)), None);
+
+        // A relative path with a parent directory component must bypass PATH.
+        assert_eq!(resolve_binary(Path::new("./latchet"), Some(&path_env)), None);
+    }
+
+    #[test]
+    fn skips_directories_and_non_executable_files_on_path() {
+        let dir_with_subdir = TempDir::new("skip-dir");
+        let dir_with_non_exec = TempDir::new("skip-non-exec");
+        let dir_with_exec = TempDir::new("skip-exec");
+
+        std::fs::create_dir(dir_with_subdir.path().join("latchet")).expect("create subdir");
+        write_file(&dir_with_non_exec.path().join("latchet"), false);
+        let expected = dir_with_exec.path().join("latchet");
+        write_file(&expected, true);
+
+        let path_env = std::env::join_paths([
+            dir_with_subdir.path(),
+            dir_with_non_exec.path(),
+            dir_with_exec.path(),
+        ])
+        .expect("join paths");
+
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+
+        // When only a directory and a non-executable file exist on PATH, resolution fails.
+        let invalid_only =
+            std::env::join_paths([dir_with_subdir.path(), dir_with_non_exec.path()])
+                .expect("join paths");
+        #[cfg(unix)]
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&invalid_only)), None);
+        #[cfg(not(unix))]
+        assert_eq!(
+            resolve_binary(Path::new("latchet"), Some(&invalid_only)),
+            Some(dir_with_non_exec.path().join("latchet"))
+        );
+    }
+
+    #[test]
+    fn resolves_bare_binary_with_exe_suffix() {
+        let dir1 = TempDir::new("exe-1");
+        let dir2 = TempDir::new("exe-2");
+        std::fs::create_dir(dir1.path().join("latchet")).expect("create subdir");
+        let expected = dir1.path().join("latchet.exe");
+        write_file(&expected, true);
+        write_file(&dir2.path().join("latchet"), true);
+
+        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).expect("join paths");
+
+        // Bare name resolves to `latchet.exe` in the earlier PATH directory,
+        // skipping a directory named `latchet`.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet"), Some(&path_env), ".exe"),
+            Some(expected.clone())
+        );
+        // Explicit `.exe` extension still resolves without doubling the suffix.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet.exe"), Some(&path_env), ".exe"),
+            Some(expected)
+        );
+        // Empty suffix does not fall back to `.exe`, so it finds `dir2/latchet`.
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet"), Some(&path_env), ""),
+            Some(dir2.path().join("latchet"))
+        );
+        // A bare name that already has an extension does not append `.exe`.
+        write_file(&dir1.path().join("latchet.cmd.exe"), true);
+        assert_eq!(
+            resolve_binary_with_exe_suffix(Path::new("latchet.cmd"), Some(&path_env), ".exe"),
+            None
+        );
     }
 }
