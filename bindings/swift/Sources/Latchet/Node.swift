@@ -861,26 +861,30 @@ private final class LifecycleEventPuller<S: Sendable>: @unchecked Sendable {
             let elapsed = now - lastWallMs
             lastWallMs = now
             // Wall time keeps running while the process is frozen; a monotonic clock may not.
-            if elapsed > gapMs {
+            let resumed = elapsed > gapMs
+            if resumed {
                 let paused = max(Int(elapsed - Int64(waitMs)), 0)
                 pending.append(.resumed(pausedMs: paused))
             }
 
             if timedOut {
-                if !pending.isEmpty {
-                    return pending.removeFirst()
+                if !resumed {
+                    continue
                 }
-                continue
-            }
-
-            guard let json = raw else {
+            } else if raw == nil {
                 finished = true
                 slot.cancel()
                 return pending.isEmpty ? nil : pending.removeFirst()
             }
 
-            let event = try NativeEvent.parse(json: json)
-            if event.kind == "control" || event.kind == "netmap" || event.kind == "lagged" {
+            let shouldRefresh: Bool
+            if let json = raw {
+                let event = try NativeEvent.parse(json: json)
+                shouldRefresh = resumed || event.kind == "control" || event.kind == "netmap" || event.kind == "lagged"
+            } else {
+                shouldRefresh = resumed
+            }
+            if shouldRefresh {
                 let current: Status
                 do {
                     current = try await fetchStatus()

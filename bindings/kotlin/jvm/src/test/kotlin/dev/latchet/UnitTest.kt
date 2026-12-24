@@ -240,4 +240,66 @@ class UnitTest {
             assertTrue(label.isNotEmpty())
         }
     }
+
+    @Test
+    fun lifecycleEventFlowRefreshesStatusAfterLaggedEvent() = runBlocking {
+        val statusCalls = AtomicInteger(0)
+        val step = AtomicInteger(0)
+        val peer = Peer(key = "p1", name = "api", tags = emptyList(), ip6 = "fd00::2")
+        val initialStatus = Status(
+            state = "registered",
+            nodeId = "id",
+            name = "me",
+            ip6 = "fd00::1",
+            network = null,
+            mapVersion = 1,
+            peers = listOf(PeerStatus(peer = peer, online = false, path = null, rttMs = null)),
+            stats = NodeStats(0, 0, 0, 0, 0),
+            attempt = 0,
+            delayMs = 0,
+            code = null,
+        )
+        val afterLagStatus = Status(
+            state = "reconnecting",
+            nodeId = "id",
+            name = "me",
+            ip6 = "fd00::1",
+            network = null,
+            mapVersion = 2,
+            peers = listOf(PeerStatus(peer = peer, online = true, path = "direct", rttMs = 4)),
+            stats = NodeStats(0, 0, 0, 0, 0),
+            attempt = 2,
+            delayMs = 500,
+            code = "network",
+        )
+
+        val events = Node.eventFlow(
+            intervalMs = 250L,
+            subscribe = { 1L },
+            next = { _, _ ->
+                when (step.getAndIncrement()) {
+                    0 -> """{"kind":"lagged","missed":7}""".toByteArray()
+                    else -> null
+                }
+            },
+            closeStream = {},
+            fetchStatus = {
+                if (statusCalls.incrementAndGet() == 1) initialStatus else afterLagStatus
+            },
+            isNodeClosed = { false },
+            nowMs = { 1_000L },
+        ).toList()
+
+        assertEquals(2, statusCalls.get(), "lagged event must re-read status()")
+        assertEquals(4, events.size, "expected initial state + stateChanged + reconnecting + peerChanged, got $events")
+        val stateChanged = events[1] as NodeEvent.StateChanged
+        assertEquals("registered", stateChanged.previous)
+        assertEquals("reconnecting", stateChanged.state)
+        val reconnecting = events[2] as NodeEvent.Reconnecting
+        assertEquals(2, reconnecting.attempt)
+        assertEquals(500L, reconnecting.delayMs)
+        val peerChanged = events[3] as NodeEvent.PeerChanged
+        assertEquals("p1", peerChanged.peer.key)
+        assertTrue(peerChanged.online)
+    }
 }
