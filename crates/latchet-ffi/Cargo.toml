@@ -32,11 +32,13 @@ tokio = { workspace = true }
 libc = { workspace = true }
 
 [features]
-# The base library has streams and datagrams only. Packet mode, for a host that
-# owns a virtual network interface itself, is a separate artifact built with
-# this feature; its symbols are declared in include/latchet_packet.h.
-default = []
-# Opt-in public ingress gateway server support for C ABI callers.
+# The base library has streams, datagrams, and public ingress gateway support.
+# Build with --no-default-features to omit the gateway server. Packet mode, for
+# a host that owns a virtual network interface itself, is a separate artifact
+# built with this feature; its symbols are declared in include/latchet_packet.h.
+default = ["gateway"]
+# Public ingress gateway server support for C ABI callers; enabled by default
+# so published Go, Swift, and Kotlin packages keep their gateway option.
 gateway = ["latchet/gateway"]
 packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state", "latchet-core/routed-icmp"]
 # Smaller flow tables for a memory-constrained packet tunnel provider.

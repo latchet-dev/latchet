@@ -2178,6 +2178,36 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn up_with_gateway_flag_with_gateway_feature_reaches_join_token_validation() {
+        let token = std::ffi::CString::new("invalid").expect("valid cstr");
+        let mut options = LatchetOptions::zeroed();
+        options.size = std::mem::size_of::<LatchetOptions>() as u32;
+        options.join_token = token.as_ptr();
+        options.flags = FLAG_EPHEMERAL | FLAG_GATEWAY;
+        let mut out_node = LatchetNode(0);
+        let mut out_error: *mut c_char = std::ptr::null_mut();
+
+        // SAFETY: `options` has its `size` field set, `join_token` is a valid
+        // NUL-terminated UTF-8 string, and `out_node` and `out_error` point to
+        // live local variables.
+        let status = unsafe { latchet_up(&options, &mut out_node, &mut out_error) };
+        assert_ne!(status, crate::error::STATUS_UNSUPPORTED);
+        assert_eq!(out_node.raw(), 0);
+        assert!(
+            !out_error.is_null(),
+            "malformed join token must populate out_error"
+        );
+        // SAFETY: `out_error` was allocated by `latchet_up` above.
+        let text = unsafe { std::ffi::CStr::from_ptr(out_error) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(text.contains("\"code\":\"invalid_join_token\""), "{text}");
+        // SAFETY: `out_error` is freed once after reading.
+        unsafe { latchet_string_free(out_error) };
+    }
+
     #[cfg(not(feature = "gateway"))]
     #[test]
     fn up_with_gateway_flag_without_gateway_feature_returns_unsupported_without_writing_state() {

@@ -39,6 +39,14 @@ class NativeTest {
     }
 
     @Test
+    fun gatewayOptionIsSupported() {
+        val error = assertFailsWith<LatchetException> {
+            runBlocking { Latchet.up(joinKey = "not a token", ephemeral = true, gateway = true, timeout = 5.seconds) }
+        }
+        assertEquals("invalid_join_token", error.code)
+    }
+
+    @Test
     fun theNativePowerModeCallReportsAnUnknownNode() {
         for (mode in listOf(2, 3)) {
             val error = assertFailsWith<LatchetException> { Native.setPowerMode(0x7fff_fff0L, mode) }

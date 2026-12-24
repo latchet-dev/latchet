@@ -56,6 +56,17 @@ final class NativeTests: XCTestCase {
         }
     }
 
+    func testGatewayOptionIsSupported() async {
+        do {
+            _ = try await Latchet.up(joinKey: "not a token", ephemeral: true, gateway: true, timeout: 5)
+            XCTFail("expected a refusal")
+        } catch let error as LatchetError {
+            XCTAssertEqual(error.code, "invalid_join_token")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+    }
+
     func testANegativeShutdownTimeoutIsRefused() async {
         do {
             _ = try await Latchet.up(joinKey: "x", ephemeral: true, shutdownTimeout: -1)

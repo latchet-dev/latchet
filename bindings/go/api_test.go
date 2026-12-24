@@ -33,6 +33,14 @@ func TestUpChecksTheJoinToken(t *testing.T) {
 	}
 }
 
+func TestUpWithGatewayOptionIsSupported(t *testing.T) {
+	_, err := Up(context.Background(), Options{JoinToken: "invalid", Ephemeral: true, Gateway: true})
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "invalid_join_token" {
+		t.Fatalf("expected invalid_join_token with Gateway enabled, got %v", err)
+	}
+}
+
 // Options without a state directory used to start an ephemeral node silently,
 // so a service that forgot StateDir got a new identity on every restart. Up
 // now refuses the zero value with the hint every SDK gives.
