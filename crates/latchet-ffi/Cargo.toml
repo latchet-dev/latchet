@@ -32,8 +32,8 @@ tokio = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-latchet = { version = "0.2.5", path = "../latchet", features = ["router"] }
-latchet-control = { version = "0.2.5", path = "../latchet-control" }
+latchet = { version = "0.2.6", path = "../latchet", features = ["router"] }
+latchet-control = { version = "0.2.6", path = "../latchet-control" }
 ring = { workspace = true }
 
 [features]
