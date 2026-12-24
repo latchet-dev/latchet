@@ -16,18 +16,20 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 ---
 
 <site-search class={Astro.props.class} {...dataAttributes}>
-	<button
-		data-open-modal
-		disabled
-		aria-label={Astro.locals.t('search.label')}
-		aria-keyshortcuts="Control+K"
-	>
-		<Icon name="magnifier" />
-		<span class="sl-hidden md:sl-block" aria-hidden="true">{Astro.locals.t('search.label')}</span>
-		<kbd class="sl-hidden md:sl-flex" style="display: none">
+	<div class="search-trigger">
+		<button
+			data-open-modal
+			disabled
+			aria-label={Astro.locals.t('search.label')}
+			aria-keyshortcuts="Control+K"
+		>
+			<Icon name="magnifier" />
+			<span class="sl-hidden md:sl-block" aria-hidden="true">{Astro.locals.t('search.label')}</span>
+		</button>
+		<kbd class="sl-hidden md:sl-flex" style="display: none" aria-hidden="true">
 			<kbd>{Astro.locals.t('search.ctrlKey')}</kbd><kbd>K</kbd>
 		</kbd>
-	</button>
+	</div>
 
 	<dialog style="padding: 0" aria-label={Astro.locals.t('search.label')}>
 		<div class="dialog-frame sl-flex">
@@ -53,7 +55,7 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 <script is:inline>
 	(() => {
 		const openBtn = document.querySelector('button[data-open-modal]');
-		const shortcut = openBtn?.querySelector('kbd');
+		const shortcut = openBtn?.parentElement?.querySelector('kbd');
 		if (!openBtn || !(shortcut instanceof HTMLElement)) return;
 		const platformKey = shortcut.querySelector('kbd');
 		if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform)) {
@@ -162,6 +164,11 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 		site-search {
 			display: contents;
 		}
+		.search-trigger {
+			position: relative;
+			display: flex;
+			align-items: center;
+		}
 		button[data-open-modal] {
 			display: flex;
 			align-items: center;
@@ -175,33 +182,39 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 		}
 
 		@media (min-width: 50rem) {
+			.search-trigger {
+				width: 100%;
+				max-width: 22rem;
+			}
 			button[data-open-modal] {
 				border: 1px solid var(--border-control);
 				border-radius: 0.5rem;
 				padding-inline-start: 0.75rem;
-				padding-inline-end: 0.5rem;
+				padding-inline-end: 3.5rem;
 				background-color: var(--sl-color-black);
 				color: var(--sl-color-gray-2);
 				font-size: var(--sl-text-sm);
 				width: 100%;
-				max-width: 22rem;
 			}
 			button[data-open-modal]:hover {
 				border-color: var(--sl-color-gray-2);
 				color: var(--sl-color-white);
 			}
-
-			button[data-open-modal] > :last-child {
-				margin-inline-start: auto;
+			button[data-open-modal]:hover + kbd {
+				color: var(--sl-color-white);
 			}
 		}
 
-		button > kbd {
+		.search-trigger > kbd {
+			position: absolute;
+			inset-inline-end: 0.5rem;
+			pointer-events: none;
 			border-radius: 0.25rem;
 			font-size: var(--sl-text-2xs);
 			gap: 0.25em;
 			padding-inline: 0.375rem;
 			background-color: var(--sl-color-gray-6);
+			color: var(--sl-color-gray-2);
 		}
 
 		kbd {
