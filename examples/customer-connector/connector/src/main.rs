@@ -420,6 +420,63 @@ fn parse_args() -> Result<Options, ExitCode> {
     Ok(options)
 }
 
+fn is_bare_binary_name(path: &std::path::Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+        && !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&byte| std::path::is_separator(byte as char))
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves a binary path for spawning the `latchet` daemon.
+///
+/// Explicit paths (containing a parent directory component or path separator)
+/// bypass `PATH` lookup and succeed only when they refer to an existing file.
+/// Bare binary names are searched across non-empty entries in `path_env`,
+/// returning the first existing executable file.
+fn resolve_binary(path: &std::path::Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if !is_bare_binary_name(path) {
+        return std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| path.to_path_buf());
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(path);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|arg| arg == "body").unwrap_or(false) {
@@ -434,14 +491,15 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(code) => return code,
     };
-    if !options.latchet.exists() {
+    let Some(latchet) = resolve_binary(&options.latchet, std::env::var_os("PATH").as_deref())
+    else {
         eprintln!(
-            "customer-connector: the latchet binary {} does not exist; pass --latchet",
+            "customer-connector: the latchet binary {} was not found on PATH or at the given path; install it on PATH or pass --latchet <path>",
             options.latchet.display()
         );
         return ExitCode::from(2);
-    }
-    let mut command = std::process::Command::new(&options.latchet);
+    };
+    let mut command = std::process::Command::new(&latchet);
     command.arg("up").arg("--router").arg("--cross-org-dir").arg(&options.cross_org_dir);
     command.arg("--state-dir").arg(&options.state_dir);
     if let Some(name) = &options.name {
@@ -486,5 +544,149 @@ fn main() -> ExitCode {
             eprintln!("customer-connector: the daemon could not start: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_binary;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "customer-connector-test-{}-{}-{id}",
+                std::process::id(),
+                label
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, executable: bool) {
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write test file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+
+    #[test]
+    fn resolves_bare_binary_from_path() {
+        let dir1 = TempDir::new("bare-1");
+        let dir2 = TempDir::new("bare-2");
+        let expected = dir2.path().join("latchet");
+        write_file(&expected, true);
+
+        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).expect("join paths");
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+    }
+
+    #[test]
+    fn missing_binary_on_path_or_missing_path_env_returns_none() {
+        let dir = TempDir::new("missing");
+        let path_env = std::env::join_paths([dir.path()]).expect("join paths");
+
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), None);
+        assert_eq!(resolve_binary(Path::new("latchet"), None), None);
+        assert_eq!(resolve_binary(Path::new(""), Some(&path_env)), None);
+    }
+
+    #[test]
+    fn skips_empty_path_entries() {
+        let dir = TempDir::new("empty-entries");
+        let expected = dir.path().join("latchet");
+        write_file(&expected, true);
+
+        let mut path_env = OsString::from(":");
+        path_env.push(dir.path());
+        path_env.push(":");
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+
+        // Empty PATH entries must not fall back to searching the current directory.
+        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(""))), None);
+        assert_eq!(resolve_binary(Path::new("build.sh"), Some(OsStr::new(":::"))), None);
+    }
+
+    #[test]
+    fn explicit_path_bypasses_path_lookup() {
+        let dir = TempDir::new("explicit");
+        let path_bin_dir = TempDir::new("explicit-path-env");
+        write_file(&path_bin_dir.path().join("latchet"), true);
+        let path_env = std::env::join_paths([path_bin_dir.path()]).expect("join paths");
+
+        let explicit_file = dir.path().join("custom-latchet");
+        write_file(&explicit_file, true);
+        assert_eq!(
+            resolve_binary(&explicit_file, Some(&path_env)),
+            Some(explicit_file.clone())
+        );
+
+        let missing_explicit = dir.path().join("latchet");
+        assert_eq!(resolve_binary(&missing_explicit, Some(&path_env)), None);
+
+        // An explicit path pointing to a directory must be rejected.
+        assert_eq!(resolve_binary(dir.path(), Some(&path_env)), None);
+
+        // A relative path with a parent directory component must bypass PATH.
+        assert_eq!(resolve_binary(Path::new("./latchet"), Some(&path_env)), None);
+    }
+
+    #[test]
+    fn skips_directories_and_non_executable_files_on_path() {
+        let dir_with_subdir = TempDir::new("skip-dir");
+        let dir_with_non_exec = TempDir::new("skip-non-exec");
+        let dir_with_exec = TempDir::new("skip-exec");
+
+        std::fs::create_dir(dir_with_subdir.path().join("latchet")).expect("create subdir");
+        write_file(&dir_with_non_exec.path().join("latchet"), false);
+        let expected = dir_with_exec.path().join("latchet");
+        write_file(&expected, true);
+
+        let path_env = std::env::join_paths([
+            dir_with_subdir.path(),
+            dir_with_non_exec.path(),
+            dir_with_exec.path(),
+        ])
+        .expect("join paths");
+
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&path_env)), Some(expected));
+
+        // When only a directory and a non-executable file exist on PATH, resolution fails.
+        let invalid_only =
+            std::env::join_paths([dir_with_subdir.path(), dir_with_non_exec.path()])
+                .expect("join paths");
+        #[cfg(unix)]
+        assert_eq!(resolve_binary(Path::new("latchet"), Some(&invalid_only)), None);
+        #[cfg(not(unix))]
+        assert_eq!(
+            resolve_binary(Path::new("latchet"), Some(&invalid_only)),
+            Some(dir_with_non_exec.path().join("latchet"))
+        );
     }
 }
