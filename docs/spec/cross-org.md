@@ -151,9 +151,13 @@ individually:
 Control planes recording authorizations or revocations verify the object
 signatures under their pinned customer/vendor public keys before appending
 `CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
-([Approval log](approvals.md) section 2). Failure codes (`cross_org_missing`,
-`cross_org_invalid`, `cross_org_expired`, `cross_org_revoked`) are defined in
-[Error codes](errors.md).
+([Approval log](approvals.md) section 2).
+
+Routed requests denied by the cross-organization connector gate (for example,
+missing, expired, or revoked authorizations) return `policy_denied` on the wire
+and log the detailed denial reason locally on the connector. Object
+verification, connector gate load, and persisted revocation limit failures
+return `invalid_argument`. Both codes are defined in [Error codes](errors.md).
 
 ## 7. Names of the other organization
 

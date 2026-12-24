@@ -115,10 +115,6 @@ or client, **R** relay error mapping, **A** administration service.
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. | C |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. | C A |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. | C |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. | C |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. | C |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. | S C |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. | C A |

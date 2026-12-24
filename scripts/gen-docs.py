@@ -306,6 +306,10 @@ def check_troubleshooting():
     if missing:
         raise SystemExit(TROUBLESHOOTING + ": no section for the error code " +
                          ", ".join(missing) + " (" + ERRORS_SPEC + ")")
+    extra = sorted(found - set(codes))
+    if extra:
+        raise SystemExit(ERRORS_SPEC + ": missing table row for the error code " +
+                         ", ".join(extra) + " (" + TROUBLESHOOTING + ")")
     check_cli_doc_links(text, found)
     for index, (codes_in_h, start) in enumerate(headings):
         end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
@@ -318,12 +322,6 @@ def check_troubleshooting():
 
 CLI_DOCS_LINK = "crates/latchet-cli/src/docs_link.rs"
 ERRORS_RS = "crates/latchet-proto/src/errors.rs"
-
-
-# Reasons the cross-organization connector writes to its own log. They are in
-# the specification's table and explained on the page, but are not ErrorCode
-# values, so the CLI never links to them.
-CONNECTOR_CODES = {"cross_org_missing", "cross_org_invalid", "cross_org_expired", "cross_org_revoked"}
 
 
 def heading_slug(heading):
@@ -346,13 +344,9 @@ def check_cli_doc_links(text, documented):
     rust_codes = set(re.findall(r'ErrorCode::\w+\s*=>\s*"([a-z0-9_]+)"', block))
     if not rust_codes:
         raise SystemExit(ERRORS_RS + ": no error codes found")
-    for code in sorted(CONNECTOR_CODES & rust_codes):
-        raise SystemExit(code + " is an error code now; drop it from CONNECTOR_CODES")
-    for code in sorted(CONNECTOR_CODES - documented):
-        raise SystemExit(TROUBLESHOOTING + ": no section for the connector code " + code)
     for code in sorted(rust_codes - documented):
         raise SystemExit(TROUBLESHOOTING + ": no section for the error code " + code)
-    for code in sorted(documented - rust_codes - CONNECTOR_CODES):
+    for code in sorted(documented - rust_codes):
         raise SystemExit(TROUBLESHOOTING + ": a heading names " + code + ", which is not an error code")
     cli = read(CLI_DOCS_LINK)
     table = cli.split("GROUPED_ANCHORS")[1].split("];")[0]
