@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
-use latchet_proto::control::{ConnectionEvent, EventDirection, EventResult};
+use latchet_proto::control::{ConnectionEvent, EventDirection};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::MAX_INGRESS_PER_GATEWAY;
@@ -67,73 +67,7 @@ const LISTENER_RETRY: Duration = Duration::from_secs(1);
 /// forever without forwarding a byte.
 const TARGET_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The outcome of one public ingress connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngressResult {
-    /// The source was allowed and the target accepted the stream.
-    Allowed,
-    /// The source address is outside the ingress `allow_cidrs`.
-    Denied,
-    /// The target node does not publish the ingress target port.
-    NotPublished,
-    /// The ingress had expired by the time the connection was served.
-    Expired,
-    /// The target node could not be reached at all.
-    Unreachable,
-}
-
-impl IngressResult {
-    /// The stable text form used by logs and JSON output.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IngressResult::Allowed => "allowed",
-            IngressResult::Denied => "denied",
-            IngressResult::NotPublished => "not_published",
-            IngressResult::Expired => "expired",
-            IngressResult::Unreachable => "unreachable",
-        }
-    }
-
-    /// The result as the control plane reports it, when it has one.
-    ///
-    /// Expiry and an unreachable target have no wire result; they stay local
-    /// events, exactly like a delivery failure the session layer reports.
-    fn reported(self) -> Option<EventResult> {
-        match self {
-            IngressResult::Allowed => Some(EventResult::Allowed),
-            IngressResult::Denied => Some(EventResult::Denied),
-            IngressResult::NotPublished => Some(EventResult::NotPublished),
-            IngressResult::Expired | IngressResult::Unreachable => None,
-        }
-    }
-}
-
-impl fmt::Display for IngressResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// One public connection a gateway served or refused.
-///
-/// The source address is a public address, not a node in the network, so it
-/// never travels over the control channel; it is what an operator needs to
-/// recognise an attack in the local event stream and the log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IngressConnection {
-    /// Ingress name from the network map.
-    pub ingress: String,
-    /// Public source address of the connection.
-    pub source: SocketAddr,
-    /// Node the ingress forwards to.
-    pub target: NodeId,
-    /// Port on the target node.
-    pub port: u16,
-    /// What happened to the connection.
-    pub result: IngressResult,
-    /// UNIX seconds when the connection was accepted.
-    pub ts: u64,
-}
+pub use crate::node::{IngressConnection, IngressResult};
 
 /// A byte stream a public connection can be spliced with.
 ///

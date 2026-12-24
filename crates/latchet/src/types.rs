@@ -9,7 +9,6 @@
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddr};
 
-use latchet_core::gateway as core_gateway;
 use latchet_core::node as core_node;
 use latchet_core::session as core_session;
 use latchet_proto::control as proto_control;
@@ -691,18 +690,18 @@ pub struct IngressConnection {
 }
 
 impl IngressConnection {
-    pub(crate) fn from_core(connection: core_gateway::IngressConnection) -> Self {
+    pub(crate) fn from_core(connection: core_node::IngressConnection) -> Self {
         Self {
             ingress: connection.ingress,
             source: connection.source,
             target: NodeId::from_core(connection.target),
             port: connection.port,
             result: match connection.result {
-                core_gateway::IngressResult::Allowed => IngressResult::Allowed,
-                core_gateway::IngressResult::Denied => IngressResult::Denied,
-                core_gateway::IngressResult::NotPublished => IngressResult::NotPublished,
-                core_gateway::IngressResult::Expired => IngressResult::Expired,
-                core_gateway::IngressResult::Unreachable => IngressResult::Unreachable,
+                core_node::IngressResult::Allowed => IngressResult::Allowed,
+                core_node::IngressResult::Denied => IngressResult::Denied,
+                core_node::IngressResult::NotPublished => IngressResult::NotPublished,
+                core_node::IngressResult::Expired => IngressResult::Expired,
+                core_node::IngressResult::Unreachable => IngressResult::Unreachable,
             },
             ts: connection.ts,
         }

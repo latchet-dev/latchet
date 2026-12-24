@@ -806,6 +806,7 @@ fn data_plane_thread_from_env() -> bool {
     std::env::var(ENV_DATA_PLANE_THREAD).ok().as_deref() == Some("1")
 }
 
+#[cfg(feature = "gateway")]
 type GatewayStarter =
     fn(&latchet_core::node::Node) -> Result<(), latchet_proto::errors::ErrorObject>;
 
@@ -821,6 +822,7 @@ pub struct Builder {
     ephemeral: bool,
     name: Option<String>,
     gateway: bool,
+    #[cfg(feature = "gateway")]
     gateway_starter: Option<GatewayStarter>,
     router: bool,
     #[cfg(feature = "router")]
@@ -909,7 +911,10 @@ impl Builder {
     /// alone, so this option grants no new reachability by itself.
     pub fn gateway(mut self, gateway: bool) -> Self {
         self.gateway = gateway;
-        self.gateway_starter = gateway.then_some(latchet_core::node::Node::start_gateway);
+        #[cfg(feature = "gateway")]
+        {
+            self.gateway_starter = gateway.then_some(latchet_core::node::Node::start_gateway);
+        }
         self
     }
 
@@ -949,6 +954,13 @@ impl Builder {
                 "The router role is not enabled in this build.",
             ));
         }
+        #[cfg(not(feature = "gateway"))]
+        if self.gateway {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "The gateway role is not enabled in this build.",
+            ));
+        }
         let location = self.location()?;
         let token = self.token()?;
         let name = match self.name.as_deref() {
@@ -965,6 +977,7 @@ impl Builder {
             short_key,
             name,
             gateway: self.gateway,
+            #[cfg(feature = "gateway")]
             gateway_starter: self.gateway_starter,
             router: self.router,
             #[cfg(feature = "router")]
@@ -1157,6 +1170,25 @@ mod tests {
         assert!(
             !dir.exists(),
             "state_dir must not be created when router(true) is unsupported"
+        );
+    }
+
+    #[cfg(not(feature = "gateway"))]
+    #[tokio::test]
+    async fn builder_gateway_without_gateway_feature_returns_unsupported_without_writing_state() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-no-gateway-builder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = Builder::default()
+            .state_dir(&dir)
+            .gateway(true)
+            .build()
+            .await
+            .expect_err("gateway(true) must be refused when the gateway feature is disabled");
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(
+            !dir.exists(),
+            "state_dir must not be created when gateway(true) is unsupported"
         );
     }
 }

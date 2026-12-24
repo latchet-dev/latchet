@@ -27,6 +27,7 @@ pub mod discovery;
 #[doc(hidden)]
 pub mod egress;
 mod foreign;
+#[cfg(feature = "gateway")]
 #[doc(hidden)]
 pub mod gateway;
 #[cfg(feature = "daemon")]

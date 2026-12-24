@@ -36,6 +36,8 @@ libc = { workspace = true }
 # owns a virtual network interface itself, is a separate artifact built with
 # this feature; its symbols are declared in include/latchet_packet.h.
 default = []
+# Opt-in public ingress gateway server support for C ABI callers.
+gateway = ["latchet/gateway"]
 packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state"]
 # Smaller flow tables for a memory-constrained packet tunnel provider.
 packet-extension = ["packet", "latchet-core/packet-extension"]

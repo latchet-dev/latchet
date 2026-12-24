@@ -20,7 +20,10 @@ latchet-proto = { version = "0.2.5", path = "../latchet-proto" }
 tokio = { workspace = true }
 
 [features]
-default = ["router"]
+default = ["router", "gateway"]
+# Enables serving public ingress entries (Builder::gateway). On by default in
+# the Rust SDK; disabled by language bindings that do not expose gateway mode.
+gateway = ["latchet-core/gateway"]
 # Enables serving routed requests (Builder::router and Node::set_router). On by
 # default in the Rust SDK; disabled by language bindings that do not expose it.
 router = ["latchet-core/router"]

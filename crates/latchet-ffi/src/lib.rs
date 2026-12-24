@@ -769,7 +769,17 @@ pub unsafe extern "C" fn latchet_up(
             builder = builder.name(&requested);
         }
         if flags & FLAG_GATEWAY != 0 {
-            builder = builder.gateway(true);
+            #[cfg(feature = "gateway")]
+            {
+                builder = builder.gateway(true);
+            }
+            #[cfg(not(feature = "gateway"))]
+            {
+                return Err(FfiError::unsupported(
+                    "The gateway role is not enabled in this build.",
+                    "Rebuild latchet-ffi with the gateway feature, or clear LATCHET_FLAG_GATEWAY.",
+                ));
+            }
         }
         if options.shutdown_timeout_ms > 0 {
             builder =
@@ -2166,5 +2176,42 @@ mod tests {
                 STATUS_OK
             );
         }
+    }
+
+    #[cfg(not(feature = "gateway"))]
+    #[test]
+    fn up_with_gateway_flag_without_gateway_feature_returns_unsupported_without_writing_state() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-ffi-no-gateway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_cstr = std::ffi::CString::new(dir.to_string_lossy().as_ref()).expect("valid path");
+        let mut options = LatchetOptions::zeroed();
+        options.size = std::mem::size_of::<LatchetOptions>() as u32;
+        options.state_dir = dir_cstr.as_ptr();
+        options.flags = FLAG_GATEWAY;
+        let mut out_node = LatchetNode(0);
+        let mut out_error: *mut c_char = std::ptr::null_mut();
+
+        // SAFETY: `options` has its `size` field set, `state_dir` is a valid
+        // NUL-terminated UTF-8 string, and `out_node` and `out_error` point to
+        // live local variables.
+        let status = unsafe { latchet_up(&options, &mut out_node, &mut out_error) };
+        assert_eq!(status, crate::error::STATUS_UNSUPPORTED);
+        assert_eq!(out_node.raw(), 0);
+        assert!(
+            !out_error.is_null(),
+            "unsupported gateway flag must populate out_error"
+        );
+        // SAFETY: `out_error` was allocated by `latchet_up` above.
+        let text = unsafe { std::ffi::CStr::from_ptr(out_error) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(text.contains("\"code\":\"unsupported\""), "{text}");
+        // SAFETY: `out_error` is freed once after reading.
+        unsafe { latchet_string_free(out_error) };
+        assert!(
+            !dir.exists(),
+            "state_dir must not be created when FLAG_GATEWAY is unsupported"
+        );
     }
 }

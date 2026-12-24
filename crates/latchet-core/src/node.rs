@@ -39,7 +39,8 @@ use tracing::{debug, warn};
 use crate::control::{
     ControlClient, ControlConfig, ControlEnd, ControlEvent, ControlHandle, ControlState,
 };
-use crate::gateway::{Gateway, IngressConnection};
+#[cfg(feature = "gateway")]
+use crate::gateway::Gateway;
 #[cfg(feature = "transport-probe")]
 pub use crate::path::ProbeTransportMode;
 use crate::path::{self, PathLayer};
@@ -250,6 +251,75 @@ pub enum NodeEvent {
     },
     /// A decision update pushed by the control plane for one of this node's access requests.
     AccessRequestUpdate(AccessRequestUpdate),
+}
+
+/// The outcome of one public ingress connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressResult {
+    /// The source was allowed and the target accepted the stream.
+    Allowed,
+    /// The source address is outside the ingress `allow_cidrs`.
+    Denied,
+    /// The target node does not publish the ingress target port.
+    NotPublished,
+    /// The ingress had expired by the time the connection was served.
+    Expired,
+    /// The target node could not be reached at all.
+    Unreachable,
+}
+
+impl IngressResult {
+    /// The stable text form used by logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IngressResult::Allowed => "allowed",
+            IngressResult::Denied => "denied",
+            IngressResult::NotPublished => "not_published",
+            IngressResult::Expired => "expired",
+            IngressResult::Unreachable => "unreachable",
+        }
+    }
+
+    /// The result as the control plane reports it, when it has one.
+    ///
+    /// Expiry and an unreachable target have no wire result; they stay local
+    /// events, exactly like a delivery failure the session layer reports.
+    #[cfg(feature = "gateway")]
+    pub(crate) fn reported(self) -> Option<EventResult> {
+        match self {
+            IngressResult::Allowed => Some(EventResult::Allowed),
+            IngressResult::Denied => Some(EventResult::Denied),
+            IngressResult::NotPublished => Some(EventResult::NotPublished),
+            IngressResult::Expired | IngressResult::Unreachable => None,
+        }
+    }
+}
+
+impl fmt::Display for IngressResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One public connection a gateway served or refused.
+///
+/// The source address is a public address, not a node in the network, so it
+/// never travels over the control channel; it is what an operator needs to
+/// recognise an attack in the local event stream and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressConnection {
+    /// Ingress name from the network map.
+    pub ingress: String,
+    /// Public source address of the connection.
+    pub source: SocketAddr,
+    /// Node the ingress forwards to.
+    pub target: NodeId,
+    /// Port on the target node.
+    pub port: u16,
+    /// What happened to the connection.
+    pub result: IngressResult,
+    /// UNIX seconds when the connection was accepted.
+    pub ts: u64,
 }
 
 /// What the node knows about one peer.
@@ -475,6 +545,7 @@ fn invalid_name(text: &str) -> ErrorObject {
 
 /// Hook installed by callers that enable gateway mode, so binaries that never
 /// enable gateway mode dead-strip `crate::gateway` under LTO.
+#[cfg(feature = "gateway")]
 type GatewayStarter = fn(&Node) -> Result<(), ErrorObject>;
 
 /// Hook installed by callers that enable router mode, so binaries that never
@@ -512,6 +583,7 @@ pub struct NodeConfig {
     /// node without the tag runs exactly as before.
     pub gateway: bool,
     /// Lazy hook invoked when gateway mode is enabled.
+    #[cfg(feature = "gateway")]
     #[doc(hidden)]
     pub gateway_starter: Option<GatewayStarter>,
     /// Serve routed requests to external targets, and remember that choice.
@@ -590,6 +662,7 @@ impl NodeConfig {
             short_key: None,
             name: None,
             gateway: false,
+            #[cfg(feature = "gateway")]
             gateway_starter: None,
             router: false,
             #[cfg(feature = "daemon")]
@@ -677,7 +750,10 @@ impl NodeConfig {
     /// receives an empty list and opens no listener.
     pub fn with_gateway(mut self, gateway: bool) -> Self {
         self.gateway = gateway;
-        self.gateway_starter = gateway.then_some(Node::start_gateway);
+        #[cfg(feature = "gateway")]
+        {
+            self.gateway_starter = gateway.then_some(Node::start_gateway);
+        }
         self
     }
 
@@ -872,6 +948,7 @@ struct Inner {
     data_plane_thread: bool,
     /// Shutdown hook for the public ingress gateway, when started in gateway mode.
     /// Type-erased so binaries that never enable gateway mode dead-strip `Gateway`.
+    #[cfg(feature = "gateway")]
     gateway_stop: RwLock<Option<Box<dyn FnOnce() + Send + Sync>>>,
     /// Outbound proxy for the control channel and the relay fallback.
     proxy: Option<Arc<ProxySettings>>,
@@ -1262,6 +1339,7 @@ impl Node {
                 config.token = resolve_short_key(&config, &key).await?;
             }
         }
+        #[cfg(feature = "gateway")]
         let gateway_starter = config.gateway_starter;
         #[cfg(feature = "router")]
         let router_enabler = config.router_enabler;
@@ -1281,6 +1359,13 @@ impl Node {
             return Err(ErrorObject::new(
                 ErrorCode::Unsupported,
                 "The router role is not enabled in this build.",
+            ));
+        }
+        #[cfg(not(feature = "gateway"))]
+        if config.gateway {
+            return Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The gateway role is not enabled in this build.",
             ));
         }
         let sdk_lock = match (config.daemon, &config.location) {
@@ -1518,6 +1603,7 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
+                #[cfg(feature = "gateway")]
                 gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
@@ -1559,9 +1645,13 @@ impl Node {
         let ready = tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await;
         std::mem::forget(registering);
         let result = match ready {
-            Ok(registered) => registered
-                .and_then(|()| node.start_network())
-                .and_then(|()| gateway_starter.map_or(Ok(()), |start| start(&node))),
+            Ok(registered) => {
+                let started = registered.and_then(|()| node.start_network());
+                #[cfg(feature = "gateway")]
+                let started =
+                    started.and_then(|()| gateway_starter.map_or(Ok(()), |start| start(&node)));
+                started
+            }
             Err(_) => {
                 let endpoints = lock(&node.inner.join.endpoints).clone();
                 let outbound_proxy = node.inner.proxy.as_ref().and_then(|proxy| {
@@ -1952,6 +2042,7 @@ impl Node {
     }
 
     /// Emits one local event on the node's event stream.
+    #[cfg(feature = "gateway")]
     pub(crate) fn emit_event(&self, event: NodeEvent) {
         self.inner.emit(event);
     }
@@ -1967,6 +2058,7 @@ impl Node {
     /// tag receives no entry and this call opens nothing. Calling it twice is a
     /// no-op, so an embedding application can enable the mode from either the
     /// configuration or an explicit call.
+    #[cfg(feature = "gateway")]
     pub fn start_gateway(&self) -> Result<(), ErrorObject> {
         let mut slot = write(&self.inner.gateway_stop);
         if slot.is_some() {
@@ -3180,9 +3272,12 @@ impl Node {
         *write(&self.inner.data_plane) = None;
         // The public listeners must not outlive the node that owns them: a
         // stopped gateway would keep forwarding into a closed session.
-        let stop_gateway = write(&self.inner.gateway_stop).take();
-        if let Some(stop_gateway) = stop_gateway {
-            stop_gateway();
+        #[cfg(feature = "gateway")]
+        {
+            let stop_gateway = write(&self.inner.gateway_stop).take();
+            if let Some(stop_gateway) = stop_gateway {
+                stop_gateway();
+            }
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
