@@ -189,9 +189,10 @@ Run `latchet doctor --connect <peer>:<port>` and check:
   rule connects to this node is not listed, and reports `not_found`.
   **`services`** counts
   the ports the policy denies and fails only for the other errors.
+* Run `latchet policy explain <src> <dst> tcp:<port>` (add `--json` for structured output) to inspect the allow verdict, port publication status, route details, and reason from this node's network map. This check is advisory and covers only peers and routes visible to this node.
 * Check the active policy rules on the **Access** tab of the panel at
-  <https://app.latchet.dev> (or, on a self-hosted control host, run
-  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
+  <https://app.latchet.dev>, call the hosted read-only `GET /api/v1/orgs/{org}/networks/{network}/policy/explain` endpoint with a `read` token, or, on a self-hosted control host, run
+  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`. To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
 
 ### Join key expired, invalid, or already used
 
@@ -286,11 +287,13 @@ available from a node or an SDK.
 not one access path. This is a network-side decision that no local setting
 changes.
 
-**How to confirm.** Run `latchet doctor --json` and `latchet events --json`, and
-check the network's rules on the **Access** tab of the panel (or, on a
-self-hosted server, ask the operator to run
+**How to confirm.** Run `latchet doctor --json`, `latchet events --json`, and
+`latchet policy explain <src> <dst> tcp:<port> --json` (advisory for this node's
+local network map). For the authoritative network-wide view, check the network's
+rules on the **Access** tab of the panel, call `GET /api/v1/orgs/{org}/networks/{network}/policy/explain`,
+or, on a self-hosted server, ask the operator to run
 `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>` for the access you
-meant).
+meant.
 
 **What to do.** Ask an administrator whether the network allows that operation
 for this node. Do not work around a denial by opening a local port or a tunnel.

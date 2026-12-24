@@ -460,11 +460,19 @@ the project root. Minimum for an acceptable draft:
 
 ### Check the draft
 
-You cannot check a draft against the live network yourself. On the hosted
-service, submitting the draft as a proposal (see section 5) validates it against
-the current policy and shows the human the added and removed reachability and
-whether the change widens access. For self-hosted servers, see
-[Self-hosted](reference/workflow.md#self-hosted).
+Run a read-only local check against the running daemon's network map before submitting a proposal:
+
+```sh
+latchet policy draft-check latchet-policy.json --json
+```
+
+Pass `-` (or omit the file path) to read the draft from standard input. The check parses the document, runs its embedded self tests, and reports the local reachability diff and widening flag. You can also explain why a specific pair and port is allowed or denied with:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port> --json
+```
+
+Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). For an authoritative network-wide check on the hosted service without creating a pending proposal, call `POST /api/v1/orgs/{org}/networks/{network}/policy/draft-check` (or `GET /api/v1/orgs/{org}/networks/{network}/policy/explain`) with a `read` API token. Submitting the draft as a proposal (see section 5) computes the same network-wide diff for human review. For self-hosted servers, see [Self-hosted](reference/workflow.md#self-hosted).
 
 ### Routes, only when the task needs them
 

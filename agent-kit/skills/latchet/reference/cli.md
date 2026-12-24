@@ -704,6 +704,19 @@ file (see
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
 `latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
 
+## Policy diagnostics
+
+Inspect policy decisions and validate drafts locally against the running daemon's network map:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port>          # human summary of verdict, publication, and reason
+latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
+latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
+cat latchet-policy.json | latchet policy draft-check - --json
+```
+
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. For authoritative network-wide evaluation without creating a proposal, use the hosted `GET /api/v1/orgs/{org}/networks/{network}/policy/explain` and `POST /api/v1/orgs/{org}/networks/{network}/policy/draft-check` endpoints with a `read` API token.
+
 ## Uninstall
 
 `latchet uninstall` removes a Latchet installation on Linux, macOS, or Windows:
