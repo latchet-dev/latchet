@@ -1763,7 +1763,10 @@ impl Server {
         self.compile_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let started = Instant::now();
-        let compiled = policy::compile(&document, &nodes, now);
+        // Compile the already-applied policy without the per-pair port bound so
+        // a server restarted with a previously accepted over-limit policy can
+        // still serve maps to unaffected nodes while an operator replaces it.
+        let compiled = policy::compile_applied(&document, &nodes, now);
         let cost = started.elapsed();
         #[cfg(feature = "lab-counters")]
         self.lab_counters
@@ -12121,6 +12124,159 @@ mod tests {
         };
         assert!(pr2.host_allowed);
         assert!(pr2.version > pr1.version, "version must stay monotonic");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stored_over_limit_policy_serves_unaffected_nodes_and_can_be_replaced() {
+        let non_adjacent_ports = |start: u16, count: usize| -> Vec<String> {
+            (0..count)
+                .map(|i| format!("tcp:{}", start + (i as u16) * 2))
+                .collect()
+        };
+        let p0 = non_adjacent_ports(1000, 64);
+        let p1 = non_adjacent_ports(2000, 64);
+        let p2 = non_adjacent_ports(3000, 64);
+        let p3 = non_adjacent_ports(4000, 64);
+        let p4 = non_adjacent_ports(5000, 64);
+        let over_limit_json = serde_json::json!({
+            "rules": [
+                { "src": ["*"], "dst": ["*"], "ports": p0 },
+                { "src": ["*"], "dst": ["*"], "ports": p1 },
+                { "src": ["*"], "dst": ["*"], "ports": p2 },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": p3 },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": p4 },
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+        let corrected_json = serde_json::json!({
+            "rules": [
+                { "src": ["*"], "dst": ["*"], "ports": ["tcp:1000-1126", "tcp:2000-2126", "tcp:3000-3126"] },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:4000-4126", "tcp:5000-5126"] },
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+
+        let (directory, report) = initialized("over-limit-stored-policy");
+        let default_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let (_, secret_a) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("a").expect("tag a")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("join key a");
+        let (_, secret_b) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("b").expect("tag b")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("join key b");
+
+        // Register `other` first so proposing the 3 + 2 policy succeeds before
+        // `tag:a` and `tag:b` nodes join; this lets us verify `apply_proposal`
+        // still enforces the limit once the affected pair exists.
+        server
+            .register(
+                key(3),
+                registration(Some("other"), Some(default_secret.as_str()), "host-other"),
+                "127.0.0.1:1003".parse().expect("address"),
+            )
+            .expect("register other");
+        let pending_over_limit = server
+            .propose(over_limit_json.as_bytes())
+            .expect("propose succeeds before tag:a and tag:b nodes exist");
+
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret_a.as_str()), "host-alpha"),
+                "127.0.0.1:1001".parse().expect("address"),
+            )
+            .expect("register alpha");
+        server
+            .register(
+                key(2),
+                registration(Some("beta"), Some(secret_b.as_str()), "host-beta"),
+                "127.0.0.1:1002".parse().expect("address"),
+            )
+            .expect("register beta");
+
+        // Both apply and propose must still enforce the per-pair port bound.
+        assert_eq!(
+            server
+                .apply_proposal(
+                    pending_over_limit.id,
+                    &pending_over_limit.policy_sha256,
+                    unix_now(),
+                    0,
+                )
+                .expect_err("apply must reject over-limit policy")
+                .code,
+            ErrorCode::InvalidPolicy
+        );
+        assert_eq!(
+            server
+                .propose(over_limit_json.as_bytes())
+                .expect_err("propose must reject over-limit policy")
+                .code,
+            ErrorCode::InvalidPolicy
+        );
+
+        // Simulate the 3 + 2 policy already stored on disk before a restart.
+        {
+            let mut guard = server.lock();
+            guard.policy_document =
+                PolicyDocument::parse_json(over_limit_json.as_bytes()).expect("parse policy");
+            guard.policy_sha256 = sha256_hex(over_limit_json.as_bytes());
+            guard.policy_json = over_limit_json.clone();
+            guard.policy_generation = guard.policy_generation.saturating_add(1);
+        }
+        server.save().expect("save");
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen with stored over-limit policy");
+
+        // A node outside the affected (alpha -> beta) pair still gets its map.
+        let other_map = reopened
+            .netmap_for(key(3))
+            .expect("node outside the over-limit pair must still get its map");
+        assert_eq!(other_map.peers.len(), 2);
+
+        // A corrected policy can be proposed and applied to replace the stored one.
+        let fix = reopened
+            .propose(corrected_json.as_bytes())
+            .expect("corrected policy must be proposable");
+        reopened
+            .apply_proposal(fix.id, &fix.policy_sha256, unix_now(), 0)
+            .expect("corrected policy must be applicable");
+
+        // After applying the fix, every node builds its map cleanly.
+        assert_eq!(
+            reopened.netmap_for(key(1)).expect("alpha map").peers.len(),
+            2
+        );
+        assert_eq!(
+            reopened.netmap_for(key(2)).expect("beta map").peers.len(),
+            2
+        );
+        assert_eq!(
+            reopened.netmap_for(key(3)).expect("other map").peers.len(),
+            2
+        );
 
         let _ = fs::remove_dir_all(&directory);
     }
