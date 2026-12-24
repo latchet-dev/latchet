@@ -8,7 +8,7 @@ thin layer over a node that comes in two builds with the same API:
 - With `CGO_ENABLED=0`, on Linux, macOS, Windows and FreeBSD, the node is written
   in Go. Nothing has to be linked, and cross-compiling works as usual.
 
-Install the module with `go get latchet.dev/latchet@v0.2.5`. Releases up to
+Install the module with `go get latchet.dev/latchet@v0.2.6`. Releases up to
 `v0.2.3` have only the build with cgo, and with 0.1.1 the library has to be built
 first; see [Building](#building).
 
@@ -85,9 +85,11 @@ connections come from [quic-go](https://github.com/quic-go/quic-go) and the
 cryptography from the Go standard library and `golang.org/x/crypto`. It shares the state directory format
 with the native library, so a program can change builds and keep its identity.
 
-Two things are missing and fail with the code `unsupported`: a locked network,
-because this build cannot check the network's signatures, and packet mode
-(`-tags latchet_packet`).
+Two things fail with the code `unsupported`: a locked network, because this
+build cannot check the network's signatures, and packet mode
+(`-tags latchet_packet`). In addition, a node built without cgo cannot be shared
+into another network (`Peer.Shared` is always `false`), though it can reach a
+node that another network shares with its own.
 
 Connections are ordinary Go values instead of descriptors, so `*latchet.Conn` does
 not use a file descriptor of the process.

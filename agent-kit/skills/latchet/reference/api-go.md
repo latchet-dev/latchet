@@ -84,15 +84,17 @@ httpURL, socksURL, err := node.ProxyURLs()          // both loopback proxies
 url, err := node.Proxy()                            // HTTP CONNECT URL only
 ```
 
-Call `conn.WaitClosed()` after `CloseWrite()` to wait until the peer's
-transport acknowledges all bytes you wrote. `WaitClosed()` covers only the write
-direction; read from `conn` until `io.EOF` before closing the connection or
-calling `node.Close()` if you expect a reply:
+`Dial` returns `net.Conn`; assert it to `*latchet.Conn` to call `CloseWrite()`
+and `WaitClosed()`. Call `conn.WaitClosed()` after `CloseWrite()` to wait until
+the peer's transport acknowledges all bytes you wrote. `WaitClosed()` covers
+only the write direction; read from `conn` until `io.EOF` before closing the
+connection or calling `node.Close()` if you expect a reply:
 
 ```go
-conn, err := node.Dial(ctx, "db", 5432)
+rawConn, err := node.Dial(ctx, "db", 5432)
 if err != nil { return err }
-defer conn.Close()
+defer rawConn.Close()
+conn := rawConn.(*latchet.Conn)
 if _, err := conn.Write(request); err != nil { return err }
 if err := conn.CloseWrite(); err != nil { return err }
 if err := conn.WaitClosed(); err != nil { return err }
