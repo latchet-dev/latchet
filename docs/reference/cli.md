@@ -733,7 +733,7 @@ latchet policy draft-check latchet-policy.json --json  # validate draft, run sel
 cat latchet-policy.json | latchet policy draft-check - --json
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`; it prints `widening: unknown` unless it observes added access, declared routes, or public ingress locally. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. It prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
 ## Uninstall
 

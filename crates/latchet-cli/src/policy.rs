@@ -109,8 +109,10 @@ pub struct DraftCheckView {
     pub tests: Vec<DraftTestView>,
     /// The reachability difference from this node's point of view.
     pub diff: DraftDiffView,
-    /// True when the draft adds reachable access, declares routes, or declares
-    /// public ingress; null when this node cannot rule out widening elsewhere.
+    /// True when this node observes added local access, or a declared route or
+    /// public ingress that affects this node and is not already in force. Null
+    /// (`unknown`) otherwise, including when a declared route or public ingress
+    /// does not affect this node or is already in force.
     pub widening: Option<bool>,
     /// Routes the draft declares.
     #[serde(default)]
@@ -582,7 +584,7 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
     let widening = (!diff.added.is_empty() || route_widens || endpoint_widens).then_some(true);
     let mut notes = vec![
         String::from(
-            "The difference covers only this node against peers already in its network map; widening is unknown unless this node observed added access, routes, or public ingress.",
+            "The difference covers only this node against peers already in its network map. Widening is unknown unless this node observes added access, or a declared route or public ingress that affects this node and is not already in force; a route or public ingress that does not affect this node or is already in force reports unknown.",
         ),
         String::from(
             "A new or widened route or public ingress declaration widens exposure and needs an administrator's approval.",
