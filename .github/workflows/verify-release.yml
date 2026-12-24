@@ -41,5 +41,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
+          if [[ "$VERSION" == *$'\n'* || ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            printf 'verify-release: invalid version: %s (expected semantic version such as 0.2.6 or 0.2.6-rc.1)\n' "$VERSION" >&2
+            exit 1
+          fi
           go_version="$(sh scripts/go-module-version.sh "$VERSION")"
           bash scripts/verify-release.sh "$VERSION" "$go_version"
