@@ -40,12 +40,10 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Recipe: send all of a machine's traffic through an exit node (Linux and macOS)](reference/recipe-full-tunnel-linux.md): Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with latchet set exit-node on.
 - [Recipe: cross-organization access through a connector](reference/recipe-cross-org.md): Authorize cross-organization access to named services.
 - [Recipe: pass Latchet identity to an HTTP proxy](reference/recipe-proxy-protocol.md): Pass authenticated node identity to an HTTP proxy.
-- [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
 - [Recipe: a customer-side connector](reference/recipe-customer-connector.md): A customer-side connector and the vendor application behind it.
 - [Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md): Mint a narrower, shorter lived identity for a sub-agent.
 - [Recipe: scope and expire sub-agent identities](reference/recipe-sub-agents.md): Three sub-agents, three outcomes: a refused mint, an expired identity and the worker that keeps working.
 - [Policy guide](reference/policy-guide.md): How to write a policy, routes, widening, exit routes and counter-examples.
-- [Running a standby control plane](reference/cold-standby.md): Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 - [Service profiles](reference/profiles.md): The port each well-known service publishes, the ports that must not be published, and the policy fragment to render.
 - [Handling errors](reference/error-codes.md): Handle stable error codes without exposing credentials.
 - [SDK size and memory](resource-usage.md): Measured binary size increment and memory use of each SDK across desktop and mobile platforms, plus per-peer and per-stream cost.
@@ -62,6 +60,8 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
+- [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
+- [Running a standby control plane](reference/cold-standby.md): Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 - [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
 
 ## Protocol specification
@@ -99,10 +99,10 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
 - [llms-full-sdk-cli-1.txt](llms-full-sdk-cli-1.txt): SDK, CLI and C library reference (part 1): reference/api-rust.md to api-parity.md
 - [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): stability.md to c-abi.md
-- [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-customer-connector.md
-- [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-delegation.md to reference/recipe-sub-agents.md
+- [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-sub-agents.md
+- [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-public-tcp-udp.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
-- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to operator/local-proxy.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to reference/cold-standby.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/node-networking.md to troubleshooting.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
 - [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/peer-relay.md

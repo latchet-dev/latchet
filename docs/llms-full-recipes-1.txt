@@ -2030,305 +2030,6 @@ stripped.
   the policy and the published-port check before forwarding.
 
 
-<!-- source: https://docs.latchet.dev/reference/recipe-public-tcp-udp.md -->
-
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
-# Recipe: publish a private TCP or UDP service with your own nginx
-
-Make a TCP or UDP service inside a private Latchet network, such as a game
-server, reachable from the public internet. Public ingress on the hosted service
-(https://app.latchet.dev) is HTTPS-only, so raw TCP and UDP go through your own
-nginx and firewall on a machine that joins the network.
-
-The network administrator reviews and applies each proposal. The operator
-configures nginx and the firewall. Agents can draft changes for review.
-
-## Architecture
-
-Run a Latchet node on a machine you control that has a public IP (`edge`). Use
-`latchet forward` on `edge` to bridge the private service onto `127.0.0.1`, and
-run your own reverse proxy on `edge` to listen on the public interface:
-
-```text
-Public client -> nginx stream (public IP) -> latchet forward add (127.0.0.1)
-              -> [Latchet tunnel] -> latchet expose add -> private service (127.0.0.1)
-```
-
-`latchet forward` listens on `127.0.0.1` only. Keep the loopback port used by
-`latchet forward` different from the public port `nginx` binds on `0.0.0.0` (or
-bind `nginx` to your specific public IP) so the two sockets do not collide.
-
-## TCP example
-
-This example publishes a private TCP service listening on `127.0.0.1:8080` on
-node `app` and opens public TCP port `8443` on node `edge`.
-
-### 1. Publish the port on the private node
-
-Keep the service bound to `127.0.0.1:8080` on `app` and publish it to the
-private network:
-
-```sh
-latchet expose add 8080 --target 127.0.0.1:8080 --json
-```
-
-### 2. Allow `edge` to reach `app:8080` in policy
-
-A policy proposal replaces the whole policy document, so start from the current
-policy. In the panel, open the
-network and select **Access** → **Show the effective policy document**, or fetch
-it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
-
-```sh
-printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
-  curl -fsS -H @- \
-  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/policy"
-```
-
-The policy is the `document` field of the response.
-
-The starter rule allows every port, including TCP 22. Ask the administrator
-to review existing traffic and replace that rule and its starter tests with
-explicit rules and tests for the access the network needs. Keep other rules,
-tests, routes and endpoints. Add the following entries if `edge` should have
-access to TCP 8080 but not TCP 22 on `app`.
-
-```json
-// Add to "rules":
-{"src": ["node:edge"], "dst": ["node:app"], "ports": ["tcp:8080"]}
-
-// Add to "tests":
-{"src": "node:edge", "dst": "node:app", "port": "tcp:8080", "expect": "allow"}
-{"src": "node:edge", "dst": "node:app", "port": "tcp:22", "expect": "deny"}
-```
-
-Submit the updated document as a proposal in the panel (**Access**) or through
-the REST API (`POST /api/v1/orgs/<org>/networks/<network>/proposals` with
-`{"document": <policy>}`). Ask the administrator to review the diff and select **Approve and apply**.
-
-### 3. Forward the port onto loopback on the public node
-
-On `edge`, bind `127.0.0.1:18080` to `app:8080`:
-
-```sh
-latchet forward add 18080 app:8080 --json
-```
-
-The forward is saved on `edge` and comes back after a restart.
-
-### 4. Configure `nginx` `stream` on the public node
-
-Add a `stream` block to `/etc/nginx/nginx.conf` (requiring `nginx` built with
-`--with-stream`, or the `libnginx-mod-stream` package on Debian/Ubuntu) with a
-per-IP connection limit:
-
-```nginx
-stream {
-    limit_conn_zone $binary_remote_addr zone=per_ip:10m;
-
-    server {
-        listen 8443;
-        limit_conn per_ip 20;
-        proxy_connect_timeout 5s;
-        proxy_timeout 60s;
-        proxy_pass 127.0.0.1:18080;
-    }
-}
-```
-
-Test and reload `nginx`:
-
-```sh
-nginx -t && nginx -s reload
-```
-
-### 5. Open the firewall port and test
-
-Open only TCP `8443` on `edge`:
-
-```sh
-ufw allow 8443/tcp
-```
-
-From an external machine outside the private network, connect to `edge`'s
-public IP on port `8443`:
-
-```sh
-curl -fsS http://<edge-public-ip>:8443/
-# Or for a raw TCP service:
-nc -vz <edge-public-ip> 8443
-```
-
-## UDP example
-
-This example publishes a private UDP service (such as a game server) listening
-on `127.0.0.1:27015` on node `app` and opens public UDP port `27015` on node
-`edge`.
-
-### 1. Publish the UDP port on the private node
-
-```sh
-latchet expose add 27015 --target 127.0.0.1:27015 --udp --json
-```
-
-### 2. Allow `udp:27015` in policy
-
-Start from the current policy under **Access** in the panel (or `GET .../policy`).
-If it still allows all traffic, ask the administrator to replace the starter
-rule and its tests with explicit rules and tests for required traffic.
-Keep other entries. Add these examples if `edge` should reach UDP 27015 but
-not TCP 22 on `app`.
-
-```json
-// Add to "rules":
-{"src": ["node:edge"], "dst": ["node:app"], "ports": ["udp:27015"]}
-
-// Add to "tests":
-{"src": "node:edge", "dst": "node:app", "port": "udp:27015", "expect": "allow"}
-{"src": "node:edge", "dst": "node:app", "port": "tcp:22", "expect": "deny"}
-```
-
-Submit the updated document as a proposal in the panel (**Access**) or through
-`POST .../proposals`. Ask the administrator to review the diff and select **Approve and apply**.
-
-### 3. Forward UDP onto a distinct loopback port on the public node
-
-Use a different loopback port (`17015`) than the public port (`27015`) so
-`nginx` can bind `0.0.0.0:27015` without an address-in-use error:
-
-```sh
-latchet forward add 17015 app:27015 --udp --json
-```
-
-### 4. Add a UDP `server` block in `nginx` `stream`
-
-```nginx
-stream {
-    server {
-        listen 27015 udp;
-        proxy_timeout 30s;
-        proxy_pass 127.0.0.1:17015;
-    }
-}
-```
-
-Test and reload `nginx`, then open only UDP `27015` in the host firewall:
-
-```sh
-nginx -t && nginx -s reload
-ufw allow 27015/udp
-```
-
-From an external machine, send a UDP datagram to `edge`:
-
-```sh
-printf 'hello\n' | nc -u -w 2 <edge-public-ip> 27015
-```
-
-## Preserving the real client IP (TCP only)
-
-Without PROXY protocol, the private service sees `127.0.0.1` as the peer
-address. To pass the external client's real IP to a PROXY-aware TCP backend on
-`app:8081` through public port `8444` on `edge`:
-
-1. Publish port `8081` on `app` with plain `latchet expose` (do **not** pass
-   `--proxy-protocol`):
-
-   ```sh
-   latchet expose add 8081 --target 127.0.0.1:8081 --json
-   ```
-
-2. Start from the active policy under **Access** in the panel (or `GET .../policy`),
-   add `{"src": ["node:edge"], "dst": ["node:app"], "ports": ["tcp:8081"]}` and
-   allow/deny tests, submit the proposal, and wait for administrator approval.
-
-3. Forward `127.0.0.1:18081` on `edge` to `app:8081`:
-
-   ```sh
-   latchet forward add 18081 app:8081 --json
-   ```
-
-4. Turn on `proxy_protocol on;` in the `nginx` `stream` `server` block on
-   `edge`, then test and reload `nginx`:
-
-   ```nginx
-   stream {
-       limit_conn_zone $binary_remote_addr zone=per_ip:10m;
-
-       server {
-           listen 8444;
-           limit_conn per_ip 20;
-           proxy_connect_timeout 5s;
-           proxy_timeout 60s;
-           proxy_protocol on;
-           proxy_pass 127.0.0.1:18081;
-       }
-   }
-   ```
-
-   ```sh
-   nginx -t && nginx -s reload
-   ```
-
-5. Configure the private backend on `app` to parse PROXY protocol and trust
-   only `127.0.0.1` (for example, `nginx` HTTP behind `latchet expose`):
-
-   ```nginx
-   http {
-       server {
-           listen 127.0.0.1:8081 proxy_protocol;
-           set_real_ip_from 127.0.0.1;
-           real_ip_header proxy_protocol;
-           location / {
-               return 200 "client=$remote_addr\n";
-           }
-       }
-   }
-   ```
-
-6. Open TCP `8444` in `edge`'s firewall and verify from an external host:
-
-   ```sh
-   ufw allow 8444/tcp
-   curl -fsS http://<edge-public-ip>:8444/
-   ```
-
-Keep the Latchet policy rule restricted to `node:edge` when the backend trusts
-PROXY headers so no other node can connect directly and forge a source IP.
-
-Do **not** combine `nginx` `proxy_protocol on;` with `latchet expose add --proxy-protocol`:
-`latchet expose add --proxy-protocol` prepends a second header for in-network node
-identity (see [Recipe: pass Latchet identity to an HTTP proxy](reference/recipe-proxy-protocol.md)), which
-causes standard backends to reject the connection.
-
-UDP does not support PROXY protocol. A private UDP service behind `nginx`
-`stream` and `latchet forward add --udp` always sees `127.0.0.1` as its peer
-address, not the external client's IP.
-
-## Firewall and rate limiting
-
-Configure host firewall rules and connection limits on `edge` before opening
-public ports:
-
-- Open only the exact TCP or UDP ports each service needs (for example `ufw allow 8443/tcp` or `ufw allow 27015/udp`).
-- Keep `limit_conn` on every public TCP `stream` server block.
-- Apply host firewall rate limits (`nftables` or `iptables`) on public UDP ports.
-
-## Self-hosted
-
-On a self-hosted server, the administrator exports, checks, proposes and applies policy changes on the
-administration machine (see [Operate a Latchet server](operator/server.md)):
-
-```sh
-latchet-server --data /var/lib/latchet --json admin policy show |
-  jq '.document' > latchet-policy.json
-# Edit latchet-policy.json to add the rule and tests, then:
-latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
-latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
-latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
-```
-
-
 <!-- source: https://docs.latchet.dev/reference/recipe-customer-connector.md -->
 
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
@@ -2492,3 +2193,258 @@ latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
 latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
 latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
+
+
+<!-- source: https://docs.latchet.dev/reference/recipe-delegation.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Recipe: mint an identity for a sub-agent
+
+Give each short-lived worker (a sandbox per task, a sub-agent per session) its
+own identity. A worker's identity is a join key. The orchestrator creates one
+join key per worker through the REST API, with an API token whose limits a
+person set first. Treat every join key as a credential (see the handling rules
+below). For self-hosted servers, see [Self-hosted](reference/recipe-delegation.md#self-hosted).
+
+The administrator provisions the orchestrator. Only the orchestrator requests
+worker keys. An agent receives its own key through `LATCHET_JOIN`.
+
+## 1. Set the token limits
+
+The network administrator opens **API tokens** in the panel and creates a token
+for the orchestrator with the `keys:create` scope, limited to the network. The
+token carries the limits every worker key must stay inside:
+
+- `key_allowed_tags`: the tags a key may carry; empty means no tags;
+- `key_max_ttl_seconds`: the longest key lifetime (`ttl_seconds`);
+- `key_max_uses`: the most nodes one key may admit;
+- `key_ephemeral_only`: when true, keys admit only ephemeral nodes.
+
+The panel asks the person to confirm their identity, because `keys:create` is a
+sensitive scope. The administrator supplies the token to the orchestrator as `LATCHET_API_TOKEN`.
+
+## 2. How the orchestrator requests a worker key
+
+A request outside the token limits fails with `token_limit`. Pass `ttl_seconds`
+to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
+31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
+
+```sh
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
+  -H 'content-type: application/json' \
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
+```
+
+The `response` variable contains the worker's key, shown only once:
+
+```json
+{
+  "key": "<join-key>"
+}
+```
+
+Set `LATCHET_JOIN` to the `key` value for the worker, as described in
+[Hand the key to the child without leaking
+it](reference/recipe-delegation.md#hand-the-key-to-the-child-without-leaking-it). Ask the administrator to revoke unused keys under
+**Join keys** in the panel.
+
+To give a worker more access than its tags have, submit a policy proposal with a
+token that has the `propose` scope (`POST /api/v1/orgs/<org>/networks/<network>/proposals`).
+A person approves it under **Access** in the panel; no token can.
+
+## Hand the key to the child without leaking it
+
+The join key is a full credential. Treat it as a secret:
+
+1. **Never put it on a command line.** Arguments are visible in `ps` and in
+   shell history. Pass it in the child's environment, a pipe, a file descriptor
+   or the child's own secret store.
+2. **Never log it.** Keep it out of debug logs, error messages, and the task
+   record the orchestrator shows in its UI.
+3. **Never commit it.** Keep keys out of fixtures, test data, and documentation
+   examples; the values in this page are placeholders.
+4. **Make it short.** Ask for the lifetime the task really needs; the token
+   limits cap it anyway.
+5. **One child, one key.** `max_uses` above one is for a supervisor that really
+   reconnects; it otherwise widens the blast radius of a leak.
+
+With a subprocess:
+
+```rust
+// Environment, not arguments: the child reads LATCHET_JOIN itself.
+let mut command = std::process::Command::new("./sandbox");
+command.env("LATCHET_JOIN", &worker_key);
+let status = command.status()?;
+```
+
+If the child is another node inside the same process (a sub-agent runtime, for
+example), pass the key directly to its `join_token(...)` builder so it stays in
+memory.
+
+## Verify
+
+Check **Join keys** and **Nodes** in the panel. In the orchestrator tests,
+verify that a tag outside `key_allowed_tags`, a lifetime
+above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
+`key_ephemeral_only` fail with `token_limit`.
+
+## What goes wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
+| `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | ask the administrator for a delegable key; do not work around it |
+| `delegation_tag_denied` (self-hosted) | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
+| `delegation_ttl_denied` (self-hosted) | the lifetime exceeds the scope | ask for a shorter lifetime |
+| `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or ask the administrator for a key with a higher `--delegable-max-children` |
+| the child disappears while the task is still running | `node_ttl_seconds` expired, or a self-hosted orchestrator stopped | set `node_ttl_seconds` long enough for the task, and keep a self-hosted orchestrator alive |
+| the key appeared in a log or a commit | it was passed as an argument or printed | ask the administrator to revoke and replace the key. On a self-hosted server, the administrator removes the orchestrator to drop its children before replacing the key |
+
+## Self-hosted
+
+On a self-hosted server, an orchestrator mints child join tokens itself, using
+a delegable join key (see
+[Operate a Latchet server](operator/server.md)):
+
+```text
+admin (human, once)
+   |  creates a key with a delegation scope for tag:agent
+   v
+orchestrator (tags: orchestrator, holds a delegable key)
+   |  mint_join_token(["agent"], 300s, 1)      <- in-process, no admin socket
+   v
+sandbox-1 (tags: agent, ephemeral, cannot delegate)
+```
+
+The administrator creates the delegable key on the administration machine:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
+    --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 2 \
+    --yes-delegable
+```
+
+The administrator reviews the scope before passing `--yes-delegable`. Without that flag the command
+prompts on a terminal and rejects non-interactive runs. The holder can only
+narrow three limits: tags (`delegation_tag_denied`), child lifetime
+(`delegation_ttl_denied`) and live children (`delegation_limit`). Know what a delegable key
+means: revoking the key does not remove an
+already-joined orchestrator, and removing the orchestrator removes all of its
+children. See [Guardrails](reference/guardrails.md).
+The orchestrator mints a child token through the SDK:
+
+```rust
+use std::time::Duration;
+
+let node = latchet::Node::builder()
+    .join_from_env()
+    .state_dir("/var/lib/latchet/orchestrator")
+    .build()
+    .await?;
+
+// A child that may carry the agent tag, live five minutes, and join once.
+let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
+```
+
+```python
+token = await node.mint_join_token(["agent"], 300, max_uses=1)
+```
+
+```js
+const token = await node.mintJoinToken(['agent'], 300, 1)
+```
+
+```go
+token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
+```
+
+Arguments: non-empty tags within the key's scope, lifetime (whole seconds in
+Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
+Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
+mint further tokens, never outlives the orchestrator and is removed with any
+unused tokens when the orchestrator is removed or expires. The administrator can inspect parent-child
+nodes on the server with `latchet-server --data /var/lib/latchet admin node list`.
+
+
+<!-- source: https://docs.latchet.dev/reference/recipe-sub-agents.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Recipe: scope and expire sub-agent identities
+
+An orchestrator mints short-lived identities for worker sub-agents. Requests
+outside the limits are refused, and workers expire when their lifetime ends. See
+[Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md) for the full
+setup and the rules for handling keys.
+
+The administrator provisions the orchestrator. Only the orchestrator requests
+worker keys. An agent receives its own key through `LATCHET_JOIN`.
+
+## 1. Set the limits
+
+The network administrator opens **API tokens** in the panel and creates a token
+for the orchestrator with the `keys:create` scope, restricted to the network,
+and sets these limits:
+
+- `key_allowed_tags`: `["subagent"]`
+- `key_max_ttl_seconds`: `600`
+- `key_max_uses`: `1`
+- `key_ephemeral_only`: on
+
+Any key request outside these limits fails with `token_limit`.
+
+## 2. Create scoped keys from the orchestrator
+
+The orchestrator requests one ephemeral join key per worker. Set `ttl_seconds` to bound how long
+the key can be used, and set `node_ttl_seconds` to bound how long the worker
+node stays active after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
+
+```sh
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
+  -H 'content-type: application/json' \
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}')
+```
+
+The `key` in `response` is the worker's `LATCHET_JOIN` value. Requesting a tag outside
+`key_allowed_tags` (such as `db`) fails with `token_limit`. Pass each key to
+its worker through the environment or a secret store. On `token_limit`, adjust
+the request to stay inside the token limits.
+
+## 3. Run and retire workers
+
+Each worker starts as an ephemeral node with its join key and can dial only the
+ports that policy allows for `tag:subagent`. When `node_ttl_seconds` runs out,
+the hosted service removes the worker and later dials fail with `node_expired`.
+Check active workers under **Nodes** in the panel.
+
+## Self-hosted
+
+On a self-hosted server, the administrator restricts the orchestrator's join key with a delegation
+scope on the administration machine (see
+[Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
+    --delegable-tags subagent --delegable-max-ttl 10m \
+    --delegable-max-children 10 --yes-delegable
+```
+
+The orchestrator then mints child tokens in-process with the SDK:
+
+```rust
+use std::time::Duration;
+
+// Requesting a tag outside the scope fails with delegation_tag_denied.
+let denied = node.mint_join_token(&["db"], Duration::from_secs(60), 1).await;
+
+// Mint a worker token within the scope.
+let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500), 1).await?;
+```
+
+Requests outside the scope are rejected with `delegation_tag_denied`,
+`delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
+it and removes all of its children. The administrator can inspect active workers on the server with
+`latchet-server --data /var/lib/latchet admin node list`.

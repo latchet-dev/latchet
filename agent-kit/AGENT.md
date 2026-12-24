@@ -70,7 +70,7 @@ Read only the file the task needs.
 | Use an SDK | [Python SDK quick reference](skills/latchet/reference/api-python.md), [Node.js SDK quick reference](skills/latchet/reference/api-node.md), [Rust SDK quick reference](skills/latchet/reference/api-rust.md), [Go SDK quick reference](skills/latchet/reference/api-go.md), [Kotlin SDK quick reference](skills/latchet/reference/api-kotlin.md), [Swift SDK quick reference](skills/latchet/reference/api-swift.md) |
 | Install the SDKs | [Installing an SDK](skills/latchet/reference/install-sdk.md) |
 | Integration recipes (web services, MCP, models, databases, containers, CI) | [Add Latchet to a project](skills/latchet/reference/workflow.md#2-choose-the-integration) |
-| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](skills/latchet/reference/recipe-public-tcp-udp.md) |
+| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](skills/latchet/reference/browser-access.md) |
 | Sub-agent identities | [Recipe: mint an identity for a sub-agent](skills/latchet/reference/recipe-delegation.md) |
 | Handle an error code | [Handling errors](skills/latchet/reference/error-codes.md) |

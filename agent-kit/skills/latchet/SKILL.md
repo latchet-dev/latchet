@@ -75,10 +75,10 @@ task below.
 | Router, customer connector, cross-organization access | [Recipe: deploy a router node](reference/recipe-router.md), [Recipe: a customer-side connector](reference/recipe-customer-connector.md), [Recipe: cross-organization access through a connector](reference/recipe-cross-org.md) |
 | Sub-agent identities | [Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md), [Recipe: scope and expire sub-agent identities](reference/recipe-sub-agents.md) |
 | Pass the caller's identity to a backend | [Recipe: pass Latchet identity to an HTTP proxy](reference/recipe-proxy-protocol.md) |
-| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md) |
+| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](reference/browser-access.md) |
 | Handle an error code | [Handling errors](reference/error-codes.md) |
-| Standby control plane (self-hosted server) | [Running a standby control plane](reference/cold-standby.md) |
+| Standby control plane (self-hosted server) | [Running a standby control plane](<DOCS_URL>/reference/cold-standby.md) |
 | All safety limits | [Guardrails](reference/guardrails.md) |
 
 ## Safety

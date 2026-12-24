@@ -66,7 +66,7 @@ and managed separately under the network's **Public ingress** tab (or
 `POST /api/v1/orgs/<org>/networks/<network>/ingress`), terminated by Latchet's
 edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
 public TCP or UDP services behind your own reverse proxy, see
-[Recipe: publish a private TCP or UDP service with your own nginx](recipe-public-tcp-udp.md).
+[Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md).
 For self-hosted `--gateway` nodes, see [Self-hosted](#self-hosted).
 
 <!-- agent-only -->
