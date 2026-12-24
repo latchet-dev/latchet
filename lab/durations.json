@@ -25,6 +25,7 @@
   "docker-tun": 79000,
   "events-export": 107000,
   "exit-icmp": 159000,
+  "exit-node-service": 330000,
   "exit-traceroute": 127000,
   "expose-extras": 157000,
   "forward-ports": 123000,

@@ -293,8 +293,9 @@ else
     fail_step "system-deleted.explicit-override" "flag=$(printf '%s' "$exp_flag_out" | tr '\n' ' ' | head -c 100) env=$(printf '%s' "$exp_env_out" | tr '\n' ' ' | head -c 100)"
 fi
 
-# An installed service cannot adopt a foreground exit route. Reject it before sign-in.
-unsupported=$(lab_compose exec -T systemd env -u LATCHET_JOIN /usr/local/bin/latchet login --tun --exit-node --json --no-browser --server http://127.0.0.1:7400)
+# The service runs the plain start command, so an option that is not a saved
+# setting would be lost. Reject it before sign-in.
+unsupported=$(lab_compose exec -T systemd env -u LATCHET_JOIN /usr/local/bin/latchet login --tun --bypass-mark 0x4c54 --json --no-browser --server http://127.0.0.1:7400)
 if [[ $? != 0 && $unsupported == *'"invalid_argument"'* ]]; then
     pass_step "system-login.start-options"
 else

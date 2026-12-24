@@ -557,6 +557,34 @@ def banned_terms(root):
 TERM_SCOPES = ("docs/", "agent-kit/", "README")
 
 
+AGENT_ONLY_REFERENCE_DOCS = {
+    "docs/reference/guardrails.md",
+    "docs/reference/workflow.md",
+}
+AGENT_DIRECTIVE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bthe human\b|"
+    r"\bprompt injection\b|"
+    r"scripts/profile\b|"
+    r"scripts/detect-project\b|"
+    r"\bWhat an agent must not do\b|"
+    r"\bWhat the human does\b"
+    r")"
+)
+
+
+def agent_directive_errors(name, text):
+    """Reject leaked AI-agent directives in human-facing docs/reference pages."""
+    if not (name.startswith("docs/reference/") and name.endswith(".md")):
+        return
+    if name in AGENT_ONLY_REFERENCE_DOCS:
+        return
+    for n, line in enumerate(text.splitlines(), 1):
+        match = AGENT_DIRECTIVE_RE.search(line)
+        if match:
+            yield f"{name}:{n}: leaked agent directive {match.group(0)!r}"
+
+
 def term_errors(name, text, terms):
     if name == TERMS_FILE or not name.startswith(TERM_SCOPES) or name.startswith(("docs/spec/", "docs/llms-full-spec")):
         return
@@ -591,6 +619,7 @@ def content_errors(root, files, allowlist=PROSE_ALLOWLIST):
         yield from style_errors(name, text, allowlist)
         yield from cli_command_errors(name, text)
         yield from term_errors(name, text, terms)
+        yield from agent_directive_errors(name, text)
     yield from translation_freshness_errors(root, files)
 
 

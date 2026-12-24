@@ -3,8 +3,7 @@
 # Handling errors
 
 Branch on the stable `code`, not on `message` prose. Use `hint` to help the
-operator recover, and never log credentials when reporting a failure. Follow
-[Guardrails](guardrails.md) when an access is denied.
+operator recover, and never log credentials when reporting a failure.
 
 For step-by-step diagnosis by code, see [troubleshooting](../troubleshooting.md);
 for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).

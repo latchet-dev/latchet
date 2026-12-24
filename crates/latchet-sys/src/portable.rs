@@ -86,6 +86,11 @@ pub fn recv_icmp_dgram_or_errqueue(
     ))
 }
 
+/// Socket marks only exist on Linux.
+pub fn mark_open_sockets(_mark: u32) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
 /// Makes the kernel refuse to fragment datagrams sent on this socket.
 ///
 /// Without it a path MTU probe larger than the interface MTU is fragmented by
