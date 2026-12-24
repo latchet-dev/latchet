@@ -256,6 +256,25 @@ jobs:
       - name: Build the CLI and the control server
         run: cargo build --locked -p latchet-cli -p latchet-server
 
+      # An address in use has a host route the system cloned from the default
+      # route. The exit node replaces it with a lasting one, which this checks
+      # against the real routing table.
+      - name: A lasting host route replaces the clone for an open connection
+        run: |
+          set -euo pipefail
+          A=1.1.1.1
+          GW="$(route -n get -inet default | awk '/gateway:/ {print $2}')"
+          curl -sS -o /dev/null --max-time 20 "http://$A/"
+          route -n get -inet "$A" | tee before.txt
+          grep -q WASCLONED before.txt || { echo "::error::the system no longer clones host routes"; exit 1; }
+          grep -Eq "gateway: $GW\$" before.txt
+          trap 'sudo route -n delete -inet -host "$A" "$GW" || true' EXIT
+          sudo route -n add -inet -host "$A" "$GW"
+          route -n get -inet "$A" | tee after.txt
+          grep -q STATIC after.txt
+          if grep -q WASCLONED after.txt; then echo "::error::the clone is still in place"; exit 1; fi
+          curl -sS -o /dev/null --max-time 20 "http://$A/"
+
       # The hosted runner has passwordless sudo, which TUN mode needs. One node
       # (db) publishes a web service; the other runs with --tun --dns and
       # reaches it by the bare name db. After the daemon stops, neither the
