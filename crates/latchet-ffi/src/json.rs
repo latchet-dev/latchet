@@ -41,6 +41,8 @@ struct PeerStatusJson<'a> {
     path: Option<String>,
     rtt_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kx: Option<&'a str>,
 }
 
@@ -56,6 +58,10 @@ impl<'a> PeerStatusJson<'a> {
             paused: peer.paused,
             path: peer.path.as_ref().map(|path| path.kind.to_string()),
             rtt_ms: peer.path.as_ref().and_then(|path| path.rtt_ms),
+            fallback_reason: peer
+                .path
+                .as_ref()
+                .and_then(|path| path.fallback_reason.map(|reason| reason.as_str())),
             kx: peer.kx.as_deref(),
         }
     }
@@ -163,4 +169,41 @@ pub(crate) fn status_text(node: &Node) -> String {
         status: &status,
     };
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latchet::FallbackReason;
+
+    #[test]
+    fn peer_status_json_omits_fallback_reason_when_none_and_includes_when_some() {
+        let tags = vec![String::from("prod")];
+        let direct = PeerStatusJson {
+            key: String::from("07").repeat(32),
+            name: "db",
+            tags: &tags,
+            ip6: String::from("::1"),
+            shared: false,
+            online: true,
+            paused: false,
+            path: Some(String::from("direct")),
+            rtt_ms: Some(4),
+            fallback_reason: None,
+            kx: None,
+        };
+        let direct_json = serde_json::to_value(&direct).expect("direct json");
+        assert_eq!(direct_json["path"], "direct");
+        assert!(direct_json.get("fallback_reason").is_none());
+
+        let relayed = PeerStatusJson {
+            path: Some(String::from("relay-tcp:r1")),
+            rtt_ms: Some(25),
+            fallback_reason: Some(FallbackReason::UdpBlocked.as_str()),
+            ..direct
+        };
+        let relayed_json = serde_json::to_value(&relayed).expect("relayed json");
+        assert_eq!(relayed_json["path"], "relay-tcp:r1");
+        assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+    }
 }

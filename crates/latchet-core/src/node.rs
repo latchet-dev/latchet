@@ -28,7 +28,9 @@ use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
-use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, RelayId, Service};
+use latchet_proto::netmap::{
+    Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
+};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,9 @@ pub enum NodeEvent {
         path: Option<PathKind>,
         /// Smoothed round trip time of the selected path, when measured.
         rtt_ms: Option<u32>,
+        /// Why traffic is using a relay instead of a direct UDP path; `None`
+        /// when `path` is direct or no path is established.
+        fallback_reason: Option<FallbackReason>,
     },
     /// A connection attempt this node observed.
     Connection(ConnectionEvent),
@@ -1109,14 +1114,15 @@ fn report_path_changes(
                 known.remove(peer.key.as_bytes());
             }
         }
-        let (kind, rtt_ms) = match info {
-            Some(info) => (Some(info.kind), info.rtt_ms),
-            None => (None, None),
+        let (kind, rtt_ms, fallback_reason) = match info {
+            Some(info) => (Some(info.kind), info.rtt_ms, info.fallback_reason),
+            None => (None, None, None),
         };
         inner.emit(NodeEvent::PathChanged {
             peer: peer.key,
             path: kind,
             rtt_ms,
+            fallback_reason,
         });
     }
 }

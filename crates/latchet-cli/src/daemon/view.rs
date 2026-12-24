@@ -386,6 +386,10 @@ pub struct PeerView {
     /// Smoothed round trip time of the selected path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
+    /// Why traffic to this peer is using a relay instead of a direct UDP path;
+    /// absent for direct paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     /// Key exchange group of the live session with the peer, such as
     /// `X25519MLKEM768`; absent when there is no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -943,6 +947,10 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
                 paused: peer.paused,
                 path: path.as_ref().map(path_text),
                 rtt_ms: path.as_ref().and_then(rtt_ms),
+                fallback_reason: path.as_ref().and_then(|info| {
+                    info.fallback_reason
+                        .map(|reason| reason.as_str().to_owned())
+                }),
                 kx,
                 allow_in: allow_list(&peer.allow_in),
                 allow_out: allow_list(&peer.allow_out),
