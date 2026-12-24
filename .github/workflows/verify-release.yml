@@ -37,6 +37,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           SKIP_SITES: ${{ inputs.check_sites && '0' || '1' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
