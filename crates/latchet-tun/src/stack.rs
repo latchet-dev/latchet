@@ -160,6 +160,7 @@ pub struct Stack {
     deferred_syn: HashMap<(SocketAddr, SocketAddr), Vec<u8>>,
     admitted_syn: std::collections::HashSet<(SocketAddr, SocketAddr)>,
     defer_icmp: bool,
+    defer_routed_icmp: bool,
     defer_tcp: bool,
     dns: Option<DnsState>,
     wake: Arc<Notify>,
@@ -250,6 +251,7 @@ impl Stack {
             deferred_syn: HashMap::new(),
             admitted_syn: std::collections::HashSet::new(),
             defer_icmp: false,
+            defer_routed_icmp: false,
             defer_tcp: false,
             dns,
             wake: Arc::new(Notify::new()),
@@ -408,7 +410,11 @@ impl Stack {
                 self.ensure_udp_flow(local, remote, now_ms);
             }
             IpProtocol::Icmp => {
-                if self.defer_icmp {
+                if self.defer_icmp
+                    || (self.defer_routed_icmp
+                        && !self.in_overlay_v4(dst)
+                        && self.dns_address() != Some(dst))
+                {
                     if self.icmp_events.len() < self.config.max_queued_packets {
                         self.icmp_events.push_back((
                             IpAddr::V4(dst),
@@ -617,6 +623,13 @@ impl Stack {
     /// Defers echo requests to [take_icmp_event] instead of answering locally.
     pub fn set_defer_icmp(&mut self, defer: bool) {
         self.defer_icmp = defer;
+    }
+
+    /// Defers only the echo requests that leave the network's own addresses, so
+    /// a host behind a route is never reported alive by a local answer. Unlike
+    /// [Self::set_defer_icmp] this leaves low TTL packets alone.
+    pub fn set_defer_routed_icmp(&mut self, defer: bool) {
+        self.defer_routed_icmp = defer;
     }
 
     /// Defers TCP SYNs to [take_tcp_connect_event] until the daemon dials.
@@ -1609,6 +1622,23 @@ pub fn parse_ipv4_echo(packet: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
         return None;
     };
     Some((ident, seq_no, data.to_vec()))
+}
+
+/// The identifier, sequence number and data of an IPv4 echo request.
+pub fn echo_request(packet: &[u8]) -> Option<(u16, u16, &[u8])> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.next_header() != IpProtocol::Icmp {
+        return None;
+    }
+    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
+    match Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).ok()? {
+        Icmpv4Repr::EchoRequest {
+            ident,
+            seq_no,
+            data,
+        } => Some((ident, seq_no, data)),
+        _ => None,
+    }
 }
 
 /// Builds an IPv4 ICMP echo reply matching `packet`'s addresses, id and sequence,

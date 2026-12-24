@@ -2442,7 +2442,7 @@ impl Node {
     }
 
     /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_echo_via(
         &self,
         router: impl Into<Target>,
@@ -2455,7 +2455,7 @@ impl Node {
             .await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     #[inline(never)]
     async fn icmp_echo_via_target(
         &self,
@@ -2480,7 +2480,7 @@ impl Node {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_probe_via(
         &self,
         router: impl Into<Target>,
@@ -2494,7 +2494,7 @@ impl Node {
             .await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     #[inline(never)]
     async fn icmp_probe_via_target(
         &self,
