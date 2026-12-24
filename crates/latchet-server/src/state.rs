@@ -8734,6 +8734,63 @@ mod tests {
         assert_eq!(compiles(&server) - before, 1);
     }
 
+    #[cfg(feature = "lab-counters")]
+    #[test]
+    fn compile_gate_and_compile_times_stay_low_for_500_node_permissive_policy() {
+        let (directory, report) = initialized("compile-lab-counters-500");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let document = serde_json::json!({
+            "rules": [
+                {"src": ["*"], "dst": ["*"], "ports": ["tcp:443"]},
+                {"src": ["tag:app"], "dst": ["*"], "ports": ["tcp:8080"]},
+                {"src": ["*"], "dst": ["tag:app"], "ports": ["tcp:8080"]}
+            ],
+            "tests": [],
+            "endpoints": []
+        })
+        .to_string();
+        apply_test_policy(&server, &document);
+        register_fixture_batch(
+            &server,
+            (1..=500u32).map(|index| {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&index.to_le_bytes());
+                Registration {
+                    key,
+                    params: registration(
+                        Some(&format!("node-{index:04}")),
+                        Some(secret.as_str()),
+                        "host",
+                    ),
+                }
+            }),
+        );
+        let _ = server.compiled().expect("compiled");
+        let stats = server.stats_summary();
+        let counters = &stats["lab_counters"];
+        let compile_count = counters["compile_count"].as_u64().expect("compile_count");
+        let compile_ms_p50 = counters["compile_ms_p50"].as_f64().expect("compile_ms_p50");
+        let compile_ms_p99 = counters["compile_ms_p99"].as_f64().expect("compile_ms_p99");
+        let busy_ns = counters["compile_gate_busy_ns"]
+            .as_u64()
+            .expect("compile_gate_busy_ns");
+        eprintln!(
+            "server lab-counters (500-node permissive): compile_count={compile_count} \
+             compile_ms_p50={compile_ms_p50:.3}ms compile_ms_p99={compile_ms_p99:.3}ms \
+             compile_gate_busy_ns={busy_ns} ({:.3}ms)",
+            busy_ns as f64 / 1_000_000.0
+        );
+        assert!(compile_count >= 1);
+        assert!(busy_ns > 0);
+        if !cfg!(debug_assertions) {
+            assert!(
+                compile_ms_p99 < 50.0,
+                "500-node permissive compile p99 should stay well under 50ms, got {compile_ms_p99}ms"
+            );
+        }
+    }
+
     #[test]
     fn one_node_map_generation_at_scale_stays_quick() {
         // With a scoped policy, each map fits in a control frame at five

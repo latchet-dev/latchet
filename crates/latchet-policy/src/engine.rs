@@ -15,9 +15,9 @@ use latchet_proto::policy::{
 use latchet_proto::routes::{targets_cover, RouteTarget};
 
 use crate::model::{
-    contains_id, CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary,
-    NodeIndex, NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary,
-    RuleGroup, GATEWAY_TAG,
+    CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary, NodeIndex,
+    NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary, RuleGroup,
+    GATEWAY_TAG,
 };
 use crate::ranges::PortRanges;
 use crate::validate::{is_single_port, is_single_tcp_port};
@@ -86,6 +86,8 @@ pub fn compile(
     }
     let routes = compile_routes(document, &index)?;
     let mut groups = Vec::with_capacity(grouped.len());
+    let mut unscoped_indices = Vec::new();
+    let mut unscoped_total_ports = 0usize;
     for ((sources, destinations), specs) in grouped {
         let mut ports = AllowList::canonicalise(specs);
         let scope = match destinations.as_slice() {
@@ -100,26 +102,16 @@ pub fn compile(
         if ports.is_empty() {
             continue;
         }
-        // The per-pair entry bound is enforced on the union of the groups that
-        // share a pair, which is what the pair form used to check: a pair the
-        // groups would allow with more ranges than the bound is refused with
-        // the same message. The scan is over the pairs the groups cover, never
-        // over the whole node set.
-        let over_pair = if scope.is_some() {
-            // However many groups cover the pair, their union stays inside the
-            // scope, which is far below the bound.
-            None
-        } else if ports.len() > MAX_ALLOW_ENTRIES {
-            first_self_pair(&sources, &destinations)
-        } else {
-            first_pair_over_bound(&sources, &destinations, &groups)
-        };
-        if let Some((src, dst)) = over_pair {
-            let source_name = name_of(&index, src)?;
-            let destination_name = name_of(&index, dst)?;
-            return Err(PolicyError::invalid(format!(
-                "{source_name} -> {destination_name} compiles to more than {MAX_ALLOW_ENTRIES} port ranges; merge the rules into larger ranges"
-            )));
+        // Scoped foreign destinations stay bounded by their share scope, so
+        // only unscoped groups participate in the per-pair entry bound check.
+        if scope.is_none() {
+            if ports.len() > MAX_ALLOW_ENTRIES {
+                if let Some((src, dst)) = first_non_self_pair(&sources, &destinations) {
+                    return Err(pair_over_bound_error(&index, src, dst)?);
+                }
+            }
+            unscoped_total_ports = unscoped_total_ports.saturating_add(ports.len());
+            unscoped_indices.push(groups.len());
         }
         groups.push(RuleGroup {
             sources,
@@ -127,16 +119,42 @@ pub fn compile(
             ports,
         });
     }
+    // Fast path: when the sum of port ranges across all unscoped groups is at
+    // most MAX_ALLOW_ENTRIES, no pair can exceed the bound regardless of how
+    // groups overlap. Otherwise, partition nodes into rule-membership
+    // equivalence classes and check each non-self class pair once.
+    if unscoped_total_ports > MAX_ALLOW_ENTRIES {
+        if let Some((src, dst)) = first_class_pair_over_bound(&groups, &unscoped_indices) {
+            return Err(pair_over_bound_error(&index, src, dst)?);
+        }
+    }
     let compiled = CompiledPolicy::new(nodes, groups, ingress, routes);
     compiled.check_route_limits()?;
     Ok(compiled)
 }
 
-/// The first non-self pair of two node sets, for the message of a group whose
-/// own port list already exceeds the per-pair entry bound.
-fn first_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeId, NodeId)> {
-    for &source in sources {
-        for &destination in destinations {
+/// Formats the per-pair port-range limit error for an offending pair.
+fn pair_over_bound_error(
+    index: &NodeIndex<'_>,
+    src: NodeId,
+    dst: NodeId,
+) -> Result<PolicyError, PolicyError> {
+    let source_name = name_of(index, src)?;
+    let destination_name = name_of(index, dst)?;
+    Ok(PolicyError::invalid(format!(
+        "{source_name} -> {destination_name} compiles to more than {MAX_ALLOW_ENTRIES} port ranges; merge the rules into larger ranges"
+    )))
+}
+
+/// The lowest non-self pair of two sorted, unique node sets in `NodeId` order.
+///
+/// Checking at most the first two entries on each side suffices because the
+/// slices are strictly increasing: if `sources[0] == destinations[0]`, the
+/// smallest non-self pair is either `(sources[0], destinations[1])` or
+/// `(sources[1], destinations[0])`.
+fn first_non_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeId, NodeId)> {
+    for &source in sources.iter().take(2) {
+        for &destination in destinations.iter().take(2) {
             if source != destination {
                 return Some((source, destination));
             }
@@ -145,44 +163,110 @@ fn first_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeI
     None
 }
 
-/// One pair whose accumulated ports would exceed the per-pair entry bound.
+/// The lowest non-self pair in `NodeId` order whose accumulated ports across
+/// unscoped groups exceed the per-pair entry bound.
 ///
-/// The candidate pairs of a new group are its own sources crossed with its own
-/// destinations, intersected with the groups stored so far: a pair only exceeds
-/// the bound when several groups overlap on it, so the check visits each such
-/// pair once and stops at the first violation. A single group alone cannot
-/// exceed the bound because its ports are already canonical.
-fn first_pair_over_bound(
-    sources: &[NodeId],
-    destinations: &[NodeId],
-    stored: &[RuleGroup],
+/// Nodes that belong to the exact same set of unscoped groups on the source
+/// side (respectively destination side) experience identical port unions, so
+/// partitioning into source and destination equivalence classes evaluates the
+/// bound once per class pair instead of once per node pair.
+fn first_class_pair_over_bound(
+    groups: &[RuleGroup],
+    unscoped_indices: &[usize],
 ) -> Option<(NodeId, NodeId)> {
-    for &source in sources {
-        for &destination in destinations {
-            if source == destination {
-                // A node's access to its own services is not governed by
-                // policy, so a self pair never appears in a map.
+    let mut src_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    let mut dst_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    for &group_idx in unscoped_indices {
+        let group = &groups[group_idx];
+        for &source in &group.sources {
+            src_membership.entry(source).or_default().push(group_idx);
+        }
+        for &destination in &group.destinations {
+            dst_membership
+                .entry(destination)
+                .or_default()
+                .push(group_idx);
+        }
+    }
+
+    // Iterating BTreeMap<NodeId, _> yields nodes in ascending NodeId order, so
+    // each class's node list is sorted and unique.
+    let mut src_by_groups: BTreeMap<Vec<usize>, Vec<NodeId>> = BTreeMap::new();
+    for (node, group_list) in src_membership {
+        src_by_groups.entry(group_list).or_default().push(node);
+    }
+    let mut dst_by_groups: BTreeMap<Vec<usize>, Vec<NodeId>> = BTreeMap::new();
+    for (node, group_list) in dst_membership {
+        dst_by_groups.entry(group_list).or_default().push(node);
+    }
+
+    let mut src_classes: Vec<(Vec<usize>, Vec<NodeId>)> = src_by_groups.into_iter().collect();
+    src_classes.sort_unstable_by_key(|(_, nodes)| nodes[0]);
+    let mut dst_classes: Vec<(Vec<usize>, Vec<NodeId>)> = dst_by_groups.into_iter().collect();
+    dst_classes.sort_unstable_by_key(|(_, nodes)| nodes[0]);
+
+    let mut best_witness: Option<(NodeId, NodeId)> = None;
+    for (src_groups, src_nodes) in &src_classes {
+        if best_witness.is_some_and(|(best_src, _)| src_nodes[0] > best_src) {
+            break;
+        }
+        for (dst_groups, dst_nodes) in &dst_classes {
+            let Some(witness) = first_non_self_pair(src_nodes, dst_nodes) else {
+                // Both sides are singletons holding the same NodeId; self pairs
+                // are not governed by policy.
+                continue;
+            };
+            if best_witness.is_some_and(|best| witness >= best) {
                 continue;
             }
-            let mut total = 0usize;
-            let mut over = false;
-            for group in stored {
-                if contains_id(&group.sources, source)
-                    && contains_id(&group.destinations, destination)
-                {
-                    total += group.ports.len();
-                    if total > MAX_ALLOW_ENTRIES {
-                        over = true;
-                        break;
-                    }
-                }
-            }
-            if over {
-                return Some((source, destination));
+            if class_pair_exceeds_bound(groups, src_groups, dst_groups) {
+                best_witness = Some(witness);
             }
         }
     }
-    None
+    best_witness
+}
+
+/// True when the canonical union of ports across all unscoped groups shared by
+/// `src_groups` and `dst_groups` exceeds `MAX_ALLOW_ENTRIES`.
+fn class_pair_exceeds_bound(
+    groups: &[RuleGroup],
+    src_groups: &[usize],
+    dst_groups: &[usize],
+) -> bool {
+    let mut raw_total = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < src_groups.len() && j < dst_groups.len() {
+        match src_groups[i].cmp(&dst_groups[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                raw_total = raw_total.saturating_add(groups[src_groups[i]].ports.len());
+                if raw_total > MAX_ALLOW_ENTRIES {
+                    break;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if raw_total <= MAX_ALLOW_ENTRIES {
+        return false;
+    }
+    let mut specs = Vec::with_capacity(raw_total);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < src_groups.len() && j < dst_groups.len() {
+        match src_groups[i].cmp(&dst_groups[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                specs.extend_from_slice(groups[src_groups[i]].ports.as_slice());
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    AllowList::canonicalise(specs).len() > MAX_ALLOW_ENTRIES
 }
 
 /// Compiles the routes of a document for every registered node.
