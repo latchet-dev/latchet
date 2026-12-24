@@ -501,6 +501,8 @@ pub struct RewriteTerminator {
     pings: HashMap<(IpAddr, u8), u8>,
     pings_in_flight: u32,
     dropped: u64,
+    /// Earliest expiry deadline across `tcp` and `udp` (conservative lower bound).
+    next_expiry_ms: Option<u64>,
 }
 
 impl RewriteTerminator {
@@ -532,6 +534,7 @@ impl RewriteTerminator {
             pings: HashMap::new(),
             pings_in_flight: 0,
             dropped: 0,
+            next_expiry_ms: None,
         })
     }
 
@@ -654,7 +657,12 @@ impl RewriteTerminator {
     /// `out` must be called with whole IPv4 packets only.
     pub fn poll(&mut self, now_ms: u64, out: &mut dyn FnMut(&[u8])) {
         self.drain_messages(now_ms);
-        self.expire(now_ms);
+        if self
+            .next_expiry_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.expire(now_ms);
+        }
         for packet in self.out.drain(..) {
             out(&packet);
         }
@@ -662,19 +670,44 @@ impl RewriteTerminator {
 
     /// When [poll](Self::poll) should be called again if no packet arrives.
     pub fn poll_at(&self, now_ms: u64) -> Option<u64> {
+        let deadline = self.next_expiry_ms?;
+        if deadline > now_ms {
+            return Some(deadline);
+        }
         let mut next: Option<u64> = None;
         for flow in self.tcp.values() {
-            let deadline = match flow.done_at {
-                Some(done) => done.saturating_add(self.config.done_grace_ms),
-                None => flow.last_active_ms.saturating_add(self.config.tcp_idle_ms),
-            };
+            let deadline = self.tcp_deadline(flow);
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
         }
         for flow in self.udp.values() {
-            let deadline = flow.last_active_ms.saturating_add(self.config.udp_idle_ms);
+            let deadline = self.udp_deadline(flow);
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
         }
         next.filter(|deadline| *deadline > now_ms)
+    }
+
+    fn tcp_deadline(&self, flow: &TcpFlow) -> u64 {
+        match flow.done_at {
+            Some(done) => done.saturating_add(self.config.done_grace_ms),
+            None => flow.last_active_ms.saturating_add(self.config.tcp_idle_ms),
+        }
+    }
+
+    fn udp_deadline(&self, flow: &UdpFlow) -> u64 {
+        flow.last_active_ms.saturating_add(self.config.udp_idle_ms)
+    }
+
+    fn note_expiry(&mut self, deadline: u64) {
+        self.next_expiry_ms = Some(
+            self.next_expiry_ms
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+    }
+
+    fn clear_expiry_if_empty(&mut self) {
+        if self.tcp.is_empty() && self.udp.is_empty() {
+            self.next_expiry_ms = None;
+        }
     }
 
     fn drain_messages(&mut self, now_ms: u64) {
@@ -698,6 +731,7 @@ impl RewriteTerminator {
                         .remove(&(flow.fake_ip, flow.app.port()));
                     self.used_identities.remove(&flow.fake_ip);
                     let _ = flow.abort.try_send(());
+                    self.clear_expiry_if_empty();
                 }
                 self.queue(reset);
             }
@@ -707,11 +741,14 @@ impl RewriteTerminator {
                         .remove(&(flow.fake_ip, flow.app.port()));
                     self.used_identities.remove(&flow.fake_ip);
                     let _ = flow.abort.try_send(());
+                    self.clear_expiry_if_empty();
                 }
             }
             Message::TcpDone { app, remote } => {
                 if let Some(flow) = self.tcp.get_mut(&(app, remote)) {
-                    flow.done_at.get_or_insert(now_ms);
+                    let done = *flow.done_at.get_or_insert(now_ms);
+                    let deadline = done.saturating_add(self.config.done_grace_ms);
+                    self.note_expiry(deadline);
                 }
             }
             Message::UdpReply {
@@ -739,20 +776,22 @@ impl RewriteTerminator {
                 }
             }
             Message::UdpDone { app, remote } => {
-                self.udp.remove(&(app, remote));
+                if self.udp.remove(&(app, remote)).is_some() {
+                    self.clear_expiry_if_empty();
+                }
             }
         }
     }
 
     fn expire(&mut self, now_ms: u64) {
         let mut expired_tcp = Vec::new();
+        let mut next: Option<u64> = None;
         for (key, flow) in &self.tcp {
-            let deadline = match flow.done_at {
-                Some(done) => done.saturating_add(self.config.done_grace_ms),
-                None => flow.last_active_ms.saturating_add(self.config.tcp_idle_ms),
-            };
+            let deadline = self.tcp_deadline(flow);
             if now_ms >= deadline {
                 expired_tcp.push(*key);
+            } else {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
         for key in expired_tcp {
@@ -765,8 +804,11 @@ impl RewriteTerminator {
         }
         let mut expired_udp = Vec::new();
         for (key, flow) in &self.udp {
-            if now_ms >= flow.last_active_ms.saturating_add(self.config.udp_idle_ms) {
+            let deadline = self.udp_deadline(flow);
+            if now_ms >= deadline {
                 expired_udp.push(*key);
+            } else {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
         for key in expired_udp {
@@ -774,6 +816,7 @@ impl RewriteTerminator {
                 let _ = flow.abort.try_send(());
             }
         }
+        self.next_expiry_ms = next;
     }
 
     fn queue(&mut self, packet: Vec<u8>) {
@@ -1097,6 +1140,7 @@ impl RewriteTerminator {
         self.tcp_by_identity
             .insert((fake_ip, src.port()), (src, dst));
         self.total_tcp_flows = self.total_tcp_flows.saturating_add(1);
+        self.note_expiry(now_ms.saturating_add(self.config.tcp_idle_ms));
     }
 
     fn ingest_udp(&mut self, header: &Ipv4Header, payload: &[u8], now_ms: u64) {
@@ -1211,6 +1255,7 @@ impl RewriteTerminator {
                 },
             );
             self.total_udp_flows = self.total_udp_flows.saturating_add(1);
+            self.note_expiry(now_ms.saturating_add(self.config.udp_idle_ms));
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
@@ -1804,6 +1849,7 @@ impl RewriteTerminator {
         self.tcp_by_identity
             .insert((fake_ip, src.port()), (src, dst));
         self.total_tcp_flows = self.total_tcp_flows.saturating_add(1);
+        self.note_expiry(now_ms.saturating_add(self.config.tcp_idle_ms));
     }
 
     fn ingest_udp_v6(&mut self, header: &Ipv6Header, payload: &[u8], now_ms: u64) {
@@ -1913,6 +1959,7 @@ impl RewriteTerminator {
                 },
             );
             self.total_udp_flows = self.total_udp_flows.saturating_add(1);
+            self.note_expiry(now_ms.saturating_add(self.config.udp_idle_ms));
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
@@ -4103,5 +4150,135 @@ mod tests {
 
         // Confirm exact remaining TTLs sent to the exit node (1 for TTL=3, 3 for each TTL=5).
         assert_eq!(*host.routed_probe_ttls.lock().unwrap(), vec![1, 3, 3, 3]);
+    }
+
+    #[tokio::test]
+    async fn gated_expiry_matches_exact_deadlines_for_idle_refreshed_and_done_flows() {
+        let host = Arc::new(MockHost::default());
+        let mut config = RewriteConfig::new(NIC);
+        config.tcp_idle_ms = 5_000;
+        config.udp_idle_ms = 3_000;
+        config.done_grace_ms = 500;
+        let mut engine = engine(Arc::clone(&host), config);
+
+        // Idle UDP flow: created at t=1000, expires at t=4000 (not 3999).
+        let udp_idle_app = SocketAddr::from((NIC, 41_000));
+        engine.ingest(&ipv4_udp(udp_idle_app, remote(), b"idle"), 1_000);
+        // Active UDP flow: created at t=1000, refreshed at t=2500 -> expires at t=5500.
+        let udp_active_app = SocketAddr::from((NIC, 41_001));
+        engine.ingest(&ipv4_udp(udp_active_app, remote(), b"first"), 1_000);
+        assert_eq!(engine.active_flows(), 2);
+        assert_eq!(engine.poll_at(1_000), Some(4_000));
+
+        // Refresh the active UDP flow at t=2500.
+        engine.ingest(&ipv4_udp(udp_active_app, remote(), b"refresh"), 2_500);
+        let _ = collect(&mut engine, 3_999);
+        assert_eq!(engine.active_flows(), 2, "neither flow expires at 3999");
+
+        // At t=4000, idle UDP expires; refreshed UDP survives with new deadline 5500.
+        let _ = collect(&mut engine, 4_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(4_000), Some(5_500));
+
+        let _ = collect(&mut engine, 5_499);
+        assert_eq!(engine.active_flows(), 1, "refreshed flow lives until 5500");
+        let _ = collect(&mut engine, 5_500);
+        assert_eq!(engine.active_flows(), 0);
+        assert_eq!(engine.poll_at(5_500), None);
+
+        // TCP flow: created at t=10_000 (idle deadline 15_000), then TcpDone at t=11_000
+        // shortens deadline to 11_500.
+        let tcp_app = SocketAddr::from((NIC, 41_002));
+        engine.ingest(&ipv4_tcp(tcp_app, remote(), TCP_SYN, 100, 0, &[]), 10_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(10_000), Some(15_000));
+
+        engine.push_message(Message::TcpDone {
+            app: tcp_app,
+            remote: remote(),
+        });
+        let _ = collect(&mut engine, 11_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(11_000), Some(11_500));
+
+        let _ = collect(&mut engine, 11_499);
+        assert_eq!(engine.active_flows(), 1, "done flow lives through grace");
+        let _ = collect(&mut engine, 11_500);
+        assert_eq!(engine.active_flows(), 0, "done flow expires at done+grace");
+        assert_eq!(engine.poll_at(11_500), None);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_tcp_flow_expires_when_no_other_flow_exists() {
+        let mut engine = dual_engine(Arc::new(MockHost::default()));
+        let idle = engine.config.tcp_idle_ms;
+        engine.ingest(&ipv6_tcp(app6(), remote6(), TCP_SYN, 1_000, 0, &[]), 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
+        let _ = collect(&mut engine, 999 + idle);
+        assert_eq!(engine.active_flows(), 1);
+        let _ = collect(&mut engine, 1_000 + idle);
+        assert_eq!(engine.active_flows(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_udp_flow_expires_when_no_other_flow_exists() {
+        let mut engine = dual_engine(Arc::new(MockHost::default()));
+        let idle = engine.config.udp_idle_ms;
+        let datagram = build_udp_packet(app6(), remote6(), b"idle").expect("udp6");
+        engine.ingest(&datagram, 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
+        let _ = collect(&mut engine, 999 + idle);
+        assert_eq!(engine.active_flows(), 1);
+        let _ = collect(&mut engine, 1_000 + idle);
+        assert_eq!(engine.active_flows(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_at_stays_accurate_after_refresh_and_removal() {
+        let host = Arc::new(MockHost::default());
+        let mut config = RewriteConfig::new(NIC);
+        config.udp_idle_ms = 5_000;
+        let mut engine = engine(Arc::clone(&host), config);
+
+        let app1 = SocketAddr::from((NIC, 42_000));
+        let app2 = SocketAddr::from((NIC, 42_001));
+        engine.ingest(&ipv4_udp(app1, remote(), b"a"), 1_000);
+        assert_eq!(engine.poll_at(1_000), Some(6_000));
+
+        // Refresh app1 at t=3000 (true deadline 8000). At t=6000 next_expiry_ms is stale,
+        // so poll_at(6_000) falls back to scanning and reports the refreshed deadline 8000.
+        engine.ingest(&ipv4_udp(app1, remote(), b"b"), 3_000);
+        assert_eq!(engine.poll_at(6_000), Some(8_000));
+
+        // Polling at t=6000 advances next_expiry_ms without expiring app1.
+        let _ = collect(&mut engine, 6_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(6_000), Some(8_000));
+
+        // Removing the sole flow via UdpDone clears next_expiry_ms immediately.
+        engine.push_message(Message::UdpDone {
+            app: app1,
+            remote: remote(),
+        });
+        let _ = collect(&mut engine, 6_100);
+        assert_eq!(engine.active_flows(), 0);
+        assert_eq!(engine.poll_at(6_100), None);
+
+        // Two flows: removing the earlier one leaves the later one; once polled at the
+        // conservative deadline, poll_at advances to the surviving flow's deadline.
+        engine.ingest(&ipv4_udp(app1, remote(), b"c"), 10_000);
+        engine.ingest(&ipv4_udp(app2, remote(), b"d"), 12_000);
+        engine.push_message(Message::UdpDone {
+            app: app1,
+            remote: remote(),
+        });
+        let _ = collect(&mut engine, 12_500);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(15_000), Some(17_000));
+        let _ = collect(&mut engine, 15_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(15_000), Some(17_000));
     }
 }
