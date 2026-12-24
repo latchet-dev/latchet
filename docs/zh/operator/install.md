@@ -1,4 +1,4 @@
-<!-- source-sha256: 21acb174ddeaae2cad9f9f128c24f3e1a5819caf64be71d77ecc3c5abbbcfa0a -->
+<!-- source-sha256: a3f3809e925d990a7c1d4100c29793a62b3f3e9673576bed600e31e659a3318f -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -50,7 +50,7 @@ RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这�
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
-| `--version <version>` | 安装指定版本（如 `0.2.5` 或 `v0.2.5`），不装最新版。 |
+| `--version <version>` | 安装指定版本（如 `0.2.6` 或 `v0.2.6`），不装最新版。 |
 | `-h`, `--help` | 列出所有选项。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。

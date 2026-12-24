@@ -1773,6 +1773,15 @@ fn everyone_may_use_an_exit_and_its_routers_are_left_out() {
         assert_eq!(compiled.routes_in_for(node_id(router)).len(), 1);
     }
 
+    // The explanation agrees with what the nodes get.
+    let answer = |source: &str| {
+        explain(&both, &nodes, source, "1.1.1.1", "tcp:443")
+            .unwrap()
+            .allowed
+    };
+    assert!(!answer("node:connector1") && !answer("node:connector2"));
+    assert!(answer("*"));
+
     // With one router the other node is a source like any other.
     let compiled = compile(&exit("connector1"), &nodes, NOW).unwrap();
     assert_eq!(
