@@ -15,7 +15,7 @@ use crate::config::{
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
 use crate::credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource};
 use crate::events::{Reporter, Subject};
-use crate::k8s::{encode_query_value, K8sApi};
+use crate::k8s::{encode_query_value, list_paginated, K8sApi};
 use crate::resources::{
     build_config_map, build_deployment, build_egress_endpoints, build_minted_join_secret,
     build_network_policy, build_service_account, build_status_config_map, build_status_role,
@@ -75,10 +75,18 @@ impl<A: K8sApi> Reconciler<A> {
 
     /// Runs one full idempotent reconciliation pass across all watched Services.
     pub async fn reconcile_all(&self) -> Result<ReconcileSummary, String> {
-        let (raw_services, resource_version) = self.list(&self.services_list_path()).await?;
-        let mut status_maps = self.list_status_config_maps().await?;
-        let mut proxy_pods = self.list_proxy_pods().await?;
-        let mut existing_proxies = self.list_managed_proxies().await?;
+        let services_path = self.services_list_path();
+        let (
+            (raw_services, resource_version),
+            mut status_maps,
+            mut proxy_pods,
+            (mut existing_proxies, pass_snapshot),
+        ) = tokio::try_join!(
+            self.list(&services_path),
+            self.list_status_config_maps(),
+            self.list_proxy_pods(),
+            self.list_managed_proxies(),
+        )?;
 
         let mut active_proxies = BTreeSet::new();
         let mut cleaned_proxies = BTreeSet::new();
@@ -309,7 +317,9 @@ impl<A: K8sApi> Reconciler<A> {
                             .await;
                     }
                     for replica in &plans {
-                        let result = self.reconcile_proxy(replica, &mut summary).await;
+                        let result = self
+                            .reconcile_proxy(replica, &pass_snapshot, &mut summary)
+                            .await;
                         if replica.mode == ProxyMode::Egress {
                             if let Some(pods) = proxy_pods.get_mut(&replica.proxy_name) {
                                 for pod in pods {
@@ -346,7 +356,7 @@ impl<A: K8sApi> Reconciler<A> {
                         continue;
                     }
                     match self
-                        .reconcile_status(&svc, &status_maps, &proxy_pods, &plans)
+                        .reconcile_status(&svc, &status_maps, &proxy_pods, &pass_snapshot, &plans)
                         .await
                     {
                         Ok(true) => {}
@@ -397,13 +407,15 @@ impl<A: K8sApi> Reconciler<A> {
     async fn reconcile_proxy(
         &self,
         plan: &ServicePlan,
+        snapshot: &PassSnapshot,
         summary: &mut ReconcileSummary,
     ) -> Result<String, String> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
         let ns = &self.cfg.proxy_namespace;
 
-        let (join_secret_name, join_secret_key, join_scope) =
-            self.ensure_join_secret(plan, &names, summary).await?;
+        let (join_secret_name, join_secret_key, join_scope) = self
+            .ensure_join_secret(plan, &names, snapshot, summary)
+            .await?;
 
         self.apply_object(
             &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
@@ -412,6 +424,7 @@ impl<A: K8sApi> Reconciler<A> {
                 names.deployment
             ),
             &build_service_account(&self.cfg, plan),
+            Some(snapshot),
         )
         .await?;
 
@@ -419,6 +432,7 @@ impl<A: K8sApi> Reconciler<A> {
             &format!("/api/v1/namespaces/{ns}/configmaps"),
             &format!("/api/v1/namespaces/{ns}/configmaps/{}", names.status_map),
             &build_status_config_map(&self.cfg, plan),
+            Some(snapshot),
         )
         .await?;
 
@@ -429,6 +443,7 @@ impl<A: K8sApi> Reconciler<A> {
                 names.rbac
             ),
             &build_status_role(&self.cfg, plan),
+            Some(snapshot),
         )
         .await?;
 
@@ -439,6 +454,7 @@ impl<A: K8sApi> Reconciler<A> {
                 names.rbac
             ),
             &build_status_role_binding(&self.cfg, plan),
+            Some(snapshot),
         )
         .await?;
 
@@ -446,6 +462,7 @@ impl<A: K8sApi> Reconciler<A> {
             &format!("/api/v1/namespaces/{ns}/configmaps"),
             &format!("/api/v1/namespaces/{ns}/configmaps/{}", names.config_map),
             &build_config_map(&self.cfg, plan),
+            Some(snapshot),
         )
         .await?;
 
@@ -457,6 +474,7 @@ impl<A: K8sApi> Reconciler<A> {
                     names.netpol
                 ),
                 &build_network_policy(&self.cfg, plan),
+                Some(snapshot),
             )
             .await?;
         }
@@ -488,6 +506,7 @@ impl<A: K8sApi> Reconciler<A> {
                     names.deployment
                 ),
                 &dep,
+                Some(snapshot),
             )
             .await?;
         if created {
@@ -507,6 +526,7 @@ impl<A: K8sApi> Reconciler<A> {
         svc: &K8sService,
         status_maps: &BTreeMap<String, ProxyStatusData>,
         proxy_pods: &BTreeMap<String, Vec<PodInfo>>,
+        snapshot: &PassSnapshot,
         plans: &[ServicePlan],
     ) -> Result<bool, String> {
         let plan = &plans[0];
@@ -581,6 +601,7 @@ impl<A: K8sApi> Reconciler<A> {
                     plan.namespace, plan.name
                 ),
                 &ep,
+                Some(snapshot),
             )
             .await?;
             if ready_ip.is_none() {
@@ -593,17 +614,7 @@ impl<A: K8sApi> Reconciler<A> {
                 "/api/v1/namespaces/{}/endpoints/{}",
                 plan.namespace, plan.name
             );
-            let ep = self.api.request("GET", &ep_path, None, None).await?;
-            if ep.status != 404 {
-                expect_ok(&ep, "GET", &ep_path)?;
-            }
-            if ep.status == 200
-                && ep
-                    .body
-                    .pointer("/metadata/labels/app.kubernetes.io~1managed-by")
-                    .and_then(Value::as_str)
-                    == Some(MANAGED_BY_VALUE)
-            {
+            if snapshot.endpoints.contains(&ep_path) {
                 self.delete_if_present(&ep_path).await?;
             }
         }
@@ -615,6 +626,7 @@ impl<A: K8sApi> Reconciler<A> {
         &self,
         plan: &ServicePlan,
         names: &ProxyResourceNames,
+        snapshot: &PassSnapshot,
         summary: &mut ReconcileSummary,
     ) -> Result<(String, String, Option<String>), String> {
         let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
@@ -637,14 +649,34 @@ impl<A: K8sApi> Reconciler<A> {
         );
         let mut previous = None;
         if self.creds.kind() != "static-join-secret" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            if let Some(annotations) = snapshot.secret_annotations.get(&minted_path) {
+                if annotations["latchet.dev/previous-key-id"].is_null() {
+                    if let Some(expiry) = annotations["latchet.dev/join-expiry"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&t| {
+                            t > now + 30
+                                && annotations["latchet.dev/join-scope"].as_str()
+                                    == Some(scope.as_str())
+                        })
+                    {
+                        summary.schedule_renewal(expiry);
+                        return Ok((
+                            names.minted_join_secret.clone(),
+                            "LATCHET_JOIN".to_owned(),
+                            Some(scope),
+                        ));
+                    }
+                }
+            }
             let existing = self.api.request("GET", &minted_path, None, None).await?;
             if existing.status == 200 {
                 let annotations = &existing.body["metadata"]["annotations"];
                 self.revoke_previous(&minted_path, annotations).await?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|e| e.to_string())?
-                    .as_secs();
                 if let Some(expiry) = annotations["latchet.dev/join-expiry"]
                     .as_str()
                     .and_then(|s| s.parse::<u64>().ok())
@@ -694,6 +726,7 @@ impl<A: K8sApi> Reconciler<A> {
                     &format!("/api/v1/namespaces/{}/secrets", self.cfg.proxy_namespace),
                     &minted_path,
                     &secret,
+                    None,
                 )
                 .await?;
                 // A replacement token may own the old key. Mint first so the
@@ -1033,74 +1066,153 @@ impl<A: K8sApi> Reconciler<A> {
     }
 
     /// Every proxy this operator made, with the namespace and name of the
-    /// Service it belongs to.
-    async fn list_managed_proxies(&self) -> Result<BTreeMap<String, (String, String)>, String> {
+    /// Service it belongs to, plus a snapshot of managed objects and spec hashes
+    /// so steady-state reconciliation can skip redundant per-replica GETs.
+    async fn list_managed_proxies(
+        &self,
+    ) -> Result<(BTreeMap<String, (String, String)>, PassSnapshot), String> {
         let mut labels = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
         if let Some(ns) = &self.cfg.watch_namespace {
             labels.push_str(&format!(",{LABEL_SVC_NAMESPACE}={ns}"));
         }
         let selector = encode_query_value(&labels);
+        let ep_selector = encode_query_value(&format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"));
         let ns = &self.cfg.proxy_namespace;
+
+        let dep_base = format!("/apis/apps/v1/namespaces/{ns}/deployments");
+        let cm_base = format!("/api/v1/namespaces/{ns}/configmaps");
+        let sa_base = format!("/api/v1/namespaces/{ns}/serviceaccounts");
+        let role_base = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles");
+        let rb_base = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings");
+        let np_base = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
+        let secret_base = format!("/api/v1/namespaces/{ns}/secrets");
+
+        let dep_path = format!("{dep_base}?labelSelector={selector}");
+        let cm_path = format!("{cm_base}?labelSelector={selector}");
+        let sa_path = format!("{sa_base}?labelSelector={selector}");
+        let role_path = format!("{role_base}?labelSelector={selector}");
+        let rb_path = format!("{rb_base}?labelSelector={selector}");
+        let np_path = format!("{np_base}?labelSelector={selector}");
+        let secret_path = format!("{secret_base}?labelSelector={selector}");
+        let ep_path = match &self.cfg.watch_namespace {
+            Some(watch_ns) => {
+                format!("/api/v1/namespaces/{watch_ns}/endpoints?labelSelector={ep_selector}")
+            }
+            None => format!("/api/v1/endpoints?labelSelector={ep_selector}"),
+        };
+
+        let list_np = async {
+            if self.cfg.manage_network_policies {
+                self.list(&np_path).await.map(|(items, _)| items)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let list_secrets = async {
+            if self.creds.kind() != "static-join-secret" {
+                self.list(&secret_path).await.map(|(items, _)| items)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+
+        let (
+            (deployments, _),
+            (configmaps, _),
+            (serviceaccounts, _),
+            (roles, _),
+            (rolebindings, _),
+            netpols,
+            secrets,
+            (endpoints, _),
+        ) = tokio::try_join!(
+            self.list(&dep_path),
+            self.list(&cm_path),
+            self.list(&sa_path),
+            self.list(&role_path),
+            self.list(&rb_path),
+            list_np,
+            list_secrets,
+            self.list(&ep_path),
+        )?;
+
         let mut proxies = BTreeMap::new();
-        let mut paths = vec![
-            format!("/apis/apps/v1/namespaces/{ns}/deployments?labelSelector={selector}"),
-            format!("/api/v1/namespaces/{ns}/configmaps?labelSelector={selector}"),
-            format!("/api/v1/namespaces/{ns}/serviceaccounts?labelSelector={selector}"),
-        ];
-        if self.creds.kind() != "static-join-secret" {
-            paths.push(format!(
-                "/api/v1/namespaces/{ns}/secrets?labelSelector={selector}"
-            ));
-        }
-        for path in paths {
-            let (list, _) = self.list(&path).await?;
-            for item in &list {
-                if let Some(proxy) = item
-                    .pointer("/metadata/labels/latchet.dev~1proxy")
-                    .and_then(Value::as_str)
-                {
-                    let label = |key: &str| {
-                        item["metadata"]["labels"][key]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
-                    };
-                    proxies
-                        .entry(proxy.to_owned())
-                        .or_insert_with(|| (label(LABEL_SVC_NAMESPACE), label(LABEL_SVC_NAME)));
+        let mut snapshot = PassSnapshot::default();
+
+        let mut record_collection = |base: &str, items: &[Value], record_owner: bool| {
+            for item in items {
+                if let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) {
+                    let item_path = format!("{base}/{name}");
+                    let spec_hash = item
+                        .pointer("/metadata/annotations/latchet.dev~1spec-hash")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    snapshot.objects.insert(item_path, spec_hash);
+                }
+                if record_owner {
+                    if let Some(proxy) = item
+                        .pointer("/metadata/labels/latchet.dev~1proxy")
+                        .and_then(Value::as_str)
+                    {
+                        let label = |key: &str| {
+                            item["metadata"]["labels"][key]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
+                        proxies
+                            .entry(proxy.to_owned())
+                            .or_insert_with(|| (label(LABEL_SVC_NAMESPACE), label(LABEL_SVC_NAME)));
+                    }
                 }
             }
+        };
+
+        record_collection(&dep_base, &deployments, true);
+        record_collection(&cm_base, &configmaps, true);
+        record_collection(&sa_base, &serviceaccounts, true);
+        record_collection(&role_base, &roles, false);
+        record_collection(&rb_base, &rolebindings, false);
+        record_collection(&np_base, &netpols, false);
+        record_collection(&secret_base, &secrets, true);
+
+        for item in &secrets {
+            if let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) {
+                let item_path = format!("{secret_base}/{name}");
+                snapshot
+                    .secret_annotations
+                    .insert(item_path, item["metadata"]["annotations"].clone());
+            }
         }
-        Ok(proxies)
+
+        for item in &endpoints {
+            if item
+                .pointer("/metadata/labels/app.kubernetes.io~1managed-by")
+                .and_then(Value::as_str)
+                != Some(MANAGED_BY_VALUE)
+            {
+                continue;
+            }
+            if let (Some(item_ns), Some(name)) = (
+                item.pointer("/metadata/namespace").and_then(Value::as_str),
+                item.pointer("/metadata/name").and_then(Value::as_str),
+            ) {
+                let item_path = format!("/api/v1/namespaces/{item_ns}/endpoints/{name}");
+                let spec_hash = item
+                    .pointer("/metadata/annotations/latchet.dev~1spec-hash")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                snapshot.endpoints.insert(item_path.clone());
+                snapshot.objects.insert(item_path, spec_hash);
+            }
+        }
+
+        Ok((proxies, snapshot))
     }
 
     // Complete the snapshot before deciding which proxies are orphaned.
     async fn list(&self, path: &str) -> Result<(Vec<Value>, Option<String>), String> {
-        let sep = if path.contains('?') { '&' } else { '?' };
-        let mut cursor = String::new();
-        let mut items = Vec::new();
-        loop {
-            let page = format!(
-                "{path}{sep}limit=4&continue={}",
-                encode_query_value(&cursor)
-            );
-            let mut resp = self.api.request("GET", &page, None, None).await?;
-            expect_ok(&resp, "GET", path)?;
-            items.append(
-                resp.body["items"]
-                    .as_array_mut()
-                    .ok_or_else(|| format!("Missing items in {path}"))?,
-            );
-            let meta = &resp.body["metadata"];
-            let next = meta["continue"].as_str().unwrap_or_default();
-            if next.is_empty() {
-                return Ok((items, meta["resourceVersion"].as_str().map(str::to_owned)));
-            }
-            if next == cursor || next.len() > 4096 {
-                return Err(format!("Invalid continuation token for {path}"));
-            }
-            cursor = next.to_owned();
-        }
+        list_paginated(&*self.api, path).await
     }
 
     async fn create_if_missing(
@@ -1108,7 +1220,11 @@ impl<A: K8sApi> Reconciler<A> {
         collection_path: &str,
         item_path: &str,
         body: &Value,
+        snapshot: Option<&PassSnapshot>,
     ) -> Result<(), String> {
+        if snapshot.is_some_and(|s| s.objects.contains_key(item_path)) {
+            return Ok(());
+        }
         let existing = self.api.request("GET", item_path, None, None).await?;
         if existing.status == 200 {
             return Ok(());
@@ -1137,11 +1253,20 @@ impl<A: K8sApi> Reconciler<A> {
         collection_path: &str,
         item_path: &str,
         body: &Value,
+        snapshot: Option<&PassSnapshot>,
     ) -> Result<bool, String> {
         let endpoints = body["kind"] == "Endpoints";
         let mut stamped = body.clone();
         let desired_hash = hash_json(&stamped);
         stamp_spec_hash(&mut stamped, &desired_hash);
+
+        if let Some(snap) = snapshot {
+            if let Some(Some(current_hash)) = snap.objects.get(item_path) {
+                if current_hash == &desired_hash {
+                    return Ok(false);
+                }
+            }
+        }
 
         let existing = self.api.request("GET", item_path, None, None).await?;
         match existing.status {
@@ -1256,6 +1381,16 @@ fn expect_ok(resp: &crate::k8s::ApiResponse, method: &str, path: &str) -> Result
     ))
 }
 
+#[derive(Debug, Default)]
+struct PassSnapshot {
+    /// Full item API path -> optional `latchet.dev/spec-hash` annotation.
+    objects: BTreeMap<String, Option<String>>,
+    /// Full item API paths of operator-managed Endpoints.
+    endpoints: BTreeSet<String>,
+    /// Full item API path -> `metadata.annotations` for minted join Secrets.
+    secret_annotations: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Clone)]
 struct ProxyStatusData {
     fqdn: String,
@@ -1286,6 +1421,7 @@ mod tests {
     #[derive(Default)]
     struct FakeK8s {
         objects: Mutex<BTreeMap<String, Value>>,
+        reads: Mutex<Vec<String>>,
         writes: Mutex<Vec<String>>,
         fail_paths: Mutex<BTreeSet<String>>,
     }
@@ -1340,6 +1476,7 @@ mod tests {
                 }
 
                 if method == "GET" {
+                    self.reads.lock().unwrap().push(path.clone());
                     if let Some(obj) = store.get(base_path) {
                         return Ok(ApiResponse {
                             status: 200,
@@ -1365,15 +1502,25 @@ mod tests {
                     if is_collection {
                         let prefix = format!("{base_path}/");
                         let want_status_only = query.is_some_and(|q| q.contains("status"));
+                        let want_managed_only = query.is_some_and(|q| q.contains("managed-by"));
                         let mut items: Vec<Value> = store
                             .iter()
                             .filter(|(k, v)| {
                                 let matches_prefix = if base_path == "/api/v1/services" {
                                     k.contains("/services/")
+                                } else if base_path == "/api/v1/endpoints" {
+                                    k.contains("/endpoints/")
                                 } else {
                                     k.starts_with(&prefix)
                                 };
                                 if !matches_prefix {
+                                    return false;
+                                }
+                                if want_managed_only
+                                    && v.pointer("/metadata/labels/app.kubernetes.io~1managed-by")
+                                        .and_then(Value::as_str)
+                                        != Some(MANAGED_BY_VALUE)
+                                {
                                     return false;
                                 }
                                 if want_status_only {
@@ -2193,5 +2340,585 @@ mod tests {
         api.insert(&at(&numbered), other);
         rec.reconcile_all().await.unwrap();
         assert!(api.get(&mine).is_some());
+    }
+
+    #[tokio::test]
+    async fn steady_state_reconcile_skips_redundant_gets_applies_drift_and_uses_large_pages() {
+        let api = Arc::new(FakeK8s::default());
+        let creds = Arc::new(
+            StaticJoinKeyProvider::new(
+                "latchet-operator-join".to_owned(),
+                "LATCHET_JOIN".to_owned(),
+            )
+            .unwrap(),
+        );
+        let rec = Reconciler::new(Arc::clone(&api), creds, test_cfg());
+
+        // Add one non-Egress (Expose) Service and one Egress Service.
+        api.insert(
+            "/api/v1/namespaces/shop/services/web",
+            json!({
+                "metadata": {
+                    "namespace": "shop",
+                    "name": "web",
+                    "uid": "uid-web-1",
+                    "annotations": { "latchet.dev/expose": "true" }
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "clusterIP": "10.43.0.10",
+                    "ports": [{"port": 80, "protocol": "TCP"}]
+                }
+            }),
+        );
+        api.insert(
+            "/api/v1/namespaces/app/services/db",
+            json!({
+                "metadata": {
+                    "namespace": "app",
+                    "name": "db",
+                    "uid": "uid-db-1",
+                    "annotations": { "latchet.dev/target": "postgres:5432" }
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "ports": [{"name": "pg", "port": 5432, "protocol": "TCP"}]
+                }
+            }),
+        );
+
+        // Initial reconcile creates all managed proxy resources.
+        rec.reconcile_all().await.unwrap();
+
+        let web_proxy = proxy_resource_name("shop", "web");
+        let web_names = ProxyResourceNames::for_proxy(&web_proxy);
+        let db_proxy = proxy_resource_name("app", "db");
+        let db_names = ProxyResourceNames::for_proxy(&db_proxy);
+        let db_dep = api
+            .get(&format!(
+                "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+                db_names.deployment
+            ))
+            .unwrap();
+        api.insert(
+            &format!(
+                "/api/v1/namespaces/latchet-system/pods/{}-pod-1",
+                db_names.deployment
+            ),
+            json!({
+                "metadata": db_dep["spec"]["template"]["metadata"],
+                "status": {
+                    "podIP": "10.42.0.88",
+                    "conditions": [{"type": "Ready", "status": "True"}]
+                }
+            }),
+        );
+        // Converge Egress endpoints to Ready pod IP.
+        rec.reconcile_all().await.unwrap();
+
+        // Steady-state pass: must skip ALL per-replica GETs and Endpoints GET for non-Egress Service.
+        api.reads.lock().unwrap().clear();
+        api.writes.lock().unwrap().clear();
+        let summary = rec.reconcile_all().await.unwrap();
+        assert!(!summary.needs_fast_requeue);
+        assert!(
+            api.writes.lock().unwrap().is_empty(),
+            "steady-state writes: {:?}",
+            api.writes.lock().unwrap()
+        );
+
+        let reads = api.reads.lock().unwrap().clone();
+        // Regression protection: Reconciler::list must not revert to limit=4.
+        assert!(
+            reads
+                .iter()
+                .all(|p| p.contains("limit=100") && !p.contains("limit=4")),
+            "expected all list calls to use limit=100, got: {reads:?}"
+        );
+        // Must have ZERO single-object GETs in steady state.
+        assert!(
+            !reads.iter().any(|p| p.contains(&web_names.deployment)
+                || p.contains(&web_names.status_map)
+                || p.contains(&web_names.rbac)
+                || p.contains(&web_names.config_map)
+                || p.contains(&web_names.netpol)
+                || p.contains("/endpoints/web")
+                || p.contains("/endpoints/db")),
+            "unexpected per-replica GETs in steady state: {reads:?}"
+        );
+
+        // Drift detection: tamper with spec-hash on the web Deployment and verify it gets patched.
+        let web_dep_path = format!(
+            "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+            web_names.deployment
+        );
+        let mut drifted = api.get(&web_dep_path).unwrap();
+        drifted["metadata"]["annotations"][ANN_SPEC_HASH] = json!("drifted-hash");
+        api.insert(&web_dep_path, drifted);
+
+        api.writes.lock().unwrap().clear();
+        rec.reconcile_all().await.unwrap();
+        let writes = api.writes.lock().unwrap().clone();
+        assert_eq!(writes, vec![format!("PATCH {web_dep_path}")]);
+
+        // Switching an Egress Service to Expose cleans up its previously managed Endpoints.
+        let mut db_svc = api.get("/api/v1/namespaces/app/services/db").unwrap();
+        db_svc["metadata"]["annotations"] = json!({ "latchet.dev/expose": "true" });
+        db_svc["spec"]["clusterIP"] = json!("10.43.0.11");
+        api.insert("/api/v1/namespaces/app/services/db", db_svc);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get("/api/v1/namespaces/app/endpoints/db").is_none());
+    }
+
+    #[tokio::test]
+    async fn benchmark_200_services_tls_keepalive_vs_baseline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        // 1. Build a local self-signed TLS mock Kubernetes API server with 200 Services (20 managed).
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let store = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+        {
+            let mut s = store.lock().unwrap();
+            for i in 0..200usize {
+                let managed = i < 20;
+                let annotations = if managed {
+                    json!({ "latchet.dev/expose": "true" })
+                } else {
+                    json!({})
+                };
+                let name = format!("svc-{i:03}");
+                s.insert(
+                    format!("/api/v1/namespaces/default/services/{name}"),
+                    json!({
+                        "metadata": {
+                            "namespace": "default",
+                            "name": name,
+                            "uid": format!("uid-{i:03}"),
+                            "annotations": annotations,
+                            "finalizers": if managed { json!([FINALIZER]) } else { json!([]) }
+                        },
+                        "spec": {
+                            "type": "ClusterIP",
+                            "clusterIP": format!("10.43.{}.{}", i / 250, (i % 250) + 1),
+                            "ports": [{"port": 80, "protocol": "TCP"}]
+                        }
+                    }),
+                );
+            }
+        }
+
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let http_requests = Arc::new(AtomicUsize::new(0));
+
+        let srv_store = Arc::clone(&store);
+        let srv_hs = Arc::clone(&handshakes);
+        let srv_rq = Arc::clone(&http_requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = tcp.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let store = Arc::clone(&srv_store);
+                let hs = Arc::clone(&srv_hs);
+                let rq = Arc::clone(&srv_rq);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    hs.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(tls);
+                    loop {
+                        let mut req_line = String::new();
+                        let Ok(n) = reader.read_line(&mut req_line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let Some(method) = parts.next().map(str::to_owned) else {
+                            break;
+                        };
+                        let Some(path) = parts.next().map(str::to_owned) else {
+                            break;
+                        };
+                        let mut content_len = 0usize;
+                        let mut want_close = false;
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                return;
+                            };
+                            if n == 0 || line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                } else if k.trim().eq_ignore_ascii_case("connection")
+                                    && v.to_ascii_lowercase().contains("close")
+                                {
+                                    want_close = true;
+                                }
+                            }
+                        }
+                        let body_val = if content_len > 0 {
+                            let mut buf = vec![0u8; content_len];
+                            if reader.read_exact(&mut buf).await.is_err() {
+                                break;
+                            }
+                            serde_json::from_slice::<Value>(&buf).ok()
+                        } else {
+                            None
+                        };
+
+                        rq.fetch_add(1, Ordering::SeqCst);
+                        let (status_line, resp_val) = {
+                            let mut map = store.lock().unwrap();
+                            let (base_path, query) = match path.split_once('?') {
+                                Some((p, q)) => (p, Some(q)),
+                                None => (path.as_str(), None),
+                            };
+                            if method == "GET" {
+                                if let Some(obj) = map.get(base_path) {
+                                    ("200 OK", obj.clone())
+                                } else {
+                                    let is_collection = matches!(
+                                        base_path.rsplit('/').next(),
+                                        Some(
+                                            "services"
+                                                | "deployments"
+                                                | "configmaps"
+                                                | "secrets"
+                                                | "pods"
+                                                | "serviceaccounts"
+                                                | "roles"
+                                                | "rolebindings"
+                                                | "networkpolicies"
+                                                | "endpoints"
+                                        )
+                                    );
+                                    if is_collection {
+                                        let prefix = format!("{base_path}/");
+                                        let mut limit = 100usize;
+                                        let mut offset = 0usize;
+                                        let mut want_status = false;
+                                        let mut want_managed = false;
+                                        if let Some(q) = query {
+                                            for kv in q.split('&') {
+                                                if let Some(v) = kv.strip_prefix("limit=") {
+                                                    limit = v.parse().unwrap_or(100);
+                                                } else if let Some(v) = kv.strip_prefix("continue=")
+                                                {
+                                                    if !v.is_empty() {
+                                                        offset = v.parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                            want_status = q.contains("status");
+                                            want_managed = q.contains("managed-by");
+                                        }
+                                        let all: Vec<Value> = map
+                                            .iter()
+                                            .filter(|(k, v)| {
+                                                let ok_prefix = if base_path == "/api/v1/services" {
+                                                    k.contains("/services/")
+                                                } else if base_path == "/api/v1/endpoints" {
+                                                    k.contains("/endpoints/")
+                                                } else {
+                                                    k.starts_with(&prefix)
+                                                };
+                                                if !ok_prefix {
+                                                    return false;
+                                                }
+                                                if want_managed
+                                                    && v.pointer(
+                                                        "/metadata/labels/app.kubernetes.io~1managed-by",
+                                                    )
+                                                    .and_then(Value::as_str)
+                                                        != Some(MANAGED_BY_VALUE)
+                                                {
+                                                    return false;
+                                                }
+                                                if want_status {
+                                                    return v
+                                                        .pointer("/metadata/labels/latchet.dev~1role")
+                                                        .and_then(Value::as_str)
+                                                        == Some("status");
+                                                }
+                                                true
+                                            })
+                                            .map(|(_, v)| v.clone())
+                                            .collect();
+                                        let end = (offset + limit).min(all.len());
+                                        let slice = if offset < all.len() {
+                                            all[offset..end].to_vec()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let next = if end < all.len() {
+                                            end.to_string()
+                                        } else {
+                                            String::new()
+                                        };
+                                        (
+                                            "200 OK",
+                                            json!({
+                                                "metadata": { "resourceVersion": "100", "continue": next },
+                                                "items": slice
+                                            }),
+                                        )
+                                    } else {
+                                        ("404 Not Found", json!({}))
+                                    }
+                                }
+                            } else if method == "POST" {
+                                let obj = body_val.unwrap();
+                                let name = obj["metadata"]["name"].as_str().unwrap().to_owned();
+                                let item_path = format!("{base_path}/{name}");
+                                map.insert(item_path, obj.clone());
+                                ("201 Created", obj)
+                            } else if method == "PATCH" {
+                                let target = base_path.strip_suffix("/status").unwrap_or(base_path);
+                                if let Some(existing) = map.get_mut(target) {
+                                    merge_json(existing, &body_val.unwrap());
+                                    ("200 OK", existing.clone())
+                                } else {
+                                    ("404 Not Found", json!({}))
+                                }
+                            } else {
+                                ("200 OK", json!({}))
+                            }
+                        };
+
+                        let resp_bytes = serde_json::to_vec(&resp_val).unwrap();
+                        let conn_hdr = if want_close { "close" } else { "keep-alive" };
+                        let head = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            resp_bytes.len()
+                        );
+                        if reader.get_mut().write_all(head.as_bytes()).await.is_err()
+                            || reader.get_mut().write_all(&resp_bytes).await.is_err()
+                            || reader.get_mut().flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if want_close {
+                            let _ = reader.get_mut().shutdown().await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let token_file = std::env::temp_dir().join(format!(
+            "latchet-k8s-bench-token-{}-{}.tok",
+            std::process::id(),
+            addr.port()
+        ));
+        std::fs::write(&token_file, "bench-sa-token\n").unwrap();
+
+        let client = Arc::new(
+            crate::k8s::K8sClient::for_test(
+                addr.to_string(),
+                token_file.clone(),
+                roots.clone(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let creds = Arc::new(
+            StaticJoinKeyProvider::new(
+                "latchet-operator-join".to_owned(),
+                "LATCHET_JOIN".to_owned(),
+            )
+            .unwrap(),
+        );
+        let rec = Reconciler::new(Arc::clone(&client), creds, test_cfg());
+
+        // Populate the 20 managed Services' proxy objects (140 managed objects >= 60).
+        let init = rec.reconcile_all().await.unwrap();
+        assert_eq!(init.active_services, 20);
+        let managed_count = store
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("/latchet-system/"))
+            .count();
+        assert!(
+            managed_count >= 60,
+            "expected at least 60 managed proxy objects, got {managed_count}"
+        );
+
+        // Post-fix measurement: 10 consecutive steady-state reconcile_all passes.
+        // Use a fresh K8sClient so we count handshakes from cold pool start.
+        let post_client = Arc::new(
+            crate::k8s::K8sClient::for_test(
+                addr.to_string(),
+                token_file.clone(),
+                roots.clone(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let post_rec = Reconciler::new(
+            post_client,
+            Arc::new(
+                StaticJoinKeyProvider::new(
+                    "latchet-operator-join".to_owned(),
+                    "LATCHET_JOIN".to_owned(),
+                )
+                .unwrap(),
+            ),
+            test_cfg(),
+        );
+
+        handshakes.store(0, Ordering::SeqCst);
+        http_requests.store(0, Ordering::SeqCst);
+        let post_start = Instant::now();
+        for _ in 0..10 {
+            let s = post_rec.reconcile_all().await.unwrap();
+            assert_eq!(s.active_services, 20);
+        }
+        let post_elapsed = post_start.elapsed();
+        let post_handshakes = handshakes.load(Ordering::SeqCst);
+        let post_requests = http_requests.load(Ordering::SeqCst);
+
+        // Baseline simulation against the same local TLS mock server:
+        // fresh TCP+TLS handshake with Connection: close per request, limit=4 pagination,
+        // and sequential per-replica GETs (SA, status CM, Role, RoleBinding, ConfigMap, NetPol, Deployment, Endpoints).
+        let baseline_tls = TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        ));
+        let server_name = rustls::pki_types::ServerName::from(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        ));
+        let baseline_get = |path: String| {
+            let tls = baseline_tls.clone();
+            let sn = server_name.clone();
+            let token_path = token_file.clone();
+            async move {
+                let tok = std::fs::read_to_string(&token_path).unwrap();
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut stream = tls.connect(sn, tcp).await.unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                    tok.trim()
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).await.unwrap();
+                let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                serde_json::from_slice::<Value>(&raw[end + 4..]).unwrap()
+            }
+        };
+
+        handshakes.store(0, Ordering::SeqCst);
+        http_requests.store(0, Ordering::SeqCst);
+        let base_start = Instant::now();
+        let sel = encode_query_value(&format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"));
+        let status_sel = encode_query_value(&format!(
+            "{LABEL_MANAGED_BY}={MANAGED_BY_VALUE},{LABEL_ROLE}=status"
+        ));
+        for _ in 0..10 {
+            // Sequential limit=4 lists: services, status CMs, pods, deployments, configmaps, serviceaccounts.
+            for list_path in [
+                "/api/v1/services".to_owned(),
+                format!("/api/v1/namespaces/latchet-system/configmaps?labelSelector={status_sel}"),
+                format!("/api/v1/namespaces/latchet-system/pods?labelSelector={sel}"),
+                format!("/apis/apps/v1/namespaces/latchet-system/deployments?labelSelector={sel}"),
+                format!("/api/v1/namespaces/latchet-system/configmaps?labelSelector={sel}"),
+                format!("/api/v1/namespaces/latchet-system/serviceaccounts?labelSelector={sel}"),
+            ] {
+                let sep = if list_path.contains('?') { '&' } else { '?' };
+                let mut cursor = String::new();
+                loop {
+                    let body = baseline_get(format!(
+                        "{list_path}{sep}limit=4&continue={}",
+                        encode_query_value(&cursor)
+                    ))
+                    .await;
+                    let next = body["metadata"]["continue"].as_str().unwrap_or("");
+                    if next.is_empty() {
+                        break;
+                    }
+                    cursor = next.to_owned();
+                }
+            }
+            // Sequential per-replica GETs for the 20 managed Services.
+            for i in 0..20usize {
+                let name = format!("svc-{i:03}");
+                let proxy = proxy_resource_name("default", &name);
+                let names = ProxyResourceNames::for_proxy(&proxy);
+                for item in [
+                    format!("/api/v1/namespaces/latchet-system/serviceaccounts/{}", names.deployment),
+                    format!("/api/v1/namespaces/latchet-system/configmaps/{}", names.status_map),
+                    format!("/apis/rbac.authorization.k8s.io/v1/namespaces/latchet-system/roles/{}", names.rbac),
+                    format!("/apis/rbac.authorization.k8s.io/v1/namespaces/latchet-system/rolebindings/{}", names.rbac),
+                    format!("/api/v1/namespaces/latchet-system/configmaps/{}", names.config_map),
+                    format!("/apis/networking.k8s.io/v1/namespaces/latchet-system/networkpolicies/{}", names.netpol),
+                    format!("/apis/apps/v1/namespaces/latchet-system/deployments/{}", names.deployment),
+                    format!("/api/v1/namespaces/default/endpoints/{name}"),
+                ] {
+                    let _ = baseline_get(item).await;
+                }
+            }
+        }
+        let base_elapsed = base_start.elapsed();
+        let base_handshakes = handshakes.load(Ordering::SeqCst);
+        let base_requests = http_requests.load(Ordering::SeqCst);
+
+        let latency_drop_pct =
+            (1.0 - (post_elapsed.as_secs_f64() / base_elapsed.as_secs_f64())) * 100.0;
+        eprintln!(
+            "200-Service TLS benchmark (10 passes): baseline=[handshakes={base_handshakes}, requests={base_requests}, duration={base_elapsed:?}] post_fix=[handshakes={post_handshakes}, requests={post_requests}, duration={post_elapsed:?}] latency_drop={latency_drop_pct:.1}%"
+        );
+
+        assert!(
+            post_handshakes <= 4,
+            "expected at most 4 pooled TLS handshakes, got {post_handshakes}"
+        );
+        assert!(
+            post_requests * 10 < base_requests,
+            "expected >10x HTTP request reduction: post={post_requests}, baseline={base_requests}"
+        );
+        assert!(
+            latency_drop_pct >= 75.0,
+            "expected >=75% latency reduction, got {latency_drop_pct:.1}% (post={post_elapsed:?}, baseline={base_elapsed:?})"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_file(&token_file);
     }
 }

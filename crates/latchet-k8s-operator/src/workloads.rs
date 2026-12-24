@@ -2,7 +2,7 @@
 use crate::{
     config::OperatorConfig,
     events::{Reporter, Subject},
-    k8s::{encode_query_value, K8sApi, K8sClient},
+    k8s::{encode_query_value, list_paginated, K8sApi, K8sClient},
 };
 use latchet_proto::{identity::NodeName, ip::Ipv4Cidr};
 use serde_json::{json, Value};
@@ -29,30 +29,17 @@ pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String
     let events = Reporter::default();
     loop {
         events.begin_pass();
-        // Four maximum-sized Kubernetes objects fit below the client's 8 MiB cap.
-        let mut cursor = String::new();
-        loop {
-            let page = format!("{path}?limit=4&continue={}", encode_query_value(&cursor));
-            let response = api.request("GET", &page, None, None).await;
-            let Some(body) = response.ok().filter(|r| r.status == 200).map(|r| r.body) else {
-                tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions.");
-                break;
-            };
-            let Some(items) = body["items"].as_array() else {
-                break;
-            };
-            for item in items {
-                if item["metadata"]["deletionTimestamp"].is_null() {
-                    check(&*api, &events, &cfg, &secret, &key, item).await;
+        match list_paginated(&*api, &path).await {
+            Ok((items, _)) => {
+                for item in &items {
+                    if item["metadata"]["deletionTimestamp"].is_null() {
+                        check(&*api, &events, &cfg, &secret, &key, item).await;
+                    }
                 }
             }
-            let Some(next) = body["metadata"]["continue"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4096 && *s != cursor)
-            else {
-                break;
-            };
-            cursor = next.into();
+            Err(_) => {
+                tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions.");
+            }
         }
         events.end_pass();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -105,14 +92,11 @@ async fn check(
         events.warn(api, subject, "ReconcileFailed", &message).await;
     }
     let selector = encode_query_value(&format!("latchet.dev/connector={uid}"));
-    let path = format!("/api/v1/namespaces/{ns}/pods?labelSelector={selector}&limit=4");
-    let pods = api.request("GET", &path, None, None).await;
-    for pod in pods
-        .ok()
-        .iter()
-        .flat_map(|r| r.body["items"].as_array().into_iter().flatten())
-    {
-        events.check_pod(api, subject, pod).await;
+    let path = format!("/api/v1/namespaces/{ns}/pods?labelSelector={selector}");
+    if let Ok((pods, _)) = list_paginated(api, &path).await {
+        for pod in &pods {
+            events.check_pod(api, subject, pod).await;
+        }
     }
 }
 

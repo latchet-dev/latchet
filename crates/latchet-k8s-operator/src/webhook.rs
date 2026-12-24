@@ -6,7 +6,7 @@
 use crate::{
     config::OperatorConfig,
     events::timestamp,
-    k8s::{encode_query_value, K8sApi, K8sClient},
+    k8s::{list_page_adaptive, K8sApi, K8sClient, DEFAULT_LIST_LIMIT},
     workloads,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -510,19 +510,16 @@ const REPORT_AGAIN: Duration = Duration::from_secs(30 * 60);
 
 async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
     let base = format!("/api/v1/namespaces/{ns}");
-    // Two 3 MiB Pods plus the list envelope fit the 8 MiB client limit.
+    let pods_path = format!("{base}/pods");
     let mut cursor = String::new();
+    let mut limit = DEFAULT_LIST_LIMIT;
     // The reason is worked out once per Pod, then again now and then: the
     // cluster drops an Event after a while, one hour by default.
     let mut reported = std::collections::BTreeMap::<String, Instant>::new();
     loop {
-        let path = format!(
-            "{base}/pods?limit=2&continue={}",
-            encode_query_value(&cursor)
-        );
-        cursor.clear();
-        if let Ok(resp) = api.request("GET", &path, None, None).await {
-            for pod in resp.body["items"].as_array().into_iter().flatten().take(2) {
+        let current_cursor = std::mem::take(&mut cursor);
+        if let Ok(page) = list_page_adaptive(&*api, &pods_path, &current_cursor, &mut limit).await {
+            for pod in &page.items {
                 if pod.pointer(INJECT) != Some(&json!("true"))
                     || pod["spec"]["containers"].as_array().is_some_and(|cs| {
                         cs.iter().any(|c| {
@@ -576,11 +573,10 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
                     reported.insert(uid.to_owned(), Instant::now());
                 }
             }
-            if let Some(next) = resp.body["metadata"]["continue"]
-                .as_str()
-                .filter(|s| s.len() <= 4096)
-            {
-                cursor = next.into();
+            if let Some(next) = page.continue_token {
+                cursor = next;
+            } else {
+                limit = DEFAULT_LIST_LIMIT;
             }
         }
         sleep(if cursor.is_empty() {
