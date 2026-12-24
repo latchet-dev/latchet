@@ -1,12 +1,19 @@
 // Browser checks for the built site. Usage:
-//   PLAYWRIGHT_CORE=/path/to/playwright-core/index.mjs [BROWSER_CHANNEL=msedge] \
+//   PLAYWRIGHT_CORE=/path/to/playwright-core/index.mjs [AXE_CORE=/path/to/axe.min.js] [BROWSER_CHANNEL=msedge] \
 //     node site/tests/browser-checks.mjs [BASE_URL]
 // Serve a build first: scripts/check-site-urls.py --serve 4412
 // Not part of `make check` (it needs a browser); run it after changing the site shell.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const core = process.env.PLAYWRIGHT_CORE || 'playwright-core';
 const { chromium } = await import(core);
+async function loadAxeSource() {
+  if (process.env.AXE_CORE) return readFileSync(process.env.AXE_CORE, 'utf8');
+  const mod = await import('axe-core');
+  return mod.default?.source ?? mod.source;
+}
+const axeSource = await loadAxeSource();
 const base = process.argv[2] || 'http://127.0.0.1:4412';
 const host = new URL(base).hostname;
 const browser = await chromium.launch(process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {});
@@ -80,6 +87,23 @@ await check('search dialog strings follow the page language', async () => {
   await c.close();
 });
 
+await check('search button passes label-content-name-mismatch on desktop routes', async () => {
+  for (const p of ['/', '/quickstart', '/spec/relay', '/reference/api-rust', '/troubleshooting', '/zh/quickstart']) {
+    const c = await context({ locale: 'en-US' });
+    const page = await c.newPage();
+    await page.goto(base + p, { waitUntil: 'networkidle' });
+    assert.equal(await page.locator('site-search .search-trigger > kbd').first().getAttribute('aria-hidden'), 'true', p);
+    await page.addScriptTag({ content: axeSource });
+    const results = await page.evaluate(() => window.axe.run(document, { runOnly: ['label-content-name-mismatch'] }));
+    assert.equal(
+      results.violations.length,
+      0,
+      p + ': ' + results.violations.map((v) => v.id + ': ' + v.nodes.map((n) => n.html).join(', ')).join('; ')
+    );
+    await c.close();
+  }
+});
+
 const redirects = [
   ['zh browser, first visit', { locale: 'zh-CN' }, '/spec/relay', null, '/zh/spec/relay'],
   ['en browser stays', { locale: 'en-US' }, '/spec/relay', null, '/spec/relay'],
@@ -131,6 +155,33 @@ await check('copy and view actions are present', async () => {
   assert.equal(await page.locator('.doc-actions button[data-copy-md]').getAttribute('data-copy-md'), '/spec/relay.md');
   await page.goto(base + '/');
   assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/llms.txt');
+  await c.close();
+});
+
+await check('copy action announces status and restores button label', async () => {
+  const c = await context({ permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await c.newPage();
+  await page.goto(base + '/spec/relay', { waitUntil: 'networkidle' });
+  const button = page.locator('.doc-actions button[data-copy-md]');
+  const status = page.locator('.doc-actions [role="status"]');
+  assert.equal(await button.isVisible(), true);
+  const initialLabel = await button.textContent();
+  assert.equal(initialLabel, 'Copy as Markdown');
+  assert.equal(await status.getAttribute('aria-live'), 'polite');
+  assert.equal(await status.textContent(), '');
+  await button.click();
+  await page.waitForFunction(
+    () => document.querySelector('.doc-actions [role="status"]')?.textContent === 'Copied',
+    undefined,
+    { timeout: 2000 }
+  );
+  assert.equal(await button.textContent(), 'Copied');
+  await page.waitForFunction(
+    (label) => document.querySelector('.doc-actions button[data-copy-md]')?.textContent === label,
+    initialLabel,
+    { timeout: 4000 }
+  );
+  assert.equal(await status.textContent(), '');
   await c.close();
 });
 
