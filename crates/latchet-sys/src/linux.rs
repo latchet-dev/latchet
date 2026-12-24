@@ -668,6 +668,43 @@ fn read_icmp_time_exceeded_errqueue(fd: RawSocket) -> io::Result<Option<Ipv4Addr
     Ok(None)
 }
 
+/// Puts the firewall mark `mark` on every socket this process has open.
+///
+/// The kernel looks the route of a socket up again after its mark changes, so
+/// open connections keep running and only follow the rules for marked packets
+/// from then on.
+pub fn mark_open_sockets(mark: u32) -> io::Result<()> {
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let Some(fd) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<RawSocket>().ok())
+        else {
+            continue;
+        };
+        // SAFETY: `mark` outlives the call and its exact size is passed. The
+        // descriptor may have been closed, or its number reused, since the
+        // directory was read: the kernel answers with an error for anything
+        // that is not an open socket, and no memory depends on the descriptor.
+        let result = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const u32).cast(),
+                size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOTSOCK | libc::EBADF)) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +716,46 @@ mod tests {
         a.set_nonblocking(true).expect("nonblocking a");
         b.set_nonblocking(true).expect("nonblocking b");
         (a, b)
+    }
+
+    fn mark_of(fd: RawSocket) -> u32 {
+        let mut mark = 0u32;
+        let mut length = size_of::<u32>() as libc::socklen_t;
+        // SAFETY: `fd` is a live socket of this test, and both pointers are to
+        // live variables of the size `length` states.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mut mark as *mut u32).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        mark
+    }
+
+    /// Sockets that were open before the mark carry it afterwards, whatever
+    /// their protocol, and files and pipes in between do not stop it. A
+    /// process that may not mark gets the system's refusal.
+    #[test]
+    fn every_open_socket_gets_the_mark_or_the_call_is_refused() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let stream =
+            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let _file = std::fs::File::open("/proc/self/status").expect("file");
+        let udp = loopback_socket().expect("udp");
+        match mark_open_sockets(0x4c54) {
+            Ok(()) => {
+                assert_eq!(mark_of(stream.as_raw_fd()), 0x4c54);
+                assert_eq!(mark_of(udp.as_raw_fd()), 0x4c54);
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                assert_eq!(mark_of(udp.as_raw_fd()), 0);
+            }
+        }
     }
 
     #[test]

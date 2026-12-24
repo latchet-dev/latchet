@@ -56,6 +56,9 @@ request which applies (ask one concrete question only if it is still unclear):
 
 ## Where to read next
 
+Read [Guardrails](reference/guardrails.md) before changing anything. Its limits apply to every
+task below.
+
 Read only the file the task needs.
 
 | Task | Read |

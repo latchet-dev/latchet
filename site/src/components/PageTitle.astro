@@ -14,18 +14,44 @@ const isHome = source === '/llms.txt';
 <Default {...Astro.props} />
 <div class="doc-actions" data-copied={ui.copied}>
   <button type="button" data-copy-md={source} hidden>{ui.copy_md}</button>
+  <span class="sr-only" role="status" aria-live="polite"></span>
   <a href={source}>{isHome ? ui.view_txt : ui.view_md}</a>
 </div>
 
 <script>
   const box = document.querySelector<HTMLElement>('.doc-actions');
   const button = box?.querySelector<HTMLButtonElement>('button[data-copy-md]');
+  const status = box?.querySelector<HTMLElement>('[role="status"]');
   if (box && button && 'clipboard' in navigator) {
+    const defaultLabel = button.textContent ?? '';
+    let resetTimer: number | undefined;
+    let announceFrame: number | undefined;
     button.hidden = false;
     button.addEventListener('click', async () => {
-      const text = await (await fetch(button.dataset.copyMd!)).text();
-      await navigator.clipboard.writeText(text);
-      button.textContent = box.dataset.copied ?? '';
+      try {
+        const response = await fetch(button.dataset.copyMd!);
+        if (!response.ok) return;
+        const text = await response.text();
+        await navigator.clipboard.writeText(text);
+      } catch {
+        return;
+      }
+      const copied = box.dataset.copied ?? '';
+      window.clearTimeout(resetTimer);
+      if (announceFrame !== undefined) window.cancelAnimationFrame(announceFrame);
+      button.textContent = copied;
+      if (status) {
+        status.textContent = '';
+        announceFrame = window.requestAnimationFrame(() => {
+          status.textContent = copied;
+          announceFrame = undefined;
+        });
+      }
+      resetTimer = window.setTimeout(() => {
+        button.textContent = defaultLabel;
+        if (status) status.textContent = '';
+        resetTimer = undefined;
+      }, 2000);
     });
   }
 </script>

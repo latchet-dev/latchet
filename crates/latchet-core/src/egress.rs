@@ -43,11 +43,17 @@ static PREFERRED_FAMILY: AtomicU8 = AtomicU8::new(FAMILY_NONE);
 #[cfg(feature = "daemon")]
 static MARK: AtomicU32 = AtomicU32::new(0);
 
-/// Marks every socket this process opens from now on.
+/// Marks every socket this process has open and every one it opens from now
+/// on.
 ///
 /// The mark is tried on a throwaway socket first, so a host that refuses it
 /// (no network administration capability, or no support on the platform) fails
-/// here with the system's reason instead of later on a live connection.
+/// here with the system's reason and nothing is marked.
+///
+/// A running node can call this before it sends the host's traffic into the
+/// tunnel. New sockets take the mark before the open ones are listed, and
+/// [mark_socket] reads it after the socket exists, so a socket opened meanwhile
+/// is caught by one of the two.
 #[cfg(feature = "daemon")]
 pub fn set_bypass_mark(mark: u32) -> io::Result<()> {
     if mark == 0 {
@@ -58,14 +64,14 @@ pub fn set_bypass_mark(mark: u32) -> io::Result<()> {
     }
     let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     crate::sys::set_socket_mark(&probe, mark)?;
-    MARK.store(mark, Ordering::Relaxed);
-    Ok(())
+    let before = MARK.swap(mark, Ordering::SeqCst);
+    latchet_sys::mark_open_sockets(mark).inspect_err(|_| MARK.store(before, Ordering::SeqCst))
 }
 
 /// The mark in force, if any.
 #[cfg(feature = "daemon")]
 pub fn bypass_mark() -> Option<u32> {
-    match MARK.load(Ordering::Relaxed) {
+    match MARK.load(Ordering::SeqCst) {
         0 => None,
         mark => Some(mark),
     }
@@ -361,15 +367,16 @@ where
 
 async fn connect_one(address: SocketAddr) -> io::Result<TcpStream> {
     #[cfg(feature = "daemon")]
-    if bypass_mark().is_some() {
+    {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
         mark_socket(&socket)?;
-        return socket.connect(address).await;
+        socket.connect(address).await
     }
+    #[cfg(not(feature = "daemon"))]
     TcpStream::connect(address).await
 }
 
