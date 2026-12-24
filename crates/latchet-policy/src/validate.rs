@@ -20,6 +20,7 @@ use latchet_proto::limits::{
 };
 use latchet_proto::policy::{PolicyDocument, PortSpec, Selector};
 
+use crate::engine::refuse_router_as_source;
 use crate::model::{NodeIndex, NodeInfo, PolicyLimits, PolicyWarning, Validation, GATEWAY_TAG};
 use crate::PolicyError;
 
@@ -184,9 +185,9 @@ fn validate_tests(
     Ok(())
 }
 
-/// Validates the routes: the router must be a registered node with the router
-/// tag, every selector must name a real node, and a route must not send a node
-/// through itself or reuse a name.
+/// Validates the routes: the routers must be registered nodes, every selector
+/// must name a real node, and a route must not name its own router as a source
+/// or reuse a name.
 fn validate_routes(
     document: &PolicyDocument,
     index: &NodeIndex<'_>,
@@ -272,16 +273,7 @@ fn validate_routes(
                 )));
             }
         }
-        let sources = index.resolve_rule(&route.src)?;
-        if let Some(router) = routers
-            .iter()
-            .find(|router| sources.iter().any(|node| node.id == router.id))
-        {
-            return Err(PolicyError::invalid(format!(
-                "route {} would route node {} through itself",
-                route.name, router.name
-            )));
-        }
+        refuse_router_as_source(route, &routers)?;
     }
     Ok(())
 }

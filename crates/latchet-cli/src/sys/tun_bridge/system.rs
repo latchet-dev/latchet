@@ -37,7 +37,7 @@ use latchet_tun::{
     UdpAssociation,
 };
 
-use super::exit::ExitRules;
+use super::exit::ExitNode;
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
@@ -107,8 +107,7 @@ struct Resources {
     routes: Vec<RoutePlan>,
     /// Routes that follow the network map: the route targets.
     map_routes: Vec<RoutePlan>,
-    /// The exit node rules, with --exit-node.
-    exit: Option<ExitRules>,
+    exit: ExitNode,
     names: Arc<LocalNames>,
     files: Arc<Mutex<NameFiles>>,
     name_sync: NameSync,
@@ -128,9 +127,7 @@ impl Resources {
         for listener in &self.listeners {
             listener.abort();
         }
-        if let Some(exit) = self.exit.as_mut() {
-            exit.set(false, &[], self.runner.as_ref());
-        }
+        self.exit.stop(self.runner.as_ref());
         for plan in self.map_routes.iter().chain(&self.routes) {
             if let Err(error) = plan.remove(self.runner.as_ref()) {
                 warn!(route = %plan.cidr(), %error, "a system-stack route could not be removed");
@@ -155,7 +152,7 @@ pub async fn start_system(
     let TunSettings {
         dns: settings,
         control_host,
-        exit_mark,
+        exit,
         state_dir,
         ..
     } = tun_settings;
@@ -385,7 +382,7 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
-    let exit = exit_mark.map(|mark| ExitRules::new(&device_name, mark, runner.as_ref()));
+    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
     let mut resources = Resources {
@@ -438,6 +435,7 @@ async fn run(
     let (mut reader, mut writer) = tokio::io::split(device);
     let mut events = node.events();
     let mut lost6 = resources.guard.lost6();
+    let mut exit_clock = resources.exit.clock();
     let mut buffer = vec![0u8; engine.mtu() + 4];
     let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
@@ -471,6 +469,16 @@ async fn run(
                 Some(_) => {}
                 None => break,
             },
+            () = exit_clock.due() => {
+                if let Some(map) = node.netmap() {
+                    let guard = &resources.guard;
+                    resources.exit.check(
+                        &map,
+                        || guard.transport_addresses(&map),
+                        resources.runner.as_ref(),
+                    );
+                }
+            }
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();
@@ -551,14 +559,12 @@ fn apply_map(node: &Node, responder: &Arc<Mutex<Responder>>, resources: &mut Res
         desired,
         resources.runner.as_ref(),
     );
-    if let Some(exit) = resources.exit.as_mut() {
-        let transport = resources.guard.transport_addresses(&map);
-        exit.set(
-            super::exit::offered(&map),
-            &transport,
-            resources.runner.as_ref(),
-        );
-    }
+    let guard = &resources.guard;
+    resources.exit.apply(
+        &map,
+        || guard.transport_addresses(&map),
+        resources.runner.as_ref(),
+    );
     resources.guard.set_active(resources.names.active());
     resources.guard.recheck();
 }

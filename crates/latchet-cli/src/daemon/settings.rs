@@ -1,4 +1,5 @@
-//! The settings `latchet set` changes: router, TUN, gateway and local proxy.
+//! The settings `latchet set` changes: router, TUN, exit node, gateway, local
+//! proxy and relay.
 //!
 //! They are saved in the node preferences file of the state directory and
 //! read at every start, so a service definition never has to carry them. An
@@ -17,7 +18,14 @@ use crate::config::DeclarativeConfig;
 use crate::daemon::UpOptions;
 
 /// The settings by the name `latchet set` takes.
-pub const NAMES: &[&str] = &["router", "tun", "gateway", "local-proxy", "relay"];
+pub const NAMES: &[&str] = &[
+    "router",
+    "tun",
+    "exit-node",
+    "gateway",
+    "local-proxy",
+    "relay",
+];
 
 /// One requested change, as the command line sends it.
 #[derive(Debug, Clone, Deserialize)]
@@ -40,6 +48,10 @@ pub struct SettingsView {
     pub router: bool,
     /// The TUN device runs.
     pub tun: bool,
+    /// This machine's traffic goes through an exit node when an approved route
+    /// offers one.
+    #[serde(default)]
+    pub exit_node: bool,
     /// The node serves public ingress entries.
     pub gateway: bool,
     /// Address of the local proxy, when it runs.
@@ -62,6 +74,7 @@ impl Default for SettingsView {
         Self {
             router: false,
             tun: false,
+            exit_node: false,
             gateway: false,
             local_proxy: None,
             relay: true,
@@ -78,6 +91,8 @@ pub enum Change {
     Router(bool),
     /// Switch the TUN device.
     Tun(bool),
+    /// Send this machine's traffic through an exit node.
+    ExitNode(bool),
     /// Switch the public ingress gateway.
     Gateway(bool),
     /// Serve the local proxy on this address, or stop it.
@@ -92,6 +107,7 @@ impl Change {
         match self {
             Change::Router(_) => "router",
             Change::Tun(_) => "tun",
+            Change::ExitNode(_) => "exit-node",
             Change::Gateway(_) => "gateway",
             Change::LocalProxy(_) => "local-proxy",
             Change::Relay(_) => "relay",
@@ -112,6 +128,7 @@ impl Change {
         match params.name.as_str() {
             "router" => Ok(Change::Router(switch()?)),
             "tun" => Ok(Change::Tun(switch()?)),
+            "exit-node" => Ok(Change::ExitNode(switch()?)),
             "gateway" => Ok(Change::Gateway(switch()?)),
             "local-proxy" => match params.value.as_str() {
                 "off" => Ok(Change::LocalProxy(None)),
@@ -139,6 +156,7 @@ impl Change {
         match self {
             Change::Router(on) => preferences.router = on,
             Change::Tun(on) => preferences.tun = on,
+            Change::ExitNode(on) => preferences.exit_node = on,
             Change::Gateway(on) => preferences.gateway = on,
             Change::LocalProxy(addr) => preferences.local_proxy = addr,
             Change::Relay(on) => preferences.relay = Some(on),
@@ -152,6 +170,9 @@ pub fn startup_declarations(options: &UpOptions, desired: &DeclarativeConfig) ->
     let mut names = Vec::new();
     if options.tun {
         names.push(String::from("tun"));
+    }
+    if options.exit_node {
+        names.push(String::from("exit-node"));
     }
     if options.gateway {
         names.push(String::from("gateway"));
@@ -171,6 +192,27 @@ pub fn declared_error(name: &str) -> ErrorObject {
     .with_hint("Change it where the node is started, or start the node without it.")
 }
 
+/// Refuses the exit node where the platform has no routing for it.
+pub fn exit_node_supported() -> Result<(), ErrorObject> {
+    if crate::sys::tun_bridge::exit_available() {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::Unsupported,
+        "Sending this machine's traffic through an exit node only works on Linux and macOS.",
+    )
+    .with_hint("Point the apps that need the exit node at the address latchet proxy prints."))
+}
+
+/// The refusal of `--exit-node` on a node without TUN mode.
+pub fn exit_node_needs_tun() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "--exit-node needs --tun: the traffic goes to the exit node through the TUN device.",
+    )
+    .with_hint("Add --tun, or run latchet set tun on first.")
+}
+
 /// The start options with the saved settings added; a declaration wins.
 ///
 /// Saved TUN brings the DNS answerer with it, as the installer always did.
@@ -180,6 +222,7 @@ pub fn with_saved(options: &UpOptions, saved: &NodePreferences) -> UpOptions {
         effective.tun = true;
         effective.dns = true;
     }
+    effective.exit_node |= saved.exit_node;
     effective.gateway |= saved.gateway;
     effective
 }
@@ -218,10 +261,10 @@ mod tests {
 
     #[test]
     fn unknown_names_and_values_are_refused() {
-        let error = Change::parse(&params("exit-node", "on")).expect_err("unknown");
+        let error = Change::parse(&params("exit", "on")).expect_err("unknown");
         assert!(error
             .hint
-            .contains("router, tun, gateway, local-proxy, relay"));
+            .contains("router, tun, exit-node, gateway, local-proxy, relay"));
         assert!(Change::parse(&params("tun", "yes")).is_err());
         assert!(Change::parse(&params("relay", "maybe")).is_err());
     }
@@ -234,5 +277,9 @@ mod tests {
         };
         let after = Change::Tun(true).applied_to(before);
         assert!(after.router && after.tun && !after.gateway && after.local_proxy.is_none());
+        assert!(!after.exit_node);
+        let after = Change::ExitNode(true).applied_to(before);
+        assert!(after.router && after.exit_node && !after.tun);
+        assert!(!Change::ExitNode(false).applied_to(after).exit_node);
     }
 }

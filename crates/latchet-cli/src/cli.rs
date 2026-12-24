@@ -208,10 +208,10 @@ pub struct UpArgs {
     /// it no socket is marked.
     #[arg(long, value_name = "MARK", value_parser = parse_mark)]
     pub bypass_mark: Option<u32>,
-    /// Send this machine's traffic through an exit node (Linux and macOS, needs
-    /// --tun).
+    /// Send this machine's traffic through an exit node, and keep doing so at
+    /// the next start (Linux and macOS, needs TUN mode).
     ///
-    /// Takes effect while an approved route through a router offers
+    /// Same as latchet set exit-node on. Takes effect while an approved route through a router offers
     /// 0.0.0.0/0 to this node. Only traffic that no more specific route of
     /// this machine claims goes there: the local network, other VPNs and the
     /// daemon's own connections keep their path. On Linux the daemon adds two
@@ -279,8 +279,8 @@ pub enum Command {
     /// service is installed and `--state-dir` is omitted, saves the node
     /// identity in that service's state directory and starts the service when
     /// permitted. The service keeps an explicit --relay setting across restarts.
-    /// The service accepts --name, --tun, --dns=auto, --local-proxy, --router,
-    /// --gateway and --relay. Use a separate --state-dir for other up options.
+    /// The service accepts --name, --tun, --exit-node, --dns=auto, --local-proxy,
+    /// --router, --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
@@ -339,19 +339,23 @@ pub enum Command {
         #[command(subcommand)]
         action: PolicyCommand,
     },
-    /// Change a setting of this node: router, tun, gateway, local-proxy or relay.
+    /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
     /// A persistent node keeps settings across restarts. On an ephemeral node,
-    /// only router and relay can change at runtime, until the node stops.
-    /// Pass --tun, --gateway or --local-proxy when starting it.
+    /// only router, exit-node and relay can change at runtime, until the node
+    /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
-    /// router and relay switch at once; the others start the node again inside the
-    /// daemon, which takes a few seconds and keeps its identity. tun and
+    /// exit-node sends this machine's traffic through the router of an approved
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    ///
+    /// router, exit-node and relay switch at once; the others start the node
+    /// again inside the daemon, which takes a few seconds and keeps its
+    /// identity. tun and
     /// gateway need the permission the installer grants with --tun and
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
-        /// router, tun, gateway, local-proxy or relay.
+        /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
         /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
@@ -1007,21 +1011,8 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if *exit_node && !sys::tun_bridge::exit_available() {
-        return Err(ErrorObject::new(
-            ErrorCode::Unsupported,
-            "--exit-node is only available on Linux and macOS.",
-        )
-        .with_hint(
-            "Start the daemon without --exit-node, or reach the exit node through latchet proxy.",
-        ));
-    }
-    if *exit_node && !tun {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            "--exit-node needs --tun: the traffic goes to the exit node through the TUN device.",
-        )
-        .with_hint("Start the daemon with --tun --exit-node."));
+    if *exit_node {
+        crate::daemon::settings::exit_node_supported()?;
     }
     let dns_listen = *dns_listen;
     if (dns.is_some() || dns_listen.is_some()) && !tun {
@@ -1638,6 +1629,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             let routes: Vec<RouteView> =
                 protocol::call_typed_once(&state_dir, Method::Routes, json!({})).await?;
             print_routes(json, &routes);
+            if !json {
+                let status: StatusView =
+                    protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+                let tun_on = status.access.wanted == "tun";
+                if let Some(offer) = status.exit_node.and_then(|exit| exit.offer(tun_on)) {
+                    println!();
+                    println!("{offer}");
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
@@ -2928,6 +2928,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         },
         self_node: None,
         relays: Vec::new(),
@@ -3390,6 +3391,7 @@ fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
+        ("exit-node", on_off(settings.exit_node)),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -3504,6 +3506,13 @@ async fn set_command(
         if name == "router" && settings.router {
             println!("This node may forward traffic now. Nothing is forwarded until an administrator adds a route through it.");
         }
+        if settings.exit_node && matches!(name, "exit-node" | "tun") {
+            let status: StatusView =
+                protocol::call_typed_once(state_dir, Method::Status, json!({})).await?;
+            if let Some(line) = status.exit_node.and_then(|exit| exit.status_line()) {
+                println!("exit     {line}");
+            }
+        }
         if let Some(note) = proxy_note {
             println!("{note}");
         }
@@ -3560,6 +3569,9 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
+    if change == crate::daemon::settings::Change::ExitNode(true) {
+        crate::daemon::settings::exit_node_supported()?;
+    }
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
@@ -3574,6 +3586,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
+        exit_node: saved.exit_node,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -3716,6 +3729,13 @@ fn print_status(json: bool, status: &StatusView) {
         if let Some(hint) = &status.access.hint {
             println!("tun      {hint}");
         }
+    }
+    if let Some(line) = status
+        .exit_node
+        .as_ref()
+        .and_then(|exit| exit.status_line())
+    {
+        println!("exit     {line}");
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
@@ -4220,11 +4240,12 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
-    let _ = writeln!(
-        out,
-        "widening: {}",
-        if view.widening { "yes" } else { "no" }
-    );
+    let widening = match view.widening {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let _ = writeln!(out, "widening: {widening}");
     let _ = writeln!(out, "scope: {}", view.diff.scope);
     if !view.errors.is_empty() {
         let _ = writeln!(out, "errors:");
@@ -4233,10 +4254,31 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
         }
     }
     if !view.tests.is_empty() {
-        let passed = view.tests.iter().filter(|test| test.passed).count();
-        let _ = writeln!(out, "tests: {passed}/{} passed", view.tests.len());
+        let passed = view
+            .tests
+            .iter()
+            .filter(|test| test.passed == Some(true) && test.pairs > 0)
+            .count();
+        let unmatched = view
+            .tests
+            .iter()
+            .filter(|test| test.passed.is_none() || test.pairs == 0)
+            .count();
+        if unmatched > 0 {
+            let _ = writeln!(
+                out,
+                "tests: {passed}/{} passed ({unmatched} matched no pair)",
+                view.tests.len()
+            );
+        } else {
+            let _ = writeln!(out, "tests: {passed}/{} passed", view.tests.len());
+        }
         for test in &view.tests {
-            let status = if test.passed { "pass" } else { "fail" };
+            let status = match test.passed {
+                Some(true) if test.pairs > 0 => "pass",
+                Some(false) => "fail",
+                _ => "unmatched",
+            };
             let _ = write!(
                 out,
                 "  [{status}] {} -> {} {} (expect {}, {} pairs)",
@@ -4276,6 +4318,12 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
             entry.dst,
             entry.ports.join(", ")
         );
+    }
+    if !view.routes.is_empty() {
+        let _ = writeln!(out, "routes:");
+        for route in &view.routes {
+            let _ = writeln!(out, "  - {route}");
+        }
     }
     if !view.endpoints.is_empty() {
         let _ = writeln!(out, "endpoints:");
@@ -4907,7 +4955,7 @@ mod tests {
             assert_eq!(parsed, *name);
             assert_eq!(value, "on");
         }
-        assert!(Cli::try_parse_from(["latchet", "set", "exit-node", "on"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set", "exit", "on"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set", "router"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set"]).is_err());
         // Only `latchet set relay off|on` is accepted; `--relay=` on `set` is explicitly refused.
@@ -5690,16 +5738,30 @@ mod tests {
         let draft = crate::policy::DraftCheckView {
             valid: false,
             errors: vec![String::from("test 0 failed")],
-            tests: vec![crate::policy::DraftTestView {
-                index: 0,
-                src: String::from("node:api"),
-                dst: String::from("node:db"),
-                port: String::from("tcp:5432"),
-                expect: String::from("deny"),
-                passed: false,
-                pairs: 1,
-                note: None,
-            }],
+            tests: vec![
+                crate::policy::DraftTestView {
+                    index: 0,
+                    src: String::from("node:api"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("deny"),
+                    passed: Some(false),
+                    pairs: 1,
+                    note: None,
+                },
+                crate::policy::DraftTestView {
+                    index: 1,
+                    src: String::from("node:other"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("allow"),
+                    passed: None,
+                    pairs: 0,
+                    note: Some(String::from(
+                        "No visible node matches one of the selectors.",
+                    )),
+                },
+            ],
             diff: crate::policy::DraftDiffView {
                 scope: String::from("this node's network map"),
                 added: vec![crate::policy::DiffEntryView {
@@ -5710,15 +5772,30 @@ mod tests {
                 removed: Vec::new(),
                 truncated: false,
             },
-            widening: true,
+            widening: Some(true),
+            routes: vec![String::from(
+                "corp: via node:router, src [node:api], targets [10.0.0.0/8], ports [tcp:443]",
+            )],
             endpoints: Vec::new(),
             notes: vec![String::from("advisory local netmap scope")],
         };
         let rendered = format_policy_draft_check(&draft);
         assert!(rendered.contains("valid: no"), "{rendered}");
         assert!(rendered.contains("widening: yes"), "{rendered}");
-        assert!(rendered.contains("tests: 0/1 passed"), "{rendered}");
+        assert!(
+            rendered.contains("tests: 0/2 passed (1 matched no pair)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[fail] node:api -> node:db"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[unmatched] node:other -> node:db"),
+            "{rendered}"
+        );
         assert!(rendered.contains("+ api -> db: tcp:5432"), "{rendered}");
+        assert!(rendered.contains("routes:\n  - corp:"), "{rendered}");
         assert!(
             rendered.contains("advisory local netmap scope"),
             "{rendered}"
@@ -5726,6 +5803,31 @@ mod tests {
         let encoded = serde_json::to_value(&draft).expect("encode draft");
         assert_eq!(encoded["valid"], json!(false));
         assert_eq!(encoded["widening"], json!(true));
+        assert_eq!(encoded["tests"][1]["passed"], json!(null));
+        assert_eq!(encoded["routes"].as_array().map(Vec::len), Some(1));
         assert_eq!(encoded["diff"]["added"][0]["src"], json!("api"));
+
+        let unknown_widening = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: None,
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+        };
+        let rendered_unknown = format_policy_draft_check(&unknown_widening);
+        assert!(
+            rendered_unknown.contains("widening: unknown"),
+            "{rendered_unknown}"
+        );
+        let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
+        assert_eq!(encoded_unknown["widening"], json!(null));
     }
 }

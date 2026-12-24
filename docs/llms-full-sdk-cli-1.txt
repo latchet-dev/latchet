@@ -565,7 +565,7 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.5`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.6`.
 
 ## Join
 
@@ -1270,12 +1270,13 @@ latchet set router off --state-dir /tmp/connector1    # refuses from the next re
 latchet set relay off                                 # stop peer-relay hosting immediately
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
+latchet set exit-node on                              # this machine's traffic through an exit node
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. A persistent node
-saves them in its state directory and keeps them across restarts. `router` and `relay` switch at once
+The six settings are `router`, `relay`, `tun`, `exit-node`, `gateway` and `local-proxy`. A persistent node
+saves them in its state directory and keeps them across restarts. `router`, `relay` and `exit-node` switch at once
 without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
 tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
@@ -1283,17 +1284,25 @@ takes a few seconds and keeps the identity of the node. If the new setting canno
 start, for example because there is no permission for TUN, the node goes back to
 the previous settings and `latchet set` prints why. `tun` and `gateway` need the
 permission the installer grants with `--tun` and `--gateway`. A setting that the
-start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
+start command (`latchet up --tun`, `--exit-node`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
 `LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
 started. With no daemon running, `latchet set` saves the setting for the next start.
 
-On a node started with `--ephemeral`, `latchet set` can change `router` and
-`relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
+`exit-node` sends the traffic of this machine that no more specific route claims
+through the router of an approved route to `0.0.0.0/0`. It is off until you turn
+it on, needs TUN mode, and works on Linux and macOS. While it is on, `latchet
+status` shows an `exit` line that names the router, or says why the exit node
+does not work. While it is off and such a route exists, `latchet routes` prints
+the command that turns it on. See
+[Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+
+On a node started with `--ephemeral`, `latchet set` can change `router`,
+`exit-node` and `relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
 startup.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
+`settings router off, tun off, exit-node off, gateway off, local-proxy off, relay on`, plus a
 `Peer relay:` line. Both `excluded_admin` and `ineligible` in JSON appear as
 `Peer relay: ineligible`. The server checks settings and network conditions.
 Sessions share spare bandwidth without a fixed cap. The daemon
@@ -1330,7 +1339,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.5",
+  "version": "0.2.6",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -1349,10 +1358,12 @@ Output of `latchet status --json`, trimmed to the fields explained below:
     "dns_address": "100.127.255.53"
   },
   "access": {"mode": "tun", "wanted": "tun"},
+  "exit_node": {"enabled": true, "state": "active", "router": "gateway1"},
   "settings": {
     "router": false,
     "relay": true,
     "tun": true,
+    "exit_node": true,
     "gateway": false,
     "local_proxy": "127.0.0.1:7378"
   },
@@ -1409,6 +1420,12 @@ network)`.
 `notice` is a message for the person running the node, for example that the
 node's protocol version will stop being supported. `latchet status` prints it as
 a `notice` line. It is absent when there is nothing to say.
+
+`exit_node.enabled` is the `exit-node` setting and `exit_node.state` what happens:
+`off`; `active` when this machine's traffic goes through `router`; `partial` when
+another VPN or proxy app takes some of it; `no_route` when no approved exit route
+names this node; `not_working` otherwise. `reason` says why for the last three.
+With `off`, `router` names the exit node this machine could use, if there is one.
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -1807,7 +1824,7 @@ file (see
 
 `doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
 `services`, and optional `connect:<node>:<port>` checks, plus `routes`/`router`,
-`tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
+`exit-node`, `tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
 (exit status 1 on failure; see [The checks](troubleshooting.md#the-checks-latchet-doctor---json-runs)):
 
 ```json
@@ -1837,7 +1854,7 @@ latchet policy draft-check latchet-policy.json --json  # validate draft, run sel
 cat latchet-policy.json | latchet policy draft-check - --json
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. For authoritative network-wide evaluation without creating a proposal, use the hosted `GET /api/v1/orgs/{org}/networks/{network}/policy/explain` and `POST /api/v1/orgs/{org}/networks/{network}/policy/draft-check` endpoints with a `read` API token.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`; it prints `widening: unknown` unless it observes added access, declared routes, or public ingress locally. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
 ## Uninstall
 
@@ -1916,7 +1933,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `invalid_request` | The request was not valid. | Check that the client and server speak the same protocol version and retry. |
 | `invalid_params` | A request parameter is missing or invalid. | Check the request fields against the protocol reference and retry. |
 | `unknown_method` | The requested method does not exist. | Update the client or the server so both support the same methods. |
-| `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or issue administration calls on the control host. |
+| `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or ask the administrator to run the command on the control host. |
 | `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. |
 | `not_found` | The requested object was not found. | Check the name or id and retry. |
 | `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. |
@@ -1938,7 +1955,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `join_secret_exhausted` | The join key has no uses left. | Ask an administrator for a new join key. |
 | `node_expired` | This node has expired. | Join again with a fresh join key. |
 | `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. |
-| `node_limit` | This network has reached its node limit. | Remove nodes you no longer use, or ask the network's operator to raise the limit. |
+| `node_limit` | This network has reached its node limit. | Ask the administrator to remove unused nodes or raise the limit. |
 | `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. |
 | `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. |
 | `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. |
@@ -1949,8 +1966,8 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. |
 | `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. |
 | `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. |
-| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node in the panel or with `latchet-server admin node remove`, move the state directory away, then join again with `latchet login` or a new join key. |
-| `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Ask the administrator to remove this node. Move the state directory away, then join again with `latchet login` or a new join key. |
+| `delegation_denied` | This node may not mint join keys. | Ask the administrator for a join key for the child. |
 | `delegation_tag_denied` | The requested tags are outside the delegation scope. | Have the orchestrator request a non-empty subset of the tags permitted by the parent delegation scope. |
 | `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. |
 | `delegation_limit` | This node already holds the maximum number of child nodes. | Wait for a child node to expire or raise the delegation child limit. |
@@ -1959,7 +1976,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 
 | Code | Meaning | Action |
 |---|---|---|
-| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. |
+| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access. |
 | `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. |
 | `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. |
 | `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. |
@@ -1985,16 +2002,16 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `policy_test_failed` | A policy self test failed. | Review the failed case and correct the draft rules. |
 | `invalid_endpoint` | A public endpoint declaration is invalid. | Check the gateway, target, port, and CIDR list. |
 | `endpoint_conflict` | A public ingress conflicts with another ingress or gateway port. | Choose a distinct ingress name, gateway, or listen port. |
-| `policy_modified` | The active policy document failed its stored integrity check. | Restore a verified policy proposal; the stored policy must only change via apply. |
-| `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. |
+| `policy_modified` | The active policy document failed its stored integrity check. | Ask the administrator to review and apply a verified proposal. |
+| `confirmation_required` | Applying a proposal requires explicit human confirmation. | Ask the administrator to review the proposal digest and confirm the change. |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. |
+| `cross_org_missing` | No valid cross-organization authorization covers this access. | Ask both organizations to sign an authorization covering this node, target, and port. |
 | `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. |
+| `cross_org_expired` | The cross-organization authorization has expired. | Ask both organizations for a new authorization with a valid time window. |
+| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Ask both organizations for a new authorization after resolving the revocation. |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. |
-| `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. |
+| `netmap_too_large` | The network map exceeds the reassembly limit. | Ask the administrator to narrow the policy to reduce map size. |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. |
 | `not_running` | The local node service is not running. | Start the node service before issuing requests to it. |
 | `already_running` | A node service is already running for this state. | Use the running service or stop it before starting a new instance. |

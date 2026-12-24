@@ -149,12 +149,13 @@ latchet set router off --state-dir /tmp/connector1    # refuses from the next re
 latchet set relay off                                 # stop peer-relay hosting immediately
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
+latchet set exit-node on                              # this machine's traffic through an exit node
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. A persistent node
-saves them in its state directory and keeps them across restarts. `router` and `relay` switch at once
+The six settings are `router`, `relay`, `tun`, `exit-node`, `gateway` and `local-proxy`. A persistent node
+saves them in its state directory and keeps them across restarts. `router`, `relay` and `exit-node` switch at once
 without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
 tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
@@ -162,17 +163,25 @@ takes a few seconds and keeps the identity of the node. If the new setting canno
 start, for example because there is no permission for TUN, the node goes back to
 the previous settings and `latchet set` prints why. `tun` and `gateway` need the
 permission the installer grants with `--tun` and `--gateway`. A setting that the
-start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
+start command (`latchet up --tun`, `--exit-node`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
 `LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
 started. With no daemon running, `latchet set` saves the setting for the next start.
 
-On a node started with `--ephemeral`, `latchet set` can change `router` and
-`relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
+`exit-node` sends the traffic of this machine that no more specific route claims
+through the router of an approved route to `0.0.0.0/0`. It is off until you turn
+it on, needs TUN mode, and works on Linux and macOS. While it is on, `latchet
+status` shows an `exit` line that names the router, or says why the exit node
+does not work. While it is off and such a route exists, `latchet routes` prints
+the command that turns it on. See
+[Recipe: send all of a machine's traffic through an exit node](recipe-full-tunnel-linux.md).
+
+On a node started with `--ephemeral`, `latchet set` can change `router`,
+`exit-node` and `relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
 startup.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
+`settings router off, tun off, exit-node off, gateway off, local-proxy off, relay on`, plus a
 `Peer relay:` line. Both `excluded_admin` and `ineligible` in JSON appear as
 `Peer relay: ineligible`. The server checks settings and network conditions.
 Sessions share spare bandwidth without a fixed cap. The daemon
@@ -209,7 +218,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.5",
+  "version": "0.2.6",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -228,10 +237,12 @@ Output of `latchet status --json`, trimmed to the fields explained below:
     "dns_address": "100.127.255.53"
   },
   "access": {"mode": "tun", "wanted": "tun"},
+  "exit_node": {"enabled": true, "state": "active", "router": "gateway1"},
   "settings": {
     "router": false,
     "relay": true,
     "tun": true,
+    "exit_node": true,
     "gateway": false,
     "local_proxy": "127.0.0.1:7378"
   },
@@ -288,6 +299,12 @@ network)`.
 `notice` is a message for the person running the node, for example that the
 node's protocol version will stop being supported. `latchet status` prints it as
 a `notice` line. It is absent when there is nothing to say.
+
+`exit_node.enabled` is the `exit-node` setting and `exit_node.state` what happens:
+`off`; `active` when this machine's traffic goes through `router`; `partial` when
+another VPN or proxy app takes some of it; `no_route` when no approved exit route
+names this node; `not_working` otherwise. `reason` says why for the last three.
+With `off`, `router` names the exit node this machine could use, if there is one.
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -686,7 +703,7 @@ file (see
 
 `doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
 `services`, and optional `connect:<node>:<port>` checks, plus `routes`/`router`,
-`tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
+`exit-node`, `tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
 (exit status 1 on failure; see [The checks](../troubleshooting.md#the-checks-latchet-doctor---json-runs)):
 
 ```json
@@ -716,7 +733,7 @@ latchet policy draft-check latchet-policy.json --json  # validate draft, run sel
 cat latchet-policy.json | latchet policy draft-check - --json
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. For authoritative network-wide evaluation without creating a proposal, use the hosted `GET /api/v1/orgs/{org}/networks/{network}/policy/explain` and `POST /api/v1/orgs/{org}/networks/{network}/policy/draft-check` endpoints with a `read` API token.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`; it prints `widening: unknown` unless it observes added access, declared routes, or public ingress locally. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
 ## Uninstall
 

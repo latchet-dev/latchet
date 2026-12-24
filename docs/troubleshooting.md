@@ -191,8 +191,8 @@ Run `latchet doctor --connect <peer>:<port>` and check:
   the ports the policy denies and fails only for the other errors.
 * Run `latchet policy explain <src> <dst> tcp:<port>` (add `--json` for structured output) to inspect the allow verdict, port publication status, route details, and reason from this node's network map. This check is advisory and covers only peers and routes visible to this node.
 * Check the active policy rules on the **Access** tab of the panel at
-  <https://app.latchet.dev>, call the hosted read-only `GET /api/v1/orgs/{org}/networks/{network}/policy/explain` endpoint with a `read` token, or, on a self-hosted control host, run
-  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`. To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
+  <https://app.latchet.dev> (or, on a self-hosted control host, run
+  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`). To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
 
 ### Join key expired, invalid, or already used
 
@@ -290,10 +290,9 @@ changes.
 **How to confirm.** Run `latchet doctor --json`, `latchet events --json`, and
 `latchet policy explain <src> <dst> tcp:<port> --json` (advisory for this node's
 local network map). For the authoritative network-wide view, check the network's
-rules on the **Access** tab of the panel, call `GET /api/v1/orgs/{org}/networks/{network}/policy/explain`,
-or, on a self-hosted server, ask the operator to run
-`latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>` for the access you
-meant.
+rules on the **Access** tab of the panel (or, on a self-hosted server, ask the
+operator to run `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`
+for the access you meant).
 
 **What to do.** Ask an administrator whether the network allows that operation
 for this node. Do not work around a denial by opening a local port or a tunnel.
@@ -1265,6 +1264,29 @@ traffic through this node but its router role is off.
 
 **What to do.** Run `latchet set router on` on the node, with no restart, if it is
 meant to be a connector, or ask the administrator to change the policy if it is not.
+
+### exit-node
+
+**When it appears.** While the `exit-node` setting is on. It carries the same
+sentence `latchet status` shows on its `exit` line.
+
+**How to confirm.** Run `latchet doctor --json`; `ok` names the router that carries
+this machine's traffic. A `warn` says why the exit node carries none or only a part of it.
+
+**What to do.** Follow the reason in the check:
+
+- No approved exit route: ask the administrator to approve a route to `0.0.0.0/0`
+  whose `src` names this node.
+- The router is not reachable or does not forward: start it, or run
+  `latchet set router on` on it.
+- TUN mode is off: run `latchet set tun on`.
+- Another VPN or proxy app takes the traffic: turn off its full tunnel or TUN mode.
+  Latchet does not change routes of other programs.
+- The daemon could not mark its own connections: it needs `CAP_NET_ADMIN`. For the
+  service on Linux, run the install script again with `--tun`.
+
+To use this machine's own connection instead, run `latchet set exit-node off`. See
+[Send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
 
 ### tun-access
 
