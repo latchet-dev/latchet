@@ -293,7 +293,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         peers.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-        self.assemble(self_node, peers, map_relays, material)
+        self.assemble(self_node, peers, map_relays, material, true)
     }
 
     /// Wraps a receiver's peer list into its whole map and validates it.
@@ -303,6 +303,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         peers: Vec<Peer>,
         map_relays: Vec<Relay>,
         material: MapCredentials,
+        include_names: bool,
     ) -> Result<Netmap, ErrorObject> {
         let mut self_tags = self_node.tags.to_vec();
         self_tags.sort();
@@ -323,7 +324,11 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         let routes_in = self.inputs.compiled.routes_in_for(self_node.id).to_vec();
-        let names = visible_names(self.inputs.names, self_node.id, &self_tags, &peers);
+        let names = if include_names {
+            visible_names(self.inputs.names, self_node.id, &self_tags, &peers)
+        } else {
+            Vec::new()
+        };
         let ticket_mh = material
             .relay_ticket
             .decoded_payload()

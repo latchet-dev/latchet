@@ -1280,3 +1280,526 @@ mod sharing {
         assert!(delivery(11, 5, &request(15)).is_some());
     }
 }
+
+mod shared_names {
+    use super::*;
+    use latchet_policy::{compile, NodeInfo};
+    use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+    use latchet_proto::names::{NameDef, NameSource, NameTarget, MAX_NAME_TARGETS};
+    use latchet_proto::netmap::RelayTicketPayload;
+    use latchet_proto::policy::PolicyDocument;
+
+    const NOW: u64 = 1_760_000_000;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct TestNode {
+        id: NodeId,
+        name: NodeName,
+        tags: Vec<Tag>,
+        offers: Offers,
+    }
+
+    impl NodeSource for TestNode {
+        fn netmap_node(&self) -> NodeRecord<'_> {
+            NodeRecord {
+                id: self.id,
+                name: &self.name,
+                tags: &self.tags,
+                expires_at: None,
+                endpoints: &[],
+                home_relay: None,
+                services: &[],
+                online: true,
+                paused: false,
+                offers: &self.offers,
+            }
+        }
+    }
+
+    fn key(byte: u8) -> NodeId {
+        let mut bytes = [0u8; 32];
+        bytes[0] = byte;
+        bytes[31] = byte;
+        NodeId::from_bytes(bytes)
+    }
+
+    fn make_node(byte: u8, name: &str, tags: &[&str]) -> TestNode {
+        TestNode {
+            id: key(byte),
+            name: NodeName::parse(name).unwrap(),
+            tags: tags.iter().map(|t| Tag::parse(t).unwrap()).collect(),
+            offers: Offers::default(),
+        }
+    }
+
+    fn credentials(network: NetworkId, node: NodeId) -> MapCredentials {
+        let payload = RelayTicketPayload::new(node, network, NOW + 3600);
+        MapCredentials {
+            relay_ticket: RelayTicket::from_raw(&serde_json::to_vec(&payload).unwrap(), &[0u8; 64]),
+            server_key_next: None,
+            route_standby: false,
+        }
+    }
+
+    fn decode_push(push: &NetmapPush) -> Netmap {
+        let mut decoder = latchet_proto::control::FrameDecoder::new();
+        for frame in &push.frames {
+            decoder.push(frame).unwrap();
+        }
+        let bytes = decoder.next_frame().unwrap().unwrap();
+        match PushEvent::decode(&bytes).unwrap() {
+            PushEvent::Netmap(map) => {
+                map.validate().unwrap();
+                *map
+            }
+            other => panic!("expected netmap, got {other:?}"),
+        }
+    }
+
+    fn assert_full_parity(
+        ctx: &NetmapContext<'_, TestNode>,
+        shared: &SharedPeers,
+        network: NetworkId,
+        receivers: &[NodeId],
+    ) {
+        for &receiver in receivers {
+            let expected = ctx
+                .push_full(receiver, credentials(network, receiver))
+                .unwrap();
+            let actual = ctx
+                .push_full_shared(shared, receiver, credentials(network, receiver))
+                .unwrap();
+            assert_eq!(
+                actual.frames, expected.frames,
+                "wire frames diverged for receiver {receiver}"
+            );
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(actual.version, expected.version);
+            let decoded = decode_push(&actual);
+            let expected_map = decode_push(&expected);
+            assert_eq!(decoded, expected_map);
+        }
+    }
+
+    #[test]
+    fn shared_names_match_push_full_across_classes_tags_and_target_caps() {
+        let network = NetworkId::from_slice(&[0x42; 16]).unwrap();
+        let net = Network {
+            id: network,
+            suffix: "latchet.internal".to_owned(),
+        };
+
+        // Build 3 classes:
+        // - `client`: outbound to `db` only (no intra-class outbound).
+        //   Includes keys sorting before (0x01), between (0x55), and after (0xff)
+        //   the 10 `db` nodes (0x20..=0x29) to exercise MAX_NAME_TARGETS truncation.
+        // - `db`: 10 nodes with `allow_in` from `client` and `app`, no `allow_out`
+        //   to `client`, and no intra-class outbound.
+        // - `app`: intra-class outbound (`app -> app`) and outbound to `db`.
+        // - `isolated`: no policy rules at all (sees only self).
+        let mut nodes = vec![
+            make_node(0x01, "client-low", &["client", "pool", "client-self"]),
+            make_node(0x25, "client-mid", &["client", "pool"]),
+            make_node(0xff, "client-high", &["client", "pool"]),
+            make_node(0x10, "app-1", &["app", "pool"]),
+            make_node(0x11, "app-2", &["app", "pool"]),
+            make_node(0x12, "app-3", &["app"]),
+            make_node(0xfe, "isolated", &["alone"]),
+        ];
+        for i in 0..10u8 {
+            nodes.push(make_node(
+                0x20 + i * 2,
+                &format!("db-{i:02}"),
+                &["db", "pool"],
+            ));
+        }
+
+        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {"src": ["tag:client"], "dst": ["tag:db"], "ports": ["tcp:5432"]},
+                {"src": ["tag:app"], "dst": ["tag:app"], "ports": ["tcp:8080"]},
+                {"src": ["tag:app"], "dst": ["tag:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }))
+        .unwrap();
+        let infos: Vec<NodeInfo> = nodes
+            .iter()
+            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
+            .collect();
+        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
+        let index: HashMap<NodeId, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, n)| (n.id, pos))
+            .collect();
+
+        // Unsorted definitions covering tag-based, node-based, mixed, self-only,
+        // unreachable (omitted), and >MAX_NAME_TARGETS sets.
+        let names = vec![
+            NameDef {
+                name: "z-pool.example.com".to_owned(),
+                targets: vec![NameSource::Tag {
+                    tag: Tag::parse("pool").unwrap(),
+                }],
+            },
+            NameDef {
+                name: "a-db.example.com".to_owned(),
+                targets: vec![NameSource::Tag {
+                    tag: Tag::parse("db").unwrap(),
+                }],
+            },
+            NameDef {
+                name: "only-client-low.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x01) }],
+            },
+            NameDef {
+                name: "only-client-tag.example.com".to_owned(),
+                targets: vec![NameSource::Tag {
+                    tag: Tag::parse("client-self").unwrap(),
+                }],
+            },
+            NameDef {
+                name: "mixed.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Node { key: key(0x10) },
+                    NameSource::Node { key: key(0x20) },
+                    NameSource::Tag {
+                        tag: Tag::parse("alone").unwrap(),
+                    },
+                ],
+            },
+            NameDef {
+                name: "ghost.example.com".to_owned(),
+                targets: vec![NameSource::Tag {
+                    tag: Tag::parse("missing").unwrap(),
+                }],
+            },
+        ];
+
+        let ctx = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 5,
+                now: NOW,
+                lock: None,
+                names: &names,
+            },
+        );
+
+        let all_ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let shared = SharedPeers::new();
+        assert_full_parity(&ctx, &shared, network, &all_ids);
+        assert!(
+            shared.cached_bytes() > 0,
+            "push_full_shared must populate SharedPeers when names are present"
+        );
+
+        // Run again in reverse order so a different node founds each class.
+        let reversed: Vec<NodeId> = all_ids.iter().copied().rev().collect();
+        let shared_rev = SharedPeers::new();
+        assert_full_parity(&ctx, &shared_rev, network, &reversed);
+        assert!(shared_rev.cached_bytes() > 0);
+
+        // Verify key edge-case semantics directly on decoded maps:
+        // 1. client-low (0x01) merges itself at index 0 of z-pool and stays capped at 8.
+        let low_map = decode_push(
+            &ctx.push_full_shared(&shared, key(0x01), credentials(network, key(0x01)))
+                .unwrap(),
+        );
+        let low_pool = low_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "z-pool.example.com")
+            .unwrap();
+        assert_eq!(low_pool.targets.len(), MAX_NAME_TARGETS);
+        assert_eq!(low_pool.targets[0], NameTarget::Node { key: key(0x01) });
+        assert!(low_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "only-client-low.example.com"
+                && e.targets == [NameTarget::Node { key: key(0x01) }]));
+        assert!(low_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "only-client-tag.example.com"
+                && e.targets == [NameTarget::Node { key: key(0x01) }]));
+
+        // 2. client-high (0xff) sorts after the 8th db target, so it is truncated out.
+        let high_map = decode_push(
+            &ctx.push_full_shared(&shared, key(0xff), credentials(network, key(0xff)))
+                .unwrap(),
+        );
+        let high_pool = high_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "z-pool.example.com")
+            .unwrap();
+        assert_eq!(high_pool.targets.len(), MAX_NAME_TARGETS);
+        assert!(!high_pool
+            .targets
+            .contains(&NameTarget::Node { key: key(0xff) }));
+
+        // 3. db-00 has only inbound allow_in from clients/apps and no allow_out,
+        //    so z-pool resolves solely to db-00 itself.
+        let db_map = decode_push(
+            &ctx.push_full_shared(&shared, key(0x20), credentials(network, key(0x20)))
+                .unwrap(),
+        );
+        let db_pool = db_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "z-pool.example.com")
+            .unwrap();
+        assert_eq!(db_pool.targets, [NameTarget::Node { key: key(0x20) }]);
+
+        // 4. When no custom name matches any visible node, `names` is omitted on the wire.
+        let empty_names = [NameDef {
+            name: "ghost.example.com".to_owned(),
+            targets: vec![NameSource::Tag {
+                tag: Tag::parse("missing").unwrap(),
+            }],
+        }];
+        let empty_ctx = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 6,
+                now: NOW,
+                lock: None,
+                names: &empty_names,
+            },
+        );
+        let empty_shared = SharedPeers::new();
+        assert_full_parity(&empty_ctx, &empty_shared, network, &all_ids);
+        let map = decode_push(
+            &empty_ctx
+                .push_full_shared(&empty_shared, key(0x01), credentials(network, key(0x01)))
+                .unwrap(),
+        );
+        assert_eq!(map.names, None);
+    }
+
+    #[test]
+    fn continue_from_reuses_peer_slots_without_stale_custom_names() {
+        let network = NetworkId::from_slice(&[0x43; 16]).unwrap();
+        let net = Network {
+            id: network,
+            suffix: "latchet.internal".to_owned(),
+        };
+        let nodes = vec![
+            make_node(0x01, "alpha", &["web"]),
+            make_node(0x02, "beta", &["web", "canary"]),
+            make_node(0x03, "gamma", &["db"]),
+        ];
+        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+            "rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }))
+        .unwrap();
+        let infos: Vec<NodeInfo> = nodes
+            .iter()
+            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
+            .collect();
+        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
+        let index: HashMap<NodeId, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, n)| (n.id, pos))
+            .collect();
+        let all_ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+
+        let names_v1 = vec![NameDef {
+            name: "app.example.com".to_owned(),
+            targets: vec![NameSource::Tag {
+                tag: Tag::parse("web").unwrap(),
+            }],
+        }];
+        let ctx_v1 = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 1,
+                now: NOW,
+                lock: None,
+                names: &names_v1,
+            },
+        );
+        let shared_v1 = SharedPeers::new();
+        assert_full_parity(&ctx_v1, &shared_v1, network, &all_ids);
+        assert!(shared_v1.cached_bytes() > 0);
+
+        // Snapshot 2 updates custom names while compiled policy, relays, lock,
+        // and node records stay unchanged.
+        let names_v2 = vec![
+            NameDef {
+                name: "app.example.com".to_owned(),
+                targets: vec![NameSource::Tag {
+                    tag: Tag::parse("canary").unwrap(),
+                }],
+            },
+            NameDef {
+                name: "db.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x03) }],
+            },
+        ];
+        let ctx_v2 = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 2,
+                now: NOW,
+                lock: None,
+                names: &names_v2,
+            },
+        );
+        let shared_v2 = SharedPeers::new();
+        shared_v2.continue_from(&shared_v1, &ctx_v1, &ctx_v2, |a, b| a == b);
+        assert!(shared_v2.continues());
+        assert_full_parity(&ctx_v2, &shared_v2, network, &all_ids);
+        // Every peer slot was carried from snapshot 1, so snapshot 2 encoded
+        // zero new peer bytes while serving the updated custom names.
+        assert_eq!(shared_v2.cached_bytes(), 0);
+
+        let v2_map = decode_push(
+            &ctx_v2
+                .push_full_shared(&shared_v2, key(0x01), credentials(network, key(0x01)))
+                .unwrap(),
+        );
+        let resolved: Vec<(&str, Vec<NodeId>)> = v2_map
+            .names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.targets.iter().map(|t| t.node()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                ("app.example.com", vec![key(0x02)]),
+                ("db.example.com", vec![key(0x03)]),
+            ]
+        );
+
+        // Snapshot 3 removes all custom names: peer slots still carry forward
+        // and the wire map omits `names`.
+        let ctx_v3 = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 3,
+                now: NOW,
+                lock: None,
+                names: &[],
+            },
+        );
+        let shared_v3 = SharedPeers::new();
+        shared_v3.continue_from(&shared_v2, &ctx_v2, &ctx_v3, |a, b| a == b);
+        assert!(shared_v3.continues());
+        assert_full_parity(&ctx_v3, &shared_v3, network, &all_ids);
+        assert_eq!(shared_v3.cached_bytes(), 0);
+        let v3_map = decode_push(
+            &ctx_v3
+                .push_full_shared(&shared_v3, key(0x01), credentials(network, key(0x01)))
+                .unwrap(),
+        );
+        assert_eq!(v3_map.names, None);
+    }
+
+    #[test]
+    fn shared_names_rejects_invalid_names_like_push_full() {
+        let network = NetworkId::from_slice(&[0x44; 16]).unwrap();
+        let net = Network {
+            id: network,
+            suffix: "latchet.internal".to_owned(),
+        };
+        let nodes = vec![
+            make_node(0x01, "alpha", &["web"]),
+            make_node(0x02, "beta", &["web"]),
+        ];
+        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+            "rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }))
+        .unwrap();
+        let infos: Vec<NodeInfo> = nodes
+            .iter()
+            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
+            .collect();
+        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
+        let index: HashMap<NodeId, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, n)| (n.id, pos))
+            .collect();
+        let dup_names = vec![
+            NameDef {
+                name: "dup.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x01) }],
+            },
+            NameDef {
+                name: "dup.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x02) }],
+            },
+        ];
+        let ctx = NetmapContext::new(
+            &nodes,
+            &index,
+            MapInputs {
+                relays: &[],
+                network: &net,
+                compiled: &compiled,
+                version: 1,
+                now: NOW,
+                lock: None,
+                names: &dup_names,
+            },
+        );
+        let shared = SharedPeers::new();
+        let expected_err = ctx
+            .push_full(key(0x01), credentials(network, key(0x01)))
+            .unwrap_err();
+        let actual_err = ctx
+            .push_full_shared(&shared, key(0x01), credentials(network, key(0x01)))
+            .unwrap_err();
+        assert_eq!(actual_err.code, expected_err.code);
+        assert_eq!(actual_err.message, expected_err.message);
+    }
+}
