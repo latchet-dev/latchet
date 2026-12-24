@@ -334,6 +334,11 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
+    /// Read-only policy diagnostics from this node's network map.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
     /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
     /// A persistent node keeps settings across restarts. On an ephemeral node,
@@ -621,6 +626,31 @@ pub enum ForwardAction {
         /// The ports are UDP ports.
         #[arg(long)]
         udp: bool,
+    },
+}
+
+/// The read-only policy diagnostic subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Explain whether this node's network map allows an access and whether the port is published.
+    Explain {
+        /// Source node name, "self", or node id.
+        #[arg(value_name = "SRC")]
+        src: String,
+        /// Destination node name, "self", node id, or routed target.
+        #[arg(value_name = "DST")]
+        dst: String,
+        /// Port to check, such as tcp:5432, udp:53, or icmp.
+        #[arg(value_name = "PORT")]
+        port: String,
+    },
+    /// Validate a policy draft and diff it against this node's network map.
+    ///
+    /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
+    DraftCheck {
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
     },
 }
 
@@ -1967,6 +1997,33 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
+        Command::Policy { action } => match action {
+            PolicyCommand::Explain { src, dst, port } => {
+                let view: crate::policy::ExplainView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::PolicyExplain,
+                    json!({ "src": src, "dst": dst, "port": port }),
+                )
+                .await?;
+                print_policy_explain(json, &view);
+                Ok(ExitCode::SUCCESS)
+            }
+            PolicyCommand::DraftCheck { file } => {
+                let policy = read_policy_draft_input(file.as_deref())?;
+                let view: crate::policy::DraftCheckView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::PolicyDraftCheck,
+                    json!({ "policy": policy }),
+                )
+                .await?;
+                print_policy_draft_check(json, &view);
+                Ok(if view.valid {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+        },
         Command::Audit { command } => match command {
             AuditCommand::Verify {
                 dir,
@@ -4064,6 +4121,233 @@ fn print_routes(json: bool, routes: &[RouteView]) {
     }
 }
 
+/// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
+const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    use std::io::Read as _;
+
+    let from_stdin = file.is_none() || file == Some(Path::new("-"));
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    if from_stdin {
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read policy draft from standard input: {error}."),
+                )
+                .with_hint("Pass a readable JSON file path or pipe the policy document on stdin.")
+            })?;
+    } else {
+        let path = file.expect("checked non-stdin file");
+        let handle = std::fs::File::open(path).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not open {}: {error}.", path.display()),
+            )
+            .with_hint("Check the file path and permissions, or pass `-` to read from stdin.")
+        })?;
+        handle
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read {}: {error}.", path.display()),
+                )
+                .with_hint("Check that the path is a readable file.")
+            })?;
+    }
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The policy draft is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON policy document."));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The policy draft input is empty.",
+        )
+        .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
+    }
+    serde_json::from_slice::<Value>(bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The policy draft is not valid JSON: {error}."),
+        )
+        .with_hint("Fix the JSON syntax and run `latchet policy draft-check` again.")
+    })
+}
+
+fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let verdict = match view.allowed {
+        Some(true) => "allowed",
+        Some(false) => "denied",
+        None => "unknown",
+    };
+    match view.direction.as_deref() {
+        Some(direction) => {
+            let _ = writeln!(out, "verdict: {verdict} ({direction})");
+        }
+        None => {
+            let _ = writeln!(out, "verdict: {verdict}");
+        }
+    }
+    let _ = writeln!(out, "query: {} -> {} {}", view.src, view.dst, view.port);
+    if let Some(published) = view.published {
+        let _ = writeln!(out, "published: {}", if published { "yes" } else { "no" });
+    }
+    if let Some(route) = view.route.as_deref() {
+        match view.via.as_deref() {
+            Some(via) => {
+                let _ = writeln!(out, "route: {route} (via {via})");
+            }
+            None => {
+                let _ = writeln!(out, "route: {route}");
+            }
+        }
+    }
+    let _ = writeln!(out, "reason: {}", view.reason);
+    let _ = writeln!(out, "map version: {}", view.map_version);
+    out
+}
+
+fn print_policy_explain(json: bool, view: &crate::policy::ExplainView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_explain(view));
+}
+
+fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
+    let widening = match view.widening {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let _ = writeln!(out, "widening: {widening}");
+    let _ = writeln!(out, "scope: {}", view.diff.scope);
+    if !view.errors.is_empty() {
+        let _ = writeln!(out, "errors:");
+        for error in &view.errors {
+            let _ = writeln!(out, "  - {error}");
+        }
+    }
+    if !view.tests.is_empty() {
+        let passed = view
+            .tests
+            .iter()
+            .filter(|test| test.passed == Some(true) && test.pairs > 0)
+            .count();
+        let unmatched = view
+            .tests
+            .iter()
+            .filter(|test| test.passed.is_none() || test.pairs == 0)
+            .count();
+        if unmatched > 0 {
+            let _ = writeln!(
+                out,
+                "tests: {passed}/{} passed ({unmatched} matched no pair)",
+                view.tests.len()
+            );
+        } else {
+            let _ = writeln!(out, "tests: {passed}/{} passed", view.tests.len());
+        }
+        for test in &view.tests {
+            let status = match test.passed {
+                Some(true) if test.pairs > 0 => "pass",
+                Some(false) => "fail",
+                _ => "unmatched",
+            };
+            let _ = write!(
+                out,
+                "  [{status}] {} -> {} {} (expect {}, {} pairs)",
+                test.src, test.dst, test.port, test.expect, test.pairs
+            );
+            if let Some(note) = test.note.as_deref() {
+                let _ = write!(out, " -- {note}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    let truncated = if view.diff.truncated {
+        " (truncated)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "diff: +{} -{}{truncated}",
+        view.diff.added.len(),
+        view.diff.removed.len()
+    );
+    for entry in &view.diff.added {
+        let _ = writeln!(
+            out,
+            "  + {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    for entry in &view.diff.removed {
+        let _ = writeln!(
+            out,
+            "  - {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    if !view.routes.is_empty() {
+        let _ = writeln!(out, "routes:");
+        for route in &view.routes {
+            let _ = writeln!(out, "  - {route}");
+        }
+    }
+    if !view.endpoints.is_empty() {
+        let _ = writeln!(out, "endpoints:");
+        for endpoint in &view.endpoints {
+            let _ = writeln!(out, "  - {endpoint}");
+        }
+    }
+    if !view.notes.is_empty() {
+        let _ = writeln!(out, "notes:");
+        for note in &view.notes {
+            let _ = writeln!(out, "  - {note}");
+        }
+    }
+    out
+}
+
+fn print_policy_draft_check(json: bool, view: &crate::policy::DraftCheckView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_draft_check(view));
+}
+
 fn print_proxy(json: bool, view: &ProxyView) {
     if json {
         print_json(view);
@@ -5348,5 +5632,202 @@ mod tests {
         assert!(!timeout.hint.contains("deadline"), "{}", timeout.hint);
         let limited = without_false_promise(ErrorObject::from_code(ErrorCode::RateLimited));
         assert!(!limited.hint.contains("automatically"), "{}", limited.hint);
+    }
+
+    #[test]
+    fn policy_subcommands_parse_explain_and_draft_check() {
+        let explain = Cli::try_parse_from([
+            "latchet", "policy", "explain", "api", "db", "tcp:5432", "--json",
+        ])
+        .expect("policy explain");
+        assert!(explain.json);
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+            } => {
+                assert_eq!(src, "api");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_file = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "latchet-policy.json",
+            "--json",
+        ])
+        .expect("policy draft-check file");
+        assert!(draft_file.json);
+        match draft_file.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_dash =
+            Cli::try_parse_from(["latchet", "policy", "draft-check", "-"]).expect("dash stdin");
+        match draft_dash.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_stdin =
+            Cli::try_parse_from(["latchet", "policy", "draft-check"]).expect("omitted stdin");
+        match draft_stdin.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert!(file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_draft_bytes_rejects_empty_invalid_and_oversized_inputs() {
+        let valid = parse_policy_draft_bytes(br#"{"rules":[]}"#).expect("valid json");
+        assert_eq!(valid, json!({"rules": []}));
+
+        let empty = parse_policy_draft_bytes(b"   \n\t ").expect_err("empty");
+        assert_eq!(empty.code, ErrorCode::InvalidArgument);
+
+        let malformed = parse_policy_draft_bytes(b"{not json").expect_err("malformed");
+        assert_eq!(malformed.code, ErrorCode::InvalidArgument);
+
+        let oversized = vec![b' '; MAX_POLICY_DRAFT_BYTES + 1];
+        let err = parse_policy_draft_bytes(&oversized).expect_err("oversized");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn policy_human_and_json_views_are_concise_and_stable() {
+        let explain = crate::policy::ExplainView {
+            src: String::from("api"),
+            dst: String::from("db"),
+            port: String::from("tcp:5432"),
+            allowed: Some(true),
+            direction: Some(String::from("out")),
+            published: Some(false),
+            reason: String::from(
+                "Policy allows api to reach db on tcp:5432, but db does not publish tcp:5432.",
+            ),
+            route: None,
+            via: None,
+            map_version: 7,
+        };
+        let rendered = format_policy_explain(&explain);
+        assert!(rendered.contains("verdict: allowed (out)"), "{rendered}");
+        assert!(rendered.contains("published: no"), "{rendered}");
+        assert!(rendered.contains("map version: 7"), "{rendered}");
+        let encoded = serde_json::to_value(&explain).expect("encode explain");
+        assert_eq!(encoded["allowed"], json!(true));
+        assert_eq!(encoded["published"], json!(false));
+        assert_eq!(encoded["map_version"], json!(7));
+        assert!(encoded.get("route").is_none());
+
+        let draft = crate::policy::DraftCheckView {
+            valid: false,
+            errors: vec![String::from("test 0 failed")],
+            tests: vec![
+                crate::policy::DraftTestView {
+                    index: 0,
+                    src: String::from("node:api"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("deny"),
+                    passed: Some(false),
+                    pairs: 1,
+                    note: None,
+                },
+                crate::policy::DraftTestView {
+                    index: 1,
+                    src: String::from("node:other"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("allow"),
+                    passed: None,
+                    pairs: 0,
+                    note: Some(String::from(
+                        "No visible node matches one of the selectors.",
+                    )),
+                },
+            ],
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: vec![crate::policy::DiffEntryView {
+                    src: String::from("api"),
+                    dst: String::from("db"),
+                    ports: vec![String::from("tcp:5432")],
+                }],
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: Some(true),
+            routes: vec![String::from(
+                "corp: via node:router, src [node:api], targets [10.0.0.0/8], ports [tcp:443]",
+            )],
+            endpoints: Vec::new(),
+            notes: vec![String::from("advisory local netmap scope")],
+        };
+        let rendered = format_policy_draft_check(&draft);
+        assert!(rendered.contains("valid: no"), "{rendered}");
+        assert!(rendered.contains("widening: yes"), "{rendered}");
+        assert!(
+            rendered.contains("tests: 0/2 passed (1 matched no pair)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[fail] node:api -> node:db"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[unmatched] node:other -> node:db"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("+ api -> db: tcp:5432"), "{rendered}");
+        assert!(rendered.contains("routes:\n  - corp:"), "{rendered}");
+        assert!(
+            rendered.contains("advisory local netmap scope"),
+            "{rendered}"
+        );
+        let encoded = serde_json::to_value(&draft).expect("encode draft");
+        assert_eq!(encoded["valid"], json!(false));
+        assert_eq!(encoded["widening"], json!(true));
+        assert_eq!(encoded["tests"][1]["passed"], json!(null));
+        assert_eq!(encoded["routes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(encoded["diff"]["added"][0]["src"], json!("api"));
+
+        let unknown_widening = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: None,
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+        };
+        let rendered_unknown = format_policy_draft_check(&unknown_widening);
+        assert!(
+            rendered_unknown.contains("widening: unknown"),
+            "{rendered_unknown}"
+        );
+        let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
+        assert_eq!(encoded_unknown["widening"], json!(null));
     }
 }
