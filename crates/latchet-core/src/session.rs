@@ -61,7 +61,7 @@ use latchet_proto::varint;
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
@@ -1075,6 +1075,7 @@ pub(crate) struct ConnectionState {
     udp_flows: Mutex<UdpFlows>,
     udp_tx: Mutex<()>,
     udp_receive_budget: Arc<Semaphore>,
+    udp_flush: mpsc::Sender<oneshot::Sender<()>>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     peer: Option<NodeId>,
     next_flow_id: AtomicU64,
@@ -1115,11 +1116,12 @@ impl Drop for DialGuard {
 impl ConnectionState {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_udp_reporter(None, Arc::default())
+        Self::with_udp_reporter(None, Arc::default(), mpsc::channel(1).0)
     }
     fn with_udp_reporter(
         peer: Option<NodeId>,
         udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
+        udp_flush: mpsc::Sender<oneshot::Sender<()>>,
     ) -> Self {
         Self {
             stale: AtomicBool::new(false),
@@ -1129,6 +1131,7 @@ impl ConnectionState {
             udp_flows: Mutex::new(UdpFlows::default()),
             udp_tx: Mutex::new(()),
             udp_receive_budget: Arc::new(Semaphore::new(MAX_QUEUED_UDP_BYTES)),
+            udp_flush,
             udp_drop_reporter,
             peer,
             next_flow_id: AtomicU64::new(0),
@@ -1201,6 +1204,19 @@ impl ConnectionState {
             assembly: RxFlow::default(),
         });
         true
+    }
+
+    /// Waits until the connection task has routed every datagram QUIC already
+    /// received.
+    ///
+    /// The end of an association wakes another task than the datagrams that
+    /// arrived before it, so releasing the flow at once can discard them.
+    async fn flush_datagrams(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.udp_flush.send(done).await.is_ok() {
+            // An error means the request was served or the connection ended.
+            let _ = flushed.await;
+        }
     }
 
     fn remove_flow(&self, dialed: bool, flow_id: u64) {
@@ -2808,12 +2824,14 @@ impl Inner {
             }
         }
         let replaced = connections.remove(&peer);
+        let (udp_flush, flushes) = mpsc::channel(1);
         let state = Arc::new(ConnectionState::with_udp_reporter(
             Some(NodeId::from_bytes(peer)),
             self.udp_drop_reporter.clone(),
+            udp_flush,
         ));
         let keepalive = self.spawn_keepalive(conn.clone(), state.clone());
-        let task = self.spawn_connection_task(conn.clone(), state.clone());
+        let task = self.spawn_connection_task(conn.clone(), state.clone(), flushes);
         connections.insert(
             peer,
             ConnEntry {
@@ -2839,9 +2857,10 @@ impl Inner {
         self: &Arc<Self>,
         conn: PeerConn,
         state: Arc<ConnectionState>,
+        flushes: mpsc::Receiver<oneshot::Sender<()>>,
     ) -> JoinHandle<()> {
         let inner = self.clone();
-        self.spawn_on_plane(async move { inner.connection_task(conn, state).await })
+        self.spawn_on_plane(async move { inner.connection_task(conn, state, flushes).await })
     }
 
     /// Runs a session task on the layer's data plane when there is one,
@@ -2874,10 +2893,16 @@ impl Inner {
     /// The keepalive runs in its own task on purpose: awaiting a PING echo here
     /// would stop this task from accepting streams, and if both peers did that at
     /// the same moment neither would ever answer the other's PING.
-    async fn connection_task(self: Arc<Self>, conn: PeerConn, state: Arc<ConnectionState>) {
+    async fn connection_task(
+        self: Arc<Self>,
+        conn: PeerConn,
+        state: Arc<ConnectionState>,
+        mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+    ) {
         let peer = conn.peer();
         let datagrams = conn.max_datagram_size().is_some();
         let mut deadline = None;
+        let mut flush = None;
         loop {
             if self.refuses_new_work() || state.closed.load(Ordering::Acquire) {
                 break;
@@ -2911,6 +2936,10 @@ impl Inner {
                         break;
                     }
                 },
+                // Answered one pass after it was taken: a datagram may have
+                // arrived between finding none above and taking the request.
+                _ = std::future::ready(()), if flush.is_some() => flush = None,
+                request = flushes.recv() => flush = request,
             }
         }
         state.closed.store(true, Ordering::Release);
@@ -5339,10 +5368,17 @@ impl UdpAssociation {
         }
         let mut cancel = self.shared.cancel.subscribe();
         let mut incoming = self.incoming.lock().await;
-        tokio::select! {
-            payload = incoming.recv() => payload.map(|packet| packet.payload),
-            _ = cancelled(&mut cancel) => None,
-        }
+        let packet = tokio::select! {
+            packet = incoming.recv() => packet,
+            // The peer may close right after its last datagram. What already
+            // arrived still belongs to the application, unless the
+            // association was revoked or closed here.
+            _ = cancelled(&mut cancel) => match self.shared.failure() {
+                Some(_) => None,
+                None => incoming.try_recv().ok(),
+            },
+        };
+        packet.map(|packet| packet.payload)
     }
 
     /// End the association now; the peer learns that the flow is gone.
@@ -5572,13 +5608,23 @@ fn spawn_udp_lifetime(
             tokio::select! {
                 biased;
                 _ = cancelled(&mut cancel) => {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    // QUIC writes a reset ahead of queued DATAGRAMs but a FIN
+                    // after them. A reset here would make the peer discard
+                    // what the application sent just before it closed.
+                    if shared.failure() == Some(StreamFailure::Closed) {
+                        let _ = send.finish();
+                    } else {
+                        let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    }
                     let _ = recv.stop(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
                     break;
                 }
                 read = recv.read(&mut discard) => match read {
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        state.flush_datagrams().await;
+                        break;
+                    }
                 },
             }
         }
@@ -5641,7 +5687,13 @@ fn spawn_udp_via(
                 // both end the association.
                 read = recv.read(&mut discard) => match read {
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        state.flush_datagrams().await;
+                        while let Ok(payload) = incoming.try_recv() {
+                            let _ = socket.send(&payload.payload).await;
+                        }
+                        break;
+                    }
                 },
             }
         }
@@ -6256,7 +6308,7 @@ mod tests {
     /// limit, so one peer cannot make the node allocate without bound.
     #[tokio::test]
     async fn the_udp_flow_table_is_bounded() {
-        let state = ConnectionState::with_udp_reporter(None, Arc::default());
+        let state = ConnectionState::new();
         let (sender, _receiver) = mpsc::channel(1);
         for flow in 0..MAX_UDP_ASSOCIATIONS as u64 {
             assert!(state.insert_flow(false, flow, sender.clone()));
@@ -6274,7 +6326,11 @@ mod tests {
         let reporter: UdpDropReporter = Arc::new(move |reason, _, _| {
             reported.send(reason).unwrap();
         });
-        let state = ConnectionState::with_udp_reporter(None, Arc::new(OnceLock::from(reporter)));
+        let state = ConnectionState::with_udp_reporter(
+            None,
+            Arc::new(OnceLock::from(reporter)),
+            mpsc::channel(1).0,
+        );
         let (dialed, mut dialed_rx) = mpsc::channel(1);
         let (accepted, mut accepted_rx) = mpsc::channel(1);
         assert!(state.insert_flow(true, 0, dialed));
