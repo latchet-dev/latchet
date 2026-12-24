@@ -443,13 +443,21 @@ impl TunGuard {
             .unwrap_or_default()
     }
 
-    /// Keeps what a lookup found. One that found nothing changes nothing: the
-    /// daemon still talks to the addresses it knew.
+    /// Puts what a lookup found in front of what is known. A name server may
+    /// hand out other addresses each time, and the open connection still uses
+    /// an earlier one; a lookup that found nothing changes nothing.
     fn learn_control(&self, found: Vec<Ipv4Addr>) {
-        if !found.is_empty() {
-            if let Ok(mut control) = self.control.lock() {
-                *control = found;
-            }
+        if let Ok(mut known) = self.control.lock() {
+            let mut next = found;
+            next.extend(known.iter());
+            let mut seen = Vec::new();
+            next.retain(|address| {
+                let new = !seen.contains(address);
+                seen.push(*address);
+                new
+            });
+            next.truncate(MAX_CONTROL);
+            *known = next;
         }
     }
 
@@ -559,6 +567,9 @@ impl TunGuard {
         }
     }
 }
+
+/// Most addresses of the control server kept in mind.
+const MAX_CONTROL: usize = 8;
 
 /// How long a conflict or leak must persist before it counts: a route that is
 /// being replaced or a lookup that raced with a link change shows up once and
@@ -885,6 +896,9 @@ mod tests {
         guard.learn_control(known.clone());
         guard.learn_control(Vec::new());
         assert_eq!(guard.control_addresses(), known);
+        let other = Ipv4Addr::new(203, 0, 113, 8);
+        guard.learn_control(vec![other, other]);
+        assert_eq!(guard.control_addresses(), [other, known[0]]);
     }
 
     /// A device that could not be given its IPv6 address is not checked for
