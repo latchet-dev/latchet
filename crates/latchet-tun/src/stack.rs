@@ -570,11 +570,9 @@ impl Stack {
             self.iface.poll(now, &mut device, &mut self.sockets);
         }
         self.wake.drain_into(&mut self.dirty);
-        for handle in self.dirty.drain() {
-            if !self.dirty_batch.contains(&handle) {
-                self.dirty_batch.push(handle);
-            }
-        }
+        // The first batch goes round again: the interface may have moved it.
+        self.dirty.extend(self.dirty_batch.drain(..));
+        self.dirty_batch.extend(self.dirty.drain());
         self.service_dirty_batch(now_ms);
         self.dirty_batch.clear();
         self.promote_handshakes(now_ms);
@@ -773,14 +771,6 @@ impl Stack {
             if connection.abort.try_recv().is_ok() {
                 socket.abort();
                 continue;
-            }
-
-            if connection.app_write_closed
-                && connection.tx_pending.is_none()
-                && !connection.close_sent
-            {
-                socket.close();
-                connection.close_sent = true;
             }
 
             let mut progressed = false;
@@ -2394,7 +2384,7 @@ mod tests {
         assert!(!stack.in_overlay_v4(Ipv4Addr::new(100, 64, 0, 5)));
     }
 
-    fn tcp_v4_segment(
+    fn tcp_segment(
         src: SocketAddr,
         dst: SocketAddr,
         control: smoltcp::wire::TcpControl,
@@ -2402,9 +2392,6 @@ mod tests {
         ack: Option<u32>,
         payload: &[u8],
     ) -> Vec<u8> {
-        let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (src.ip(), dst.ip()) else {
-            panic!("expected IPv4 endpoints");
-        };
         let tcp_repr = smoltcp::wire::TcpRepr {
             src_port: src.port(),
             dst_port: dst.port(),
@@ -2419,42 +2406,34 @@ mod tests {
             timestamp: None,
             payload,
         };
-        let ipv4_repr = Ipv4Repr {
-            src_addr: src_ip,
-            dst_addr: dst_ip,
-            next_header: IpProtocol::Tcp,
-            payload_len: tcp_repr.buffer_len(),
-            hop_limit: 64,
-        };
-        let mut buffer = vec![0u8; ipv4_repr.buffer_len() + tcp_repr.buffer_len()];
+        let ip_repr = smoltcp::wire::IpRepr::new(
+            src.ip().into(),
+            dst.ip().into(),
+            IpProtocol::Tcp,
+            tcp_repr.buffer_len(),
+            64,
+        );
         let checksums = ChecksumCapabilities::default();
-        {
-            let mut ip = Ipv4Packet::new_unchecked(&mut buffer[..]);
-            ipv4_repr.emit(&mut ip, &checksums);
-            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
-            tcp_repr.emit(
-                &mut tcp,
-                &IpAddress::Ipv4(src_ip),
-                &IpAddress::Ipv4(dst_ip),
-                &checksums,
-            );
-        }
+        let mut buffer = vec![0u8; ip_repr.buffer_len()];
+        ip_repr.emit(&mut buffer[..], &checksums);
+        let mut tcp = TcpPacket::new_unchecked(&mut buffer[ip_repr.header_len()..]);
+        tcp_repr.emit(&mut tcp, &src.ip().into(), &dst.ip().into(), &checksums);
         buffer
     }
 
-    fn parse_tcp_v4(packet: &[u8]) -> Option<smoltcp::wire::TcpRepr<'_>> {
-        let ip = Ipv4Packet::new_checked(packet).ok()?;
-        if ip.next_header() != IpProtocol::Tcp {
-            return None;
-        }
-        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-        smoltcp::wire::TcpRepr::parse(
-            &tcp,
-            &IpAddress::Ipv4(ip.src_addr()),
-            &IpAddress::Ipv4(ip.dst_addr()),
-            &ChecksumCapabilities::default(),
-        )
-        .ok()
+    fn parse_tcp(packet: &[u8]) -> Option<smoltcp::wire::TcpRepr<'_>> {
+        let (src, dst, payload): (IpAddress, IpAddress, _) = match packet.first()? >> 4 {
+            4 => {
+                let ip = Ipv4Packet::new_checked(packet).ok()?;
+                (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+            }
+            _ => {
+                let ip = Ipv6Packet::new_checked(packet).ok()?;
+                (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+            }
+        };
+        let tcp = TcpPacket::new_checked(payload).ok()?;
+        smoltcp::wire::TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).ok()
     }
 
     fn establish_tcp(
@@ -2464,8 +2443,18 @@ mod tests {
     ) -> (TcpFlow, SocketAddr, SocketAddr, u32, u32) {
         let local = SocketAddr::from((LOCAL_APP, local_port));
         let remote = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 5), 8000));
+        establish_tcp_between(stack, local, remote, now_ms)
+    }
+
+    fn establish_tcp_between(
+        stack: &mut Stack,
+        local: SocketAddr,
+        remote: SocketAddr,
+        now_ms: u64,
+    ) -> (TcpFlow, SocketAddr, SocketAddr, u32, u32) {
+        let local_port = local.port();
         let client_seq = 1_000 + u32::from(local_port);
-        let syn = tcp_v4_segment(
+        let syn = tcp_segment(
             local,
             remote,
             smoltcp::wire::TcpControl::Syn,
@@ -2478,7 +2467,7 @@ mod tests {
         stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
         let syn_ack = out
             .iter()
-            .filter_map(|pkt| parse_tcp_v4(pkt))
+            .filter_map(|pkt| parse_tcp(pkt))
             .find(|repr| {
                 repr.control == smoltcp::wire::TcpControl::Syn
                     && repr.dst_port == local_port
@@ -2486,7 +2475,7 @@ mod tests {
             })
             .expect("SYN-ACK");
         let peer_next_seq = syn_ack.seq_number.0 as u32 + 1;
-        let ack = tcp_v4_segment(
+        let ack = tcp_segment(
             local,
             remote,
             smoltcp::wire::TcpControl::None,
@@ -2498,6 +2487,38 @@ mod tests {
         stack.poll(now_ms, &mut |_| {});
         let flow = stack.take_tcp_flow().expect("established TcpFlow");
         (flow, local, remote, client_seq + 1, peer_next_seq)
+    }
+
+    #[tokio::test]
+    async fn ipv6_segments_reach_the_application_without_the_periodic_sweep() {
+        use tokio::io::AsyncReadExt;
+
+        let network: Ipv6Addr = "fd00:1::".parse().unwrap();
+        let config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10).with_overlay_v6(network, 64);
+        let mut stack = Stack::new(config).expect("dual-stack");
+        let local: SocketAddr = "[fd00:1::9]:41000".parse().unwrap();
+        let remote: SocketAddr = "[fd00:1::5]:8000".parse().unwrap();
+        let (mut flow, _, _, client_seq, peer_seq) =
+            establish_tcp_between(&mut stack, local, remote, 0);
+        stack.poll(1, &mut |_| {});
+
+        let segment = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Psh,
+            client_seq,
+            Some(peer_seq),
+            b"hello",
+        );
+        // Well before the first sweep, which would hide a missed mark.
+        stack.ingest(&segment, 2);
+        stack.poll(2, &mut |_| {});
+        let mut got = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(1), flow.read_exact(&mut got))
+            .await
+            .expect("the segment must be delivered by the poll that received it")
+            .expect("read");
+        assert_eq!(&got, b"hello");
     }
 
     #[tokio::test]
@@ -2531,7 +2552,7 @@ mod tests {
             stack.poll(2 + step, &mut |pkt| out.push(pkt.to_vec()));
             let mut ack_needed = false;
             for pkt in &out {
-                if let Some(repr) = parse_tcp_v4(pkt) {
+                if let Some(repr) = parse_tcp(pkt) {
                     if repr.dst_port == local.port() && !repr.payload.is_empty() {
                         received_from_stack.extend_from_slice(repr.payload);
                         peer_seq = peer_seq.wrapping_add(repr.payload.len() as u32);
@@ -2540,7 +2561,7 @@ mod tests {
                 }
             }
             if ack_needed {
-                let ack = tcp_v4_segment(
+                let ack = tcp_segment(
                     local,
                     remote,
                     smoltcp::wire::TcpControl::None,
@@ -2561,7 +2582,7 @@ mod tests {
         // so rx_pending buffers chunks beyond flow_channel_len, then drain by reading.
         let chunk = vec![0xcd; 1024];
         for i in 0..5u64 {
-            let seg = tcp_v4_segment(
+            let seg = tcp_segment(
                 local,
                 remote,
                 smoltcp::wire::TcpControl::None,
@@ -2604,7 +2625,7 @@ mod tests {
         stack.poll(2, &mut |pkt| out.push(pkt.to_vec()));
         assert!(
             out.iter().any(|pkt| {
-                parse_tcp_v4(pkt).is_some_and(|repr| repr.control == smoltcp::wire::TcpControl::Rst)
+                parse_tcp(pkt).is_some_and(|repr| repr.control == smoltcp::wire::TcpControl::Rst)
             }),
             "abort must emit a TCP RST on the next poll"
         );

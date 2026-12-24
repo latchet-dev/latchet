@@ -4209,6 +4209,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ipv6_tcp_flow_expires_when_no_other_flow_exists() {
+        let mut engine = dual_engine(Arc::new(MockHost::default()));
+        let idle = engine.config.tcp_idle_ms;
+        engine.ingest(&ipv6_tcp(app6(), remote6(), TCP_SYN, 1_000, 0, &[]), 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
+        let _ = collect(&mut engine, 999 + idle);
+        assert_eq!(engine.active_flows(), 1);
+        let _ = collect(&mut engine, 1_000 + idle);
+        assert_eq!(engine.active_flows(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_udp_flow_expires_when_no_other_flow_exists() {
+        let mut engine = dual_engine(Arc::new(MockHost::default()));
+        let idle = engine.config.udp_idle_ms;
+        let datagram = build_udp_packet(app6(), remote6(), b"idle").expect("udp6");
+        engine.ingest(&datagram, 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
+        let _ = collect(&mut engine, 999 + idle);
+        assert_eq!(engine.active_flows(), 1);
+        let _ = collect(&mut engine, 1_000 + idle);
+        assert_eq!(engine.active_flows(), 0);
+    }
+
+    #[tokio::test]
     async fn poll_at_stays_accurate_after_refresh_and_removal() {
         let host = Arc::new(MockHost::default());
         let mut config = RewriteConfig::new(NIC);
