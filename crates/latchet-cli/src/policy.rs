@@ -571,14 +571,21 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
             )
         })
         .collect::<Vec<_>>();
-    let widening =
-        (!diff.added.is_empty() || !routes.is_empty() || !endpoints.is_empty()).then_some(true);
+    let route_widens = document
+        .routes
+        .iter()
+        .any(|route| route_widens_for_self(route, map, &nodes));
+    let endpoint_widens = document
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint_widens_for_self(endpoint, map, &nodes));
+    let widening = (!diff.added.is_empty() || route_widens || endpoint_widens).then_some(true);
     let mut notes = vec![
         String::from(
             "The difference covers only this node against peers already in its network map; widening is unknown unless this node observed added access, routes, or public ingress.",
         ),
         String::from(
-            "A route or public ingress declaration widens exposure and needs an administrator's approval.",
+            "A new or widened route or public ingress declaration widens exposure and needs an administrator's approval.",
         ),
     ];
     let unmatched_tests = tests.iter().filter(|test| test.pairs == 0).count();
@@ -724,6 +731,148 @@ fn resolve_selector(selector: &Selector, nodes: &[VisibleNode]) -> Vec<usize> {
         .filter(|(_, node)| selector.matches(&node.ident()))
         .map(|(index, _)| index)
         .collect()
+}
+
+fn resolve_single_node_id(selector: &Selector, map: &Netmap) -> Option<NodeId> {
+    let self_ident = NodeIdent {
+        name: &map.self_node.name,
+        tags: &map.self_node.tags,
+    };
+    if selector.matches(&self_ident) {
+        return Some(map.self_node.key);
+    }
+    own_peers(map)
+        .find(|peer| {
+            selector.matches(&NodeIdent {
+                name: &peer.name,
+                tags: &peer.tags,
+            })
+        })
+        .map(|peer| peer.key)
+}
+
+fn allow_list_covers(existing: &AllowList, wanted: &[PortSpec]) -> bool {
+    let wanted_icmp = wanted.iter().any(|spec| matches!(spec, PortSpec::Icmp));
+    if wanted_icmp && !existing.allows_icmp() {
+        return false;
+    }
+    let wanted_ranges = normalise(ranges_of_specs(wanted));
+    let existing_ranges = ranges_of_allow_list(existing);
+    subtract(&wanted_ranges, &existing_ranges).is_empty()
+}
+
+fn cidr_covers(known: latchet_proto::ip::Ipv4Cidr, wanted: latchet_proto::ip::Ipv4Cidr) -> bool {
+    known.prefix() <= wanted.prefix() && known.contains(wanted.network())
+}
+
+/// True when this node can observe that `route` is new or widens a route
+/// already in force for this node (as source or as router).
+fn route_widens_for_self(
+    route: &latchet_proto::policy::RouteSpec,
+    map: &Netmap,
+    nodes: &[VisibleNode],
+) -> bool {
+    let self_ident = nodes[0].ident();
+    let self_is_src = route
+        .src
+        .iter()
+        .any(|selector| selector.matches(&self_ident));
+    if self_is_src {
+        let existing = map
+            .self_node
+            .routes_out
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.name == route.name);
+        let Some(existing) = existing else {
+            return true;
+        };
+        let all_routers_known = route.via.as_slice().iter().all(|selector| {
+            resolve_single_node_id(selector, map)
+                .is_some_and(|router_id| existing.served_by(router_id))
+        });
+        if !all_routers_known
+            || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || !allow_list_covers(&existing.ports, &route.ports)
+        {
+            return true;
+        }
+    }
+
+    let self_is_via = route
+        .via
+        .as_slice()
+        .iter()
+        .any(|selector| selector.matches(&self_ident));
+    if self_is_via {
+        let existing = map
+            .self_node
+            .routes_in
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.name == route.name);
+        let Some(existing) = existing else {
+            return true;
+        };
+        let all_visible_sources_known = own_peers(map).all(|peer| {
+            let ident = NodeIdent {
+                name: &peer.name,
+                tags: &peer.tags,
+            };
+            let matches_draft = route.src.iter().any(|selector| selector.matches(&ident));
+            !matches_draft || existing.src.contains(&peer.key)
+        });
+        if !all_visible_sources_known
+            || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || !allow_list_covers(&existing.ports, &route.ports)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// True when this node is the gateway for `endpoint` and can observe that
+/// `endpoint` is new or widens the ingress already in force on this gateway.
+fn endpoint_widens_for_self(
+    endpoint: &latchet_proto::policy::IngressEndpointSpec,
+    map: &Netmap,
+    nodes: &[VisibleNode],
+) -> bool {
+    let self_ident = nodes[0].ident();
+    if !endpoint.gateway.matches(&self_ident) {
+        return false;
+    }
+    let Some(existing) = map
+        .endpoints
+        .iter()
+        .find(|entry| entry.name == endpoint.name.as_str())
+    else {
+        return true;
+    };
+    if existing.listen != endpoint.listen || existing.port != endpoint.port {
+        return true;
+    }
+    if resolve_single_node_id(&endpoint.target, map) != Some(existing.target) {
+        return true;
+    }
+    let cidrs_covered = endpoint.allow_cidrs.iter().all(|wanted| {
+        existing
+            .allow_cidrs
+            .iter()
+            .any(|known| cidr_covers(*known, *wanted))
+    });
+    if !cidrs_covered {
+        return true;
+    }
+    match (existing.expires_at, endpoint.expires_at) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(current), Some(wanted)) => wanted.unix() > current,
+    }
 }
 
 fn diff_against_netmap(
@@ -1408,5 +1557,155 @@ mod tests {
         assert_eq!(route_view.widening, Some(true));
         assert_eq!(route_view.routes.len(), 1);
         assert!(route_view.routes[0].contains("corp"));
+    }
+
+    #[test]
+    fn draft_check_does_not_mark_in_force_routes_and_endpoints_as_widening() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let own = NodeId::from_bytes([1u8; 32]);
+        let api_key = NodeId::from_bytes([2u8; 32]);
+        let map = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: own,
+                name: NodeName::parse("web").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &own),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: Some(vec![latchet_proto::routes::RouteOut {
+                    name: String::from("corp"),
+                    via: api_key,
+                    targets: vec![latchet_proto::routes::RouteTarget::parse("10.0.0.0/8").unwrap()],
+                    ports: AllowList::canonicalise(vec![PortSpec::tcp(443)]),
+                    standby: Vec::new(),
+                }]),
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: api_key,
+                name: NodeName::parse("api").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &api_key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                home_relay: None,
+                endpoints: Vec::new(),
+                services: Vec::new(),
+                allow_in: AllowList::default(),
+                allow_out: AllowList::canonicalise(vec![PortSpec::tcp(8080)]),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: vec![latchet_proto::netmap::IngressEndpoint {
+                name: String::from("public-api"),
+                listen: PortSpec::tcp(8443),
+                target: api_key,
+                port: PortSpec::tcp(8080),
+                allow_cidrs: vec![latchet_proto::ip::Ipv4Cidr::parse("203.0.113.0/24").unwrap()],
+                expires_at: Some(
+                    latchet_proto::policy::UtcTimestamp::parse("2030-03-18T00:00:00Z")
+                        .unwrap()
+                        .unix(),
+                ),
+            }],
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        // Draft matches the route and public ingress already in force:
+        // widening must be None (unknown), not Some(true) (yes).
+        let in_force = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [
+                    {
+                        "name": "public-api",
+                        "gateway": "node:web",
+                        "listen": "tcp:8443",
+                        "target": "node:api",
+                        "port": "tcp:8080",
+                        "allow_cidrs": ["203.0.113.0/24"],
+                        "expires_at": "2030-03-18T00:00:00Z"
+                    }
+                ],
+                "routes": [
+                    {
+                        "name": "corp",
+                        "via": "node:api",
+                        "targets": ["10.0.0.0/8"],
+                        "ports": ["tcp:443"],
+                        "src": ["node:web"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let view = evaluate_draft(&in_force, &map);
+        assert!(view.valid);
+        assert_eq!(view.widening, None);
+        assert_eq!(view.routes.len(), 1);
+        assert_eq!(view.endpoints.len(), 1);
+
+        // Adding a port to the existing route widens it -> widening = Some(true).
+        let widened_route = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [],
+                "routes": [
+                    {
+                        "name": "corp",
+                        "via": "node:api",
+                        "targets": ["10.0.0.0/8"],
+                        "ports": ["tcp:443", "tcp:8443"],
+                        "src": ["node:web"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate_draft(&widened_route, &map).widening, Some(true));
+
+        // Widening the existing endpoint's allow_cidrs -> widening = Some(true).
+        let widened_endpoint = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [
+                    {
+                        "name": "public-api",
+                        "gateway": "node:web",
+                        "listen": "tcp:8443",
+                        "target": "node:api",
+                        "port": "tcp:8080",
+                        "allow_cidrs": ["203.0.113.0/24", "198.51.100.0/24"],
+                        "expires_at": "2030-03-18T00:00:00Z"
+                    }
+                ],
+                "routes": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate_draft(&widened_endpoint, &map).widening, Some(true));
     }
 }

@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 3;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -749,10 +749,15 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
-        let error = decode_response(body).expect_err("another version must be refused");
+        let other = LOCAL_PROTOCOL_VERSION + 1;
+        let body = format!(r#"{{"v":{other},"id":1,"result":{{"new_shape":true}},"extra":1}}"#);
+        let error = decode_response(body.as_bytes()).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 3"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("version {other}")),
+            "{}",
+            error.message
+        );
         assert!(
             error
                 .message
@@ -768,6 +773,25 @@ mod tests {
             error.hint
         );
         assert!(!error.hint.contains("latchet down"), "{}", error.hint);
+    }
+
+    /// A daemon from 0.2.5 (protocol version 2) returns `widening: false` and
+    /// `passed: true` for `policy_draft_check`. The newer CLI must reject the
+    /// v2 frame as a version mismatch instead of decoding it and printing
+    /// `widening: no`.
+    #[test]
+    fn a_v2_policy_draft_check_answer_is_refused_as_a_version_mismatch() {
+        let body = br#"{"v":2,"id":1,"result":{"valid":true,"errors":[],"tests":[{"index":0,"src":"node:api","dst":"node:db","port":"tcp:5432","expect":"allow","passed":true,"pairs":0}],"diff":{"scope":"this node's network map","added":[],"removed":[],"truncated":false},"widening":false,"endpoints":[],"notes":[]}}"#;
+        let error = decode_response(body).expect_err("v2 draft-check answer must be refused");
+        assert_eq!(error.code, ErrorCode::VersionUnsupported);
+        assert!(error.message.contains("version 2"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains(&format!("version {LOCAL_PROTOCOL_VERSION}")),
+            "{}",
+            error.message
+        );
     }
 
     /// A daemon from before the version was stated answers without one.
