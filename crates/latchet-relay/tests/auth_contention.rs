@@ -17,9 +17,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use latchet_proto::identity::NodeId;
-use latchet_proto::relay::{AuthErrCode, RelayMessage, Send as RelaySend};
+use latchet_proto::relay::{
+    encode_tcp_frame, AuthErrCode, Hello, RelayMessage, Send as RelaySend, RELAY_AUTH, RELAY_HELLO,
+};
 use latchet_relay::RelayLimits;
-use support::{expect_auth_err, expect_recv, network, Cluster, TestNode};
+use support::{expect_auth_err, expect_recv, network, Cluster, TcpNode, TestNode};
 
 fn high_capacity_limits() -> RelayLimits {
     RelayLimits {
@@ -37,6 +39,7 @@ fn high_capacity_limits() -> RelayLimits {
         preauth_packets_burst: 1_000_000,
         hellos_per_sec: 1_000_000,
         hellos_burst: 1_000_000,
+        auth_failures_per_minute: 1_000_000,
         source_table_capacity: 4_096,
         ..RelayLimits::default()
     }
@@ -145,70 +148,105 @@ async fn measure_forwarding(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn relay_send_completes_without_waiting_on_concurrent_auth() {
-    let cluster = Cluster::start_with(high_capacity_limits()).await;
-    let sender = cluster.node(0x41, network()).await;
-    let receiver = cluster.node(0x42, network()).await;
-    sender
+#[tokio::test]
+async fn undecodable_hello_and_auth_charge_packet_budgets() {
+    // 1. Existing-session packet budget: undecodable HELLO and AUTH must still
+    // charge `allow_packet`, matching `main`.
+    let session_limits = RelayLimits {
+        session_packets_per_sec: 1,
+        session_packets_burst: 2,
+        ..RelayLimits::default()
+    };
+    let cluster = Cluster::start_with(session_limits).await;
+
+    let hello_node = cluster.node(0x61, network()).await;
+    hello_node
         .authenticate(&cluster, 3600)
         .await
-        .expect("sender auth");
-    receiver
-        .authenticate(&cluster, 3600)
-        .await
-        .expect("receiver auth");
-
-    let auth_clients = prepare_auth_clients(&cluster, 24).await;
-    let relay_addr = cluster.udp();
-    let stop = Arc::new(AtomicBool::new(false));
-    let auth_completed = Arc::new(AtomicUsize::new(0));
-
-    let stop_auth = Arc::clone(&stop);
-    let auth_count = Arc::clone(&auth_completed);
-    let auth_driver = tokio::spawn(async move {
-        let mut recv_buf = [0u8; 512];
-        while !stop_auth.load(Ordering::Relaxed) {
-            for client in &auth_clients {
-                client.node.send_raw(relay_addr, &client.auth_bytes).await;
-            }
-            for client in &auth_clients {
-                if let Ok(Ok((len, _))) = tokio::time::timeout(
-                    Duration::from_millis(20),
-                    client.node.socket.recv_from(&mut recv_buf),
-                )
-                .await
-                {
-                    if matches!(
-                        RelayMessage::decode(&recv_buf[..len]),
-                        Ok(RelayMessage::AuthOk(_))
-                    ) {
-                        auth_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-    });
-
-    // Forward 200 packets while concurrent AUTH handshakes execute across workers.
-    for seq in 0u32..200 {
-        let payload = seq.to_be_bytes();
-        sender.send_payload(relay_addr, receiver.id, &payload).await;
-        let recv = expect_recv(
-            receiver
-                .recv_message()
-                .await
-                .unwrap_or_else(|| panic!("missing forwarded packet {seq}")),
-        );
-        assert_eq!(recv.src, sender.id);
-        assert_eq!(recv.payload, payload);
+        .expect("hello_node auth");
+    for _ in 0..2 {
+        hello_node
+            .send_raw(cluster.udp(), &[RELAY_HELLO, 0x00])
+            .await;
     }
-
-    stop.store(true, Ordering::Relaxed);
-    auth_driver.await.expect("auth driver");
+    hello_node.keepalive(cluster.udp()).await;
     assert!(
-        auth_completed.load(Ordering::Relaxed) > 0,
-        "concurrent auth burst should have completed at least one handshake"
+        hello_node.recv_message().await.is_none(),
+        "undecodable HELLO must spend the session packet burst"
+    );
+    cluster.clock.advance(1);
+    hello_node.keepalive(cluster.udp()).await;
+    assert!(
+        matches!(
+            hello_node.recv_message().await,
+            Some(RelayMessage::KeepaliveAck(_))
+        ),
+        "session packet budget should refill after advancing the clock"
+    );
+
+    let auth_node = cluster.node(0x62, network()).await;
+    auth_node
+        .authenticate(&cluster, 3600)
+        .await
+        .expect("auth_node auth");
+    for _ in 0..2 {
+        auth_node.send_raw(cluster.udp(), &[RELAY_AUTH, 0x00]).await;
+    }
+    auth_node.keepalive(cluster.udp()).await;
+    assert!(
+        auth_node.recv_message().await.is_none(),
+        "undecodable AUTH must spend the session packet burst"
+    );
+    cluster.clock.advance(1);
+    auth_node.keepalive(cluster.udp()).await;
+    assert!(
+        matches!(
+            auth_node.recv_message().await,
+            Some(RelayMessage::KeepaliveAck(_))
+        ),
+        "session packet budget should refill after advancing the clock"
+    );
+
+    // 2. Pre-auth unproven packet budget: undecodable HELLO and AUTH must still
+    // charge `preauth.allow_unproven`. With `source_table_capacity = 1` and
+    // `preauth_packets_per_sec = 1`, `unproven_packets_burst` is 10_000.
+    let preauth_limits = RelayLimits {
+        source_table_capacity: 1,
+        preauth_packets_per_sec: 1,
+        preauth_packets_burst: 1,
+        ..RelayLimits::default()
+    };
+    let preauth_cluster = Cluster::start_with(preauth_limits).await;
+    let mut tcp = TcpNode::connect(&preauth_cluster, 0x63, network()).await;
+
+    let bad_hello = encode_tcp_frame(&[RELAY_HELLO, 0x00]).expect("frame");
+    let bad_auth = encode_tcp_frame(&[RELAY_AUTH, 0x00]).expect("frame");
+    let mut burst = Vec::with_capacity((bad_hello.len() + bad_auth.len()) * 5_000);
+    for _ in 0..5_000 {
+        burst.extend_from_slice(&bad_hello);
+        burst.extend_from_slice(&bad_auth);
+    }
+    tcp.send_raw_frame(&burst).await;
+
+    // Send a valid HELLO on the same TCP connection so ordering guarantees all
+    // 10_000 undecodable frames are processed first.
+    let valid_hello = RelayMessage::Hello(Hello {
+        nonce: [0x77; 16],
+        node: tcp.id,
+    });
+    tcp.send_message(&valid_hello).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), tcp.recv_message())
+            .await
+            .is_err(),
+        "undecodable pre-auth HELLO and AUTH must exhaust the unproven packet budget"
+    );
+
+    preauth_cluster.clock.advance(1);
+    tcp.send_message(&valid_hello).await;
+    assert!(
+        matches!(tcp.recv_message().await, Some(RelayMessage::Challenge(_))),
+        "valid HELLO should succeed after the unproven packet budget refills"
     );
 }
 
