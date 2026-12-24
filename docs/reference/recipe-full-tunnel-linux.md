@@ -52,46 +52,49 @@ approved exit route for this machine, the router is not reachable or does not
 forward, TUN mode is off, or another VPN takes the traffic. `latchet doctor`
 shows it as `exit-node`.
 
-**Connections from outside.** While the exit node is on, replies to addresses
-that no more specific route covers go through the exit node too. A connection
-that someone on the internet opened to this machine's public address, such as
-SSH to a cloud server, stops working. Connect through Latchet or from the same
-local network before you turn it on.
-
 ## On Linux
 
-While the exit node is on and the exit route is approved, the daemon adds two
+While the exit node is on and the exit route is approved, the daemon adds these
 policy routing rules. It removes them when you turn the exit node off, the route
 goes away or the daemon stops:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
+32705:  from 198.51.100.7 lookup main
 32710:  from all not fwmark 0x4c54 lookup 19540
 ```
 
 The first rule uses the normal routing table but skips its default route, so
 every more specific route (the LAN, another VPN, a container network) wins. The
-second sends everything else into the TUN device (table `19540` holds one
+second keeps traffic from this machine's own address on the normal default
+route; there is one for each address on the interface of that route. The
+last sends everything else into the TUN device (table `19540` holds one
 default route through `latchet0`). The daemon marks its own sockets with
 `0x4c54`, so its connections to the control server, the relays and its peers
-skip the second rule and leave through your normal default route. It starts to
+skip the last rule and leave through your normal default route. It starts to
 mark them when the exit node is turned on, which needs `CAP_NET_ADMIN`; without
 it, `latchet set exit-node on` fails and nothing changes. Start the daemon with
 `--bypass-mark MARK` to use a different mark.
 
-Strict reverse path filtering (`net.ipv4.conf.all.rp_filter` or the value of the
-network interface is `1`) drops the answers to the daemon's own connections while
-the rules are in place. The larger of the two values counts, so on such a machine
-run:
+**Connections from outside.** Someone connected to this machine's own address,
+for example over SSH to a cloud server, stays connected when you turn the exit
+node on, and new connections to it work too. Their replies leave through your
+normal default route. So do connections that were already open. The daemon
+follows address changes within about 10 seconds and adds rules for at most 64
+addresses.
 
-```sh
-sysctl -w net.ipv4.conf.all.rp_filter=2
-```
+A few cases differ:
+
+- A program that binds one of these addresses itself sends its traffic outside
+  the exit node.
+- A UDP service that does not answer from the address it was asked on, and a
+  container port published through NAT, such as with Docker, send their replies
+  through the exit node. Clients on the internet get no usable answer from them.
 
 Check it:
 
 ```sh
-ip rule                               # the two rules above
+ip rule                               # the rules above
 ip route get 203.0.113.9              # dev latchet0
 ip route get 203.0.113.9 mark 0x4c54  # the original interface
 curl https://example.com/             # the router's address, not yours
@@ -109,7 +112,7 @@ Run one full tunnel at a time. When another VPN or a proxy app in TUN mode also
 sends all traffic through its own tunnel:
 
 - If it uses policy rules, the rule with the smaller preference number wins
-  (`ip rule` lists them in order). Latchet's are at 32700 and 32710, just before
+  (`ip rule` lists them in order). Latchet's are at 32700 to 32710, just before
   the main table's rule at 32766, so most other tools' rules come first.
 - If it only replaces the default route in the main table, Latchet wins while
   the exit route is active, because the first rule skips every default route of
@@ -164,6 +167,10 @@ socket marks or policy rules, so the daemon works with routes alone:
   gets a host route through your original gateway, so the tunnel never carries
   itself. Addresses on your LAN or behind another VPN keep their path and get
   no host route.
+
+Replies to connections that someone on the internet opened to this machine's
+public address go through the exit node too, so those connections do not work
+while it is on. Connections from the same local network and over Latchet do.
 
 Another VPN may already hold one of those two routes. Latchet then leaves it
 alone and does not turn the exit node on; `latchet status` names the interface,
