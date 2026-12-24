@@ -293,7 +293,16 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         peers.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-        self.assemble(self_node, peers, map_relays, material)
+        let names = visible_names(
+            self.inputs.names,
+            self_node.id,
+            self_node.tags,
+            peers
+                .iter()
+                .filter(|peer| !peer.allow_out.is_empty())
+                .map(|peer| (peer.key, peer.tags.as_slice())),
+        );
+        self.assemble(self_node, peers, map_relays, material, names)
     }
 
     /// Wraps a receiver's peer list into its whole map and validates it.
@@ -303,6 +312,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         peers: Vec<Peer>,
         map_relays: Vec<Relay>,
         material: MapCredentials,
+        names: Vec<NameEntry>,
     ) -> Result<Netmap, ErrorObject> {
         let mut self_tags = self_node.tags.to_vec();
         self_tags.sort();
@@ -323,7 +333,6 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         let routes_in = self.inputs.compiled.routes_in_for(self_node.id).to_vec();
-        let names = visible_names(self.inputs.names, self_node.id, &self_tags, &peers);
         let ticket_mh = material
             .relay_ticket
             .decoded_payload()
@@ -494,19 +503,17 @@ impl ChainSteps {
 /// or a peer in the receiver's map, and its target list keeps only those. A tag
 /// expands to the visible nodes that carry it. Visibility, not presence, decides:
 /// a node going offline never changes what a name resolves to.
-fn visible_names(
+fn visible_names<'a>(
     defs: &[NameDef],
     receiver: NodeId,
-    receiver_tags: &[Tag],
-    peers: &[Peer],
+    receiver_tags: &'a [Tag],
+    outbound_peers: impl IntoIterator<Item = (NodeId, &'a [Tag])>,
 ) -> Vec<NameEntry> {
     if defs.is_empty() {
         return Vec::new();
     }
-    let visible: HashMap<NodeId, &[Tag]> = peers
-        .iter()
-        .filter(|p| !p.allow_out.is_empty())
-        .map(|peer| (peer.key, peer.tags.as_slice()))
+    let visible: HashMap<NodeId, &[Tag]> = outbound_peers
+        .into_iter()
         .chain(std::iter::once((receiver, receiver_tags)))
         .collect();
     let mut entries = Vec::new();
