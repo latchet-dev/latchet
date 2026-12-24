@@ -45,6 +45,7 @@ const DOCTOR_SECTIONS: &[&str] = &[
     "connect",
     "routes",
     "router",
+    "exit-node",
     "tun-access",
     "tun-block",
     "tun-addr",
