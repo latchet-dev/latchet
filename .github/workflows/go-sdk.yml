@@ -3,7 +3,10 @@
 name: Go SDK
 
 on:
+  # A pull request has its own run; a push to its branch must not start another.
   push:
+    branches: [main]
+    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
