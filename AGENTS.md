@@ -147,6 +147,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `lab/affected.sh BASE [HEAD] \| xargs -r lab/run-all.sh --exact` | run the scenarios selected by the diff on Linux |
 | `python3 lab/lib/parallel.py --update target/lab-work-20/lab.json` | update the duration table from successful runs |
 | `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh` | build a language binding |
+| `npm --prefix bindings/node ci && bindings/node/build.sh --check` | build, test and typecheck the Node.js binding |
 
 Run the checks that cover your change before you push, and say in the pull
 request which checks you could not run (for example Windows, a TUN device or
