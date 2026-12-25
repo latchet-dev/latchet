@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use latchet::{ExposeHandle, ForwardHandle, Node, ProxyUrl, UdpListener, UdpSocket};
 use tokio::sync::{mpsc, Notify};
@@ -460,14 +460,15 @@ impl Registry {
     }
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
 /// The process wide handle table.
 pub(crate) fn registry() -> MutexGuard<'static, Registry> {
-    let slot = REGISTRY.get_or_init(|| Mutex::new(Registry::default()));
     // A panic while a handle was being changed leaves the table consistent
     // enough to keep serving: every operation is a single map change.
-    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

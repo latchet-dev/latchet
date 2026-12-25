@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -989,8 +989,9 @@ fn map_build_pool_size() -> usize {
 
 /// The process-wide map build pool, created on the first push.
 fn map_build_pool() -> &'static Arc<MapBuildPool> {
-    static POOL: OnceLock<Arc<MapBuildPool>> = OnceLock::new();
-    POOL.get_or_init(|| MapBuildPool::start(map_build_pool_size()))
+    static POOL: LazyLock<Arc<MapBuildPool>> =
+        LazyLock::new(|| MapBuildPool::start(map_build_pool_size()));
+    &POOL
 }
 
 /// Counters for the network map push path.

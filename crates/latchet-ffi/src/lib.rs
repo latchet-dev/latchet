@@ -58,7 +58,7 @@ use std::ffi::c_char;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use latchet::{Node, Target, TcpListener, UdpListener, UdpSocket};
@@ -376,20 +376,19 @@ impl LatchetEventStream {
 
 // --- shared state ----------------------------------------------------------
 
-static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(latchet_core::runtime::worker_threads_from_env(
+            WORKER_THREADS,
+        ))
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+});
 
 /// The runtime every node of this process shares.
 fn runtime() -> Result<&'static tokio::runtime::Runtime, FfiError> {
-    let slot = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(latchet_core::runtime::worker_threads_from_env(
-                WORKER_THREADS,
-            ))
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())
-    });
-    match slot {
+    match &*RUNTIME {
         Ok(runtime) => Ok(runtime),
         Err(message) => Err(FfiError::internal(format!(
             "The network runtime could not start: {message}."

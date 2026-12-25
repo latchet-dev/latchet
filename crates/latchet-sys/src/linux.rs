@@ -5,7 +5,7 @@ use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use crate::{BatchDatagram, UdpError};
 
@@ -27,12 +27,12 @@ pub fn batching_supported() -> bool {
 /// fails with `EIO` or `ENOPROTOOPT` (a NIC or route without GSO support)
 /// disables it for the process.
 pub fn segmentation_offload_supported() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(probe_segmentation);
     static DISABLED: AtomicBool = AtomicBool::new(false);
     if DISABLED.load(Ordering::Relaxed) {
         return false;
     }
-    *SUPPORTED.get_or_init(probe_segmentation)
+    *SUPPORTED
 }
 
 fn probe_segmentation() -> bool {

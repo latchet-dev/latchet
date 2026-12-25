@@ -1500,9 +1500,9 @@ mod tests {
     }
 
     fn context() -> std::task::Context<'static> {
-        static WAKER: std::sync::OnceLock<std::task::Waker> = std::sync::OnceLock::new();
-        let waker = WAKER.get_or_init(|| std::task::Waker::from(Arc::new(NoopWaker)));
-        std::task::Context::from_waker(waker)
+        static WAKER: std::sync::LazyLock<std::task::Waker> =
+            std::sync::LazyLock::new(|| std::task::Waker::from(Arc::new(NoopWaker)));
+        std::task::Context::from_waker(&WAKER)
     }
 
     fn poll_once(
