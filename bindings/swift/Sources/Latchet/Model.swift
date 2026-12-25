@@ -108,7 +108,7 @@ public struct Status: Hashable, Sendable {
     /// The reconnect attempt number while `state` is `reconnecting`.
     public let attempt: Int
     public let delayMs: Int
-    /// The error code that ended the last attempt, when there is one.
+    /// The error code that ended the last attempt, or the node itself when `state` is `failed`.
     public let code: String?
 
     init(json: String) throws {
@@ -141,7 +141,7 @@ public struct Status: Hashable, Sendable {
         )
         self.attempt = object.int("attempt")
         self.delayMs = object.int("delay_ms")
-        self.code = object["code"] as? String
+        self.code = object["code"] as? String ?? (object["error"] as? [String: Any])?["code"] as? String
     }
 }
 

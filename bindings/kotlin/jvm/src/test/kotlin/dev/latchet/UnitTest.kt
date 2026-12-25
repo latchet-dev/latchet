@@ -92,6 +92,16 @@ class UnitTest {
     }
 
     @Test
+    fun aFailedStatusCarriesTheReason() {
+        val status = Status.parse(
+            """{"state":"failed","error":{"code":"node_removed","message":"m","hint":"h"},"node_id":"id","name":"me",
+               "ip6":"fd81:a0f3:8d5a::1","network":null,"map_version":3,"peers":[],"stats":{}}""".toByteArray(),
+        )
+        assertEquals("failed", status.state)
+        assertEquals("node_removed", status.code)
+    }
+
+    @Test
     fun addressesSplitAtTheLastColon() {
         assertEquals("api" to 8000, Node.splitAddress("api:8000"))
         assertEquals("fd00::1" to 80, Node.splitAddress("[fd00::1]:80"))
