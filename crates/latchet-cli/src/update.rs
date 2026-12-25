@@ -52,24 +52,6 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             naming::docs_base()
         ))
     })?;
-    if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
-        // As the installer does, ask for the password here. A script gets an
-        // answer instead of a prompt, and sudo would drop a given address.
-        if !json && given_base.is_none() && io::stdin().is_terminal() {
-            if let Some(status) = sys_update::run_with_sudo(version.as_deref()) {
-                return Ok(match status {
-                    true => ExitCode::SUCCESS,
-                    false => ExitCode::FAILURE,
-                });
-            }
-        }
-        return Err(ErrorObject::new(
-            ErrorCode::PermissionDenied,
-            "Updating the system-wide Latchet needs root.",
-        )
-        .with_hint("Run the command again with sudo or as root."));
-    }
-
     let target = match version {
         Some(version) => {
             let version = version.trim_start_matches('v').to_owned();
@@ -101,6 +83,24 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         }
         return Ok(ExitCode::SUCCESS);
     };
+
+    if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
+        // As the installer does, ask for the password here. A script gets an
+        // answer instead of a prompt, and sudo would drop a given address.
+        if !json && given_base.is_none() && io::stdin().is_terminal() {
+            if let Some(status) = sys_update::run_with_sudo(&target) {
+                return Ok(match status {
+                    true => ExitCode::SUCCESS,
+                    false => ExitCode::FAILURE,
+                });
+            }
+        }
+        return Err(ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            "Updating the system-wide Latchet needs root.",
+        )
+        .with_hint("Run the command again with sudo or as root."));
+    }
 
     if !json {
         println!(

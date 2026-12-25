@@ -25,19 +25,19 @@ pub fn fetch(address: &str) -> Result<String, String> {
 /// Runs `latchet update` again as root, asking for the password on this
 /// terminal, and says whether it succeeded. None without sudo on this machine.
 #[cfg(unix)]
-pub fn run_with_sudo(version: Option<&str>) -> Option<bool> {
+pub fn run_with_sudo(version: &str) -> Option<bool> {
     let program = std::env::current_exe().ok()?;
     let mut command = std::process::Command::new(tool::find("sudo")?);
-    command.arg("--").arg(program).arg("update");
-    if let Some(version) = version {
-        command.args(["--version", version]);
-    }
+    command
+        .arg("--")
+        .arg(program)
+        .args(["update", "--version", version]);
     Some(command.status().ok()?.success())
 }
 
 /// The installer asks for administrator rights itself on Windows.
 #[cfg(windows)]
-pub fn run_with_sudo(_version: Option<&str>) -> Option<bool> {
+pub fn run_with_sudo(_version: &str) -> Option<bool> {
     None
 }
 
