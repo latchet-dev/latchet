@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -149,7 +150,7 @@ impl<'de> Deserialize<'de> for Offers {
 
 /// A relay identifier: lowercase letters, digits and hyphens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RelayId(String);
+pub struct RelayId(Arc<str>);
 
 impl RelayId {
     /// Validates the documented grammar.
@@ -165,7 +166,7 @@ impl RelayId {
         if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
             return Err(NetmapError::InvalidRelayId);
         }
-        Ok(Self(text.to_owned()))
+        Ok(Self(Arc::from(text)))
     }
 
     /// The text form.
@@ -1020,7 +1021,7 @@ pub fn peer_relay_id(key: NodeId) -> RelayId {
         buf[3 + i * 2] = HEX[(b >> 4) as usize];
         buf[4 + i * 2] = HEX[(b & 0x0f) as usize];
     }
-    RelayId(std::str::from_utf8(&buf).unwrap_or_default().to_owned())
+    RelayId(Arc::from(std::str::from_utf8(&buf).unwrap_or_default()))
 }
 
 /// How the node chooses to reach a peer.
@@ -2745,5 +2746,41 @@ mod tests {
         let mut long = others;
         long.sort_by_key(NetworkId::to_text);
         assert!(with(&serde_json::to_string(&long).unwrap()).is_err());
+    }
+
+    #[test]
+    fn relay_id_clone_shares_backing_storage_and_preserves_api() {
+        use std::collections::HashSet;
+
+        let id = RelayId::parse("relay-eu-1").unwrap();
+        let cloned = id.clone();
+        assert_eq!(id, cloned);
+        assert_eq!(id.as_str(), "relay-eu-1");
+        assert_eq!(id.to_string(), "relay-eu-1");
+        assert_eq!(
+            id.as_str().as_ptr(),
+            cloned.as_str().as_ptr(),
+            "RelayId::clone must share Arc<str> storage without heap allocation"
+        );
+
+        let parsed: RelayId = "relay-eu-1".parse().unwrap();
+        assert_eq!(parsed, id);
+        let other = RelayId::parse("relay-us-1").unwrap();
+        assert!(id < other);
+
+        let mut set = HashSet::new();
+        set.insert(id.clone());
+        assert!(set.contains(&cloned));
+
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, r#""relay-eu-1""#);
+        let roundtrip: RelayId = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, id);
+
+        let peer = peer_relay_id(key(0xab));
+        let peer_clone = peer.clone();
+        assert_eq!(peer.as_str().as_ptr(), peer_clone.as_str().as_ptr());
+        assert!(peer.as_str().starts_with("pr-"));
+        assert_eq!(peer.as_str().len(), 19);
     }
 }
