@@ -8,7 +8,7 @@
 //! "unsupported" and the callers report the check as not made.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,13 +18,6 @@ use crate::tun_check::{HostFacts, LocalRoute, Subnet};
 
 /// Most lines of command output or resolver file that are read.
 const MAX_LINES: usize = 4096;
-
-/// Public IPv6 unicast address in `2000::/3` probed to check whether public
-/// IPv6 egress is blocked while exit-node mode is active.
-pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
-
-/// Loopback stub address systemd-resolved writes into `/etc/resolv.conf`.
-const RESOLVED_STUB: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53));
 
 /// Reads interface subnets, main-table routes, default gateways, the system
 /// name servers and the addresses of the control plane host.
@@ -291,23 +284,18 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Checks whether public IPv6 traffic (`2000::/3`) would leave through a
+/// Public IPv6 unicast address probed on Linux to verify default IPv6 egress
+/// is blocked while exit-node mode is active.
+pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// Checks on Linux whether public IPv6 traffic would leave through a
 /// non-loopback interface instead of being blocked.
 ///
 /// Returns `Ok(Some(iface))` when a packet to [PUBLIC_IPV6_PROBE] would leave
-/// through `iface`, `Ok(None)` when there is no route or the route is
-/// blackhole/reject/loopback, and `Err(Unsupported)` on unsupported platforms.
+/// through `iface`, `Ok(None)` when there is no route, IPv6 is disabled in the
+/// kernel, or the route is unreachable/blackhole/loopback, and
+/// `Err(Unsupported)` on non-Linux platforms.
 pub fn public_ipv6_egress() -> io::Result<Option<String>> {
-    if cfg!(target_os = "macos") {
-        let output = crate::sys::tool::command("route")
-            .args(["-n", "get", "-inet6", &PUBLIC_IPV6_PROBE.to_string()])
-            .output()
-            .map_err(unsupported_when_missing)?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        return Ok(bsd_route_egress(&String::from_utf8_lossy(&output.stdout)));
-    }
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
@@ -321,16 +309,6 @@ pub fn public_ipv6_egress() -> io::Result<Option<String>> {
     Ok(parse_route_get_egress(&String::from_utf8_lossy(
         &output.stdout,
     )))
-}
-
-/// Parses `route -n get` output for an active non-loopback egress interface,
-/// ignoring blackhole, reject, and loopback routes.
-pub fn bsd_route_egress(text: &str) -> Option<String> {
-    let route = BsdRoute::parse(text)?;
-    if route.blocked {
-        return None;
-    }
-    route.interface.filter(|iface| !is_loopback_iface(iface))
 }
 
 /// Parses `ip route get` output for an active non-loopback egress interface,
@@ -347,12 +325,8 @@ pub fn parse_route_get_egress(text: &str) -> Option<String> {
     let at = tokens.iter().position(|token| *token == "dev")?;
     tokens
         .get(at + 1)
-        .filter(|device| !is_loopback_iface(device))
+        .filter(|device| **device != "lo" && **device != "lo0")
         .map(|device| (*device).to_owned())
-}
-
-fn is_loopback_iface(name: &str) -> bool {
-    name == "lo" || name == "lo0"
 }
 
 /// The interface of the route for exactly `network/prefix`, when the main
@@ -649,160 +623,6 @@ pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// Parses IPv4 and IPv6 `nameserver` entries from a resolver file.
-pub fn parse_nameservers_ip(text: &str) -> Vec<IpAddr> {
-    let mut found = Vec::new();
-    for line in text.lines().take(MAX_LINES) {
-        let mut words = line.split_whitespace();
-        if words.next() != Some("nameserver") {
-            continue;
-        }
-        let Some(token) = words.next() else {
-            continue;
-        };
-        if let Some(ip) = parse_dns_token(token) {
-            if !found.contains(&ip) {
-                found.push(ip);
-            }
-        }
-    }
-    found
-}
-
-/// Parses `resolvectl dns` output into upstream resolver addresses, skipping
-/// `own_device` (Latchet's own TUN link) and loopback addresses.
-pub fn parse_resolvectl_dns(text: &str, own_device: Option<&str>) -> Vec<IpAddr> {
-    let mut found = Vec::new();
-    for line in text.lines().take(MAX_LINES) {
-        let trimmed = line.trim();
-        let servers = if let Some(rest) = trimmed.strip_prefix("Global:") {
-            rest
-        } else if let Some(rest) = trimmed.strip_prefix("Link ") {
-            let Some((head, servers)) = rest.split_once("):") else {
-                continue;
-            };
-            let Some((_, name)) = head.split_once(" (") else {
-                continue;
-            };
-            if own_device.is_some_and(|own| own == name) {
-                continue;
-            }
-            servers
-        } else {
-            continue;
-        };
-        for token in servers.split_whitespace() {
-            if let Some(ip) = parse_dns_token(token) {
-                if !ip.is_loopback() && !ip.is_unspecified() && !found.contains(&ip) {
-                    found.push(ip);
-                }
-            }
-        }
-    }
-    found
-}
-
-fn parse_dns_token(token: &str) -> Option<IpAddr> {
-    // Strip optional DNS-over-TLS SNI suffix (`1.1.1.1#cloudflare-dns.com`),
-    // IPv6 zone identifier (`fe80::1%eth0`), and bracketed port (`[1.1.1.1]:53`).
-    let without_sni = token.split('#').next().unwrap_or(token);
-    let without_zone = without_sni.split('%').next().unwrap_or(without_sni);
-    if let Ok(ip) = without_zone.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Ok(sock) = without_zone.parse::<std::net::SocketAddr>() {
-        return Some(sock.ip());
-    }
-    None
-}
-
-/// Reads the effective upstream DNS servers configured on this host.
-///
-/// When `/etc/resolv.conf` points to systemd-resolved's stub (`127.0.0.53`),
-/// queries `resolvectl dns` to discover the real upstream servers instead of
-/// stopping at loopback. Excludes `own_resolver` (Latchet's TUN answerer) and
-/// loopback addresses.
-pub fn effective_dns_servers(
-    resolv_conf: &Path,
-    own_device: Option<&str>,
-    own_resolver: Option<Ipv4Addr>,
-) -> Vec<IpAddr> {
-    let raw = std::fs::read_to_string(resolv_conf)
-        .map(|text| parse_nameservers_ip(&text))
-        .unwrap_or_default();
-    let uses_resolved = raw.contains(&RESOLVED_STUB);
-    let mut servers = Vec::new();
-    for ip in raw {
-        if ip.is_loopback() || ip.is_unspecified() {
-            continue;
-        }
-        if own_resolver.is_some_and(|own| ip == IpAddr::V4(own)) {
-            continue;
-        }
-        if !servers.contains(&ip) {
-            servers.push(ip);
-        }
-    }
-    if uses_resolved && cfg!(target_os = "linux") {
-        if let Ok(text) = run_tool("resolvectl", &["dns"]) {
-            for ip in parse_resolvectl_dns(&text, own_device) {
-                if own_resolver.is_some_and(|own| ip == IpAddr::V4(own)) {
-                    continue;
-                }
-                if !servers.contains(&ip) {
-                    servers.push(ip);
-                }
-            }
-        }
-    }
-    servers
-}
-
-/// Returns each server in `servers` whose route leaves through a non-loopback
-/// interface other than `device` (for example, a LAN resolver on `eth0`).
-pub fn bypassed_dns_servers(device: &str, servers: &[IpAddr]) -> Vec<(String, String)> {
-    bypassed_dns_servers_with(
-        device,
-        servers,
-        |v4| route_get(v4).ok().flatten(),
-        |v6| {
-            if cfg!(target_os = "macos") {
-                run_tool("route", &["-n", "get", "-inet6", &v6.to_string()])
-                    .ok()
-                    .and_then(|text| bsd_route_egress(&text))
-            } else if cfg!(target_os = "linux") {
-                run_ip(&["-6", "route", "get", &v6.to_string()])
-                    .ok()
-                    .and_then(|text| parse_route_get_egress(&text))
-            } else {
-                None
-            }
-        },
-    )
-}
-
-/// Pure testable core of [bypassed_dns_servers].
-pub fn bypassed_dns_servers_with(
-    device: &str,
-    servers: &[IpAddr],
-    lookup_v4: impl Fn(Ipv4Addr) -> Option<String>,
-    lookup_v6: impl Fn(Ipv6Addr) -> Option<String>,
-) -> Vec<(String, String)> {
-    let mut bypassed = Vec::new();
-    for server in servers {
-        let iface = match *server {
-            IpAddr::V4(v4) => lookup_v4(v4),
-            IpAddr::V6(v6) => lookup_v6(v6),
-        };
-        if let Some(iface) = iface {
-            if iface != device && !is_loopback_iface(&iface) {
-                bypassed.push((server.to_string(), iface));
-            }
-        }
-    }
-    bypassed
-}
-
 /// Parses `netsh interface ipv4 show dnsservers`: every IPv4 address in it.
 ///
 /// The labels are translated on localised systems, so only the addresses are
@@ -994,8 +814,6 @@ pub struct BsdRoute {
     /// The system made this host route itself from a wider one, for an address
     /// that is in use. It goes away when the wider route changes.
     pub cloned: bool,
-    /// True when the route drops or rejects packets (`BLACKHOLE` or `REJECT`).
-    pub blocked: bool,
 }
 
 impl BsdRoute {
@@ -1015,11 +833,10 @@ impl BsdRoute {
                 "gateway" => route.gateway = Some(value.to_owned()),
                 "interface" => route.interface = Some(value.to_owned()),
                 "flags" => {
-                    let flags = value.trim_matches(['<', '>']);
-                    route.cloned = flags.split(',').any(|flag| flag == "WASCLONED");
-                    route.blocked = flags
+                    route.cloned = value
+                        .trim_matches(['<', '>'])
                         .split(',')
-                        .any(|flag| matches!(flag, "BLACKHOLE" | "REJECT"));
+                        .any(|flag| flag == "WASCLONED");
                 }
                 _ => {}
             }
@@ -1436,91 +1253,22 @@ Ständige Routen:
     }
 
     #[test]
-    fn route_get_egress_ignores_blackhole_and_loopback() {
+    fn route_get_egress_ignores_unreachable_blackhole_and_loopback() {
         assert_eq!(
-            parse_route_get_egress(
-                "2606:4700:4700::1111 via fe80::1 dev eth0 src 2001:db8::5 metric 100\n"
-            ),
+            parse_route_get_egress("2606:4700:4700::1111 via fe80::1 dev eth0 src 2001:db8::2\n"),
             Some(String::from("eth0"))
+        );
+        assert_eq!(
+            parse_route_get_egress("unreachable 2606:4700:4700::1111 dev lo table 19540\n"),
+            None
         );
         assert_eq!(
             parse_route_get_egress("blackhole 2606:4700:4700::1111 dev lo table 19540\n"),
             None
         );
         assert_eq!(
-            parse_route_get_egress("unreachable 2606:4700:4700::1111 dev lo\n"),
-            None
-        );
-        assert_eq!(
             parse_route_get_egress("2606:4700:4700::1111 dev lo src ::1\n"),
             None
-        );
-    }
-
-    #[test]
-    fn bsd_route_egress_ignores_reject_blackhole_and_loopback() {
-        let physical = "   route to: 2606:4700:4700::1111\n\
-                        destination: default\n\
-                            gateway: fe80::1%en0\n\
-                          interface: en0\n\
-                              flags: <UP,GATEWAY,DONE,GLOBAL>\n";
-        assert_eq!(bsd_route_egress(physical), Some(String::from("en0")));
-
-        let rejected = "   route to: 2606:4700:4700::1111\n\
-                        destination: 2000::\n\
-                            gateway: ::1\n\
-                          interface: lo0\n\
-                              flags: <UP,GATEWAY,REJECT,DONE,STATIC,GLOBAL>\n";
-        assert_eq!(bsd_route_egress(rejected), None);
-
-        let blackholed = "   route to: 2606:4700:4700::1111\n\
-                          destination: 2000::\n\
-                              gateway: ::1\n\
-                            interface: en0\n\
-                                flags: <UP,GATEWAY,BLACKHOLE,DONE,STATIC>\n";
-        assert_eq!(bsd_route_egress(blackholed), None);
-    }
-
-    #[test]
-    fn resolvectl_dns_extracts_upstreams_and_skips_own_device_and_loopback() {
-        let text = "Global: 9.9.9.9#dns.quad9.net\n\
-                    Link 2 (eth0): 192.168.1.1 fe80::1%eth0 127.0.0.53\n\
-                    Link 5 (latchet0): 100.127.0.53\n";
-        assert_eq!(
-            parse_resolvectl_dns(text, Some("latchet0")),
-            vec![
-                IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-                IpAddr::V6("fe80::1".parse().unwrap()),
-            ]
-        );
-    }
-
-    #[test]
-    fn bypassed_dns_flags_servers_routed_outside_the_tun_device() {
-        let servers = vec![
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-            IpAddr::V6("fe80::1".parse().unwrap()),
-        ];
-        let bypassed = bypassed_dns_servers_with(
-            "latchet0",
-            &servers,
-            |v4| {
-                Some(String::from(if v4 == Ipv4Addr::new(1, 1, 1, 1) {
-                    "latchet0"
-                } else {
-                    "eth0"
-                }))
-            },
-            |_| Some(String::from("eth0")),
-        );
-        assert_eq!(
-            bypassed,
-            vec![
-                (String::from("192.168.1.1"), String::from("eth0")),
-                (String::from("fe80::1"), String::from("eth0")),
-            ]
         );
     }
 }

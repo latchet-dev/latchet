@@ -2244,13 +2244,9 @@ fn exit_node_check(snapshot: &DoctorSnapshot) -> Option<Check> {
         Check::ok("exit-node", format!("{line}."))
     } else {
         let reason = exit.reason.as_deref().unwrap_or_default();
-        let hint = if exit.state == "partial" && reason.contains("DNS") {
+        let hint = if exit.state == "partial" && reason.contains("IPv6") {
             String::from(
-                "Switch this machine's DNS server to a public IPv4 resolver (such as 1.1.1.1) or run latchet set exit-dns 1.1.1.1, and ensure the exit route allows udp:53.",
-            )
-        } else if exit.state == "partial" && reason.contains("IPv6") {
-            String::from(
-                "Latchet blocks public IPv6 (2000::/3) automatically without disabling host IPv6; remove any conflicting IPv6 rule or route instead of setting disable_ipv6=1 (which breaks fd00::/8 overlay addresses).",
+                "Latchet blocks default IPv6 egress automatically on Linux without disabling host IPv6; remove any conflicting IPv6 rule or route instead of setting disable_ipv6=1 (which breaks fd00::/8 overlay addresses).",
             )
         } else {
             String::from(
@@ -2396,7 +2392,7 @@ fn tun_checks_with(
             ),
             if exit_enabled {
                 String::from(
-                    "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) and restart the daemon to restore fd00::/8 overlay IPv6 routing; exit-node mode blocks public IPv6 (2000::/3) automatically.",
+                    "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) and restart the daemon to restore fd00::/8 overlay IPv6 routing; exit-node mode blocks default IPv6 egress automatically on Linux.",
                 )
             } else {
                 String::from(
@@ -3391,37 +3387,20 @@ mod tests {
     }
 
     #[test]
-    fn doctor_warns_on_exit_node_ipv6_leak_and_lan_dns_bypass() {
+    fn doctor_warns_on_exit_node_ipv6_leak() {
         let mut snap = snapshot(registered(), Vec::new(), Vec::new());
         snap.status.exit_node = Some(crate::daemon::view::ExitNodeView {
             enabled: true,
             state: String::from("partial"),
             router: Some(String::from("gw")),
             reason: Some(String::from(
-                "public IPv6 traffic still leaves through eth0 outside the exit node (check for routes or rules overriding the 2000::/3 block)",
+                "public IPv6 traffic still leaves through eth0 outside the exit node",
             )),
         });
-        let v6_warn = exit_node_check(&snap).expect("exit-node check");
-        assert_eq!(v6_warn.verdict, Verdict::Warn);
-        assert!(v6_warn.message.contains("eth0"), "{}", v6_warn.message);
-        assert!(v6_warn.hint.contains("2000::/3"), "{}", v6_warn.hint);
-
-        snap.status.exit_node = Some(crate::daemon::view::ExitNodeView {
-            enabled: true,
-            state: String::from("partial"),
-            router: Some(String::from("gw")),
-            reason: Some(String::from(
-                "DNS queries to 192.168.1.1 via eth0 bypass the exit node; switch to a public DNS server or run latchet set exit-dns 1.1.1.1",
-            )),
-        });
-        let dns_warn = exit_node_check(&snap).expect("exit-node check");
-        assert_eq!(dns_warn.verdict, Verdict::Warn);
-        assert!(
-            dns_warn.message.contains("192.168.1.1"),
-            "{}",
-            dns_warn.message
-        );
-        assert!(dns_warn.hint.contains("exit-dns"), "{}", dns_warn.hint);
+        let warn = exit_node_check(&snap).expect("exit-node check");
+        assert_eq!(warn.verdict, Verdict::Warn);
+        assert!(warn.message.contains("eth0"), "{}", warn.message);
+        assert!(warn.hint.contains("disable_ipv6=1"), "{}", warn.hint);
     }
 
     /// IPv6 switched off while the daemon runs, and on again after it started

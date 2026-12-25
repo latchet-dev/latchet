@@ -121,9 +121,6 @@ pub struct UpOptions {
     /// Send the traffic no more specific route claims through the exit node a
     /// route offers, and keep doing so at the next start. Needs the TUN device.
     pub exit_node: bool,
-    /// Optional public IPv4 DNS resolver forced through the exit tunnel when
-    /// `exit_node` is active. Off by default.
-    pub exit_dns: Option<std::net::Ipv4Addr>,
     /// Optional declarative config file watched for live reloads.
     pub config_file: Option<PathBuf>,
     /// Static declarative entries from CLI flags and environment variables.
@@ -730,10 +727,7 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
-    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(
-        options.exit_node,
-        options.exit_dns,
-    ));
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(options.exit_node));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -2330,7 +2324,6 @@ impl DaemonState {
                 let params: settings::SetParams = decode(params)?;
                 match settings::Change::parse(&params)? {
                     settings::Change::ExitNode(on) => self.set_exit_node(on).await,
-                    settings::Change::ExitDns(dns) => self.set_exit_dns(dns).await,
                     change => self.set_setting(change),
                 }
             }
@@ -3249,7 +3242,6 @@ impl DaemonState {
             router: self.inner.node.is_router(),
             tun: self.inner.access.wants_tun(),
             exit_node: self.inner.exit.wanted(),
-            exit_dns: self.inner.exit.dns().map(|ip| ip.to_string()),
             gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
             relay: self.inner.node.peer_relay_offer_host(),
@@ -3364,33 +3356,6 @@ impl DaemonState {
         value(json!({ "name": change.name(), "restart": false }))
     }
 
-    /// Configures optional strict DNS-through-exit on the running node.
-    async fn set_exit_dns(&self, dns: Option<std::net::Ipv4Addr>) -> Result<Value, ErrorObject> {
-        let change = settings::Change::ExitDns(dns);
-        if self
-            .inner
-            .declared
-            .lock()
-            .expect("declared settings")
-            .iter()
-            .any(|name| name == change.name())
-        {
-            return Err(settings::declared_error(change.name()));
-        }
-        if dns.is_some() {
-            settings::exit_node_supported()?;
-        }
-        if self.inner.persist {
-            let after = change.applied_to(self.saved_preferences()?);
-            let location = StateLocation::directory(self.inner.state_dir.clone());
-            latchet_core::state::save_preferences(&location, &after)?;
-        }
-        let bridge_runs = self.inner.access.view().mode == "tun";
-        self.inner.exit.set_dns(dns, bridge_runs).await;
-        *self.inner.setting_error.lock().expect("setting error") = None;
-        value(json!({ "name": change.name(), "restart": false }))
-    }
-
     /// The exit node part of status. While the routing is in place the system
     /// is asked where it sends traffic, because another program can take it
     /// at any time.
@@ -3399,49 +3364,28 @@ impl DaemonState {
         let outcome = self.inner.exit.outcome();
         let tun = self.inner.access.tun_view();
         let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
-        let own_resolver = tun
-            .as_ref()
-            .and_then(|tun| tun.dns_address.parse::<std::net::Ipv4Addr>().ok());
         let device = tun
             .map(|tun| tun.device)
             .filter(|_| wanted && outcome.installed);
-        let dns_active = outcome.dns_active;
-        let (taken, ipv6_leak, lan_dns) = match device {
+        let (taken, ipv6_leak) = match device {
             Some(device) => tokio::task::spawn_blocking(move || {
                 let taken = tun_bridge::exit::taken_elsewhere(&device, |address| {
                     crate::sys::host_net::route_get(address).ok().flatten()
                 });
                 let ipv6_leak = crate::sys::host_net::public_ipv6_egress().ok().flatten();
-                let lan_dns = if let Some(dns_ip) = dns_active {
-                    crate::sys::host_net::bypassed_dns_servers(
-                        &device,
-                        &[std::net::IpAddr::V4(dns_ip)],
-                    )
-                } else {
-                    let servers = crate::sys::host_net::effective_dns_servers(
-                        std::path::Path::new(crate::tun::RESOLV_PATH),
-                        Some(&device),
-                        own_resolver,
-                    );
-                    crate::sys::host_net::bypassed_dns_servers(&device, &servers)
-                };
-                (taken, ipv6_leak, lan_dns)
+                (taken, ipv6_leak)
             })
             .await
             .unwrap_or_default(),
             None => Default::default(),
         };
-        let audit = view::ExitAudit {
-            taken,
-            fake_ip,
-            ipv6_leak,
-            lan_dns,
-        };
         view::exit_node_view(
             wanted,
             &self.inner.access.view(),
             &outcome,
-            &audit,
+            &taken,
+            fake_ip,
+            ipv6_leak.as_deref(),
             &route_views(&self.inner.node),
         )
     }
