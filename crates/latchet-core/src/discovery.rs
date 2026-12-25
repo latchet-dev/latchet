@@ -12,7 +12,7 @@
 //! request, `Connection: close`, no redirects, no chunked encoding, hard caps on
 //! the header block, the body and the total time.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use latchet_proto::discovery::{DiscoveryDocument, ShortJoinKey};
@@ -364,8 +364,7 @@ static TLS13_WEB_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
 };
 
 fn discovery_crypto_provider() -> Arc<CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| {
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
         Arc::new(CryptoProvider {
             cipher_suites: crate::tls::TLS13_CIPHER_SUITES.to_vec(),
             kx_groups: vec![ring::kx_group::X25519, ring::kx_group::SECP256R1],
@@ -373,7 +372,8 @@ fn discovery_crypto_provider() -> Arc<CryptoProvider> {
             secure_random: &crate::tls::RingRandom,
             key_provider: &crate::tls::Ed25519KeyProvider,
         })
-    }))
+    });
+    Arc::clone(&PROVIDER)
 }
 
 fn client_config() -> Result<rustls::ClientConfig, ErrorObject> {

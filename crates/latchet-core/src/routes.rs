@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
@@ -169,17 +169,17 @@ impl ResolveError {
 /// them, so one peer opening many routed host name streams must not be able to
 /// consume it.
 fn resolution_slots() -> Arc<tokio::sync::Semaphore> {
-    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    Arc::clone(
-        SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_VIA_CONCURRENT_RESOLUTIONS))),
-    )
+    static SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+        LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_VIA_CONCURRENT_RESOLUTIONS)));
+    Arc::clone(&SLOTS)
 }
 
 /// The share of those slots one peer may hold, so a peer whose names resolve
 /// slowly does not take the others' names away.
 fn resolution_shares() -> &'static Arc<SourceLimiter> {
-    static SHARES: OnceLock<Arc<SourceLimiter>> = OnceLock::new();
-    SHARES.get_or_init(|| Arc::new(SourceLimiter::new(MAX_VIA_RESOLUTIONS_PER_SOURCE, u32::MAX)))
+    static SHARES: LazyLock<Arc<SourceLimiter>> =
+        LazyLock::new(|| Arc::new(SourceLimiter::new(MAX_VIA_RESOLUTIONS_PER_SOURCE, u32::MAX)));
+    &SHARES
 }
 
 /// Resolves a host name exactly once for one peer, keeping only IPv4 addresses.

@@ -1104,8 +1104,9 @@ mod tests {
     /// Environment variables are process global, so the test that touches one
     /// takes this lock against the other tests in this binary.
     fn data_plane_env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(std::sync::Mutex::default)
+        static LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+            std::sync::LazyLock::new(std::sync::Mutex::default);
+        &LOCK
     }
 
     #[test]

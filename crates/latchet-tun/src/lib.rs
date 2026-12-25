@@ -53,7 +53,7 @@ pub use rewrite::{
 pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Milliseconds since this process loaded the library.
 ///
@@ -62,11 +62,8 @@ use std::sync::OnceLock;
 /// they read the same monotonic counter instead of each keeping a start
 /// instant.
 pub fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
 }
 
 /// Buffer sizes and hard limits for one stack instance.
