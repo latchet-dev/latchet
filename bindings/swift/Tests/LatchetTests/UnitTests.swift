@@ -40,6 +40,15 @@ final class UnitTests: XCTestCase {
         XCTAssertThrowsError(try Status(json: "{"))
     }
 
+    func testAFailedStatusCarriesTheReason() throws {
+        let status = try Status(json: """
+            {"state":"failed","error":{"code":"node_removed","message":"m","hint":"h"},"node_id":"id","name":"me",
+             "ip6":"fd81:a0f3:8d5a::1","network":null,"map_version":3,"peers":[],"stats":{}}
+            """)
+        XCTAssertEqual(status.state, "failed")
+        XCTAssertEqual(status.code, "node_removed")
+    }
+
     func testRoutesAndNativeEventsParse() throws {
         let routes = try RouteInfo.parseList(
             json: #"[{"name":"corp","via":"aa","targets":["10.0.0.0/8"],"ports":["53","443"],"standby":["bb"]}]"#

@@ -87,7 +87,7 @@ data class Status(
     /** The reconnect attempt number while [state] is `reconnecting`. */
     val attempt: Long,
     val delayMs: Long,
-    /** The error code that ended the last attempt, when there is one. */
+    /** The error code that ended the last attempt, or the node itself when [state] is `failed`. */
     val code: String?,
 ) {
     internal companion object {
@@ -121,7 +121,7 @@ data class Status(
                 ),
                 attempt = obj["attempt"].asLong(),
                 delayMs = obj["delay_ms"].asLong(),
-                code = obj["code"] as? String,
+                code = (obj["code"] ?: (obj["error"] as? Map<*, *>)?.get("code")) as? String,
             )
         }
     }
