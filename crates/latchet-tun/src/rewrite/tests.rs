@@ -1448,3 +1448,71 @@ async fn poll_at_stays_accurate_after_refresh_and_removal() {
     assert_eq!(engine.active_flows(), 1);
     assert_eq!(engine.poll_at(15_000), Some(17_000));
 }
+
+#[tokio::test]
+async fn ipv6_tcp_without_configured_nic_v6_is_reset() {
+    let host = Arc::new(MockHost::default());
+    let mut engine = default_engine(host);
+    let syn = ipv6_tcp(app6(), remote6(), TCP_SYN, 1_000, 0, &[]);
+    engine.ingest(&syn, 1_000);
+    let packets = collect(&mut engine, 1_000);
+    assert_eq!(packets.len(), 1);
+    assert_valid_v6_checksum(&packets[0]);
+    let (header, segment) = parse_v6(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(header.source, REMOTE6);
+    assert_eq!(header.destination, NIC6);
+    assert_eq!(tcp.source_port, REMOTE_PORT);
+    assert_eq!(tcp.destination_port, APP_PORT);
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 1_001);
+    assert_eq!(engine.active_flows(), 0);
+}
+
+#[tokio::test]
+async fn unresolved_udp_emits_icmp_error_for_ipv4_and_drops_silently_for_ipv6() {
+    struct UnresolvingHost;
+    impl RewriteHost for UnresolvingHost {
+        fn resolve(&self, _address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            None
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    config.nic_address_v6 = Some(NIC6);
+    config.listen_address_v6 = Some(Ipv6Addr::LOCALHOST);
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(UnresolvingHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("dual-stack rewrite config");
+
+    // IPv4 unresolved UDP emits ICMP Destination Unreachable (Port Unreachable).
+    engine.ingest(&ipv4_udp(app(), remote(), b"nope"), 1_000);
+    let packets = collect(&mut engine, 1_000);
+    assert_eq!(packets.len(), 1);
+    let (header, icmp) = parse(&packets[0]);
+    assert_eq!(header.protocol, IPPROTO_ICMP);
+    assert_eq!(header.source, REMOTE);
+    assert_eq!(header.destination, NIC);
+    assert_eq!(icmp[0], 3, "destination unreachable");
+    assert_eq!(icmp[1], 3, "port unreachable");
+    assert_eq!(checksum(&packets[0][..IPV4_HEADER_LEN]), 0);
+    assert_eq!(checksum(&icmp), 0);
+    assert_eq!(engine.counters().2, 1);
+
+    // IPv6 unresolved UDP drops silently without emitting ICMPv6.
+    let v6_udp = build_udp_packet(app6(), remote6(), b"nope6").expect("udp6");
+    engine.ingest(&v6_udp, 1_001);
+    assert!(collect(&mut engine, 1_001).is_empty());
+    assert_eq!(engine.counters().2, 2);
+    assert_eq!(engine.active_flows(), 0);
+}

@@ -612,8 +612,8 @@ impl RewriteTerminator {
             }
         }
         match header.protocol {
-            IPPROTO_TCP => self.ingest_tcp(header, payload, now_ms),
-            IPPROTO_UDP => self.ingest_udp(&header, payload, now_ms),
+            IPPROTO_TCP => self.ingest_tcp(IpHeader::V4(header), payload, now_ms),
+            IPPROTO_UDP => self.ingest_udp(&IpHeader::V4(header), payload, now_ms),
             IPPROTO_ICMP => self.ingest_icmp(&header, payload),
             _ => self.dropped = self.dropped.saturating_add(1),
         }
@@ -644,8 +644,8 @@ impl RewriteTerminator {
             }
         }
         match header.next_header {
-            IPPROTO_TCP => self.ingest_tcp_v6(header, payload, now_ms),
-            IPPROTO_UDP => self.ingest_udp_v6(&header, payload, now_ms),
+            IPPROTO_TCP => self.ingest_tcp(IpHeader::V6(header), payload, now_ms),
+            IPPROTO_UDP => self.ingest_udp(&IpHeader::V6(header), payload, now_ms),
             IPPROTO_ICMPV6 => self.ingest_icmpv6(&header, payload),
             _ => self.dropped = self.dropped.saturating_add(1),
         }
@@ -827,20 +827,26 @@ impl RewriteTerminator {
         self.out.push(packet);
     }
 
-    fn ingest_tcp(&mut self, header: Ipv4Header, payload: &[u8], now_ms: u64) {
+    fn ingest_tcp(&mut self, header: IpHeader, payload: &[u8], now_ms: u64) {
         let Some(tcp) = TcpHeader::parse(payload) else {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        let src = SocketAddr::from((header.source, tcp.source_port));
-        let dst = SocketAddr::from((header.destination, tcp.destination_port));
+        let Some(nic_addr) = header.nic_address(&self.config) else {
+            if let Some(reset) = header.tcp_reset(&tcp, 0) {
+                self.queue(reset);
+            }
+            return;
+        };
+        let src = SocketAddr::from((header.source(), tcp.source_port));
+        let dst = SocketAddr::from((header.destination(), tcp.destination_port));
 
         // A packet the kernel sent to a fake identity: relay it to the
         // application with the original server address.
-        if header.source == self.config.nic_address {
+        if header.source() == nic_addr {
             if let Some(key) = self
                 .tcp_by_identity
-                .get(&(IpAddr::V4(header.destination), tcp.destination_port))
+                .get(&(header.destination(), tcp.destination_port))
                 .copied()
             {
                 if let Some(flow) = self.tcp.get_mut(&key) {
@@ -853,7 +859,7 @@ impl RewriteTerminator {
                     }
                     flow.last_active_ms = now_ms;
                     if let Some(rewritten) =
-                        rewrite_tcp(&header, &tcp, flow.remote, flow.app, tcp.payload(payload))
+                        header.rewrite_tcp(&tcp, flow.remote, flow.app, tcp.payload(payload))
                     {
                         self.queue(rewritten);
                     }
@@ -873,33 +879,25 @@ impl RewriteTerminator {
                     return;
                 }
                 let kernel_peer = SocketAddr::from((flow.fake_ip, src.port()));
-                let kernel_local = SocketAddr::from((self.config.nic_address, flow.listener_port));
-                if let Some(rewritten) = rewrite_tcp(
-                    &header,
-                    &tcp,
-                    kernel_peer,
-                    kernel_local,
-                    tcp.payload(payload),
-                ) {
+                let kernel_local = SocketAddr::from((nic_addr, flow.listener_port));
+                if let Some(rewritten) =
+                    header.rewrite_tcp(&tcp, kernel_peer, kernel_local, tcp.payload(payload))
+                {
                     self.queue(rewritten);
                 }
                 return;
             }
-            self.open_tcp_flow(&header, &tcp, src, dst, payload, now_ms);
+            self.open_tcp_flow(&header, &tcp, key, payload, nic_addr, now_ms);
             return;
         }
 
         if let Some(flow) = self.tcp.get_mut(&key) {
             flow.last_active_ms = now_ms;
             let kernel_peer = SocketAddr::from((flow.fake_ip, src.port()));
-            let kernel_local = SocketAddr::from((self.config.nic_address, flow.listener_port));
-            if let Some(rewritten) = rewrite_tcp(
-                &header,
-                &tcp,
-                kernel_peer,
-                kernel_local,
-                tcp.payload(payload),
-            ) {
+            let kernel_local = SocketAddr::from((nic_addr, flow.listener_port));
+            if let Some(rewritten) =
+                header.rewrite_tcp(&tcp, kernel_peer, kernel_local, tcp.payload(payload))
+            {
                 self.queue(rewritten);
             }
             return;
@@ -907,48 +905,50 @@ impl RewriteTerminator {
 
         // No flow for a packet in the middle of a connection: answer with a
         // reset so the application does not wait for a timeout.
-        if let Some(reset) = tcp_reset(&header, &tcp, payload.len()) {
+        if let Some(reset) = header.mid_connection_tcp_reset(&tcp, payload) {
             self.queue(reset);
         }
     }
 
     fn open_tcp_flow(
         &mut self,
-        header: &Ipv4Header,
+        header: &IpHeader,
         tcp: &TcpHeader,
-        src: SocketAddr,
-        dst: SocketAddr,
+        key: (SocketAddr, SocketAddr),
         payload: &[u8],
+        nic_addr: IpAddr,
         now_ms: u64,
     ) {
+        let (src, dst) = key;
         if self.tcp.len() >= self.config.max_tcp_flows {
             self.dropped = self.dropped.saturating_add(1);
-            if let Some(reset) = tcp_reset(header, tcp, 0) {
+            if let Some(reset) = header.tcp_reset(tcp, 0) {
                 self.queue(reset);
             }
             return;
         }
-        let Some(target) =
-            self.host
-                .resolve(IpAddr::V4(header.destination), dst.port(), Proto::Tcp)
+        let Some(target) = self
+            .host
+            .resolve(header.destination(), dst.port(), Proto::Tcp)
         else {
-            if let Some(reset) = tcp_reset(header, tcp, 0) {
+            if let Some(reset) = header.tcp_reset(tcp, 0) {
                 self.queue(reset);
             }
             return;
         };
-        let Some(fake_ip) = self.allocate_identity().map(IpAddr::V4) else {
+        let Some(fake_ip) = self.allocate_identity_for(header) else {
             self.dropped = self.dropped.saturating_add(1);
-            if let Some(reset) = tcp_reset(header, tcp, 0) {
+            if let Some(reset) = header.tcp_reset(tcp, 0) {
                 self.queue(reset);
             }
             return;
         };
-        let listener = match std::net::TcpListener::bind((self.config.listen_address, 0)) {
+        let listen_addr = header.listen_address(&self.config, nic_addr);
+        let listener = match std::net::TcpListener::bind((listen_addr, 0)) {
             Ok(listener) => listener,
             Err(error) => {
                 debug!(%error, "the rewrite listener could not be bound");
-                if let Some(reset) = tcp_reset(header, tcp, 0) {
+                if let Some(reset) = header.tcp_reset(tcp, 0) {
                     self.queue(reset);
                 }
                 return;
@@ -956,7 +956,7 @@ impl RewriteTerminator {
         };
         if let Err(error) = listener.set_nonblocking(true) {
             debug!(%error, "the rewrite listener could not be made non-blocking");
-            if let Some(reset) = tcp_reset(header, tcp, 0) {
+            if let Some(reset) = header.tcp_reset(tcp, 0) {
                 self.queue(reset);
             }
             return;
@@ -969,18 +969,18 @@ impl RewriteTerminator {
         // the application's source port, so kernel replies are routed back into
         // the device and can be found by (identity, app port).
         let kernel_peer = SocketAddr::from((fake_ip, src.port()));
-        let kernel_local = SocketAddr::from((self.config.nic_address, listener_port));
+        let kernel_local = SocketAddr::from((nic_addr, listener_port));
         let (abort, mut abort_rx) = mpsc::channel::<()>(1);
         let message_tx = self.message_tx.clone();
         let dropped_messages = Arc::clone(&self.dropped_messages);
         let runtime = self.runtime.clone();
         let host = Arc::clone(&self.host);
         let port = dst.port();
-        let Some(syn) = rewrite_tcp(header, tcp, kernel_peer, kernel_local, payload) else {
+        let Some(syn) = header.rewrite_syn(tcp, kernel_peer, kernel_local, payload) else {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        let reset = tcp_reset(header, tcp, 0);
+        let reset = header.tcp_reset(tcp, 0);
         runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
@@ -1143,13 +1143,13 @@ impl RewriteTerminator {
         self.note_expiry(now_ms.saturating_add(self.config.tcp_idle_ms));
     }
 
-    fn ingest_udp(&mut self, header: &Ipv4Header, payload: &[u8], now_ms: u64) {
+    fn ingest_udp(&mut self, header: &IpHeader, payload: &[u8], now_ms: u64) {
         let Some(udp) = UdpHeader::parse(payload) else {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        let src = SocketAddr::from((header.source, udp.source_port));
-        let dst = SocketAddr::from((header.destination, udp.destination_port));
+        let src = SocketAddr::from((header.source(), udp.source_port));
+        let dst = SocketAddr::from((header.destination(), udp.destination_port));
         let key = (src, dst);
         let datagram = udp.datagram(payload).to_vec();
         if let Some(reply) = self.host.serve_udp(dst, &datagram) {
@@ -1169,14 +1169,14 @@ impl RewriteTerminator {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        let Some(target) =
-            self.host
-                .resolve(IpAddr::V4(header.destination), dst.port(), Proto::Udp)
+        let Some(target) = self
+            .host
+            .resolve(header.destination(), dst.port(), Proto::Udp)
         else {
             // Nothing stands behind the address: say so at once, as a host
             // without a listener would, instead of letting the sender wait.
             self.dropped = self.dropped.saturating_add(1);
-            if let Some(error) = icmp_error(header, payload, header.destination, 3, 3) {
+            if let Some(error) = header.udp_unresolved_error(payload) {
                 self.queue(error);
             }
             return;
@@ -1557,414 +1557,6 @@ impl RewriteTerminator {
         }
     }
 
-    fn ingest_tcp_v6(&mut self, header: Ipv6Header, payload: &[u8], now_ms: u64) {
-        let Some(tcp) = TcpHeader::parse(payload) else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        let Some(nic_v6) = self.config.nic_address_v6 else {
-            if let Some(reset) = tcp_reset_v6(&header, &tcp, 0) {
-                self.queue(reset);
-            }
-            return;
-        };
-        let src = SocketAddr::from((header.source, tcp.source_port));
-        let dst = SocketAddr::from((header.destination, tcp.destination_port));
-
-        if header.source == nic_v6 {
-            if let Some(key) = self
-                .tcp_by_identity
-                .get(&(IpAddr::V6(header.destination), tcp.destination_port))
-                .copied()
-            {
-                if let Some(flow) = self.tcp.get_mut(&key) {
-                    // Only the kernel listener of this flow may speak for it;
-                    // another local process sending from the same address
-                    // must not inject data into the stream.
-                    if tcp.source_port != flow.listener_port {
-                        self.dropped = self.dropped.saturating_add(1);
-                        return;
-                    }
-                    flow.last_active_ms = now_ms;
-                    if let Some(rewritten) =
-                        rewrite_tcp_v6(&header, &tcp, flow.remote, flow.app, tcp.payload(payload))
-                    {
-                        self.queue(rewritten);
-                    }
-                }
-                return;
-            }
-        }
-
-        let key = (src, dst);
-        if tcp.flags & TCP_SYN != 0 && tcp.flags & TCP_ACK == 0 {
-            if let Some(flow) = self.tcp.get(&key) {
-                if flow.connecting {
-                    return;
-                }
-                let kernel_peer = SocketAddr::from((flow.fake_ip, src.port()));
-                let kernel_local = SocketAddr::from((nic_v6, flow.listener_port));
-                if let Some(rewritten) = rewrite_tcp_v6(
-                    &header,
-                    &tcp,
-                    kernel_peer,
-                    kernel_local,
-                    tcp.payload(payload),
-                ) {
-                    self.queue(rewritten);
-                }
-                return;
-            }
-            self.open_tcp_flow_v6(&header, &tcp, src, dst, payload, nic_v6, now_ms);
-            return;
-        }
-
-        if let Some(flow) = self.tcp.get_mut(&key) {
-            flow.last_active_ms = now_ms;
-            let kernel_peer = SocketAddr::from((flow.fake_ip, src.port()));
-            let kernel_local = SocketAddr::from((nic_v6, flow.listener_port));
-            if let Some(rewritten) = rewrite_tcp_v6(
-                &header,
-                &tcp,
-                kernel_peer,
-                kernel_local,
-                tcp.payload(payload),
-            ) {
-                self.queue(rewritten);
-            }
-            return;
-        }
-
-        if let Some(reset) =
-            tcp_reset_v6(&header, &tcp, payload.len().saturating_sub(tcp.header_len))
-        {
-            self.queue(reset);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_tcp_flow_v6(
-        &mut self,
-        header: &Ipv6Header,
-        tcp: &TcpHeader,
-        src: SocketAddr,
-        dst: SocketAddr,
-        payload: &[u8],
-        nic_v6: Ipv6Addr,
-        now_ms: u64,
-    ) {
-        if self.tcp.len() >= self.config.max_tcp_flows {
-            self.dropped = self.dropped.saturating_add(1);
-            if let Some(reset) = tcp_reset_v6(header, tcp, 0) {
-                self.queue(reset);
-            }
-            return;
-        }
-        let Some(target) =
-            self.host
-                .resolve(IpAddr::V6(header.destination), dst.port(), Proto::Tcp)
-        else {
-            if let Some(reset) = tcp_reset_v6(header, tcp, 0) {
-                self.queue(reset);
-            }
-            return;
-        };
-        let Some(fake_ip) = self.allocate_identity_v6().map(IpAddr::V6) else {
-            self.dropped = self.dropped.saturating_add(1);
-            if let Some(reset) = tcp_reset_v6(header, tcp, 0) {
-                self.queue(reset);
-            }
-            return;
-        };
-        let listen_v6 = self.config.listen_address_v6.unwrap_or(nic_v6);
-        let listener = match std::net::TcpListener::bind((listen_v6, 0)) {
-            Ok(listener) => listener,
-            Err(error) => {
-                debug!(%error, "the IPv6 rewrite listener could not be bound");
-                if let Some(reset) = tcp_reset_v6(header, tcp, 0) {
-                    self.queue(reset);
-                }
-                return;
-            }
-        };
-        if let Err(error) = listener.set_nonblocking(true) {
-            debug!(%error, "the IPv6 rewrite listener could not be made non-blocking");
-            if let Some(reset) = tcp_reset_v6(header, tcp, 0) {
-                self.queue(reset);
-            }
-            return;
-        }
-        let Ok(listener_port) = listener.local_addr().map(|address| address.port()) else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        let kernel_peer = SocketAddr::from((fake_ip, src.port()));
-        let kernel_local = SocketAddr::from((nic_v6, listener_port));
-        let (abort, mut abort_rx) = mpsc::channel::<()>(1);
-        let message_tx = self.message_tx.clone();
-        let dropped_messages = Arc::clone(&self.dropped_messages);
-        let runtime = self.runtime.clone();
-        let host = Arc::clone(&self.host);
-        let port = dst.port();
-        let Some(syn) =
-            rewrite_tcp_v6(header, tcp, kernel_peer, kernel_local, tcp.payload(payload))
-        else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        let reset = tcp_reset_v6(header, tcp, 0);
-        runtime.spawn(async move {
-            let listener = match tokio::net::TcpListener::from_std(listener) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    debug!(%error, "the IPv6 rewrite listener could not be registered");
-                    send_control(
-                        &message_tx,
-                        &dropped_messages,
-                        Message::TcpDone {
-                            app: src,
-                            remote: dst,
-                        },
-                    ).await;
-                    return;
-                }
-            };
-            let dialed = tokio::select! {
-                dialed = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    host.dial_tcp(target, port),
-                ) => dialed,
-                _ = abort_rx.recv() => return,
-            };
-            let mut stream = match dialed {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
-                    debug!(%error, "the IPv6 rewrite flow could not reach its peer");
-                    if dial_should_stay_silent(&error) {
-                        send_control(
-                            &message_tx,
-                            &dropped_messages,
-                            Message::TcpDrop {
-                                app: src,
-                                remote: dst,
-                            },
-                        ).await;
-                        return;
-                    }
-                    if let Some(reset) = reset {
-                        send_control(
-                            &message_tx,
-                            &dropped_messages,
-                            Message::TcpReject {
-                                app: src,
-                                remote: dst,
-                                reset,
-                            },
-                        ).await;
-                    } else {
-                        send_control(
-                            &message_tx,
-                            &dropped_messages,
-                            Message::TcpDrop {
-                                app: src,
-                                remote: dst,
-                            },
-                        ).await;
-                    }
-                    return;
-                }
-                Err(_) => {
-                    send_control(
-                        &message_tx,
-                        &dropped_messages,
-                        Message::TcpDrop {
-                            app: src,
-                            remote: dst,
-                        },
-                    ).await;
-                    return;
-                }
-            };
-            if !send_control(
-                &message_tx,
-                &dropped_messages,
-                Message::TcpSyn {
-                    app: src,
-                    remote: dst,
-                    syn,
-                },
-            ).await {
-                return;
-            }
-            let accepted = loop {
-                let accepted = tokio::select! {
-                    accepted = listener.accept() => accepted,
-                    _ = abort_rx.recv() => return,
-                };
-                match accepted {
-                    Ok((_, from)) if from != kernel_peer => {
-                        debug!(%from, "a connection to an IPv6 rewrite listener was not the flow's own");
-                    }
-                    other => break other,
-                }
-            };
-            let Ok((mut kernel, _)) = accepted else {
-                send_control(
-                    &message_tx,
-                    &dropped_messages,
-                    Message::TcpDone {
-                        app: src,
-                        remote: dst,
-                    },
-                ).await;
-                return;
-            };
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {}
-                _ = abort_rx.recv() => {}
-            }
-            send_control(
-                &message_tx,
-                &dropped_messages,
-                Message::TcpDone {
-                    app: src,
-                    remote: dst,
-                },
-            ).await;
-        });
-        self.tcp.insert(
-            (src, dst),
-            TcpFlow {
-                app: src,
-                remote: dst,
-                fake_ip,
-                listener_port,
-                connecting: true,
-                abort,
-                last_active_ms: now_ms,
-                done_at: None,
-            },
-        );
-        self.used_identities.insert(fake_ip);
-        self.tcp_by_identity
-            .insert((fake_ip, src.port()), (src, dst));
-        self.total_tcp_flows = self.total_tcp_flows.saturating_add(1);
-        self.note_expiry(now_ms.saturating_add(self.config.tcp_idle_ms));
-    }
-
-    fn ingest_udp_v6(&mut self, header: &Ipv6Header, payload: &[u8], now_ms: u64) {
-        let Some(udp) = UdpHeader::parse(payload) else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        let src = SocketAddr::from((header.source, udp.source_port));
-        let dst = SocketAddr::from((header.destination, udp.destination_port));
-        let key = (src, dst);
-        let datagram = udp.datagram(payload).to_vec();
-        if let Some(reply) = self.host.serve_udp(dst, &datagram) {
-            if let Some(packet) = build_udp_packet(dst, src, &reply) {
-                self.queue(packet);
-            }
-            return;
-        }
-        if let Some(flow) = self.udp.get_mut(&key) {
-            flow.last_active_ms = now_ms;
-            if flow.to_network.try_send(datagram).is_err() {
-                self.dropped = self.dropped.saturating_add(1);
-            }
-            return;
-        }
-        if self.udp.len() >= self.config.max_udp_flows {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        }
-        let Some(target) =
-            self.host
-                .resolve(IpAddr::V6(header.destination), dst.port(), Proto::Udp)
-        else {
-            self.dropped = self.dropped.saturating_add(1);
-            return;
-        };
-        let (abort, mut abort_rx) = mpsc::channel::<()>(1);
-        let message_tx = self.message_tx.clone();
-        let dropped_messages = Arc::clone(&self.dropped_messages);
-        let runtime = self.runtime.clone();
-        let host = Arc::clone(&self.host);
-        let port = dst.port();
-        let (to_network, mut from_app) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
-        runtime.spawn(async move {
-            let association = tokio::select! {
-                opened = host.open_udp(target, port) => opened,
-                _ = abort_rx.recv() => return,
-            };
-            let mut association = match association {
-                Ok(association) => association,
-                Err(_) => {
-                    send_control(
-                        &message_tx,
-                        &dropped_messages,
-                        Message::UdpDone {
-                            app: src,
-                            remote: dst,
-                        },
-                    )
-                    .await;
-                    return;
-                }
-            };
-            loop {
-                tokio::select! {
-                    _ = abort_rx.recv() => break,
-                    from_app = from_app.recv() => match from_app {
-                        Some(payload) => {
-                            if association.to_network.send(payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                    received = association.from_network.recv() => match received {
-                        Some(payload) => {
-                            try_send_message(
-                                &message_tx,
-                                &dropped_messages,
-                                Message::UdpReply {
-                                    app: src,
-                                    remote: dst,
-                                    payload,
-                                },
-                            );
-                        }
-                        None => break,
-                    },
-                }
-            }
-            send_control(
-                &message_tx,
-                &dropped_messages,
-                Message::UdpDone {
-                    app: src,
-                    remote: dst,
-                },
-            )
-            .await;
-        });
-        if to_network.try_send(datagram).is_ok() {
-            self.udp.insert(
-                key,
-                UdpFlow {
-                    to_network,
-                    abort,
-                    last_active_ms: now_ms,
-                },
-            );
-            self.total_udp_flows = self.total_udp_flows.saturating_add(1);
-            self.note_expiry(now_ms.saturating_add(self.config.udp_idle_ms));
-        } else {
-            self.dropped = self.dropped.saturating_add(1);
-        }
-    }
-
     fn ingest_icmpv6(&mut self, header: &Ipv6Header, payload: &[u8]) {
         let Some(echo) = Icmpv6Echo::parse(payload) else {
             return;
@@ -2085,6 +1677,14 @@ impl RewriteTerminator {
         self.dropped_messages.load(Ordering::Relaxed)
     }
 
+    /// Allocates the next free fake identity address for the packet's IP family.
+    fn allocate_identity_for(&mut self, header: &IpHeader) -> Option<IpAddr> {
+        match header {
+            IpHeader::V4(_) => self.allocate_identity().map(IpAddr::V4),
+            IpHeader::V6(_) => self.allocate_identity_v6().map(IpAddr::V6),
+        }
+    }
+
     /// Allocates the next free fake identity address.
     fn allocate_identity(&mut self) -> Option<Ipv4Addr> {
         let slots = self.config.flow_identity_slots();
@@ -2124,6 +1724,108 @@ impl RewriteTerminator {
             }
         }
         None
+    }
+}
+
+/// Parsed IPv4 or IPv6 header for the unified TCP and UDP pipelines.
+enum IpHeader {
+    V4(Ipv4Header),
+    V6(Ipv6Header),
+}
+
+impl IpHeader {
+    fn source(&self) -> IpAddr {
+        match self {
+            Self::V4(header) => IpAddr::V4(header.source),
+            Self::V6(header) => IpAddr::V6(header.source),
+        }
+    }
+
+    fn destination(&self) -> IpAddr {
+        match self {
+            Self::V4(header) => IpAddr::V4(header.destination),
+            Self::V6(header) => IpAddr::V6(header.destination),
+        }
+    }
+
+    fn nic_address(&self, config: &RewriteConfig) -> Option<IpAddr> {
+        match self {
+            Self::V4(_) => Some(IpAddr::V4(config.nic_address)),
+            Self::V6(_) => config.nic_address_v6.map(IpAddr::V6),
+        }
+    }
+
+    fn listen_address(&self, config: &RewriteConfig, nic_addr: IpAddr) -> IpAddr {
+        match self {
+            Self::V4(_) => IpAddr::V4(config.listen_address),
+            Self::V6(_) => config.listen_address_v6.map_or(nic_addr, IpAddr::V6),
+        }
+    }
+
+    fn rewrite_tcp(
+        &self,
+        tcp: &TcpHeader,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::V4(header) => rewrite_tcp(header, tcp, source, destination, payload),
+            Self::V6(header) => rewrite_tcp_v6(header, tcp, source, destination, payload),
+        }
+    }
+
+    /// Rewrites the initial SYN for a new TCP flow.
+    ///
+    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
+    /// fix: IPv4 passes the full TCP segment (`payload`), while IPv6 strips
+    /// the TCP header via `tcp.payload(payload)`.
+    fn rewrite_syn(
+        &self,
+        tcp: &TcpHeader,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::V4(header) => rewrite_tcp(header, tcp, source, destination, payload),
+            Self::V6(header) => {
+                rewrite_tcp_v6(header, tcp, source, destination, tcp.payload(payload))
+            }
+        }
+    }
+
+    fn tcp_reset(&self, tcp: &TcpHeader, payload_len: usize) -> Option<Vec<u8>> {
+        match self {
+            Self::V4(header) => tcp_reset(header, tcp, payload_len),
+            Self::V6(header) => tcp_reset_v6(header, tcp, payload_len),
+        }
+    }
+
+    /// Builds a TCP reset for a mid-connection packet with no tracked flow.
+    ///
+    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
+    /// fix: IPv4 passes `payload.len()`, while IPv6 subtracts `tcp.header_len`.
+    fn mid_connection_tcp_reset(&self, tcp: &TcpHeader, payload: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::V4(header) => tcp_reset(header, tcp, payload.len()),
+            Self::V6(header) => {
+                tcp_reset_v6(header, tcp, payload.len().saturating_sub(tcp.header_len))
+            }
+        }
+    }
+
+    /// Builds an optional error reply for a UDP datagram whose target did not
+    /// resolve.
+    ///
+    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
+    /// fix: IPv4 emits ICMP Port Unreachable (type 3, code 3), while IPv6
+    /// drops the packet silently.
+    fn udp_unresolved_error(&self, payload: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::V4(header) => icmp_error(header, payload, header.destination, 3, 3),
+            Self::V6(_) => None,
+        }
     }
 }
 
