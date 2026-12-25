@@ -5,6 +5,8 @@
 # is this build with the version number in it lowered by one, so this build is
 # the newer release that the control plane and the download site name.
 #
+#   current       an unprivileged user on the latest release is told so, not asked
+#                 for administrator rights
 #   notice        latchet status names the newer release and the command
 #   needs-root    without a terminal an unprivileged user is told to use sudo,
 #                 and nothing changes
@@ -117,6 +119,14 @@ make_old() {
     sysx systemctl start latchet.service
     wait_registered
 }
+
+# Finding nothing to update needs no administrator rights.
+step=current
+sysx sh -c 'id installer >/dev/null 2>&1 || useradd -m installer'
+current=$(lab_compose exec -T -u installer -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update)
+[ "$(field '["updated"]' <<<"$current")" = False ]
+
+step=old
 make_old
 
 step=notice
@@ -124,7 +134,6 @@ step=notice
 sysx "$BIN" --state-dir "$STATE" status | grep -Fx "update   $new is available, run: latchet update"
 
 step=needs-root
-sysx sh -c 'id installer >/dev/null 2>&1 || useradd -m installer'
 refused=$(lab_compose exec -T -u installer -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update 2>&1) && exit 1
 [ "$(field '["code"]' <<<"$refused")" = permission_denied ]
 grep -Fq 'with sudo or as root' <<<"$refused"
