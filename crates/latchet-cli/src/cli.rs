@@ -306,6 +306,24 @@ pub struct UpArgs {
         help_heading = "Daemon and declarative config"
     )]
     pub cross_org_dir: Option<PathBuf>,
+    /// Exclude matching host interfaces from direct path candidates (repeatable or comma-separated; exact name or `prefix*`).
+    #[arg(
+        long = "exclude-interface",
+        env = "LATCHET_EXCLUDE_INTERFACES",
+        value_name = "PATTERN",
+        value_delimiter = ',',
+        help_heading = "Daemon and declarative config"
+    )]
+    pub exclude_interface: Vec<String>,
+    /// Include matching host interfaces in direct path candidates even if excluded by default or `--exclude-interface` (repeatable or comma-separated; exact name or `prefix*`).
+    #[arg(
+        long = "include-interface",
+        env = "LATCHET_INCLUDE_INTERFACES",
+        value_name = "PATTERN",
+        value_delimiter = ',',
+        help_heading = "Daemon and declarative config"
+    )]
+    pub include_interface: Vec<String>,
 
     /// Persist node identity and state in a Kubernetes Secret instead of a volume.
     #[arg(
@@ -920,6 +938,8 @@ const LOGIN_HIDDEN_ARGS: &[&str] = &[
     "tun_userspace",
     "bypass_mark",
     "cross_org_dir",
+    "exclude_interface",
+    "include_interface",
     "state_secret",
     "state_secret_namespace",
     "status_configmap",
@@ -1230,8 +1250,20 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         dns_listen,
         tun_userspace,
         exit_node,
+        exclude_interface,
+        include_interface,
         ..
     } = args;
+    latchet_core::path::InterfaceFilter::from_patterns(include_interface, exclude_interface)
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Invalid interface filter pattern: {error}."),
+            )
+            .with_hint(
+                "Pass non-empty ASCII interface names or prefix wildcards ending with `*`, such as `virbr0` or `wg-*`.",
+            )
+        })?;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
     if *exit_node {
         crate::daemon::settings::exit_node_supported()?;
@@ -1421,6 +1453,8 @@ pub(crate) async fn start_up(
         router_cidrs,
         relay,
         cross_org_dir,
+        exclude_interface,
+        include_interface,
         bypass_mark,
         exit_node,
         join_file,
@@ -1465,6 +1499,8 @@ pub(crate) async fn start_up(
         forward_bind: forward_bind.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
         status_configmap,
         status_configmap_namespace,
+        include_interfaces: include_interface,
+        exclude_interfaces: exclude_interface,
     })
     .await?;
     Ok(ExitCode::SUCCESS)
@@ -6463,5 +6499,154 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    static INTERFACE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        vars: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let mut vars = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs {
+                vars.push((*key, std::env::var(key).ok()));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { vars }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.vars.drain(..).rev() {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interface_filter_flags_and_env_populate_node_config_and_path_config() {
+        let _lock = INTERFACE_ENV_LOCK.lock().expect("env lock");
+        let _clear = EnvGuard::set(&[
+            ("LATCHET_INCLUDE_INTERFACES", None),
+            ("LATCHET_EXCLUDE_INTERFACES", None),
+        ]);
+
+        let matches = cli_command()
+            .try_get_matches_from([
+                "latchet",
+                "up",
+                "--include-interface",
+                "virbr0,wg-corp",
+                "--include-interface",
+                "wg-lab*",
+                "--exclude-interface",
+                "eth1",
+                "--exclude-interface",
+                "ens*",
+            ])
+            .expect("parse interface flags");
+        let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+        let args = match cli.command {
+            Command::Up { args } => args,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        check_up_args(&args).expect("valid patterns");
+        assert_eq!(args.include_interface, vec!["virbr0", "wg-corp", "wg-lab*"]);
+        assert_eq!(args.exclude_interface, vec!["eth1", "ens*"]);
+
+        let options = daemon::UpOptions {
+            join: None,
+            join_file: None,
+            name: None,
+            hostname: None,
+            tun: false,
+            dns: false,
+            dns_resolv_conf: false,
+            dns_listen: None,
+            local_proxy: None,
+            tun_userspace: false,
+            ephemeral: true,
+            state_dir: PathBuf::from("/tmp/latchet-test"),
+            json: false,
+            gateway: false,
+            router: false,
+            router_cidrs: None,
+            cross_org_dir: None,
+            bypass_mark: None,
+            exit_node: false,
+            config_file: None,
+            static_config: crate::config::DeclarativeConfig::default(),
+            state_secret: None,
+            state_secret_namespace: None,
+            forward_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            status_configmap: None,
+            status_configmap_namespace: None,
+            include_interfaces: args.include_interface,
+            exclude_interfaces: args.exclude_interface,
+        };
+        let node_config =
+            daemon::apply_interface_overrides(NodeConfig::new(StateLocation::memory()), &options);
+        assert_eq!(
+            node_config.include_interfaces,
+            vec!["virbr0", "wg-corp", "wg-lab*"]
+        );
+        assert_eq!(node_config.exclude_interfaces, vec!["eth1", "ens*"]);
+        let path_config = latchet_core::path::Config {
+            interface_filter: node_config
+                .path_interface_filter()
+                .expect("valid path filter"),
+            ..latchet_core::path::Config::default()
+        };
+        assert!(path_config.interface_filter.allows("virbr0"));
+        assert!(path_config.interface_filter.allows("wg-corp"));
+        assert!(path_config.interface_filter.allows("wg-lab1"));
+        assert!(!path_config.interface_filter.allows("docker0"));
+        assert!(!path_config.interface_filter.allows("eth1"));
+        assert!(!path_config.interface_filter.allows("ens3"));
+        assert!(path_config.interface_filter.allows("eth0"));
+
+        // Environment variables populate the same fields.
+        let _env = EnvGuard::set(&[
+            ("LATCHET_INCLUDE_INTERFACES", Some("virbr0,tun-corp")),
+            ("LATCHET_EXCLUDE_INTERFACES", Some("enp1s0,vmnet*")),
+        ]);
+        let env_matches = cli_command()
+            .try_get_matches_from(["latchet", "up"])
+            .expect("parse env interface vars");
+        let env_cli = Cli::from_arg_matches(&env_matches).expect("from_arg_matches");
+        let env_args = match env_cli.command {
+            Command::Up { args } => args,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        check_up_args(&env_args).expect("valid env patterns");
+        assert_eq!(env_args.include_interface, vec!["virbr0", "tun-corp"]);
+        assert_eq!(env_args.exclude_interface, vec!["enp1s0", "vmnet*"]);
+    }
+
+    #[test]
+    fn check_up_args_rejects_malformed_interface_patterns() {
+        let args = UpArgs {
+            exclude_interface: vec!["bad*mid".to_string()],
+            ..Default::default()
+        };
+        let err = check_up_args(&args).expect_err("mid-wildcard must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(!err.hint.is_empty());
+
+        let args = UpArgs {
+            include_interface: vec!["*".to_string()],
+            ..Default::default()
+        };
+        let err = check_up_args(&args).expect_err("bare wildcard must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }

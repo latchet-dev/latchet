@@ -566,6 +566,12 @@ pub struct NodeConfig {
     /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
     /// directory so CLI commands can tell them apart from a stopped daemon.
     pub daemon: bool,
+    /// Host interface name patterns to include as candidates even if they match
+    /// the default or custom exclusion lists (exact name or `prefix*`).
+    pub include_interfaces: Vec<String>,
+    /// Additional host interface name patterns to exclude from candidates
+    /// (exact name or `prefix*`).
+    pub exclude_interfaces: Vec<String>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -584,6 +590,8 @@ impl fmt::Debug for NodeConfig {
             .field("data_plane_thread", &self.data_plane_thread)
             .field("hostname", &self.hostname)
             .field("daemon", &self.daemon)
+            .field("include_interfaces", &self.include_interfaces)
+            .field("exclude_interfaces", &self.exclude_interfaces)
             .finish_non_exhaustive()
     }
 }
@@ -610,6 +618,8 @@ impl NodeConfig {
             data_plane_thread: false,
             hostname: None,
             daemon: false,
+            include_interfaces: Vec::new(),
+            exclude_interfaces: Vec::new(),
         }
     }
 
@@ -700,6 +710,40 @@ impl NodeConfig {
             self.router_enabler = Some(enable_router_on_session);
         }
         self
+    }
+
+    /// Admits matching host interface names even when they match the default or
+    /// custom exclusion lists.
+    pub fn with_include_interfaces(
+        mut self,
+        patterns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.include_interfaces = patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Excludes matching host interface names from local candidates in addition
+    /// to the default virtual interface exclusions.
+    pub fn with_exclude_interfaces(
+        mut self,
+        patterns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.exclude_interfaces = patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Validates and builds the path-layer interface filter for this configuration.
+    pub fn path_interface_filter(&self) -> Result<path::InterfaceFilter, ErrorObject> {
+        path::InterfaceFilter::from_patterns(&self.include_interfaces, &self.exclude_interfaces)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("The interface filter setting is not valid: {error}."),
+                )
+                .with_hint(
+                    "Use non-empty ASCII interface names or prefix wildcards ending with `*`, such as `virbr0` or `wg-*`.",
+                )
+            })
     }
 }
 
@@ -882,6 +926,8 @@ struct Inner {
     gateway_stop: RwLock<Option<Box<dyn FnOnce() + Send + Sync>>>,
     /// Outbound proxy for the control channel and the relay fallback.
     proxy: Option<Arc<ProxySettings>>,
+    /// Host interface inclusion and exclusion overrides for the path layer.
+    interface_filter: path::InterfaceFilter,
     /// The network lock, present only when the join key pinned a network key.
     lock: RwLock<Option<crate::lock::NetworkLock>>,
     session_admission: Option<Arc<crate::session::SessionAdmission>>,
@@ -1265,6 +1311,7 @@ impl Node {
         mut config: NodeConfig,
         #[cfg(feature = "transport-probe")] probe_transport: path::ProbeTransportMode,
     ) -> Result<Self, ErrorObject> {
+        let interface_filter = config.path_interface_filter()?;
         if let Some(key) = config.short_key.take() {
             if config.token.is_none() {
                 config.token = resolve_short_key(&config, &key).await?;
@@ -1528,6 +1575,7 @@ impl Node {
                 service_helpers: OnceLock::new(),
                 gateway_stop: RwLock::new(None),
                 proxy,
+                interface_filter,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
                 lock: RwLock::new(network_lock),
                 stopped: AtomicBool::new(false),
@@ -1998,6 +2046,7 @@ impl Node {
         let path_config = path::Config {
             dual_stack: host_has_ipv6_address(),
             proxy: self.inner.proxy.clone(),
+            interface_filter: self.inner.interface_filter.clone(),
             ..path::Config::default()
         };
         #[cfg(feature = "transport-probe")]
@@ -4771,5 +4820,38 @@ mod tests {
             join.primary().as_ref().map(ToString::to_string).as_deref(),
             Some("c.example:7300")
         );
+    }
+
+    #[test]
+    fn node_config_builds_and_validates_path_interface_filter() {
+        let config = NodeConfig::new(StateLocation::memory())
+            .with_include_interfaces(["virbr0", "wg-corp"])
+            .with_exclude_interfaces(["ens*"]);
+        let filter = config.path_interface_filter().expect("valid filter");
+        let path_config = path::Config {
+            interface_filter: filter,
+            ..path::Config::default()
+        };
+        assert!(path_config.interface_filter.allows("virbr0"));
+        assert!(path_config.interface_filter.allows("wg-corp"));
+        assert!(!path_config.interface_filter.allows("docker0"));
+        assert!(!path_config.interface_filter.allows("ens3"));
+        assert!(path_config.interface_filter.allows("eth0"));
+
+        let invalid = NodeConfig::new(StateLocation::memory()).with_exclude_interfaces(["bad*pat"]);
+        let error = invalid
+            .path_interface_filter()
+            .expect_err("malformed pattern must fail");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!error.hint.is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_start_rejects_malformed_interface_pattern() {
+        let config = NodeConfig::new(StateLocation::memory()).with_include_interfaces(["*"]);
+        let error = Node::start(config)
+            .await
+            .expect_err("malformed pattern must fail startup");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
 }

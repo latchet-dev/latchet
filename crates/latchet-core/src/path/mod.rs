@@ -104,6 +104,175 @@ pub enum ProbeTransportMode {
     RelayTcp,
 }
 
+/// Interface name patterns excluded from host candidates by default.
+///
+/// Virtual container bridges, veth pairs, CNI adapters, libvirt bridges, and
+/// competing VPN tunnels are unreachable from peers or risk VPN-over-VPN loops,
+/// and churn on these interfaces would otherwise trigger false roaming events.
+pub const DEFAULT_EXCLUDED_INTERFACES: &[&str] = &[
+    "docker*",
+    "br-*",
+    "veth*",
+    "cni*",
+    "cali*",
+    "flannel*",
+    "virbr*",
+    "tailscale*",
+    "wg*",
+    "utun*",
+    "tun*",
+    "tap*",
+];
+
+/// Maximum byte length of one interface match pattern.
+const MAX_INTERFACE_PATTERN_LEN: usize = 128;
+
+/// Error returned when an interface match pattern is malformed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InterfacePatternError {
+    /// Pattern was empty.
+    #[error("interface pattern cannot be empty")]
+    Empty,
+    /// Pattern exceeded the maximum allowed length.
+    #[error("interface pattern `{pattern}` exceeds {MAX_INTERFACE_PATTERN_LEN} bytes")]
+    TooLong {
+        /// The offending pattern.
+        pattern: String,
+    },
+    /// Pattern contained non-ASCII, whitespace, or control bytes.
+    #[error(
+        "interface pattern `{pattern}` must contain only printable ASCII characters without spaces"
+    )]
+    InvalidCharacters {
+        /// The offending pattern.
+        pattern: String,
+    },
+    /// Pattern placed `*` somewhere other than a single trailing wildcard with a non-empty prefix.
+    #[error(
+        "interface pattern `{pattern}` may only use a single trailing `*` after a non-empty prefix"
+    )]
+    InvalidWildcard {
+        /// The offending pattern.
+        pattern: String,
+    },
+}
+
+/// One validated interface name pattern: an exact name or a `prefix*` wildcard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfacePattern {
+    raw: String,
+    prefix: bool,
+}
+
+impl InterfacePattern {
+    /// Parses and validates an interface pattern.
+    ///
+    /// Accepts non-empty printable ASCII without spaces, either as an exact
+    /// interface name or with a single trailing `*` for prefix matching.
+    pub fn parse(input: &str) -> Result<Self, InterfacePatternError> {
+        if input.is_empty() {
+            return Err(InterfacePatternError::Empty);
+        }
+        if input.len() > MAX_INTERFACE_PATTERN_LEN {
+            return Err(InterfacePatternError::TooLong {
+                pattern: input.to_string(),
+            });
+        }
+        if !input.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(InterfacePatternError::InvalidCharacters {
+                pattern: input.to_string(),
+            });
+        }
+        if let Some(stem) = input.strip_suffix('*') {
+            if stem.is_empty() || stem.contains('*') {
+                return Err(InterfacePatternError::InvalidWildcard {
+                    pattern: input.to_string(),
+                });
+            }
+            Ok(Self {
+                raw: stem.to_string(),
+                prefix: true,
+            })
+        } else if input.contains('*') {
+            Err(InterfacePatternError::InvalidWildcard {
+                pattern: input.to_string(),
+            })
+        } else {
+            Ok(Self {
+                raw: input.to_string(),
+                prefix: false,
+            })
+        }
+    }
+
+    /// True when `interface_name` matches this pattern.
+    pub fn matches(&self, interface_name: &str) -> bool {
+        if self.prefix {
+            interface_name.starts_with(&self.raw)
+        } else {
+            interface_name == self.raw
+        }
+    }
+}
+
+/// True when `interface_name` matches one of [DEFAULT_EXCLUDED_INTERFACES].
+fn matches_default_exclusion(interface_name: &str) -> bool {
+    DEFAULT_EXCLUDED_INTERFACES.iter().any(|pattern| {
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            interface_name.starts_with(prefix)
+        } else {
+            interface_name == *pattern
+        }
+    })
+}
+
+/// Controls which host network interfaces may contribute local candidates.
+///
+/// By default, known virtual, container, and competing VPN interfaces are
+/// excluded. Explicit `include` rules take precedence over both default and
+/// custom `exclude` rules. Overlay and unusable-address checks always run
+/// independently and cannot be bypassed by an include rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceFilter {
+    include: Vec<InterfacePattern>,
+    exclude: Vec<InterfacePattern>,
+}
+
+impl InterfaceFilter {
+    /// Builds a filter from raw include and exclude pattern lists.
+    pub fn from_patterns<I, E, S1, S2>(
+        include: I,
+        exclude: E,
+    ) -> Result<Self, InterfacePatternError>
+    where
+        I: IntoIterator<Item = S1>,
+        E: IntoIterator<Item = S2>,
+        S1: AsRef<str>,
+        S2: AsRef<str>,
+    {
+        let include = include
+            .into_iter()
+            .map(|p| InterfacePattern::parse(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let exclude = exclude
+            .into_iter()
+            .map(|p| InterfacePattern::parse(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { include, exclude })
+    }
+
+    /// True when `interface_name` is permitted to contribute host candidates.
+    pub fn allows(&self, interface_name: &str) -> bool {
+        if self.include.iter().any(|p| p.matches(interface_name)) {
+            return true;
+        }
+        if self.exclude.iter().any(|p| p.matches(interface_name)) {
+            return false;
+        }
+        !matches_default_exclusion(interface_name)
+    }
+}
+
 /// Path layer configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -119,6 +288,8 @@ pub struct Config {
     pub dual_stack: bool,
     /// Outbound proxy for the control channel and the relay TCP fallback.
     pub proxy: Option<Arc<ProxySettings>>,
+    /// Host interface inclusion and exclusion overrides.
+    pub interface_filter: InterfaceFilter,
 }
 
 impl Default for Config {
@@ -128,6 +299,7 @@ impl Default for Config {
             socket: SocketConfig::default(),
             dual_stack: false,
             proxy: None,
+            interface_filter: InterfaceFilter::default(),
         }
     }
 }
@@ -467,6 +639,8 @@ pub struct PathLayer {
     host_read: tokio::sync::Mutex<()>,
     /// Reads the host; [read_host] unless a test installs a slow one.
     host_reader: OnceLock<HostReader>,
+    /// Filters host interfaces before candidate collection and snapshot comparison.
+    interface_filter: InterfaceFilter,
     #[cfg(feature = "transport-probe")]
     probe_transport: ProbeTransportMode,
 }
@@ -980,6 +1154,7 @@ impl PathLayer {
             this: OnceLock::new(),
             host_read: tokio::sync::Mutex::new(()),
             host_reader: OnceLock::new(),
+            interface_filter: config.interface_filter,
             #[cfg(feature = "transport-probe")]
             probe_transport,
         });
@@ -3225,7 +3400,7 @@ impl PathLayer {
     /// host addresses, and what the OS says about them.
     fn collect_candidates(
         &self,
-        interfaces: Vec<(IpAddr, u8)>,
+        interfaces: Vec<HostInterface>,
         v6_flags: crate::sys::Ipv6AddressFlags,
         outgoing: Vec<IpAddr>,
     ) -> (Vec<Endpoint>, Vec<EndpointAddr>, direct::AddrHints) {
@@ -3238,11 +3413,12 @@ impl PathLayer {
             .map(|map| map.self_node.ip6);
         let host_ips: Vec<IpAddr> = interfaces
             .into_iter()
-            .filter(|(ip, prefix_len)| match ip {
-                IpAddr::V4(v4) => !is_overlay_v4_interface(*v4, *prefix_len),
-                IpAddr::V6(v6) => !is_overlay_v6_interface(*v6, *prefix_len),
+            .filter(|iface| self.interface_filter.allows(&iface.name))
+            .filter(|iface| match iface.ip {
+                IpAddr::V4(v4) => !is_overlay_v4_interface(v4, iface.prefix_len),
+                IpAddr::V6(v6) => !is_overlay_v6_interface(v6, iface.prefix_len),
             })
-            .map(|(ip, _)| ip)
+            .map(|iface| iface.ip)
             .filter(|ip| !is_own_overlay(*ip, overlay))
             .collect();
         let observed = self.observed.lock().expect("observed");
@@ -3594,10 +3770,18 @@ async fn next_network_change(monitor: &mut Option<crate::sys::NetworkMonitor>) -
 /// Reads the host's interface addresses for [read_host].
 type HostReader = fn(Vec<SocketAddr>) -> HostRead;
 
+/// One host interface address together with its interface name and prefix length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostInterface {
+    name: String,
+    ip: IpAddr,
+    prefix_len: u8,
+}
+
 /// The host's addresses and relay routes at one moment.
 struct HostRead {
-    /// Each interface address with its prefix length.
-    interfaces: Vec<(IpAddr, u8)>,
+    /// Each interface name, address, and prefix length.
+    interfaces: Vec<HostInterface>,
     v6_flags: crate::sys::Ipv6AddressFlags,
     /// Local address the host routes each relay address from.
     routes: Vec<(SocketAddr, Option<IpAddr>)>,
@@ -3623,9 +3807,16 @@ fn read_host(relays: Vec<SocketAddr>) -> HostRead {
         .map(|interfaces| {
             interfaces
                 .into_iter()
-                .map(|interface| match interface.addr {
-                    if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
-                    if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+                .map(|interface| {
+                    let (ip, prefix_len) = match interface.addr {
+                        if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+                        if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+                    };
+                    HostInterface {
+                        name: interface.name,
+                        ip,
+                        prefix_len,
+                    }
                 })
                 .collect()
         })
@@ -4177,7 +4368,11 @@ mod tests {
     fn slow_host_read(relays: Vec<SocketAddr>) -> super::HostRead {
         std::thread::sleep(std::time::Duration::from_millis(600));
         super::HostRead {
-            interfaces: vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 24)],
+            interfaces: vec![super::HostInterface {
+                name: "eth0".into(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
+                prefix_len: 24,
+            }],
             v6_flags: Default::default(),
             routes: relays.into_iter().map(|relay| (relay, None)).collect(),
             outgoing: Vec::new(),
@@ -4913,5 +5108,194 @@ mod tests {
         assert_eq!(kept.len(), direct::MAX_CANDIDATES);
         assert_eq!(kept[0].addr, reflexive);
         assert_eq!(kept[1].addr.ip(), lan);
+    }
+
+    fn test_layer_with_filter(filter: super::InterfaceFilter) -> Arc<PathLayer> {
+        let identity = Arc::new(Identity::from_seed(&[11; 32]).expect("identity"));
+        let server = Identity::from_seed(&[12; 32]).expect("server identity");
+        let trust = ServerKeyTrust::new(NodeId::from_bytes(server.node_key()), None);
+        PathLayer::bind(
+            identity,
+            trust,
+            Config {
+                interface_filter: filter,
+                ..Config::default()
+            },
+        )
+        .expect("path layer")
+    }
+
+    fn host_iface(name: &str, ip: &str, prefix_len: u8) -> super::HostInterface {
+        super::HostInterface {
+            name: name.into(),
+            ip: ip.parse().expect("ip"),
+            prefix_len,
+        }
+    }
+
+    #[test]
+    fn interface_pattern_validation_accepts_exact_and_prefix_and_rejects_malformed() {
+        let exact = super::InterfacePattern::parse("virbr0").expect("exact");
+        assert!(exact.matches("virbr0"));
+        assert!(!exact.matches("virbr01"));
+
+        let prefix = super::InterfacePattern::parse("wg-*").expect("prefix");
+        assert!(prefix.matches("wg-"));
+        assert!(prefix.matches("wg-corp"));
+        assert!(!prefix.matches("wg0"));
+
+        for invalid in [
+            "", "*", "*eth0", "eth*0", "docker**", "eth 0", "eth0\n", "eth\t0", "ét0",
+        ] {
+            assert!(
+                super::InterfacePattern::parse(invalid).is_err(),
+                "pattern {invalid:?} must be rejected"
+            );
+        }
+        let too_long = "a".repeat(super::MAX_INTERFACE_PATTERN_LEN + 1);
+        assert!(super::InterfacePattern::parse(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn default_virtual_container_and_vpn_interfaces_are_excluded() {
+        let layer = test_layer_with_filter(super::InterfaceFilter::default());
+        let physical_lan: IpAddr = "10.10.1.50".parse().unwrap();
+        let physical_wan: IpAddr = "203.0.113.15".parse().unwrap();
+        let interfaces = vec![
+            host_iface("eth0", "10.10.1.50", 24),
+            host_iface("enp3s0", "203.0.113.15", 24),
+            host_iface("docker0", "172.17.0.1", 16),
+            host_iface("br-0123456789ab", "172.18.0.1", 16),
+            host_iface("veth1a2b3c4", "172.19.0.2", 16),
+            host_iface("cni0", "10.244.0.1", 24),
+            host_iface("cali12345678", "10.244.1.2", 32),
+            host_iface("flannel.1", "10.244.2.0", 32),
+            host_iface("virbr0", "10.122.0.1", 24),
+            host_iface("tailscale0", "100.64.1.2", 32),
+            host_iface("wg0", "10.99.0.1", 24),
+            host_iface("utun4", "10.88.0.1", 24),
+            host_iface("tun0", "10.77.0.1", 24),
+            host_iface("tap0", "10.66.0.1", 24),
+        ];
+
+        let (candidates, hosts, _) =
+            layer.collect_candidates(interfaces, Default::default(), Vec::new());
+        let candidate_ips: Vec<IpAddr> = candidates.iter().map(|c| c.addr.ip()).collect();
+        let host_ips: Vec<IpAddr> = hosts.iter().map(|h| h.ip()).collect();
+
+        assert_eq!(candidate_ips.len(), 2);
+        assert!(candidate_ips.contains(&physical_lan));
+        assert!(candidate_ips.contains(&physical_wan));
+        assert_eq!(host_ips.len(), 2);
+        assert!(host_ips.contains(&physical_lan));
+        assert!(host_ips.contains(&physical_wan));
+    }
+
+    #[tokio::test]
+    async fn include_override_admits_named_virtual_interface_and_exclude_removes_custom() {
+        let filter =
+            super::InterfaceFilter::from_patterns(["virbr0", "wg-corp", "eth1"], ["eth1", "ens*"])
+                .expect("valid filter");
+        let layer = test_layer_with_filter(filter);
+
+        let interfaces = vec![
+            host_iface("eth0", "10.10.1.10", 24),
+            host_iface("eth1", "10.10.1.11", 24),
+            host_iface("ens3", "10.10.1.12", 24),
+            host_iface("virbr0", "10.122.0.1", 24),
+            host_iface("virbr1", "10.123.0.1", 24),
+            host_iface("wg-corp", "10.50.0.2", 24),
+            host_iface("wg0", "10.50.1.2", 24),
+            host_iface("docker0", "172.17.0.1", 16),
+        ];
+
+        let (candidates, hosts, _) =
+            layer.collect_candidates(interfaces, Default::default(), Vec::new());
+        let candidate_ips: Vec<IpAddr> = candidates.iter().map(|c| c.addr.ip()).collect();
+        let host_ips: Vec<IpAddr> = hosts.iter().map(|h| h.ip()).collect();
+
+        for expected in ["10.10.1.10", "10.10.1.11", "10.122.0.1", "10.50.0.2"] {
+            let ip: IpAddr = expected.parse().unwrap();
+            assert!(candidate_ips.contains(&ip), "expected {ip} in candidates");
+            assert!(host_ips.contains(&ip), "expected {ip} in hosts");
+        }
+        for excluded in ["10.10.1.12", "10.123.0.1", "10.50.1.2", "172.17.0.1"] {
+            let ip: IpAddr = excluded.parse().unwrap();
+            assert!(
+                !candidate_ips.contains(&ip),
+                "unexpected {ip} in candidates"
+            );
+            assert!(!host_ips.contains(&ip), "unexpected {ip} in hosts");
+        }
+    }
+
+    #[tokio::test]
+    async fn include_override_never_bypasses_overlay_or_unusable_address_filters() {
+        let filter = super::InterfaceFilter::from_patterns(
+            ["lo", "eth0", "utun0", "latchet0"],
+            Vec::<&str>::new(),
+        )
+        .expect("valid filter");
+        let layer = test_layer_with_filter(filter);
+
+        let overlay_v4 = super::local_block_self_addrs()
+            .next()
+            .expect("at least one local block self addr");
+        let unusable_v6: std::net::Ipv6Addr = "2001:db8::dead".parse().unwrap();
+        let mut v6_flags = crate::sys::Ipv6AddressFlags::default();
+        v6_flags.unusable.insert(unusable_v6);
+
+        let interfaces = vec![
+            host_iface("lo", "127.0.0.1", 8),
+            host_iface("lo", "::1", 128),
+            host_iface("eth0", "169.254.10.20", 16),
+            host_iface("eth0", "fe80::1", 64),
+            host_iface("eth0", "ff02::1", 8),
+            host_iface("eth0", "2001:db8::dead", 64),
+            host_iface("utun0", &overlay_v4.to_string(), 32),
+            host_iface(
+                "latchet0",
+                "fd7a:115c:a1e0::1",
+                super::OVERLAY_V6_PREFIX_LEN,
+            ),
+            host_iface("eth0", "10.20.30.40", 24),
+        ];
+
+        let (candidates, hosts, _) = layer.collect_candidates(interfaces, v6_flags, Vec::new());
+        let live_ip: IpAddr = "10.20.30.40".parse().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].addr.ip(), live_ip);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].ip(), live_ip);
+    }
+
+    #[tokio::test]
+    async fn excluded_container_interface_churn_does_not_trigger_network_change() {
+        let layer = test_layer_with_filter(super::InterfaceFilter::default());
+        let base_interfaces = vec![
+            host_iface("eth0", "10.0.0.10", 24),
+            host_iface("docker0", "172.17.0.1", 16),
+        ];
+        let with_new_containers = vec![
+            host_iface("eth0", "10.0.0.10", 24),
+            host_iface("docker0", "172.17.0.1", 16),
+            host_iface("br-deadbeef", "172.20.0.1", 16),
+            host_iface("veth9876543", "172.20.0.2", 16),
+        ];
+
+        let (_, hosts_before, _) =
+            layer.collect_candidates(base_interfaces, Default::default(), Vec::new());
+        let (_, hosts_after, _) =
+            layer.collect_candidates(with_new_containers, Default::default(), Vec::new());
+
+        let before = super::NetworkSnapshot {
+            hosts: hosts_before,
+            routes: Vec::new(),
+        };
+        let after = super::NetworkSnapshot {
+            hosts: hosts_after,
+            routes: Vec::new(),
+        };
+        assert!(!before.differs(&after));
     }
 }
