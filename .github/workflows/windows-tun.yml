@@ -373,9 +373,12 @@ jobs:
             if ($after -ne $before) { throw "the node changed from $before to $after" }
             Write-Output 'an upgrade moves the state to ProgramData and keeps the node'
 
-            & $installedExe down --state-dir $installedState
-            if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
-            Unregister-ScheduledTask -TaskName Latchet -Confirm:$false
+            # Uninstalling leaves nothing in Program Files and keeps the state.
+            & $installedExe uninstall --yes
+            if ($LASTEXITCODE -ne 0) { throw 'latchet uninstall failed' }
+            Wait-Until 'the program folder to go' { -not (Test-Path -LiteralPath $installed) } 30
+            if (Get-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue) { throw 'the scheduled task is left' }
+            if (-not (Test-Path -LiteralPath (Join-Path $installedState 'state.json'))) { throw 'uninstalling removed the state' }
             Wait-Until 'the installed node to clean up' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) -and (Our-Rules).Count -eq 0 } 30
             Stop-Process -Id $web.Id -Force
 

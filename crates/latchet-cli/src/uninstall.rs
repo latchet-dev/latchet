@@ -934,7 +934,6 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     let mut bin_skipped = Vec::new();
     let (binary_removed, binary_deferred) = sys_uninstall::remove_binary(
         &plan.layout,
-        plan.purge,
         &mut removed,
         &mut bin_skipped,
         &mut warnings,
