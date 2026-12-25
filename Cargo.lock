@@ -560,7 +560,6 @@ dependencies = [
  "quinn",
  "ring",
  "rustls",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -600,7 +599,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
