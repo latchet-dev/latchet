@@ -605,7 +605,8 @@ pub(crate) fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> 
     let user_service = crate::sys::state_dir::user_service_installed();
     let has_registration = crate::sys::state_dir::has_registration(state_dir);
     let has_saved_state = crate::sys::state_dir::has_saved_state(state_dir);
-    let system_has_socket = system_dir.is_some_and(crate::sys::state_dir::has_daemon_socket);
+    let system_daemon =
+        system_dir.is_some_and(|dir| socket::probe(dir) != socket::DaemonProbe::NotRunning);
     not_running_error_with(
         state_dir,
         system_dir,
@@ -614,7 +615,7 @@ pub(crate) fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> 
         user_service,
         has_registration,
         has_saved_state,
-        system_has_socket,
+        system_daemon,
         state_dir.join("latchet.log").exists(),
         crate::sys::state_dir::removal_reason(state_dir).as_deref(),
     )
@@ -629,7 +630,7 @@ fn not_running_error_with(
     user_service: bool,
     has_registration: bool,
     has_saved_state: bool,
-    system_has_socket: bool,
+    system_daemon: bool,
     background_log: bool,
     removal: Option<&str>,
 ) -> ErrorObject {
@@ -714,7 +715,7 @@ fn not_running_error_with(
     }
     let message = format!("No daemon is running for {}.", state_dir.display());
     let hint = match system_dir {
-        Some(sys) if state_dir != sys && system_has_socket => format!(
+        Some(sys) if state_dir != sys && system_daemon => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
         ),
@@ -852,8 +853,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn not_running_error_names_checked_dir_and_mentions_system_daemon_when_present() {
+    #[tokio::test]
+    async fn not_running_error_names_checked_dir_and_mentions_a_running_system_daemon() {
         let checked = std::env::temp_dir().join(format!(
             "latchet-not-running-checked-{}",
             std::process::id()
@@ -863,6 +864,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sys_dir);
         std::fs::create_dir_all(&sys_dir).expect("create fake system state dir");
 
+        // What an uninstall leaves behind is not a running daemon.
+        std::fs::write(sys_dir.join(latchet_proto::naming::STATE_FILE), b"{}").expect("write");
         let without_sock = not_running_error(&checked, Some(&sys_dir));
         assert_eq!(without_sock.code, ErrorCode::NotRunning);
         assert!(without_sock
@@ -870,8 +873,7 @@ mod tests {
             .contains(&checked.display().to_string()));
         assert!(!without_sock.hint.contains("omit --state-dir"));
 
-        let marker = sys_dir.join(crate::sys::state_dir::daemon_marker_file());
-        std::fs::write(&marker, b"").expect("write daemon marker");
+        let _listener = socket::Listener::bind(&sys_dir).expect("bind");
 
         let with_sock = not_running_error(&checked, Some(&sys_dir));
         assert_eq!(with_sock.code, ErrorCode::NotRunning);
