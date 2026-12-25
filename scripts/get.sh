@@ -436,16 +436,18 @@ verify_release_signature() {
     ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
         -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" >/dev/null 2>&1 || return 1
 }
-signature_checked=false
-if can_verify_signature; then
-    sig_status=0
-    verify_release_signature || sig_status=$?
-    case $sig_status in
-        0) signature_checked=true ;;
-        2) ;;
-        *) fail 'The release signature did not match. Download the installer again.' ;;
-    esac
+if ! can_verify_signature; then
+    fail 'Cannot verify the release signature because ssh-keygen (OpenSSH 8.2 or newer) is not installed.' \
+        'Install OpenSSH 8.2 or newer and run the installer again.'
 fi
+sig_status=0
+verify_release_signature || sig_status=$?
+case $sig_status in
+    0) ;;
+    2) fail 'This ssh-keygen cannot verify the release signing keys (OpenSSH 8.2 or newer is required).' \
+            'Upgrade OpenSSH and run the installer again.' ;;
+    *) fail 'The release signature did not match. Download the installer again.' ;;
+esac
 expected=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$work/SHA256SUMS")
 case "$expected" in *[!0-9a-fA-F]*) fail 'The release checksum is invalid.' ;; esac
 [ "${#expected}" -eq 64 ] || fail 'The release checksum is missing or invalid.'
@@ -455,9 +457,6 @@ else
     actual=$(shasum -a 256 "$work/$archive")
 fi
 [ "${actual%% *}" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
-if [ "$signature_checked" = false ]; then
-    para 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify release signatures.'
-fi
 tar -xzf "$work/$archive" -C "$work"
 
 stop_service_for_login() {

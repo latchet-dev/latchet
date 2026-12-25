@@ -165,7 +165,7 @@ build_linux() {
             # z costs direct TUN throughput here. Limit inlining just enough
             # to fit the installer with the pinned Rust toolchain.
             opt=s
-            cli_flags="$cli_flags -C llvm-args=-inline-threshold=49"
+            cli_flags="$cli_flags -C llvm-args=-inline-threshold=30"
         fi
         RELEASE_RUSTFLAGS="$cli_flags" CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" \
             build_linux_once "$target" --config "profile.release.opt-level=\"$opt\"" \

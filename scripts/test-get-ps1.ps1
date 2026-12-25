@@ -178,7 +178,8 @@ if ($IsWindows -eq $false) {
     [IO.File]::WriteAllText($fake, "#!/bin/sh`ncase `$1 in -l) echo 'not a public key file.' >&2; exit 255 ;; esac`necho 'Couldn''t parse signature blob: unknown or unsupported key type' >&2; exit 255`n")
     & chmod +x $fake
     $old = Get-LatchetSignatureResult -SshKeygen $fake -Signers 'id namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA' -Sums $sums -Signature $sig -Folder $sigDir
-    if ($old -eq 'unsupported') { Write-Output 'PASS keys this ssh-keygen cannot read fall back to the checksum' } else { Write-Output "FAIL old ssh-keygen: $old"; $failures++ }
+    if ($old -eq 'unsupported') { Write-Output 'PASS keys this ssh-keygen cannot read report unsupported' } else { Write-Output "FAIL old ssh-keygen: $old"; $failures++ }
+    if ($text -notmatch 'Verified SHA-256 only') { Write-Output 'PASS get.ps1 fails closed without SHA-256-only fallback' } else { Write-Output 'FAIL get.ps1 still has SHA-256-only fallback'; $failures++ }
     $readable = Join-Path $sigDir 'readable-keygen'
     [IO.File]::WriteAllText($readable, "#!/bin/sh`ncase `$1 in -l) exit 0 ;; esac`necho 'Couldn''t parse signature blob: unknown or unsupported key type' >&2; exit 255`n")
     & chmod +x $readable

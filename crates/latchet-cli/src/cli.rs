@@ -527,13 +527,19 @@ pub enum Command {
     Down,
     /// Update Latchet to the latest release.
     ///
-    /// Runs the published installer, which checks the release and restarts the
-    /// node. The node keeps its identity and settings. When this is the latest
-    /// release already, nothing changes.
+    /// Downloads and verifies the signed release archive over HTTPS, atomically
+    /// replaces the binary, and restarts the node. The node keeps its identity
+    /// and settings. When this is the latest release already, nothing changes.
     Update {
         /// Install this release instead of the latest, which can be an older one.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
+        /// Internal: apply a verified staged binary in a detached process.
+        #[arg(long, hide = true)]
+        apply_staged: Option<PathBuf>,
+        /// Internal: installation scope for --apply-staged.
+        #[arg(long, hide = true)]
+        apply_scope: Option<String>,
     },
     /// Uninstall Latchet from this machine.
     ///
@@ -1471,8 +1477,19 @@ pub(crate) async fn start_up(
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
-    if let Command::Update { version } = cli.command {
-        return crate::update::run(version, cli.json);
+    if let Command::Update {
+        version,
+        apply_staged,
+        apply_scope,
+    } = cli.command
+    {
+        return Box::pin(crate::update::run(
+            version,
+            cli.json,
+            apply_staged,
+            apply_scope,
+        ))
+        .await;
     }
     if let Command::Uninstall {
         user,

@@ -1183,17 +1183,15 @@ try {
             -RedirectStandardInput $nullFile -RedirectStandardOutput (Join-Path $download 'probe.out') -RedirectStandardError $probeErr -NoNewWindow -Wait -PassThru
         $canVerify = -not ((Get-Content -Raw -LiteralPath $probeErr) -match 'unknown option|invalid option|illegal option')
     }
-    if ($canVerify) {
-        if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
-        $signature = Join-Path $download 'SHA256SUMS.sig'
-        Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
-        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
-            'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
-            'unsupported' { $canVerify = $false }
-        }
-    }
     if (-not $canVerify) {
-        Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
+        throw 'Cannot verify the release signature because ssh-keygen (OpenSSH 8.2 or newer) is not installed. Install OpenSSH 8.2 or newer and run the installer again.'
+    }
+    if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
+    $signature = Join-Path $download 'SHA256SUMS.sig'
+    Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
+    switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
+        'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
+        'unsupported' { throw 'This ssh-keygen cannot verify the release signing keys (OpenSSH 8.2 or newer is required). Upgrade OpenSSH and run the installer again.' }
     }
     $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'
     $matchesForArchive = @(Select-String -LiteralPath $sums -Pattern $pattern)

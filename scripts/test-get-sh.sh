@@ -51,6 +51,12 @@ check 0 ok
 check 1 mismatch
 check 2 old-openssh
 check 1 forged-type
+if grep -Fq 'Verified SHA-256 only' "$here/get.sh"; then
+    echo 'FAIL get.sh still contains silent SHA-256 fallback'
+    failures=$((failures + 1))
+else
+    echo 'PASS get.sh fails closed without SHA-256-only fallback'
+fi
 # The real tool: a key it can read, a signature forged to name another key type.
 command -v ssh-keygen >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$work/key"

@@ -236,7 +236,7 @@ impl Server {
     }
 }
 
-fn tls_connector() -> Result<TlsConnector, HttpError> {
+pub(crate) fn tls_connector() -> Result<TlsConnector, HttpError> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
