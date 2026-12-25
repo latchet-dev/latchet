@@ -1,7 +1,7 @@
 # The gate every push and pull request must pass: make check (license split,
 # public-content lint and secret scan, docs site, formatting, clippy, dependency
-# policy, tests, Windows cross-build) plus the Python, Node.js, Go and
-# Kotlin/JVM bindings.
+# policy, tests, Windows cross-build) plus the Python, Node.js, Go, Kotlin/JVM
+# and Swift bindings.
 name: ci
 
 on:
@@ -146,6 +146,22 @@ jobs:
         run: bindings/kotlin/build.sh --jvm --debug
       - name: Run Kotlin/JVM offline tests
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test
+
+  swift-linux:
+    name: Swift binding (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
+        with:
+          swift-version: "6.0"
+      - name: Build Swift native library
+        run: bindings/swift/build.sh --debug
+      - name: Run Swift offline tests
+        working-directory: bindings/swift
+        run: swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/linux-x86_64"
 
   python-musl:
     name: Python musllinux wheel (Alpine)
