@@ -1720,7 +1720,7 @@ blocks default IPv6 egress via `ip -6` policy rules while the exit node is
 active, keeping more specific IPv6 routes (LAN, `fd00::/8` overlay, other VPNs),
 replies to incoming IPv6 connections, and the daemon's own marked sockets
 working. Do not set `net.ipv6.conf.*.disable_ipv6=1`, as that also disables
-Latchet's `fd00::/8` overlay addresses. If another routing rule still sends
+Latchet IPs in `fd00::/8`. If another routing rule still sends
 public IPv6 traffic out a physical interface, `latchet status` and
 `latchet doctor` report `partial` and name that interface.
 
