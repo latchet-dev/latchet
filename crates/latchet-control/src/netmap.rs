@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use latchet_policy::{CompiledPolicy, PolicyError};
 use latchet_proto::control::{encode_frame, PushEvent, LENGTH_PREFIX_LEN, MIN_FRAME_LEN};
@@ -124,6 +124,8 @@ pub struct NetmapContext<'a, N> {
     inputs: MapInputs<'a>,
     multihop_offers: &'a [MultihopOffer],
     left_out: Option<&'a LeftOut>,
+    lock_index: Option<&'a HashMap<NodeId, usize>>,
+    lock_lookup: OnceLock<HashMap<NodeId, &'a MemberProof>>,
 }
 
 impl<'a, N: NodeSource> NetmapContext<'a, N> {
@@ -134,7 +136,16 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
             inputs,
             multihop_offers: &[],
             left_out: None,
+            lock_index: None,
+            lock_lookup: OnceLock::new(),
         }
+    }
+
+    /// Supplies a precomputed id-to-position index for `inputs.lock.members`
+    /// so per-receiver contexts skip building the lookup map.
+    pub fn with_lock_index(mut self, lock_index: &'a HashMap<NodeId, usize>) -> Self {
+        self.lock_index = Some(lock_index);
+        self
     }
 
     /// Hides shared nodes from the nodes that did not fit in their maps
@@ -265,7 +276,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             allow_out: peer_allow.allow_out,
             // The proof chain of the peer, carried as data so each node can
             // verify it; a map never states that a peer is valid.
-            lock: peer_lock_of(self.inputs.lock, peer.id),
+            lock: self.peer_lock_of(peer.id),
             offers: peer.offers.clone(),
             paused: peer.paused,
             shared: false,
@@ -448,6 +459,29 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             remove,
         })
     }
+
+    /// The proof chain of one peer as a map member, when the node may receive it.
+    fn peer_lock_of(&self, peer: NodeId) -> Option<PeerLock> {
+        let lock = self.inputs.lock?;
+        let proof = if let Some(index) = self.lock_index {
+            index
+                .get(&peer)
+                .and_then(|&position| lock.members.get(position))
+        } else {
+            let lookup = self.lock_lookup.get_or_init(|| {
+                let mut map = HashMap::with_capacity(lock.members.len());
+                for proof in lock.members {
+                    map.entry(proof.node).or_insert(proof);
+                }
+                map
+            });
+            lookup.get(&peer).copied()
+        }?;
+        Some(PeerLock {
+            grant: proof.grant.clone(),
+            member: proof.member.clone(),
+        })
+    }
 }
 
 /// What one receiver's chain carries, copied out of the change log.
@@ -572,15 +606,6 @@ fn visible_multihop_offers(offers: &[MultihopOffer], relays: &[Relay]) -> Vec<Mu
     visible.dedup_by_key(|offer| (offer.entry, offer.exit));
     visible.truncate(MAX_MULTIHOP_OFFERS);
     visible
-}
-
-/// The proof chain of one peer as a map member, when the node may receive it.
-fn peer_lock_of(lock: Option<LockMaterial<'_>>, peer: NodeId) -> Option<PeerLock> {
-    lock.and_then(|lock| lock.members.iter().find(|proof| proof.node == peer))
-        .map(|proof| PeerLock {
-            grant: proof.grant.clone(),
-            member: proof.member.clone(),
-        })
 }
 
 /// One network map event, encoded exactly as the control channel sends it.

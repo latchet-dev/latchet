@@ -1803,3 +1803,395 @@ mod shared_names {
         assert_eq!(actual_err.message, expected_err.message);
     }
 }
+
+mod lock_index {
+    use super::*;
+    use latchet_policy::{compile, NodeInfo};
+    use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+    use latchet_proto::netmap::RelayTicketPayload;
+    use latchet_proto::policy::PolicyDocument;
+    use std::time::Instant;
+
+    const NOW: u64 = 1_760_000_000;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct TestNode {
+        id: NodeId,
+        name: NodeName,
+        tags: Vec<Tag>,
+        online: bool,
+        offers: Offers,
+    }
+
+    impl NodeSource for TestNode {
+        fn netmap_node(&self) -> NodeRecord<'_> {
+            NodeRecord {
+                id: self.id,
+                name: &self.name,
+                tags: &self.tags,
+                expires_at: None,
+                endpoints: &[],
+                home_relay: None,
+                services: &[],
+                online: self.online,
+                paused: false,
+                offers: &self.offers,
+            }
+        }
+    }
+
+    fn node_id(index: usize) -> NodeId {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
+        bytes[24..].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+        NodeId::from_bytes(bytes)
+    }
+
+    fn credentials(network: NetworkId, node: NodeId) -> MapCredentials {
+        let payload = RelayTicketPayload::new(node, network, NOW + 3600);
+        MapCredentials {
+            relay_ticket: RelayTicket::from_raw(&serde_json::to_vec(&payload).unwrap(), &[0u8; 64]),
+            server_key_next: None,
+            route_standby: false,
+        }
+    }
+
+    fn decode_push(push: &NetmapPush) -> Netmap {
+        let mut decoder = latchet_proto::control::FrameDecoder::new();
+        for frame in &push.frames {
+            decoder.push(frame).unwrap();
+        }
+        let bytes = decoder.next_frame().unwrap().unwrap();
+        match PushEvent::decode(&bytes).unwrap() {
+            PushEvent::Netmap(map) => {
+                map.validate().unwrap();
+                *map
+            }
+            other => panic!("expected netmap, got {other:?}"),
+        }
+    }
+
+    fn make_proof(id: NodeId, name: &NodeName, tags: &[Tag], seed: u32) -> MemberProof {
+        let mut grant_id = [0u8; latchet_proto::lock::GRANT_ID_LEN];
+        grant_id[..4].copy_from_slice(&seed.to_be_bytes());
+        let grant = latchet_proto::lock::Grant {
+            id: grant_id,
+            tags: tags.to_vec(),
+            ephemeral: false,
+            admit_until: None,
+            max_members: 1,
+            grant_pub: node_id(900_000),
+            policy_version: 1,
+            name: Some(name.clone()),
+        };
+        let member = latchet_proto::lock::MemberDeclaration {
+            node_key: id,
+            grant_id,
+            name: name.clone(),
+            issued_at: NOW - 1,
+            member_until: None,
+        };
+        MemberProof {
+            node: id,
+            grant: latchet_proto::b64::encode(&grant.encode_signed(&[0u8; 64])),
+            member: latchet_proto::b64::encode(&member.encode_signed(&[0u8; 64])),
+        }
+    }
+
+    fn build_lock_index(members: &[MemberProof]) -> HashMap<NodeId, usize> {
+        let mut index = HashMap::with_capacity(members.len());
+        for (pos, proof) in members.iter().enumerate() {
+            index.entry(proof.node).or_insert(pos);
+        }
+        index
+    }
+
+    fn make_mesh(
+        count: usize,
+    ) -> (
+        Network,
+        Vec<Arc<TestNode>>,
+        HashMap<NodeId, usize>,
+        CompiledPolicy,
+    ) {
+        let network_id = NetworkId::from_slice(&[0x55; 16]).unwrap();
+        let net = Network {
+            id: network_id,
+            suffix: "latchet.internal".to_owned(),
+        };
+        let mesh_tag = Tag::parse("mesh").unwrap();
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            nodes.push(Arc::new(TestNode {
+                id: node_id(i),
+                name: NodeName::parse(&format!("node-{i:04}")).unwrap(),
+                tags: vec![mesh_tag.clone()],
+                online: true,
+                offers: Offers::default(),
+            }));
+        }
+        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
+            "rules": [{"src": ["tag:mesh"], "dst": ["tag:mesh"], "ports": ["tcp:443"]}],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }))
+        .unwrap();
+        let infos: Vec<NodeInfo> = nodes
+            .iter()
+            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
+            .collect();
+        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
+        let index = nodes
+            .iter()
+            .enumerate()
+            .map(|(pos, n)| (n.id, pos))
+            .collect();
+        (net, nodes, index, compiled)
+    }
+
+    #[test]
+    fn indexed_and_lazy_lock_lookups_match_across_all_netmap_paths() {
+        let (net, nodes, index, compiled) = make_mesh(4);
+        let policy = latchet_proto::b64::encode(b"policy");
+
+        // Node 0: single proof
+        // Node 1: duplicate proofs (first must win, matching iter().find)
+        // Node 2: missing proof (must produce PeerLock = None)
+        // Node 3: single proof
+        let p0 = make_proof(nodes[0].id, &nodes[0].name, &nodes[0].tags, 10);
+        let p1_first = make_proof(nodes[1].id, &nodes[1].name, &nodes[1].tags, 20);
+        let p1_second = make_proof(nodes[1].id, &nodes[1].name, &nodes[1].tags, 21);
+        let p3 = make_proof(nodes[3].id, &nodes[3].name, &nodes[3].tags, 30);
+        assert_ne!(p1_first.grant, p1_second.grant);
+
+        let members = vec![p0.clone(), p1_first.clone(), p1_second, p3.clone()];
+        let precomputed = build_lock_index(&members);
+
+        let expected_lock = |id: NodeId| -> Option<PeerLock> {
+            members
+                .iter()
+                .find(|proof| proof.node == id)
+                .map(|proof| PeerLock {
+                    grant: proof.grant.clone(),
+                    member: proof.member.clone(),
+                })
+        };
+
+        // 1. Unlocked network: all peers have lock = None across build, push_full_shared, delta_from, check_map_sizes.
+        let unlocked_inputs = || MapInputs {
+            relays: &[],
+            network: &net,
+            compiled: &compiled,
+            version: 1,
+            now: NOW,
+            lock: None,
+            names: &[],
+        };
+        let unlocked_ctx = NetmapContext::new(&nodes, &index, unlocked_inputs());
+        let unlocked_shared = SharedPeers::new();
+        for node in &nodes {
+            let built = unlocked_ctx
+                .build(node.id, credentials(net.id, node.id))
+                .unwrap();
+            assert!(built.peers.iter().all(|peer| peer.lock.is_none()));
+            let pushed = decode_push(
+                &unlocked_ctx
+                    .push_full_shared(&unlocked_shared, node.id, credentials(net.id, node.id))
+                    .unwrap(),
+            );
+            assert_eq!(pushed, built);
+        }
+        assert!(
+            unlocked_ctx.lock_lookup.get().is_none(),
+            "unlocked networks must not allocate lock_lookup"
+        );
+        check_map_sizes(&nodes, unlocked_inputs(), |r| Ok(credentials(net.id, r.id))).unwrap();
+
+        // 2. Locked network: compare lazy OnceLock context vs precomputed with_lock_index context.
+        let locked_inputs = |version: u64| MapInputs {
+            relays: &[],
+            network: &net,
+            compiled: &compiled,
+            version,
+            now: NOW,
+            lock: Some(LockMaterial {
+                network_key: node_id(999_999),
+                signed_policy: &policy,
+                members: &members,
+                revoked_grants: &[],
+                revoked_nodes: &[],
+            }),
+            names: &[],
+        };
+
+        let lazy_ctx = NetmapContext::new(&nodes, &index, locked_inputs(1));
+        let indexed_ctx =
+            NetmapContext::new(&nodes, &index, locked_inputs(1)).with_lock_index(&precomputed);
+        assert!(lazy_ctx.lock_lookup.get().is_none());
+
+        let lazy_shared = SharedPeers::new();
+        let indexed_shared = SharedPeers::new();
+        for node in &nodes {
+            let lazy_map = lazy_ctx
+                .build(node.id, credentials(net.id, node.id))
+                .unwrap();
+            let indexed_map = indexed_ctx
+                .build(node.id, credentials(net.id, node.id))
+                .unwrap();
+            assert_eq!(lazy_map, indexed_map);
+
+            for peer in &lazy_map.peers {
+                assert_eq!(peer.lock, expected_lock(peer.key));
+            }
+            // Confirm duplicate node 1 got the first proof and missing node 2 got None.
+            if let Some(peer1) = lazy_map.peers.iter().find(|p| p.key == nodes[1].id) {
+                assert_eq!(
+                    peer1.lock,
+                    Some(PeerLock {
+                        grant: p1_first.grant.clone(),
+                        member: p1_first.member.clone(),
+                    })
+                );
+            }
+            if let Some(peer2) = lazy_map.peers.iter().find(|p| p.key == nodes[2].id) {
+                assert_eq!(peer2.lock, None);
+            }
+
+            let lazy_push = lazy_ctx
+                .push_full_shared(&lazy_shared, node.id, credentials(net.id, node.id))
+                .unwrap();
+            let indexed_push = indexed_ctx
+                .push_full_shared(&indexed_shared, node.id, credentials(net.id, node.id))
+                .unwrap();
+            assert_eq!(lazy_push.frames, indexed_push.frames);
+            assert_eq!(decode_push(&lazy_push), lazy_map);
+        }
+        assert!(
+            lazy_ctx.lock_lookup.get().is_some(),
+            "lazy fallback populates OnceLock on first peer lookup"
+        );
+        assert!(
+            indexed_ctx.lock_lookup.get().is_none(),
+            "precomputed lock_index must bypass OnceLock allocation"
+        );
+
+        // 3. Delta path: flip nodes 1 and 2 offline so delta_from emits upserts for both
+        //    (duplicate proof + missing proof).
+        let mut nodes_v2 = nodes.clone();
+        let mut n1 = (*nodes_v2[1]).clone();
+        n1.online = false;
+        nodes_v2[1] = Arc::new(n1);
+        let mut n2 = (*nodes_v2[2]).clone();
+        n2.online = false;
+        nodes_v2[2] = Arc::new(n2);
+        let lazy_v2 = NetmapContext::new(&nodes_v2, &index, locked_inputs(2));
+        let indexed_v2 =
+            NetmapContext::new(&nodes_v2, &index, locked_inputs(2)).with_lock_index(&precomputed);
+
+        let rev = SnapshotVersion {
+            valid_second: None,
+            policy_generation: 1,
+            key_switch: None,
+        };
+        let change = change_between(Some((&lazy_ctx, rev)), &lazy_v2, rev, 0);
+        assert!(!change.full);
+        assert!(
+            lazy_v2.lock_lookup.get().is_none(),
+            "change_between must not trigger lazy lock indexing"
+        );
+        let mut history = ChangeLog::new();
+        history.record(change_between(None, &lazy_ctx, rev, 0));
+        history.record(change);
+        let steps = ChainSteps::of(nodes[0].id, 1, 2, &history).expect("delta chain");
+        let lazy_delta = lazy_v2
+            .delta_from(nodes[0].id, &steps, TICKET_LIFETIME_SECS)
+            .expect("lazy delta");
+        let indexed_delta = indexed_v2
+            .delta_from(nodes[0].id, &steps, TICKET_LIFETIME_SECS)
+            .expect("indexed delta");
+        assert_eq!(lazy_delta, indexed_delta);
+        assert_eq!(lazy_delta.upsert.len(), 2);
+        for peer in &lazy_delta.upsert {
+            assert_eq!(peer.lock, expected_lock(peer.key));
+        }
+
+        // 4. continue_from and cache-hit push_full_shared do not trigger lazy indexing.
+        let continued_ctx = NetmapContext::new(&nodes, &index, locked_inputs(3));
+        let continued_shared = SharedPeers::new();
+        continued_shared.continue_from(&lazy_shared, &lazy_ctx, &continued_ctx, |a, b| a == b);
+        assert!(continued_shared.continues());
+        let cached_push = continued_ctx
+            .push_full_shared(
+                &continued_shared,
+                nodes[0].id,
+                credentials(net.id, nodes[0].id),
+            )
+            .unwrap();
+        assert_eq!(decode_push(&cached_push).peers.len(), 3);
+        assert!(
+            continued_ctx.lock_lookup.get().is_none(),
+            "continue_from and cache-hit push_full_shared must not allocate lock_lookup"
+        );
+
+        // 5. check_map_sizes succeeds with duplicate and missing proofs.
+        check_map_sizes(&nodes, locked_inputs(1), |r| Ok(credentials(net.id, r.id))).unwrap();
+    }
+
+    #[test]
+    fn peer_lock_lookup_scales_sublinearly_with_member_count() {
+        let (net, nodes, index, compiled) = make_mesh(2);
+        let policy = latchet_proto::b64::encode(b"policy");
+
+        let measure = |member_count: usize| {
+            let mut members = Vec::with_capacity(member_count);
+            for i in 0..member_count {
+                let id = node_id(i);
+                let name = NodeName::parse(&format!("m-{i:05}")).unwrap();
+                members.push(make_proof(id, &name, &nodes[0].tags, i as u32 + 1));
+            }
+            let target = node_id(member_count - 1);
+            let precomputed = build_lock_index(&members);
+            let ctx = NetmapContext::new(
+                &nodes,
+                &index,
+                MapInputs {
+                    relays: &[],
+                    network: &net,
+                    compiled: &compiled,
+                    version: 1,
+                    now: NOW,
+                    lock: Some(LockMaterial {
+                        network_key: node_id(999_999),
+                        signed_policy: &policy,
+                        members: &members,
+                        revoked_grants: &[],
+                        revoked_nodes: &[],
+                    }),
+                    names: &[],
+                },
+            )
+            .with_lock_index(&precomputed);
+
+            // Warm lookup and verify the last member is found.
+            assert!(ctx.peer_lock_of(target).is_some());
+            assert!(ctx.lock_lookup.get().is_none());
+
+            let start = Instant::now();
+            for _ in 0..2_000 {
+                let lock = ctx.peer_lock_of(target);
+                std::hint::black_box(lock);
+            }
+            start.elapsed()
+        };
+
+        let small = measure(200);
+        let large = measure(4_000);
+        // 20x more member proofs; O(1) lookup stays near 1x while an O(M) scan
+        // would regress by ~20x. Allow generous headroom for CI scheduling noise.
+        assert!(
+            large <= small.saturating_mul(8) + std::time::Duration::from_millis(25),
+            "peer_lock_of scaled unexpectedly with member count: small(200)={small:?}, large(4000)={large:?}"
+        );
+    }
+}

@@ -94,6 +94,7 @@ fn full_and_delta_wire_bytes_for_each_node() {
         )
         .expect("compile"),
     );
+    let lock_index = lock_member_index(Some(&lock));
     let snapshot = NetmapSnapshot {
         version: 42,
         index: nodes
@@ -122,6 +123,7 @@ fn full_and_delta_wire_bytes_for_each_node() {
             keys::ServerKey::from_seed(&[92; 32]).expect("server key"),
         )),
         lock: Some(lock),
+        lock_index,
         ticket_lifetime_secs: keys::TICKET_LIFETIME_SECS,
         now: NOW,
         built_at: Instant::now(),

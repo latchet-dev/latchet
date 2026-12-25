@@ -761,6 +761,9 @@ struct NetmapSnapshot {
     /// deep copy the unlocked path avoids; the network lock is an experimental
     /// feature and its networks are small.
     lock: Option<crate::lock::LockState>,
+    /// Where each member proof sits in `lock.members`, built once per snapshot
+    /// so per-receiver map contexts do not scan or re-index the proof list.
+    lock_index: Option<HashMap<NodeId, usize>>,
     ticket_lifetime_secs: u64,
     /// The clock second the snapshot was taken, used for the relay ticket and
     /// the `server_time` member of every map built from it.
@@ -791,7 +794,7 @@ struct NetmapSnapshot {
 
 impl NetmapSnapshot {
     fn context(&self) -> NetmapContext<'_, Arc<NodeRecord>> {
-        NetmapContext::new(
+        let context = NetmapContext::new(
             &self.nodes,
             &self.index,
             MapInputs {
@@ -806,7 +809,11 @@ impl NetmapSnapshot {
                     .map(crate::lock::LockState::netmap_material),
                 names: &self.names,
             },
-        )
+        );
+        match &self.lock_index {
+            Some(lock_index) => context.with_lock_index(lock_index),
+            None => context,
+        }
     }
 
     fn revision(&self) -> SnapshotVersion {
@@ -846,6 +853,16 @@ impl NetmapSnapshot {
         self.context()
             .push_full_shared(&self.shared, node_id, credentials)
     }
+}
+
+/// Builds a first-match `NodeId -> position` index into `lock.members`.
+fn lock_member_index(lock: Option<&crate::lock::LockState>) -> Option<HashMap<NodeId, usize>> {
+    let lock = lock?;
+    let mut index = HashMap::with_capacity(lock.members.len());
+    for (position, proof) in lock.members.iter().enumerate() {
+        index.entry(proof.node).or_insert(position);
+    }
+    Some(index)
 }
 
 /// What one map build job waits for: the priority it is queued with.
@@ -4955,6 +4972,7 @@ impl Server {
                 }),
             )
         };
+        let lock_index = lock_member_index(lock.as_ref());
         let snapshot = Arc::new(NetmapSnapshot {
             version,
             nodes,
@@ -4964,6 +4982,7 @@ impl Server {
             compiled: compile.policy,
             keys: Arc::clone(&self.keys),
             lock,
+            lock_index,
             ticket_lifetime_secs,
             now,
             built_at: Instant::now(),
@@ -9399,6 +9418,7 @@ mod tests {
             compiled: Arc::clone(&base.compiled),
             keys: Arc::clone(&base.keys),
             lock: base.lock.clone(),
+            lock_index: base.lock_index.clone(),
             ticket_lifetime_secs: base.ticket_lifetime_secs,
             now: base.now,
             built_at: base.built_at,
