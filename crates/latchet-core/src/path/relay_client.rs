@@ -1285,13 +1285,12 @@ async fn tcp_reauth_inline(
 async fn flush_tcp_sends<W: AsyncWrite + Unpin>(
     writer: &mut W,
     sends: &[Vec<u8>],
-    buffer: &mut Vec<u8>,
     replies: &mut PendingReplies,
 ) -> io::Result<()> {
     if sends.is_empty() {
         return Ok(());
     }
-    send_encoded_frames(writer, sends, buffer).await?;
+    send_encoded_frames(writer, sends).await?;
     for message in sends {
         replies.sent(message);
     }
@@ -1345,7 +1344,6 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
     let mut probe: Option<Probe> = None;
     let mut next_udp = 0usize;
     let mut shared_networks = SharedNetworks::new(config, &grant);
-    let mut send_buf = Vec::new();
 
     let served = 'serve: loop {
         // Renew the session on the same link before its ticket runs out, with
@@ -1412,6 +1410,12 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                 None => break 'serve Served::Stop,
                 Some(action) => {
                     let out = drain_outbound(actions, action);
+                    if flush_tcp_sends(&mut writer, &out.sends, &mut replies)
+                        .await
+                        .is_err()
+                    {
+                        break 'serve Served::Ended;
+                    }
                     for message in out.inbounds {
                         match probe.take() {
                             Some(current) if Instant::now() < current.deadline => match &current.request {
@@ -1466,12 +1470,6 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                 }
                             }
                         }
-                    }
-                    if flush_tcp_sends(&mut writer, &out.sends, &mut send_buf, &mut replies)
-                        .await
-                        .is_err()
-                    {
-                        break 'serve Served::Ended;
                     }
                 }
             },
@@ -2345,9 +2343,8 @@ mod tests {
         assert_eq!(out.sends.len(), 16);
 
         let mut writer = CountingWriter::default();
-        let mut send_buf = Vec::new();
         let mut replies = PendingReplies::default();
-        flush_tcp_sends(&mut writer, &out.sends, &mut send_buf, &mut replies)
+        flush_tcp_sends(&mut writer, &out.sends, &mut replies)
             .await
             .expect("flush batch");
 
@@ -2355,8 +2352,6 @@ mod tests {
             writer.write_calls, 1,
             "a batch of 16 queued sends must coalesce into a single write call"
         );
-        assert!(send_buf.is_empty());
-        assert!(send_buf.capacity() <= relay_transport::MAX_TCP_BATCH_BUFFER_CAP);
 
         let decoded = decode_all_tcp_frames(&writer.bytes);
         assert_eq!(decoded, expected);
@@ -2367,67 +2362,224 @@ mod tests {
                 "every message in the coalesced batch must be recorded with replies.sent"
             );
         }
-
-        // Steady-state reuse keeps the same allocation capacity without growing.
-        let cap_after_first = send_buf.capacity();
-        writer.bytes.clear();
-        writer.write_calls = 0;
-        flush_tcp_sends(&mut writer, &out.sends, &mut send_buf, &mut replies)
-            .await
-            .expect("flush second batch");
-        assert_eq!(writer.write_calls, 1);
-        assert_eq!(send_buf.capacity(), cap_after_first);
-        assert_eq!(decode_all_tcp_frames(&writer.bytes), expected);
     }
 
     #[tokio::test]
-    async fn a_tcp_link_send_batch_encoded_coalesces_into_one_tls_write() {
+    async fn serve_tcp_flushes_drained_sends_before_switching_back_to_udp() {
+        use crate::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
+        use latchet_proto::relay::auth_ok_signing_input;
+        use ring::signature::KeyPair;
+        use std::net::Ipv4Addr;
         use tokio::io::AsyncReadExt;
 
-        let identity = crate::tls::Identity::generate().expect("identity");
-        let relay_key = identity.node_key();
-        let server_cfg =
-            crate::tls::server_config_relay_fallback(&identity).expect("relay TLS config");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _peer: PeerKey, _datagram: &[u8]) {}
+        }
 
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
+        let relay_seed = [0x51; 32];
+        let relay_identity = crate::tls::Identity::from_seed(&relay_seed).expect("relay identity");
+        let relay_key = relay_identity.node_key();
+        let relay_id = NodeId::from_bytes(relay_key);
+        let relay_signer = Ed25519KeyPair::from_seed_unchecked(&relay_seed).expect("relay signer");
+        let server_signer = Ed25519KeyPair::from_seed_unchecked(&[0x53; 32]).expect("server");
+        let server_key =
+            NodeId::from_slice(server_signer.public_key().as_ref()).expect("server key");
+        let client_seed = [0x52; 32];
+        let client_signer =
+            Ed25519KeyPair::from_seed_unchecked(&client_seed).expect("client signer");
+        let node = NodeId::from_slice(client_signer.public_key().as_ref()).expect("client node");
+
+        let ticket_payload = serde_json::to_vec(&RelayTicketPayload::new(
+            node,
+            NetworkId::from_bytes([0x31; 16]),
+            4_000_000_000,
+        ))
+        .expect("ticket payload");
+        let mut ticket_sig = [0u8; 64];
+        ticket_sig.copy_from_slice(
+            server_signer
+                .sign(&latchet_proto::sign::relay_ticket_signing_input(
+                    &ticket_payload,
+                ))
+                .as_ref(),
+        );
+        let ticket = RelayTicket::from_raw(&ticket_payload, &ticket_sig);
+
+        let server_cfg =
+            crate::tls::server_config_relay_fallback(&relay_identity).expect("relay TLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("tcp bind");
+        let tcp_addr = tcp_listener.local_addr().expect("tcp addr");
+        let tcp_server = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.expect("accept");
             let mut tls = acceptor.accept(stream).await.expect("tls accept");
-            let mut buf = vec![0u8; 16 * 1024];
-            let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
-                .await
-                .expect("read timeout")
-                .expect("read");
-            buf.truncate(n);
-            buf
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+                    .await
+                    .expect("read timeout")
+                    .expect("read")
+                {
+                    0 => break,
+                    n => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            received
         });
 
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.expect("relay udp");
+        let relay_udp_addr = relay_udp.local_addr().expect("relay udp addr");
+        let client_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client udp"));
+        let socket = PeerSocket::new(
+            client_udp.local_addr().expect("client addr"),
+            Arc::new(NullSender),
+            SocketConfig::default(),
+        );
+
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let tcp = TcpLink::connect(relay_key, addr, Duration::from_secs(2), shutdown_rx, None)
+        let tcp = TcpLink::connect(
+            relay_key,
+            tcp_addr,
+            Duration::from_secs(2),
+            shutdown_rx.clone(),
+            None,
+        )
+        .await
+        .expect("connect tcp");
+        let session = Session {
+            grant: Grant {
+                expires_at: 4_000_000_000,
+                shared_into: Vec::new(),
+            },
+            link: Link::Tcp(tcp),
+            keepalive: Duration::from_secs(60),
+            observed: EndpointAddr::new(Ipv4Addr::LOCALHOST, 1),
+            rtt: None,
+            replies: PendingReplies::default(),
+        };
+
+        let (actions_tx, actions_rx) = mpsc::channel(ACTION_QUEUE);
+        let (state_tx, _state_rx) = watch::channel(State::Idle);
+        let mut config = ClientConfig {
+            id: "r1".parse().expect("relay id"),
+            relay_key,
+            addrs: vec![relay_udp_addr],
+            tcp_addrs: vec![tcp_addr],
+            local: *node.as_bytes(),
+            seed: client_seed,
+            server_keys: ServerKeyTrust::new(server_key, None),
+            udp: client_udp,
+            ticket: watch::channel(Some(ticket)).1,
+            socket,
+            actions: actions_rx,
+            activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            state: state_tx,
+            shutdown: shutdown_rx,
+            fallback: FallbackConfig {
+                udp_handshake_timeout: Duration::from_secs(2),
+                handshake_backoff: Duration::from_millis(50),
+                tcp_connect_timeout: Duration::from_secs(2),
+                retry_udp_after: Duration::from_millis(20),
+            },
+            proxy: None,
+            keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            path_layer: None,
+        };
+
+        let expected_sends = vec![
+            RelaySend::encode_parts([0x11; 16], &NodeId::from_bytes([0x21; 32]), b"first-send")
+                .expect("encode first"),
+            RelaySend::encode_parts([0x12; 16], &NodeId::from_bytes([0x22; 32]), b"second-send")
+                .expect("encode second"),
+        ];
+
+        let serve = tokio::spawn(async move { serve_tcp(&mut config, session, false).await });
+
+        let mut udp_buf = [0u8; 2048];
+        let observed_addr = EndpointAddr::new(Ipv4Addr::LOCALHOST, 2);
+
+        // Wait for the UDP recovery HELLO and feed back a matching CHALLENGE.
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(2), relay_udp.recv_from(&mut udp_buf))
+                .await
+                .expect("HELLO timeout")
+                .expect("HELLO recv");
+        let RelayMessage::Hello(hello) =
+            RelayMessage::decode(&udp_buf[..len]).expect("decode HELLO")
+        else {
+            panic!("expected HELLO");
+        };
+        actions_tx
+            .try_send(Action::Inbound(RelayMessage::Challenge(Challenge {
+                nonce: hello.nonce,
+                cookie: [0x33; 16],
+                observed_addr,
+            })))
+            .expect("queue CHALLENGE");
+
+        // Wait for the UDP recovery AUTH, then enqueue AUTH_OK together with
+        // outbound sends in the same batch without yielding between them.
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(2), relay_udp.recv_from(&mut udp_buf))
+                .await
+                .expect("AUTH timeout")
+                .expect("AUTH recv");
+        let RelayMessage::Auth(auth) = RelayMessage::decode(&udp_buf[..len]).expect("decode AUTH")
+        else {
+            panic!("expected AUTH");
+        };
+        let mut auth_ok_sig = [0u8; 64];
+        auth_ok_sig.copy_from_slice(
+            relay_signer
+                .sign(&auth_ok_signing_input(
+                    auth.nonce,
+                    auth.node,
+                    relay_id,
+                    observed_addr,
+                    30,
+                ))
+                .as_ref(),
+        );
+        let auth_ok = RelayMessage::AuthOk(AuthOk {
+            nonce: auth.nonce,
+            keepalive_secs: 30,
+            observed_addr,
+            signature: auth_ok_sig,
+        });
+
+        actions_tx
+            .try_send(Action::Inbound(auth_ok))
+            .expect("queue AUTH_OK");
+        for message in &expected_sends {
+            actions_tx
+                .try_send(Action::Send {
+                    message: message.clone(),
+                })
+                .expect("queue send");
+        }
+
+        let served = tokio::time::timeout(Duration::from_secs(2), serve)
             .await
-            .expect("connect tcp link");
-        let mut link = Link::Tcp(tcp);
+            .expect("serve_tcp timeout")
+            .expect("serve_tcp join");
+        assert!(
+            matches!(served, Served::Switched(ref switched) if switched.link.transport() == RelayTransport::Udp),
+            "serve_tcp must switch back to UDP on AUTH_OK"
+        );
 
-        let messages: Vec<Vec<u8>> = (0..16u8)
-            .map(|index| {
-                RelaySend::encode_parts([index; 16], &NodeId::from_bytes([index; 32]), &[index; 64])
-                    .expect("encode send")
-            })
-            .collect();
-
-        link.send_batch_encoded(&messages)
+        let tcp_bytes = tokio::time::timeout(Duration::from_secs(2), tcp_server)
             .await
-            .expect("send batch over TCP link");
-
-        let first_record = server.await.expect("server task");
-        let decoded = decode_all_tcp_frames(&first_record);
+            .expect("tcp server timeout")
+            .expect("tcp server join");
         assert_eq!(
-            decoded, messages,
-            "all 16 messages must arrive in one coalesced TLS record"
+            decode_all_tcp_frames(&tcp_bytes),
+            expected_sends,
+            "sends drained in the same batch as the UDP-switch AUTH_OK must be flushed before exiting"
         );
     }
 

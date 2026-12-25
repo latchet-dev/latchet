@@ -52,18 +52,9 @@ pub enum RelayTransport {
 /// message is exactly the loss QUIC already expects from a relay.
 pub(crate) const TCP_INBOUND_QUEUE: usize = 64;
 
-/// Upper bound on retained capacity for a client TCP batch write buffer.
-///
-/// One batch holds at most `MAX_BATCH_MESSAGES` messages or `MAX_BATCH_BYTES`
-/// of payload plus one trailing message that crossed the threshold, and two
-/// framing bytes per message.
-pub(crate) const MAX_TCP_BATCH_BUFFER_CAP: usize =
-    super::MAX_BATCH_BYTES + MAX_RELAY_TCP_MESSAGE + super::MAX_BATCH_MESSAGES * 2;
-
 /// One TLS connection to a relay.
 pub(crate) struct TcpLink {
     writer: WriteHalf<TlsStream<TcpStream>>,
-    write_buf: Vec<u8>,
     inbound: mpsc::Receiver<RelayMessage>,
     reader: JoinHandle<()>,
 }
@@ -156,7 +147,6 @@ impl TcpLink {
         let reader = tokio::spawn(read_frames(read_half, sender, shutdown));
         Ok(Self {
             writer: write_half,
-            write_buf: Vec::new(),
             inbound,
             reader,
         })
@@ -174,12 +164,6 @@ impl TcpLink {
     /// and re-encoding them.
     pub(crate) async fn send_encoded(&mut self, message: &[u8]) -> io::Result<()> {
         send_encoded_frame(&mut self.writer, message).await
-    }
-
-    /// Sends several already encoded relay messages inside length-prefixed
-    /// framing in one write call using a reusable scratch buffer.
-    pub(crate) async fn send_batch_encoded(&mut self, messages: &[Vec<u8>]) -> io::Result<()> {
-        send_encoded_frames(&mut self.writer, messages, &mut self.write_buf).await
     }
 
     /// The next message from the relay, or None when the connection is gone.
@@ -220,34 +204,20 @@ pub(crate) fn append_tcp_frame(out: &mut Vec<u8>, message: &[u8]) -> io::Result<
     Ok(())
 }
 
-/// Writes a batch of already encoded relay messages as coalesced TCP frames
-/// using a caller-owned reusable buffer.
+/// Writes a batch of already encoded relay messages as coalesced TCP frames.
 pub(crate) async fn send_encoded_frames<W: AsyncWrite + Unpin>(
     writer: &mut W,
     messages: &[Vec<u8>],
-    buffer: &mut Vec<u8>,
 ) -> io::Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
-    buffer.clear();
     let total_bytes: usize = messages.iter().map(|message| 2 + message.len()).sum();
-    buffer.reserve(total_bytes);
+    let mut buffer = Vec::with_capacity(total_bytes);
     for message in messages {
-        if let Err(error) = append_tcp_frame(buffer, message) {
-            buffer.clear();
-            if buffer.capacity() > MAX_TCP_BATCH_BUFFER_CAP {
-                buffer.shrink_to(MAX_TCP_BATCH_BUFFER_CAP);
-            }
-            return Err(error);
-        }
+        append_tcp_frame(&mut buffer, message)?;
     }
-    let result = writer.write_all(buffer).await;
-    buffer.clear();
-    if buffer.capacity() > MAX_TCP_BATCH_BUFFER_CAP {
-        buffer.shrink_to(MAX_TCP_BATCH_BUFFER_CAP);
-    }
-    result
+    writer.write_all(&buffer).await
 }
 
 /// Writes one already encoded relay message inside the length prefix framing.
@@ -369,35 +339,36 @@ impl Link {
         if messages.is_empty() {
             return Ok(());
         }
-        match self {
-            Self::Udp { socket, addr } => {
-                let datagrams: Vec<(&[u8], SocketAddr)> = messages
-                    .iter()
-                    .map(|message| (message.as_slice(), *addr))
-                    .collect();
-                let fd = latchet_sys::socket_of(socket.as_ref());
-                let mut sent = 0usize;
-                loop {
-                    let rest = &datagrams[sent..];
-                    if rest.is_empty() {
-                        return Ok(());
-                    }
-                    match latchet_sys::send_batch(fd, rest) {
-                        Ok(0) => break,
-                        Ok(count) => sent += count,
-                        Err(_) => break,
-                    }
+        if let Self::Udp { socket, addr } = self {
+            let datagrams: Vec<(&[u8], SocketAddr)> = messages
+                .iter()
+                .map(|message| (message.as_slice(), *addr))
+                .collect();
+            let fd = latchet_sys::socket_of(socket.as_ref());
+            let mut sent = 0usize;
+            loop {
+                let rest = &datagrams[sent..];
+                if rest.is_empty() {
+                    return Ok(());
                 }
-                // Whatever the batch syscall did not take goes out one message at a
-                // time; ordering holds because the tail is sent after the part that
-                // already left.
-                for (payload, address) in &datagrams[sent..] {
-                    socket.send_to(payload, *address).await?;
+                match latchet_sys::send_batch(fd, rest) {
+                    Ok(0) => break,
+                    Ok(count) => sent += count,
+                    Err(_) => break,
                 }
-                Ok(())
             }
-            Self::Tcp(link) => link.send_batch_encoded(messages).await,
+            // Whatever the batch syscall did not take goes out one message at a
+            // time; ordering holds because the tail is sent after the part that
+            // already left.
+            for (payload, address) in &datagrams[sent..] {
+                socket.send_to(payload, *address).await?;
+            }
+            return Ok(());
         }
+        for message in messages {
+            self.send_encoded(message).await?;
+        }
+        Ok(())
     }
 }
 

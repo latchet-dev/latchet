@@ -97,8 +97,7 @@ fn forward_workers() -> usize {
 /// would let one peer grow the relay's memory.
 const TCP_QUEUE_FRAMES: usize = 16;
 
-/// Upper bound on bytes drained into one coalesced TCP write batch and retained
-/// by each connection's reusable write buffer.
+/// Upper bound on bytes drained into one coalesced TCP write batch.
 const TCP_WRITE_BATCH_CAP: usize = TCP_QUEUE_FRAMES * (MAX_RELAY_TCP_MESSAGE + 2);
 
 /// What the transport loop must do after one inbound message.
@@ -892,8 +891,8 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     queue: Arc<OutQueue>,
 ) {
-    let mut batch = Vec::new();
     loop {
+        let mut batch = Vec::new();
         let count = tokio::select! {
             _ = stopped(&mut shutdown) => break,
             count = queue.drain_into(&mut batch, TCP_WRITE_BATCH_CAP) => count,
@@ -904,10 +903,6 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         let written = tokio::time::timeout(TCP_WRITE_TIMEOUT, writer.write_all(&batch));
         if !matches!(written.await, Ok(Ok(()))) {
             break;
-        }
-        batch.clear();
-        if batch.capacity() > TCP_WRITE_BATCH_CAP {
-            batch.shrink_to(TCP_WRITE_BATCH_CAP);
         }
     }
     queue.close();
