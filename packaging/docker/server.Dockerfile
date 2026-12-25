@@ -8,6 +8,9 @@ RUN groupadd --gid 10001 latchet \
     && chown latchet:latchet /data
 
 COPY latchet-server /usr/local/bin/latchet-server
+# glibc keeps freed memory in up to eight arenas per core. Two are enough for
+# a control server and keep its resident memory low on hosts with many cores.
+ENV MALLOC_ARENA_MAX=2
 USER latchet
 VOLUME ["/data"]
 EXPOSE 7300
