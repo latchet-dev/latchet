@@ -68,7 +68,7 @@ pub fn system_state_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let base = std::env::var_os("ProgramFiles")?;
+        let base = std::env::var_os("ProgramData")?;
         Some(PathBuf::from(base).join("Latchet").join("state"))
     }
 }
@@ -305,7 +305,7 @@ pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
 /// Which installer-managed daemon was found on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstalledScope {
-    /// System-wide service (`/var/lib/latchet` on Unix, `%ProgramFiles%\Latchet\state` on Windows).
+    /// System-wide service (`/var/lib/latchet` on Unix, `%ProgramData%\Latchet\state` on Windows).
     System,
     /// Per-user installation (`~/.latchet` on Unix, `%LOCALAPPDATA%\Latchet\state` on Windows).
     User,

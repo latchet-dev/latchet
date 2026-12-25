@@ -305,13 +305,23 @@ jobs:
               # gives no administrator rights.
               Add-LocalGroupMember -SID 'S-1-5-32-559' -Member $account
             }
+            # Any account may create folders in ProgramData. One that another
+            # account prepared is refused, and nothing is put in it.
+            $data = Join-Path $env:ProgramData 'Latchet'
+            Invoke-AsAccount 'latchetother' "New-Item -ItemType Directory -Path '$data\state'" | Out-Null
+            if (-not (Test-Path -LiteralPath $data)) { throw 'could not prepare the folder as another account' }
+            $refused = powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$installer' -Tun -Name laptop; if (`$global:LatchetFailed) { exit 1 }" 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or ($refused -replace '\s+', '') -notlike '*notcreatedbytheLatchetinstaller*') { throw "the installer used a folder of another account: $refused" }
+            if (Get-ChildItem -LiteralPath (Join-Path $data 'state')) { throw 'the installer wrote to a folder of another account' }
+            Remove-Item -LiteralPath $data -Recurse -Force
+            Write-Output 'a ProgramData folder of another account is refused'
             $operatorSid = ([Security.Principal.NTAccount]::new("$env:COMPUTERNAME\latchetop")).Translate([Security.Principal.SecurityIdentifier]).Value
             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer' -Tun -Name laptop; if (`$global:LatchetFailed) { exit 1 }"
             if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
             $installed = Join-Path $env:ProgramFiles 'Latchet'
             if (-not (Test-Path -LiteralPath (Join-Path $installed 'wintun.dll'))) { throw 'the installer did not put wintun.dll next to latchet.exe' }
             $installedExe = Join-Path $installed 'latchet.exe'
-            $installedState = Join-Path $installed 'state'
+            $installedState = Join-Path $data 'state'
             $view = & $installedExe status --json --state-dir $installedState | Out-String | ConvertFrom-Json
             if (-not $view.settings.tun) { throw 'the installed node does not have TUN on' }
             Wait-Until 'the installed node to run TUN' { Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue }
@@ -337,6 +347,32 @@ jobs:
             $refusal = $other.text -replace '\s+', ' '
             if ($other.code -eq 0 -or $refusal -notlike '*permission_denied*' -or $refusal -notlike '*Only the account that installed Latchet and administrators can control Latchet on this computer*') { throw "latchet status as another account: $($other | ConvertTo-Json)" }
             Write-Output "another account is refused: $($refusal.Trim())"
+            $acl = Get-Acl -LiteralPath $data
+            $others = @($acl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544' })
+            if (-not $acl.AreAccessRulesProtected -or $others) { throw "other accounts have access to $data`: $($acl.Sddl)" }
+
+            # A node of an earlier release has its state in Program Files. The
+            # next run of the installer moves it and the node stays the same.
+            $before = (& $installedExe status --json | Out-String | ConvertFrom-Json).node
+            if (-not $before) { throw 'latchet status gives no node' }
+            & $installedExe down
+            if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
+            Wait-Until 'the task to end' { (Get-ScheduledTask -TaskName Latchet).State -ne 'Running' } 30
+            $earlier = Join-Path $installed 'state'
+            [IO.Directory]::Move($installedState, $earlier)
+            Remove-Item -LiteralPath $data
+            $launcherFile = Join-Path $installed 'daemon.ps1'
+            [IO.File]::WriteAllText($launcherFile, [IO.File]::ReadAllText($launcherFile).Replace($installedState, $earlier))
+            Start-ScheduledTask -TaskName Latchet
+            Wait-Until 'the node to run from the earlier folder' { & $installedExe status --json --state-dir $earlier 2>$null | Out-Null; $LASTEXITCODE -eq 0 } 40
+            Remove-Item Env:LATCHET_JOIN
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer'; if (`$global:LatchetFailed) { exit 1 }"
+            if ($LASTEXITCODE -ne 0) { throw 'the installer failed to move the state' }
+            if ((Test-Path -LiteralPath $earlier) -or -not (Test-Path -LiteralPath (Join-Path $installedState 'state.json'))) { throw 'the state did not move to ProgramData' }
+            $after = (& $installedExe status --json | Out-String | ConvertFrom-Json).node
+            if ($after -ne $before) { throw "the node changed from $before to $after" }
+            Write-Output 'an upgrade moves the state to ProgramData and keeps the node'
+
             & $installedExe down --state-dir $installedState
             if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
             Unregister-ScheduledTask -TaskName Latchet -Confirm:$false

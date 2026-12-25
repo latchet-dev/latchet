@@ -275,7 +275,17 @@ if (-not $User) {
     }
 }
 
+# A system install keeps the program in Program Files and its state in
+# ProgramData. Releases before 0.2.7 kept both in Program Files and look for the
+# state there; this run moves it when it installs a later one.
 $state = Join-Path $installDir 'state'
+$machineState = ''
+if (-not $User) {
+    $machineState = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Latchet\state'
+    if (Test-Path -LiteralPath $machineState) { $state = $machineState }
+    elseif ($Version -match '\Av?0\.(1\.|2\.[0-6](\D|\z))') { $machineState = '' }
+    elseif (-not (Test-Path -LiteralPath $state)) { $state = $machineState }
+}
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
 $registered = Test-Path -LiteralPath $stateFile -PathType Leaf
@@ -442,6 +452,21 @@ function Write-LatchetCommand {
     Write-Output ('    ' + $Command)
 }
 
+# The command to show a person: "latchet ..." when that runs this install, and
+# the full path and state folder when PATH finds another copy, or none, or when
+# a second install on this machine could answer instead.
+function Get-LatchetCommandText {
+    param([string]$Arguments)
+    $otherRoot = [Environment]::GetFolderPath($(if ($User) { 'ProgramFiles' } else { 'LocalApplicationData' }))
+    $other = $otherRoot -and (Test-Path -LiteralPath (Join-Path $otherRoot 'Latchet\latchet.exe') -PathType Leaf)
+    $found = (Get-Command latchet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    # The administrator window closes after the install; the window the person
+    # returns to has the new PATH, although this one does not.
+    $onPath = if ($found) { $found -ieq $exe } else { [bool]$global:LatchetElevated }
+    if ($onPath -and -not $other) { return "latchet $Arguments" }
+    return '& "{0}" {1} --state-dir "{2}"' -f $exe, $Arguments, $state
+}
+
 function Get-LatchetProxyNote {
     $ErrorActionPreference = 'Continue'
     $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
@@ -460,14 +485,14 @@ function Write-LatchetProxyHint {
             Write-LatchetParagraph $proxyNote
         } else {
             Write-LatchetParagraph 'Check browser proxy status and addresses:'
-            Write-LatchetCommand ('& "{0}" local-proxy --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'local-proxy')
         }
     }
     if ($Access.mode -eq 'tun') {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
         Write-LatchetParagraph 'Publish a port so others can reach it:'
-        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'expose add PORT')
     }
 }
 
@@ -569,6 +594,48 @@ function Initialize-LatchetMachineDirectory {
         $acl.AddAccessRule($rule)
     }
     Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# Creates the ProgramData folder that holds the state. Any account may create
+# folders there, so it is made with its permissions in one step, and one that is
+# already there is used only when an administrator made it that way: another
+# account could have prepared it, contents included.
+function Initialize-LatchetDataDirectory {
+    param([string]$Path)
+    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($administrators)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $system, $administrators) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if ($PSVersionTable.PSVersion.Major -eq 5) {
+            [void][IO.Directory]::CreateDirectory($Path, $acl)
+        } else {
+            [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl)
+        }
+    }
+    $current = Get-Acl -LiteralPath $Path
+    $owner = $current.GetOwner([Security.Principal.SecurityIdentifier])
+    if (((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($owner -ne $administrators -and $owner -ne $system) -or -not $current.AreAccessRulesProtected) {
+        throw "The folder $Path was not created by the Latchet installer, so nothing was put in it. Rename or delete it, then run the installer again."
+    }
+}
+
+function Move-LatchetState {
+    param([string]$From, [string]$To)
+    if ([IO.Path]::GetPathRoot($From) -ne [IO.Path]::GetPathRoot($To)) {
+        # Another drive needs a copy, which gets its final name once complete.
+        Remove-Item -LiteralPath "$To.new" -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $From -Destination "$To.new" -Recurse
+        [IO.Directory]::Move("$To.new", $To)
+        Remove-Item -LiteralPath $From -Recurse -Force
+        return
+    }
+    [IO.Directory]::Move($From, $To)
 }
 
 function Invoke-LatchetTaskCommand {
@@ -845,14 +912,14 @@ function Write-LatchetOtherDaemonWarning {
         [string]$SelectedStateDir = $state,
         [string]$LocalAppData = [Environment]::GetFolderPath('LocalApplicationData'),
         [string]$CallerLocalAppData = $(if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { '' }),
-        [string]$ProgramFilesDir = [Environment]::GetFolderPath('ProgramFiles'),
+        [string]$ProgramDataDir = [Environment]::GetFolderPath('CommonApplicationData'),
         [scriptblock]$Probe = $null
     )
     if ($IsEphemeral) { return }
     $candidates = @()
     if ($IsUser) {
         if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
-        if ($ProgramFilesDir) { $candidates += @{ Dir = (Join-Path (Join-Path $ProgramFilesDir 'Latchet') 'state'); Admin = $true } }
+        if ($ProgramDataDir) { $candidates += @{ Dir = (Join-Path (Join-Path $ProgramDataDir 'Latchet') 'state'); Admin = $true } }
     } else {
         if ($CallerLocalAppData) { $candidates += @{ Dir = (Join-Path $CallerLocalAppData 'latchet'); Admin = $false } }
         if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
@@ -937,7 +1004,7 @@ $launcherSource = @'
 param([string]$Operation = 'Start', [string]$ResultPath)
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'latchet.exe'
-$state = Join-Path $PSScriptRoot 'state'
+$state = '#STATE#'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
 $logFile = Join-Path $PSScriptRoot 'daemon.log'
 $firstStartFile = Join-Path $PSScriptRoot 'first-start'
@@ -1243,11 +1310,14 @@ try {
         Write-LatchetPathNote
         Write-LatchetOtherDaemonWarning
         Write-LatchetParagraph 'The node runs in the background. To stop it:'
-        Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'down')
+        $global:LASTEXITCODE = 0
         return
     }
 
     Initialize-LatchetMachineDirectory $installDir
+    # Before the running node is stopped, so a refusal leaves it running.
+    if ($machineState) { Initialize-LatchetDataDirectory (Split-Path -Parent $machineState) }
     $taskName = 'Latchet'
     $launcher = Join-Path $installDir 'daemon.ps1'
     $joinFile = Join-Path $installDir 'join.env'
@@ -1263,6 +1333,16 @@ try {
             if ($timer.Elapsed.TotalSeconds -ge 30) { throw 'Latchet did not stop. Try the upgrade again after the task stops.' }
             Start-Sleep -Milliseconds 250
         }
+    }
+    if ($machineState -and $state -ne $machineState) {
+        try {
+            Move-LatchetState $state $machineState
+        } catch {
+            if ($previous) { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
+            throw "The saved state of this node could not be moved to ${machineState}: $($_.Exception.Message) Run the installer again."
+        }
+        $state = $machineState
+        $stateFile = Join-Path $state 'state.json'
     }
     Install-LatchetProgram -Source $verifiedExe -Destination $exe
     # PowerShell needs to search the folder and run the CLI without granting access to state or join keys.
@@ -1292,7 +1372,7 @@ try {
         [void][IO.Directory]::CreateDirectory($state)
         [IO.File]::WriteAllText((Join-Path $state 'operator.sid'), $operatorSid)
     }
-    [IO.File]::WriteAllText($launcher, $launcherSource)
+    [IO.File]::WriteAllText($launcher, $launcherSource.Replace('#STATE#', $state.Replace("'", "''")))
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -1355,7 +1435,7 @@ try {
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
-            Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
@@ -1375,3 +1455,5 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
     Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
 }
+# The checks above leave the exit code of their last command behind.
+$global:LASTEXITCODE = 0

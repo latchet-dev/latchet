@@ -1,4 +1,4 @@
-<!-- source-sha256: 6370e9bedc96a4259742b9b69484fca19553e48766381aab9f5fa098a7735252 -->
+<!-- source-sha256: e76620fc9b2d6c09e3b92f6600286ab9945c9f1c88fa39ee1d03244d9f03eb0a -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -134,11 +134,11 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 
-安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。
+安装脚本把程序放到 `%ProgramFiles%\Latchet`，把节点身份和设置放到 `%ProgramData%\Latchet\state`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。状态目录只有 SYSTEM 和管理员能打开。从 0.2.6 或更早版本升级时，状态会从 `%ProgramFiles%\Latchet\state` 自动搬过来。用 `-User` 安装时，两者都在 `%LOCALAPPDATA%\Latchet`。
 
 运行安装脚本的那个 Windows 账户，在普通 PowerShell 里就能用所有 `latchet` 命令，例如 `latchet status`、`latchet expose`、`latchet logout`。这台电脑上的其他账户要用管理员身份打开 PowerShell。有几件事总要管理员 PowerShell：`latchet login`、`latchet uninstall`、在节点停止时改设置，以及 `latchet down` 之后重新启动节点（或者重启电脑）。
 
-安装脚本把这个账户记在 `%ProgramFiles%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
+安装脚本把这个账户记在 `%ProgramData%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
 
 除非指定 `-Ephemeral`，安装脚本会把安装目录加入 `PATH`。
 
@@ -377,7 +377,7 @@ latchet uninstall --purge --yes --json
 ### 删除内容与保留内容
 
 * **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
-* **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramFiles%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
+* **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramData%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
 * **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>` 删除）。
 
 ### 手动卸载（兜底）
@@ -388,5 +388,5 @@ latchet uninstall --purge --yes --json
 * **Linux（`--user`）**：运行 `systemctl --user disable --now latchet.service 2>/dev/null || true`，删掉 `~/.config/systemd/user/latchet.service`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
 * **macOS（系统安装）**：运行 `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`，删掉 `/Library/LaunchDaemons/com.latchet.daemon.plist`、`/Library/Latchet`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet`、`/etc/latchet` 和 `/var/log/latchet.log`。
 * **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
-* **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
+* **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`；要连节点身份一起清除，再删掉 `%ProgramData%\Latchet`。
 * **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。

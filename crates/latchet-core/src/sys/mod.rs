@@ -121,7 +121,7 @@ pub(crate) use windows::{
     NetworkMonitor,
 };
 #[cfg(windows)]
-pub use windows::{is_account_sid, OperatorSid};
+pub use windows::{is_account_sid, owned_by_administrators, OperatorSid};
 
 #[cfg(unix)]
 pub(crate) use unix::secure_existing_node_key;

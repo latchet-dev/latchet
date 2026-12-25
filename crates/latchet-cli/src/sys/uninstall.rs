@@ -433,7 +433,17 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
         let root_path = PathBuf::from(clean_root);
         let install_dir = root_path.join("Latchet");
         let binary = install_dir.join("latchet.exe");
-        let default_state_dir = install_dir.join("state");
+        // The program goes to Program Files, its state to the shared data folder.
+        let default_state_dir = match scope {
+            InstallScope::System => crate::sys::state_dir::system_state_dir().ok_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    "ProgramData is not set, so the system-wide state folder could not be located.",
+                )
+                .with_hint("Run from a normal Windows shell or pass --state-dir explicitly.")
+            })?,
+            InstallScope::User => install_dir.join("state"),
+        };
         match scope {
             InstallScope::System => Ok(InstallLayout {
                 scope,
@@ -451,11 +461,6 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                     install_dir.join("latchet.exe.old"),
                     install_dir.join("wintun.dll"),
                     install_dir.join("join.env"),
-                    // The account that may control the service goes with it,
-                    // even when the state is kept.
-                    install_dir
-                        .join("state")
-                        .join(crate::sys::socket::OPERATOR_SID_FILE),
                     install_dir.join("first-start"),
                     install_dir.join("daemon.log"),
                     install_dir.join("daemon.log.1"),
@@ -915,7 +920,7 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
             .map(|v| v.to_string_lossy().into_owned())
             .collect();
         let env_refs: Vec<&str> = env_vals.iter().map(String::as_str).collect();
-        let install_vals: Vec<String> = ["ProgramFiles", "LOCALAPPDATA"]
+        let install_vals: Vec<String> = ["ProgramFiles", "LOCALAPPDATA", "ProgramData"]
             .iter()
             .filter_map(std::env::var_os)
             .map(|v| v.to_string_lossy().into_owned())
@@ -1007,10 +1012,33 @@ pub fn verify_state_dir(state_dir: &Path, expected_uid: Option<u32>) -> VerifySt
     if !meta.is_dir() {
         return VerifyStatus::Skipped(String::from("not a directory"));
     }
-    if !owner_matches(&meta, expected_uid) {
+    if !owner_matches(&meta, expected_uid) || !system_parent_is_trusted(state_dir) {
         return VerifyStatus::Skipped(String::from("owned by another user"));
     }
     VerifyStatus::Ours
+}
+
+/// Any account can create `%ProgramData%\Latchet` before the installer does.
+/// The installer locks the folder it creates, so its owner tells the two apart.
+fn system_parent_is_trusted(state_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(system) = crate::sys::state_dir::system_state_dir() else {
+            return true;
+        };
+        if normalize_for_compare(state_dir) != normalize_for_compare(&system) {
+            return true;
+        }
+        state_dir.parent().is_some_and(|parent| {
+            !is_symlink_or_reparse(parent)
+                && latchet_core::sys::owned_by_administrators(parent).unwrap_or(false)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
+        true
+    }
 }
 
 /// Verifies that `state_dir` and `state_dir/file_name` are both real (not
@@ -1891,7 +1919,16 @@ fn remove_windows_companion_files(
     if !dir_ok {
         return;
     }
-    for file in &layout.companion_files {
+    // The account that may control the service goes with it, even when the state
+    // is kept.
+    let operator = (layout.scope == InstallScope::System
+        && verify_state_dir(&layout.default_state_dir, None) == VerifyStatus::Ours)
+        .then(|| {
+            layout
+                .default_state_dir
+                .join(crate::sys::socket::OPERATOR_SID_FILE)
+        });
+    for file in layout.companion_files.iter().chain(&operator) {
         let Ok(meta) = std::fs::symlink_metadata(file) else {
             continue;
         };
@@ -2171,6 +2208,7 @@ pub fn remove_binary(
         match schedule_windows_self_delete(
             &layout.binary,
             purge.then_some(layout.install_dir.as_deref()).flatten(),
+            std::process::id(),
         ) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
@@ -2251,12 +2289,13 @@ pub(crate) fn build_windows_self_delete_script(
 }
 
 #[cfg(windows)]
-fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> io::Result<()> {
+fn schedule_windows_self_delete(
+    binary: &Path,
+    empty_parent: Option<&Path>,
+    pid: u32,
+) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let pid = std::process::id();
     let script = build_windows_self_delete_script(binary, empty_parent, pid);
     crate::sys::tool::command(&crate::sys::tun::powershell())
         .args([
@@ -2270,7 +2309,9 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        // PowerShell exits at once without a console, so it gets a hidden one
+        // and not DETACHED_PROCESS.
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
 }
@@ -2312,7 +2353,7 @@ pub fn purge_state_dir(
         });
         return Ok(false);
     }
-    if !owner_matches(&meta, expected_uid) {
+    if !owner_matches(&meta, expected_uid) || !system_parent_is_trusted(state_dir) {
         skipped.push(SkippedItem {
             path: state_dir.display().to_string(),
             reason: String::from("owned by another user"),
@@ -2514,12 +2555,26 @@ pub fn purge_config_dir(
     dir_removed
 }
 
+/// On Windows, removes the `Latchet` folder that holds the system state, when
+/// `--purge` left it empty.
+pub fn try_remove_empty_state_parent(layout: &InstallLayout, removed: &mut Vec<String>) {
+    let parent = layout.default_state_dir.parent();
+    if let (Some(install_dir), Some(parent)) = (&layout.install_dir, parent) {
+        if install_dir != parent && system_parent_is_trusted(&layout.default_state_dir) {
+            remove_empty_dir(parent, removed);
+        }
+    }
+}
+
 /// On Windows, removes the parent `Latchet` install folder when empty after
 /// `--purge` (when binary removal was not deferred).
 pub fn try_remove_empty_install_dir(layout: &InstallLayout, removed: &mut Vec<String>) {
-    let Some(dir) = &layout.install_dir else {
-        return;
-    };
+    if let Some(dir) = &layout.install_dir {
+        remove_empty_dir(dir, removed);
+    }
+}
+
+fn remove_empty_dir(dir: &Path, removed: &mut Vec<String>) {
     if is_symlink_or_reparse(dir) {
         return;
     }
@@ -2928,6 +2983,27 @@ mod tests {
         assert!(task_probe.contains("'Latchet\u{2019}\u{2019}Evil'"));
         let task_remove = build_windows_task_remove_script("Latchet\u{2019}Evil");
         assert!(task_remove.contains("'Latchet\u{2019}\u{2019}Evil'"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_delete_helper_removes_the_binary_and_its_empty_folder() {
+        let dir = temp_dir("self-delete");
+        let bin = dir.join("latchet.exe");
+        std::fs::write(&bin, b"x").expect("write");
+        let mut exited = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .expect("spawn");
+        let pid = exited.id();
+        exited.wait().expect("wait");
+        schedule_windows_self_delete(&bin, Some(&dir), pid).expect("schedule");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!bin.exists(), "the program file is still there");
+        assert!(!dir.exists(), "the empty folder is still there");
     }
 
     #[test]

@@ -367,7 +367,7 @@ if lab_compose exec -T node_a timeout 30 sh -c '
         sleep 0.2
     done
 ' sh "$LATCHET"; then
-    if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'Peer relay: off' | grep -Fq 'start command'; then
+    if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'relay    off' | grep -Fq 'start command'; then
         pass_step "user-install.declared-relay"
     else
         fail_step "user-install.declared-relay" "status should explain where to change relay"
