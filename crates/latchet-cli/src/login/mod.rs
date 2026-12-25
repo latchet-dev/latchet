@@ -22,7 +22,7 @@ use latchet_proto::identity::NodeName;
 use latchet_proto::naming;
 use serde_json::{json, Value};
 
-use crate::cli::{SharedRuntimeArgs, UpArgs};
+use crate::cli::UpArgs;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::StatusView;
 use crate::sys;
@@ -528,8 +528,9 @@ pub struct LoginOptions<'a> {
 pub async fn login_command(
     server: &str,
     options: LoginOptions<'_>,
-    mut args: SharedRuntimeArgs,
+    mut args: UpArgs,
     state_dir: PathBuf,
+    join: Option<String>,
     json_output: bool,
 ) -> Result<ExitCode, ErrorObject> {
     let LoginOptions {
@@ -538,13 +539,19 @@ pub async fn login_command(
         kind,
         network,
     } = options;
-    if std::env::var_os(naming::JOIN_TOKEN_ENV).is_some_and(|v| !v.is_empty()) {
+    if join.is_some() || args.join_file.is_some() {
         let with_key =
             sys::state_dir::join_key_command(sys::state_dir::install_scope(&state_dir), &state_dir);
-        let hint = if crate::sys::proxy_detect::powershell_default() {
-            format!("LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
+        let hint = if join.is_some()
+            && std::env::var_os("LATCHET_JOIN").is_some_and(|v| !v.is_empty())
+        {
+            if crate::sys::proxy_detect::powershell_default() {
+                format!("LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
+            } else {
+                format!("LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
+            }
         } else {
-            format!("LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
+            format!("Leave the key out to sign in, or join with the key: {with_key}")
         };
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -579,7 +586,7 @@ pub async fn login_command(
     {
         args.tun = true;
     }
-    crate::cli::check_shared_runtime_args(&args)?;
+    crate::cli::check_up_args(&args)?;
     if args.exit_node && !args.tun {
         let saved = if args.ephemeral {
             state::NodePreferences::default()
@@ -591,7 +598,19 @@ pub async fn login_command(
         }
     }
     if installed_service.is_some() {
-        if args.dns == Some(crate::cli::DnsMode::ResolvConf) {
+        if args.bypass_mark.is_some()
+            || args.tun_userspace
+            || args.dns == Some(crate::cli::DnsMode::ResolvConf)
+            || args.dns_listen.is_some()
+            || args.config.is_some()
+            || !args.expose.is_empty()
+            || !args.forward.is_empty()
+            || args.forward_bind.is_some()
+            || args.cross_org_dir.is_some()
+            || args.state_secret.is_some()
+            || args.status_configmap.is_some()
+            || args.hostname.is_some()
+        {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 "The installed service can only take --name, --tun, --exit-node, --dns=auto, --local-proxy, --router, --gateway and --relay from login.",
@@ -683,13 +702,7 @@ pub async fn login_command(
             .await;
     }
     args.name = Some(name);
-    crate::cli::start_up(
-        UpArgs::from(args),
-        state_dir,
-        Some(grant.join_key),
-        json_output,
-    )
-    .await
+    crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
 }
 
 fn login_permission_error(state_dir: &Path) -> ErrorObject {
@@ -732,7 +745,7 @@ fn ensure_state_dir_writable(state_dir: &Path) -> Result<(), ErrorObject> {
 /// out, and starts (or prompts to start) the service.
 async fn register_for_installed_service(
     scope: InstalledScope,
-    args: SharedRuntimeArgs,
+    args: UpArgs,
     state_dir: PathBuf,
     grant: Grant,
     name: String,
@@ -1301,7 +1314,32 @@ mod tests {
 
     #[tokio::test]
     async fn login_rejects_unknown_kind_with_hint() {
-        let args = SharedRuntimeArgs::default();
+        let args = UpArgs {
+            name: None,
+            tun: false,
+            dns: None,
+            dns_listen: None,
+            local_proxy: None,
+            tun_userspace: false,
+            ephemeral: false,
+            gateway: false,
+            router: false,
+            relay: None,
+            router_cidrs: None,
+            cross_org_dir: None,
+            bypass_mark: None,
+            exit_node: false,
+            join_file: None,
+            config: None,
+            expose: Vec::new(),
+            forward: Vec::new(),
+            state_secret: None,
+            state_secret_namespace: None,
+            hostname: None,
+            forward_bind: None,
+            status_configmap: None,
+            status_configmap_namespace: None,
+        };
         let options = LoginOptions {
             no_browser: true,
             env_file: None,
@@ -1313,6 +1351,7 @@ mod tests {
             options,
             args,
             PathBuf::from("/tmp/latchet-test-unknown-kind"),
+            None,
             false,
         )
         .await

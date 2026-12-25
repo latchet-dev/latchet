@@ -59,6 +59,16 @@ pub struct Cli {
     /// Client commands auto-discover a running user or system daemon when omitted.
     #[arg(long, global = true, env = "LATCHET_STATE_DIR", value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Join key. Keep it in the environment or a secret store, not in scripts.
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        env = naming::JOIN_TOKEN_ENV,
+        value_name = "KEY",
+        hide_env_values = true
+    )]
+    pub join: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -91,9 +101,9 @@ pub enum RelayMode {
     Off,
 }
 
-/// Runtime options shared by `up` and `login`.
+/// What starts a node: shared by `up` and `login`.
 #[derive(Debug, Clone, Default, clap::Args)]
-pub struct SharedRuntimeArgs {
+pub struct UpArgs {
     /// Ask the network for this node name.
     #[arg(long, env = "LATCHET_NAME", help_heading = "Node options")]
     pub name: Option<String>,
@@ -196,20 +206,7 @@ pub struct SharedRuntimeArgs {
         help_heading = "Routing and relay"
     )]
     pub relay: Option<RelayMode>,
-}
 
-/// Daemon, container, and Kubernetes options accepted only by `up`.
-#[derive(Debug, Clone, Default, clap::Args)]
-pub struct HeadlessUpArgs {
-    /// Join key. Keep it in the environment or a secret store, not in scripts.
-    #[arg(
-        long,
-        env = naming::JOIN_TOKEN_ENV,
-        value_name = "KEY",
-        hide_env_values = true,
-        help_heading = "Authentication"
-    )]
-    pub join: Option<String>,
     /// File path holding the join key; waited on at first start until non-empty.
     #[arg(
         long,
@@ -344,31 +341,13 @@ pub struct HeadlessUpArgs {
     pub status_configmap_namespace: Option<String>,
 }
 
-/// Complete set of startup options passed to `start_up`.
-#[derive(Debug, Clone, Default)]
-pub struct UpArgs {
-    pub shared: SharedRuntimeArgs,
-    pub headless: HeadlessUpArgs,
-}
-
-impl From<SharedRuntimeArgs> for UpArgs {
-    fn from(shared: SharedRuntimeArgs) -> Self {
-        Self {
-            shared,
-            headless: HeadlessUpArgs::default(),
-        }
-    }
-}
-
 /// What the tool can do.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the daemon in the foreground.
     Up {
         #[command(flatten)]
-        shared: SharedRuntimeArgs,
-        #[command(flatten)]
-        headless: Box<HeadlessUpArgs>,
+        args: UpArgs,
     },
     /// Sign in with your account in a browser, then run the daemon or start the installed service.
     ///
@@ -406,7 +385,7 @@ pub enum Command {
         )]
         network: Option<String>,
         #[command(flatten)]
-        args: SharedRuntimeArgs,
+        args: UpArgs,
     },
     /// Show this node: identity, network, control connection and map version.
     Status {
@@ -597,14 +576,6 @@ pub enum Command {
     },
     /// Check this node and the network it joins.
     Doctor {
-        /// Join key. Keep it in the environment or a secret store, not in scripts.
-        #[arg(
-            long,
-            env = naming::JOIN_TOKEN_ENV,
-            value_name = "KEY",
-            hide_env_values = true
-        )]
-        join: Option<String>,
         /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
@@ -935,14 +906,52 @@ fn format_grouped_subcommands(command: &clap::Command) -> String {
     out
 }
 
-/// Builds the top-level `clap::Command` with grouped subcommand help.
+/// Daemon, container, and Kubernetes flags on `UpArgs` that `latchet login`
+/// accepts (and forwards to `start_up` when running in the foreground) but
+/// hides from `latchet login --help` to keep onboarding help focused.
+const LOGIN_HIDDEN_ARGS: &[&str] = &[
+    "join_file",
+    "hostname",
+    "config",
+    "expose",
+    "forward",
+    "forward_bind",
+    "dns_listen",
+    "tun_userspace",
+    "bypass_mark",
+    "cross_org_dir",
+    "state_secret",
+    "state_secret_namespace",
+    "status_configmap",
+    "status_configmap_namespace",
+];
+
+/// Builds the top-level `clap::Command` with grouped subcommand help and
+/// focused per-subcommand option visibility.
 pub(crate) fn cli_command() -> clap::Command {
     let command = Cli::command();
     let grouped = format_grouped_subcommands(&command);
     let template = format!(
         "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{grouped}Options:\n{{options}}\n"
     );
-    command.help_template(template)
+    let visible_join = command
+        .get_arguments()
+        .find(|arg| arg.get_id() == "join")
+        .expect("global --join arg")
+        .clone()
+        .hide(false);
+    command
+        .help_template(template)
+        .mut_subcommand("login", |mut sub| {
+            for id in LOGIN_HIDDEN_ARGS {
+                sub = sub.mut_arg(id, |arg| arg.hide(true));
+            }
+            sub
+        })
+        .mut_subcommand("up", |sub| {
+            sub.arg(visible_join.clone().help_heading("Authentication"))
+        })
+        .mut_subcommand("doctor", |sub| sub.arg(visible_join))
 }
 
 /// Runs the command line tool and returns its exit code.
@@ -1213,45 +1222,22 @@ fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
     Ok(ip)
 }
 
-/// Refuses shared runtime option combinations that cannot work, before anything starts.
-pub(crate) fn check_shared_runtime_args(args: &SharedRuntimeArgs) -> Result<(), ErrorObject> {
-    let SharedRuntimeArgs {
+/// Refuses option combinations that cannot work, before anything starts.
+pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
+    let UpArgs {
         tun,
         dns,
+        dns_listen,
+        tun_userspace,
         exit_node,
         ..
     } = args;
+    let (tun, tun_userspace) = (*tun, *tun_userspace);
     if *exit_node {
         crate::daemon::settings::exit_node_supported()?;
     }
-    if dns.is_some() && !*tun {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            "--dns and --dns-listen need --tun: the answerer works on the packets of the TUN device.",
-        )
-        .with_hint("Start the daemon with --tun --dns, or drop --dns and use the managed hosts block."));
-    }
-    if *dns == Some(DnsMode::ResolvConf) && !sys::tun::RESOLVER_FILE {
-        return Err(ErrorObject::new(
-            ErrorCode::Unsupported,
-            "--dns=resolv-conf is not available on this system: it has no resolver file.",
-        )
-        .with_hint("Use --dns, which sends only the network's names to the answerer."));
-    }
-    Ok(())
-}
-
-/// Refuses option combinations that cannot work, before anything starts.
-pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
-    check_shared_runtime_args(&args.shared)?;
-    let tun = args.shared.tun;
-    let dns = args.shared.dns;
-    let HeadlessUpArgs {
-        dns_listen,
-        tun_userspace,
-        ..
-    } = args.headless;
-    if dns_listen.is_some() && !tun {
+    let dns_listen = *dns_listen;
+    if (dns.is_some() || dns_listen.is_some()) && !tun {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
             "--dns and --dns-listen need --tun: the answerer works on the packets of the TUN device.",
@@ -1264,6 +1250,13 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
             "--dns-listen needs --dns: it serves the same answerer on one more address.",
         )
         .with_hint("Start the daemon with --tun --dns --dns-listen ADDRESS:PORT."));
+    }
+    if *dns == Some(DnsMode::ResolvConf) && !sys::tun::RESOLVER_FILE {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--dns=resolv-conf is not available on this system: it has no resolver file.",
+        )
+        .with_hint("Use --dns, which sends only the network's names to the answerer."));
     }
     if dns_listen.is_some() && !sys::tun_bridge::system_stack_available() {
         return Err(ErrorObject::new(
@@ -1416,37 +1409,30 @@ pub(crate) async fn start_up(
     json: bool,
 ) -> Result<ExitCode, ErrorObject> {
     let UpArgs {
-        shared:
-            SharedRuntimeArgs {
-                name,
-                tun,
-                dns,
-                local_proxy,
-                ephemeral,
-                gateway,
-                router,
-                router_cidrs,
-                relay,
-                exit_node,
-            },
-        headless:
-            HeadlessUpArgs {
-                join: _,
-                dns_listen,
-                tun_userspace,
-                cross_org_dir,
-                bypass_mark,
-                join_file,
-                config,
-                expose,
-                forward,
-                state_secret,
-                state_secret_namespace,
-                hostname,
-                forward_bind,
-                status_configmap,
-                status_configmap_namespace,
-            },
+        name,
+        tun,
+        dns,
+        dns_listen,
+        local_proxy,
+        tun_userspace,
+        ephemeral,
+        gateway,
+        router,
+        router_cidrs,
+        relay,
+        cross_org_dir,
+        bypass_mark,
+        exit_node,
+        join_file,
+        config,
+        expose,
+        forward,
+        state_secret,
+        state_secret_namespace,
+        hostname,
+        forward_bind,
+        status_configmap,
+        status_configmap_namespace,
     } = args;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let mut static_config =
@@ -1512,17 +1498,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         .await;
     }
     let explicit_state_dir = cli.state_dir.is_some();
+    let join = cli.join.clone();
     let json = cli.json;
-    if let Command::Up {
-        shared,
-        mut headless,
-    } = cli.command
-    {
-        let join = headless.join.take();
-        let args = UpArgs {
-            shared,
-            headless: *headless,
-        };
+    if let Command::Up { args } = cli.command {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
@@ -1530,7 +1508,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
-        if !args.shared.ephemeral {
+        if !args.ephemeral {
             if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
                 let pid_text = sdk
                     .pid
@@ -1548,7 +1526,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ));
             }
         }
-        if !explicit_state_dir && !args.shared.ephemeral {
+        if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
         return start_up(args, state_dir, join, json).await;
@@ -1558,8 +1536,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             resolve_state_dir(cli.state_dir.as_deref())?
         }
         Command::Login { .. } => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
-        Command::Doctor { join, .. } => {
-            resolve_client_state_dir(cli.state_dir.as_deref(), join.is_none())?
+        Command::Doctor { .. } => {
+            resolve_client_state_dir(cli.state_dir.as_deref(), cli.join.is_none())?
         }
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
@@ -1582,7 +1560,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 kind: kind.as_deref(),
                 network: network.as_deref(),
             };
-            login_command(&server, options, args, state_dir, json).await
+            login_command(&server, options, args, state_dir, join, json).await
         }
         Command::Status { live, ready } => {
             let status: StatusView =
@@ -2228,11 +2206,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             events(&state_dir, follow, count, json).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor {
-            join,
-            connect,
-            report,
-        } => {
+        Command::Doctor { connect, report } => {
             let targets = parse_connects(&connect)?;
             let ok = doctor(
                 &state_dir,
@@ -5523,9 +5497,7 @@ mod tests {
     fn doctor_report_flag_accepts_default_or_explicit_path() {
         let default_cli = Cli::try_parse_from(["latchet", "doctor", "--report"]).expect("default");
         match default_cli.command {
-            Command::Doctor {
-                connect, report, ..
-            } => {
+            Command::Doctor { connect, report } => {
                 assert!(connect.is_empty());
                 assert_eq!(
                     report.as_deref(),
@@ -5545,9 +5517,7 @@ mod tests {
         ])
         .expect("explicit");
         match explicit_cli.command {
-            Command::Doctor {
-                connect, report, ..
-            } => {
+            Command::Doctor { connect, report } => {
                 assert_eq!(connect, vec![String::from("api:8000")]);
                 assert_eq!(report.as_deref(), Some(Path::new("/tmp/diag.json")));
             }
@@ -5558,9 +5528,7 @@ mod tests {
             Cli::try_parse_from(["latchet", "doctor", "--report", "--connect", "db:5432"])
                 .expect("default before connect");
         match flag_before_connect.command {
-            Command::Doctor {
-                connect, report, ..
-            } => {
+            Command::Doctor { connect, report } => {
                 assert_eq!(connect, vec![String::from("db:5432")]);
                 assert_eq!(
                     report.as_deref(),
@@ -6095,10 +6063,17 @@ mod tests {
         assert_eq!(encoded_unknown["widening"], json!(null));
     }
 
+    fn render_cli_help(argv: &[&str]) -> String {
+        let error = cli_command()
+            .try_get_matches_from(argv)
+            .expect_err("expected help output");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        error.render().to_string()
+    }
+
     #[test]
     fn top_level_help_groups_all_subcommands_and_keeps_subcommand_help_intact() {
-        let mut command = cli_command();
-        let help = command.render_long_help().to_string();
+        let help = render_cli_help(&["latchet", "--help"]);
 
         for heading in [
             "Getting started:",
@@ -6137,25 +6112,36 @@ mod tests {
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
         assert_eq!(registered.len(), 24);
 
-        // Subcommand --help still renders normal clap help.
-        let mut up = cli_command()
-            .find_subcommand("up")
-            .expect("up subcommand")
-            .clone();
-        let up_help = up.render_long_help().to_string();
+        // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
+        // and hidden on unrelated subcommands.
+        let up_help = render_cli_help(&["latchet", "up", "--help"]);
         assert!(up_help.contains("--join <KEY>"), "{up_help}");
         assert!(up_help.contains("--state-secret <SECRET>"), "{up_help}");
         assert!(up_help.contains("Authentication:"), "{up_help}");
         assert!(up_help.contains("Kubernetes:"), "{up_help}");
+        let auth_pos = up_help.find("Authentication:").expect("Authentication");
+        let join_pos = up_help.find("--join <KEY>").expect("--join");
+        let daemon_pos = up_help
+            .find("Daemon and declarative config:")
+            .expect("Daemon heading");
+        assert!(
+            auth_pos < join_pos && join_pos < daemon_pos,
+            "expected --join under Authentication:\n{up_help}"
+        );
+
+        let doctor_help = render_cli_help(&["latchet", "doctor", "--help"]);
+        assert!(doctor_help.contains("--join <KEY>"), "{doctor_help}");
+
+        let status_help = render_cli_help(&["latchet", "status", "--help"]);
+        assert!(!status_help.contains("--join"), "{status_help}");
+
+        let expose_add_help = render_cli_help(&["latchet", "expose", "add", "--help"]);
+        assert!(!expose_add_help.contains("--join"), "{expose_add_help}");
     }
 
     #[test]
     fn login_help_shows_shared_options_and_hides_daemon_and_k8s_flags() {
-        let mut login = cli_command()
-            .find_subcommand("login")
-            .expect("login subcommand")
-            .clone();
-        let help = login.render_long_help().to_string();
+        let help = render_cli_help(&["latchet", "login", "--help"]);
 
         for heading in [
             "Sign-in options:",
@@ -6213,66 +6199,92 @@ mod tests {
             .expect("default local proxy");
 
         for sub in ["up", "login"] {
-            let parse_shared = |extra: &[&str]| -> SharedRuntimeArgs {
+            let parse_up_args = |extra: &[&str]| -> UpArgs {
                 let mut argv = vec!["latchet", sub];
                 argv.extend_from_slice(extra);
-                let cli = Cli::try_parse_from(&argv)
+                let matches = cli_command()
+                    .try_get_matches_from(&argv)
                     .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+                let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
                 match cli.command {
-                    Command::Up { shared, .. } => shared,
-                    Command::Login { args, .. } => args,
+                    Command::Up { args } | Command::Login { args, .. } => args,
                     other => panic!("unexpected command: {other:?}"),
                 }
             };
 
-            assert_eq!(parse_shared(&["--dns"]).dns, Some(DnsMode::Auto));
-            assert_eq!(parse_shared(&["--dns", "auto"]).dns, Some(DnsMode::Auto));
-            assert_eq!(parse_shared(&["--dns=auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns", "auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns=auto"]).dns, Some(DnsMode::Auto));
             assert_eq!(
-                parse_shared(&["--dns", "resolv-conf"]).dns,
+                parse_up_args(&["--dns", "resolv-conf"]).dns,
                 Some(DnsMode::ResolvConf)
             );
             assert_eq!(
-                parse_shared(&["--dns=resolv-conf"]).dns,
+                parse_up_args(&["--dns=resolv-conf"]).dns,
                 Some(DnsMode::ResolvConf)
             );
 
-            let dns_then_tun = parse_shared(&["--dns", "--tun"]);
+            let dns_then_tun = parse_up_args(&["--dns", "--tun"]);
             assert_eq!(dns_then_tun.dns, Some(DnsMode::Auto));
             assert!(dns_then_tun.tun);
 
             assert_eq!(
-                parse_shared(&["--local-proxy"]).local_proxy,
+                parse_up_args(&["--local-proxy"]).local_proxy,
                 Some(default_proxy)
             );
             assert_eq!(
-                parse_shared(&["--local-proxy", "127.0.0.1:7378"]).local_proxy,
+                parse_up_args(&["--local-proxy", "127.0.0.1:7378"]).local_proxy,
                 Some(default_proxy)
             );
             assert_eq!(
-                parse_shared(&["--local-proxy=127.0.0.1:7378"]).local_proxy,
+                parse_up_args(&["--local-proxy=127.0.0.1:7378"]).local_proxy,
                 Some(default_proxy)
             );
         }
     }
 
     #[test]
-    fn join_and_headless_flags_are_rejected_on_login_and_scoped_correctly() {
-        assert!(Cli::try_parse_from(["latchet", "login", "--join", "KEY"]).is_err());
-        assert!(Cli::try_parse_from(["latchet", "login", "--state-secret", "foo"]).is_err());
-        assert!(Cli::try_parse_from(["latchet", "login", "--join-file", "/tmp/k"]).is_err());
-        assert!(Cli::try_parse_from(["latchet", "status", "--join", "KEY"]).is_err());
-
-        let up = Cli::try_parse_from(["latchet", "up", "--join", "KEY"]).expect("up --join");
-        match up.command {
-            Command::Up { headless, .. } => assert_eq!(headless.join.as_deref(), Some("KEY")),
-            other => panic!("unexpected command: {other:?}"),
+    fn global_join_and_login_hidden_up_flags_still_parse() {
+        for argv in [
+            ["latchet", "--join", "KEY", "up"],
+            ["latchet", "up", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Up { .. }));
         }
 
-        let doctor =
-            Cli::try_parse_from(["latchet", "doctor", "--join", "KEY"]).expect("doctor --join");
-        match doctor.command {
-            Command::Doctor { join, .. } => assert_eq!(join.as_deref(), Some("KEY")),
+        for argv in [
+            ["latchet", "--join", "KEY", "doctor"],
+            ["latchet", "doctor", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Doctor { .. }));
+        }
+
+        let login_matches = cli_command()
+            .try_get_matches_from([
+                "latchet",
+                "login",
+                "--expose",
+                "8080",
+                "--hostname",
+                "devbox",
+            ])
+            .expect("login with hidden UpArgs flags");
+        let login_cli = Cli::from_arg_matches(&login_matches).expect("from_arg_matches");
+        match login_cli.command {
+            Command::Login { args, .. } => {
+                assert_eq!(args.expose, vec![String::from("8080")]);
+                assert_eq!(args.hostname.as_deref(), Some("devbox"));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
