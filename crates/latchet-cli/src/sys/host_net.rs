@@ -8,7 +8,7 @@
 //! "unsupported" and the callers report the check as not made.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
@@ -282,6 +282,73 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Public IPv6 unicast address probed on Linux to verify default IPv6 egress
+/// is blocked while exit-node mode is active.
+pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// Checks on Linux whether an unmarked socket connecting to [PUBLIC_IPV6_PROBE]
+/// would leave through an interface other than `device` (the TUN device).
+///
+/// Connecting an unmarked IPv6 UDP socket triggers kernel source address
+/// selection without sending any packet, so the subsequent `ip -6 route get ...
+/// from <local>` reflects the actual second-pass route lookup (catching cases
+/// where a `from <own_v6>` rule sends traffic out a physical interface).
+///
+/// Returns `Ok(Some(iface))` when public IPv6 would leave through `iface`
+/// (`iface != device`), `Ok(None)` when routed into `device`, blocked,
+/// unreachable, or IPv6 is disabled, and `Err(Unsupported)` on non-Linux.
+pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+        return Ok(None);
+    };
+    if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+        return Ok(None);
+    }
+    let local = match socket.local_addr() {
+        Ok(SocketAddr::V6(addr)) => *addr.ip(),
+        _ => return Ok(None),
+    };
+    let output = crate::sys::tool::command("ip")
+        .args([
+            "-6",
+            "route",
+            "get",
+            &PUBLIC_IPV6_PROBE.to_string(),
+            "from",
+            &local.to_string(),
+        ])
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(
+        parse_route_get_egress(&String::from_utf8_lossy(&output.stdout))
+            .filter(|iface| iface != device),
+    )
+}
+
+/// Parses `ip route get` output for an active non-loopback egress interface,
+/// ignoring blackhole, unreachable, prohibit, throw, and loopback routes.
+pub fn parse_route_get_egress(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    if matches!(
+        tokens.first(),
+        Some(&"blackhole" | &"unreachable" | &"prohibit" | &"throw")
+    ) {
+        return None;
+    }
+    let at = tokens.iter().position(|token| *token == "dev")?;
+    tokens
+        .get(at + 1)
+        .filter(|device| **device != "lo" && **device != "lo0")
+        .map(|device| (*device).to_owned())
 }
 
 /// The interface of the route for exactly `network/prefix`, when the main
@@ -1205,5 +1272,33 @@ Ständige Routen:
         assert!(ipv6_disabled_at(&root, Some("latchet0")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn route_get_egress_ignores_unreachable_blackhole_and_loopback() {
+        assert_eq!(
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from 2001:db8::2 via fe80::1 dev eth0 table main\n"
+            ),
+            Some(String::from("eth0"))
+        );
+        assert_eq!(
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from fd88:833a:6602::1 dev latchet0 table 19540\n"
+            ),
+            Some(String::from("latchet0"))
+        );
+        assert_eq!(
+            parse_route_get_egress("unreachable 2606:4700:4700::1111 dev lo table 19540\n"),
+            None
+        );
+        assert_eq!(
+            parse_route_get_egress("blackhole 2606:4700:4700::1111 dev lo table 19540\n"),
+            None
+        );
+        assert_eq!(
+            parse_route_get_egress("2606:4700:4700::1111 dev lo src ::1\n"),
+            None
+        );
     }
 }

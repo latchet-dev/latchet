@@ -30,6 +30,7 @@
   "expose-extras": 157000,
   "forward-ports": 123000,
   "full-tunnel": 122000,
+  "full-tunnel-ipv6": 122000,
   "get-script": 807000,
   "get-upgrade": 193000,
   "go-pure": 240000,

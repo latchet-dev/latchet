@@ -69,7 +69,8 @@
 //!
 //! The interface carries IPv4 only, and an exit route is IPv4 only. IPv6 keeps
 //! using the physical network unless the host also captures `::/0`; the stack
-//! drops what it then receives.
+//! rejects non-Latchet IPv6 packets it receives with ICMPv6 destination
+//! unreachable (administratively prohibited).
 //!
 //! A router refuses private addresses under an exit route, so the host should
 //! leave the local network's ranges outside the tunnel, while keeping every

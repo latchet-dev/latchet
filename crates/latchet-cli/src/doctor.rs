@@ -3371,6 +3371,22 @@ mod tests {
         assert!(found.message.contains("enabled"));
     }
 
+    #[test]
+    fn doctor_warns_on_exit_node_ipv6_leak() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.exit_node = Some(crate::daemon::view::ExitNodeView {
+            enabled: true,
+            state: String::from("partial"),
+            router: Some(String::from("gw")),
+            reason: Some(String::from(
+                "public IPv6 traffic still leaves through eth0 outside the exit node",
+            )),
+        });
+        let warn = exit_node_check(&snap).expect("exit-node check");
+        assert_eq!(warn.verdict, Verdict::Warn);
+        assert!(warn.message.contains("eth0"), "{}", warn.message);
+    }
+
     /// IPv6 switched off while the daemon runs, and on again after it started
     /// without, are both seen at once: the daemon's own last look is stale.
     #[test]

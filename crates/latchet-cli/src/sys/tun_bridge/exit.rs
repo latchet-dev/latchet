@@ -9,12 +9,17 @@
 //! before the main table's own rule:
 //!
 //! 1. the main table, but none of its default routes (`suppress_prefixlength
-//!    0`): the LAN, other VPNs and every other specific route keep their path;
+//!    0`): the LAN, other VPNs, Latchet's `fd00::/8` overlay and every other
+//!    specific route keep their path;
 //! 2. packets from an address this machine has on the interface of its default
 //!    route use the main table: replies to connections from outside and the
 //!    connections that were open before;
 //! 3. every other packet without the daemon's socket mark goes to a table whose
-//!    only route is the default route into the TUN device.
+//!    IPv4 and IPv6 default routes enter the TUN device (the TUN engine rejects
+//!    public IPv6 packets immediately so dual-stack apps fall back to IPv4 and
+//!    IPv6-only connections do not wait for a timeout). Kernels booted with
+//!    `ipv6.disable=1` or without IPv6 policy routing skip the IPv6 rules and
+//!    keep IPv4 exit routing active.
 //!
 //! A new outgoing connection has no source address when the kernel first looks
 //! for its route, so it passes rule 2, enters the device and gets the device's
@@ -35,7 +40,7 @@
 //! crash of the daemon (the `/1` routes go with the device), so they are
 //! recorded in a file and the next start removes what the record lists.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -356,8 +361,13 @@ pub struct ExitRules {
     mark: u32,
     tool: RouteTool,
     installed: bool,
-    /// Linux: the addresses that have a [PREF_SOURCE] rule.
-    sources: Vec<Ipv4Addr>,
+    /// Linux: the IPv4 addresses that have a [PREF_SOURCE] rule.
+    sources: Vec<IpAddr>,
+    /// Linux: the IPv6 addresses that have a [PREF_SOURCE] rule.
+    sources6: Vec<IpAddr>,
+    /// Linux: whether the IPv6 exit rules are installed (false when the kernel
+    /// was booted with `ipv6.disable=1` or lacks IPv6 policy routing).
+    ipv6_installed: bool,
     split: Split,
     /// Why the routing that was asked for is not in place.
     problem: Option<String>,
@@ -404,6 +414,8 @@ impl ExitRules {
             tool,
             installed: false,
             sources: Vec::new(),
+            sources6: Vec::new(),
+            ipv6_installed: false,
             split: Split {
                 record,
                 ..Split::default()
@@ -416,7 +428,8 @@ impl ExitRules {
         }
         match tool {
             RouteTool::Ip => {
-                rules.sources = source_rules(runner);
+                rules.sources = source_rules(Family::V4, runner);
+                rules.sources6 = source_rules(Family::V6, runner);
                 rules.remove_policy(runner);
             }
             RouteTool::Bsd => rules.remove_recorded(runner),
@@ -441,14 +454,7 @@ impl ExitRules {
                     .run("ip", &strings(&["route", "show", "table", &table]))
                     .ok()
                     .filter(|output| output.success)?;
-                let device = output.stdout.lines().find_map(|line| {
-                    let words: Vec<&str> = line.split_whitespace().collect();
-                    if words.first() != Some(&"default") {
-                        return None;
-                    }
-                    let at = words.iter().position(|word| *word == "dev")?;
-                    words.get(at + 1).map(|device| (*device).to_owned())
-                })?;
+                let device = table_default_device(&output.stdout).map(str::to_owned)?;
                 let exists = runner
                     .run("ip", &strings(&["link", "show", "dev", &device]))
                     .is_ok_and(|output| output.success);
@@ -559,12 +565,10 @@ impl ExitRules {
     /// addresses now.
     fn stale(&self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) -> bool {
         match self.tool {
-            RouteTool::Ip => read(runner, &["rule", "show"]).is_ok_and(|listed| {
-                [PREF_SPECIFIC, PREF_TUNNEL].iter().any(|pref| {
-                    let prefix = format!("{pref}:");
-                    !listed.lines().any(|line| line.starts_with(&prefix))
-                })
-            }),
+            RouteTool::Ip => {
+                family_stale(Family::V4, &self.device, runner)
+                    || (self.ipv6_installed && family_stale(Family::V6, &self.device, runner))
+            }
             RouteTool::Bsd => transport != self.split.transport,
             RouteTool::Netsh => false,
         }
@@ -584,68 +588,165 @@ impl ExitRules {
         if self.tool != RouteTool::Ip || !self.installed {
             return;
         }
-        let now = match host_sources(&self.device, runner) {
-            Ok(now) if now.is_empty() || now == self.sources => return,
+        self.follow_family(Family::V4, runner);
+        if self.ipv6_installed {
+            self.follow_family(Family::V6, runner);
+        } else {
+            self.retry_ipv6(runner);
+        }
+    }
+
+    fn retry_ipv6(&mut self, runner: &dyn CommandRunner) {
+        if self.install_family(Family::V6, runner, true).is_ok() && self.ipv6_installed {
+            info!(
+                device = %self.device,
+                "IPv6 exit routing is now installed"
+            );
+        }
+    }
+
+    fn sources(&self, family: Family) -> &[IpAddr] {
+        match family {
+            Family::V4 => &self.sources,
+            Family::V6 => &self.sources6,
+        }
+    }
+
+    fn sources_mut(&mut self, family: Family) -> &mut Vec<IpAddr> {
+        match family {
+            Family::V4 => &mut self.sources,
+            Family::V6 => &mut self.sources6,
+        }
+    }
+
+    fn follow_family(&mut self, family: Family, runner: &dyn CommandRunner) {
+        let now = match host_sources(family, &self.device, runner) {
+            Ok(now) if now.is_empty() || now == self.sources(family) => return,
             Ok(now) => now,
+            Err(error) if family == Family::V6 && is_ipv6_unsupported(&error) => return,
             Err(error) => {
-                warn!(%error, "this machine's addresses could not be read");
+                warn!(%error, family = family.label(), "this machine's addresses could not be read");
                 return;
             }
         };
+        let previous = self.sources(family).to_vec();
         let mut kept = Vec::new();
         for address in &now {
-            if self.sources.contains(address) {
+            if previous.contains(address) {
                 kept.push(*address);
                 continue;
             }
-            match run(runner, "ip", &source_rule("add", *address)) {
+            match run(runner, "ip", &source_rule(family, "add", *address)) {
                 Ok(()) => kept.push(*address),
-                Err(error) => warn!(%error, "connections to a new address may not be answered"),
+                Err(error) => warn!(
+                    %error,
+                    family = family.label(),
+                    "connections to a new address may not be answered"
+                ),
             }
         }
-        for address in self.sources.iter().filter(|old| !now.contains(old)) {
-            let _ = run(runner, "ip", &source_rule("del", *address));
+        for address in previous.iter().filter(|old| !now.contains(old)) {
+            let _ = run(runner, "ip", &source_rule(family, "del", *address));
         }
-        self.sources = kept;
+        *self.sources_mut(family) = kept;
     }
 
     fn install_policy(&mut self, runner: &dyn CommandRunner) {
-        self.sources = match host_sources(&self.device, runner) {
-            Ok(sources) => sources,
-            Err(error) => {
-                self.fail(format!("this machine's addresses could not be read, and without them connections from outside would stop working: {error}"));
-                return;
-            }
-        };
-        for args in self.add_commands() {
-            if let Err(error) = run(runner, "ip", &args) {
-                self.fail(format!("its routing rules could not be installed: {error}"));
-                self.remove_policy(runner);
-                return;
-            }
+        if let Err(problem) = self.install_family(Family::V4, runner, false) {
+            self.fail(problem);
+            return;
+        }
+        if let Err(problem) = self.install_family(Family::V6, runner, false) {
+            warn!(%problem, "IPv6 exit routing could not be installed; keeping IPv4 exit active");
         }
         self.installed = true;
         self.problem = None;
         info!(
             device = %self.device,
+            ipv6_blocked = self.ipv6_installed,
             "traffic that no more specific route claims now goes through the exit node"
         );
     }
 
-    fn remove_policy(&mut self, runner: &dyn CommandRunner) {
-        // Each command fails harmlessly when its rule or route is not there.
-        for args in self.remove_commands() {
-            let _ = run(runner, "ip", &args);
+    fn install_family(
+        &mut self,
+        family: Family,
+        runner: &dyn CommandRunner,
+        quiet: bool,
+    ) -> Result<(), String> {
+        let sources = match host_sources(family, &self.device, runner) {
+            Ok(sources) => sources,
+            Err(error) if family == Family::V6 && is_ipv6_unsupported(&error) => {
+                if !quiet {
+                    info!(%error, "IPv6 is unavailable in this kernel; skipping IPv6 exit rules");
+                }
+                self.ipv6_installed = false;
+                return Ok(());
+            }
+            Err(error) => {
+                if family == Family::V6 {
+                    self.ipv6_installed = false;
+                }
+                return Err(format!(
+                    "this machine's {}addresses could not be read, and without them connections from outside would stop working: {error}",
+                    family.prefix_text()
+                ));
+            }
+        };
+        *self.sources_mut(family) = sources;
+        for (index, args) in self.add_commands(family).into_iter().enumerate() {
+            if let Err(error) = run(runner, "ip", &args) {
+                if index > 0 {
+                    self.remove_family(family, runner);
+                } else {
+                    self.sources_mut(family).clear();
+                    if family == Family::V6 {
+                        self.ipv6_installed = false;
+                    }
+                }
+                if family == Family::V6 && is_ipv6_unsupported(&error) {
+                    if !quiet {
+                        info!(%error, "IPv6 policy routing is unavailable in this kernel; skipping IPv6 exit rules");
+                    }
+                    return Ok(());
+                }
+                return Err(format!(
+                    "its {}routing rules could not be installed: {error}",
+                    family.prefix_text()
+                ));
+            }
         }
-        self.sources.clear();
+        if family == Family::V6 {
+            self.ipv6_installed = true;
+        }
+        Ok(())
     }
 
-    /// The `ip` arguments that install the rules. The tunnel rule is the last:
-    /// before it nothing changes its path.
-    fn add_commands(&self) -> Vec<Vec<String>> {
+    fn remove_policy(&mut self, runner: &dyn CommandRunner) {
+        self.remove_family(Family::V6, runner);
+        self.remove_family(Family::V4, runner);
+    }
+
+    fn remove_family(&mut self, family: Family, runner: &dyn CommandRunner) {
+        // Each command fails harmlessly when its rule or route is not there.
+        for args in self.remove_commands(family) {
+            let _ = run(runner, "ip", &args);
+        }
+        self.sources_mut(family).clear();
+        if family == Family::V6 {
+            self.ipv6_installed = false;
+        }
+    }
+
+    /// The `ip` arguments that install the rules for `family`. The tunnel rule
+    /// is last: before it nothing changes its path.
+    fn add_commands(&self, family: Family) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
+        let pref_specific = PREF_SPECIFIC.to_string();
+        let pref_tunnel = PREF_TUNNEL.to_string();
+        let mark = format!("{:#x}", self.mark);
         let mut commands = vec![
-            strings(&[
+            family.args(&[
                 "route",
                 "replace",
                 "default",
@@ -654,57 +755,61 @@ impl ExitRules {
                 "table",
                 &table,
             ]),
-            strings(&[
+            family.args(&[
                 "rule",
                 "add",
                 "pref",
-                &PREF_SPECIFIC.to_string(),
+                &pref_specific,
                 "table",
                 "main",
                 "suppress_prefixlength",
                 "0",
             ]),
         ];
-        commands.extend(self.sources.iter().map(|from| source_rule("add", *from)));
-        commands.push(strings(&[
+        commands.extend(
+            self.sources(family)
+                .iter()
+                .map(|from| source_rule(family, "add", *from)),
+        );
+        commands.push(family.args(&[
             "rule",
             "add",
             "pref",
-            &PREF_TUNNEL.to_string(),
+            &pref_tunnel,
             "not",
             "fwmark",
-            &format!("{:#x}", self.mark),
+            &mark,
             "table",
             &table,
         ]));
         commands
     }
 
-    /// The `ip` arguments that remove the rules again, the tunnel rule first
-    /// and whatever its mark: a killed daemon may have used another one.
-    fn remove_commands(&self) -> Vec<Vec<String>> {
+    /// The `ip` arguments that remove the rules for `family` again, the tunnel
+    /// rule first and whatever its mark: a killed daemon may have used another one.
+    fn remove_commands(&self, family: Family) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
-        let mut commands = vec![strings(&[
-            "rule",
-            "del",
-            "pref",
-            &PREF_TUNNEL.to_string(),
-            "table",
-            &table,
-        ])];
-        commands.extend(self.sources.iter().map(|from| source_rule("del", *from)));
+        let pref_specific = PREF_SPECIFIC.to_string();
+        let pref_tunnel = PREF_TUNNEL.to_string();
+        let mut commands =
+            vec![family.args(&["rule", "del", "pref", &pref_tunnel, "table", &table])];
+        commands.extend(
+            self.sources(family)
+                .iter()
+                .map(|from| source_rule(family, "del", *from)),
+        );
         commands.extend([
-            strings(&[
+            family.args(&[
                 "rule",
                 "del",
                 "pref",
-                &PREF_SPECIFIC.to_string(),
+                &pref_specific,
                 "table",
                 "main",
                 "suppress_prefixlength",
                 "0",
             ]),
-            strings(&[
+            family.args(&[
                 "route",
                 "del",
                 "default",
@@ -950,37 +1055,139 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
+/// Address family for Linux `ip` policy routing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn label(self) -> &'static str {
+        match self {
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+
+    fn prefix_text(self) -> &'static str {
+        match self {
+            Self::V4 => "",
+            Self::V6 => "IPv6 ",
+        }
+    }
+
+    fn addr_key(self) -> &'static str {
+        match self {
+            Self::V4 => "inet",
+            Self::V6 => "inet6",
+        }
+    }
+
+    fn args(self, rest: &[&str]) -> Vec<String> {
+        let mut out = Vec::with_capacity(rest.len() + usize::from(self == Self::V6));
+        if self == Self::V6 {
+            out.push(String::from("-6"));
+        }
+        out.extend(rest.iter().map(|item| (*item).to_owned()));
+        out
+    }
+
+    fn parse_host_addr(self, word: &str) -> Option<IpAddr> {
+        let text = word.split('/').next()?;
+        match self {
+            Self::V4 => text.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+            Self::V6 => text
+                .parse::<Ipv6Addr>()
+                .ok()
+                .filter(|address| {
+                    !is_link_local_v6(*address)
+                        && !address.is_loopback()
+                        && !address.is_unspecified()
+                        && !address.is_multicast()
+                })
+                .map(IpAddr::V6),
+        }
+    }
+
+    fn parse_rule_addr(self, word: &str) -> Option<IpAddr> {
+        let text = word.split('/').next()?;
+        match self {
+            Self::V4 => text.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+            Self::V6 => text.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        }
+    }
+}
+
+fn family_stale(family: Family, device: &str, runner: &dyn CommandRunner) -> bool {
+    rules_stale(family, runner) || route_stale(family, device, runner)
+}
+
+fn rules_stale(family: Family, runner: &dyn CommandRunner) -> bool {
+    read(runner, &family.args(&["rule", "show"])).is_ok_and(|listed| {
+        [PREF_SPECIFIC, PREF_TUNNEL].iter().any(|pref| {
+            let prefix = format!("{pref}:");
+            !listed.lines().any(|line| line.starts_with(&prefix))
+        })
+    })
+}
+
+fn route_stale(family: Family, device: &str, runner: &dyn CommandRunner) -> bool {
+    let table = EXIT_TABLE.to_string();
+    let Ok(output) = runner.run("ip", &family.args(&["route", "show", "table", &table])) else {
+        return false;
+    };
+    if output.success {
+        table_default_device(&output.stdout) != Some(device)
+    } else {
+        output
+            .stderr
+            .to_ascii_lowercase()
+            .contains("fib table does not exist")
+    }
+}
+
+fn table_default_device(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.first() != Some(&"default") {
+            return None;
+        }
+        let at = words.iter().position(|word| *word == "dev")?;
+        words.get(at + 1).copied()
+    })
+}
+
 /// The `ip` arguments that add or delete the rule of one own address.
-fn source_rule(action: &str, address: Ipv4Addr) -> Vec<String> {
-    strings(&[
-        "rule",
-        action,
-        "pref",
-        &PREF_SOURCE.to_string(),
-        "from",
-        &address.to_string(),
-        "table",
-        "main",
+fn source_rule(family: Family, action: &str, address: IpAddr) -> Vec<String> {
+    let pref = PREF_SOURCE.to_string();
+    let from = address.to_string();
+    family.args(&[
+        "rule", action, "pref", &pref, "from", &from, "table", "main",
     ])
 }
 
 /// The addresses with a [PREF_SOURCE] rule, which a killed daemon leaves
 /// behind. They are listed as `32705: from 192.0.2.7 lookup main`.
-fn source_rules(runner: &dyn CommandRunner) -> Vec<Ipv4Addr> {
-    let listed = read(runner, &["rule", "show"]).unwrap_or_default();
+fn source_rules(family: Family, runner: &dyn CommandRunner) -> Vec<IpAddr> {
+    let listed = read(runner, &family.args(&["rule", "show"])).unwrap_or_default();
     let prefix = format!("{PREF_SOURCE}:");
     listed
         .lines()
         .filter_map(|line| line.strip_prefix(&prefix))
-        .filter_map(|rule| word_after(rule, "from")?.parse().ok())
+        .filter_map(|rule| family.parse_rule_addr(word_after(rule, "from")?))
         .collect()
 }
 
 /// The addresses this machine has on the interfaces of its default routes,
 /// without `device`, which another program may have made the default.
-fn host_sources(device: &str, runner: &dyn CommandRunner) -> std::io::Result<Vec<Ipv4Addr>> {
+fn host_sources(
+    family: Family,
+    device: &str,
+    runner: &dyn CommandRunner,
+) -> std::io::Result<Vec<IpAddr>> {
     // One line per route, or per next hop of a route with several.
-    let routes = read(runner, &["route", "show", "default"])?;
+    let routes = read(runner, &family.args(&["route", "show", "default"]))?;
     let mut interfaces: Vec<&str> = Vec::new();
     for name in routes.lines().filter_map(|line| word_after(line, "dev")) {
         if name != device && !interfaces.contains(&name) {
@@ -989,11 +1196,11 @@ fn host_sources(device: &str, runner: &dyn CommandRunner) -> std::io::Result<Vec
     }
     let mut found = Vec::new();
     for name in interfaces {
-        let addresses = read(runner, &["addr", "show", "dev", name])?;
+        let addresses = read(runner, &family.args(&["addr", "show", "dev", name]))?;
         for address in addresses
             .lines()
-            .filter_map(|line| word_after(line, "inet"))
-            .filter_map(|word| word.split('/').next()?.parse().ok())
+            .filter_map(|line| word_after(line, family.addr_key()))
+            .filter_map(|word| family.parse_host_addr(word))
         {
             if !found.contains(&address) {
                 found.push(address);
@@ -1003,11 +1210,30 @@ fn host_sources(device: &str, runner: &dyn CommandRunner) -> std::io::Result<Vec
     if found.len() > MAX_SOURCES {
         warn!(
             addresses = found.len(),
+            family = family.label(),
             "connections from outside only keep working on the first {MAX_SOURCES} addresses"
         );
         found.truncate(MAX_SOURCES);
     }
     Ok(found)
+}
+
+fn is_link_local_v6(address: Ipv6Addr) -> bool {
+    (address.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// True when an `ip -6` command failed because IPv6 is disabled (kernel boot
+/// parameter or sysctl) or the kernel was built without IPv6 policy routing.
+fn is_ipv6_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("address family not supported")
+        || message.contains("rule family not supported")
+        || message.contains("operation not supported")
+        || message.contains("protocol not supported")
+        || message.contains("ipv6 is disabled")
 }
 
 fn word_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -1016,8 +1242,8 @@ fn word_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     words.next()
 }
 
-fn read(runner: &dyn CommandRunner, args: &[&str]) -> std::io::Result<String> {
-    checked(runner, "ip", &strings(args)).map(|output| output.stdout)
+fn read(runner: &dyn CommandRunner, args: &[String]) -> std::io::Result<String> {
+    checked(runner, "ip", args).map(|output| output.stdout)
 }
 
 fn run(runner: &dyn CommandRunner, program: &str, args: &[String]) -> std::io::Result<()> {
@@ -1052,8 +1278,15 @@ mod tests {
     struct Recorder {
         calls: Mutex<Vec<String>>,
         fail_on: Option<&'static str>,
-        /// `route -n get` answers by the last argument.
+        fail_stderr: Option<&'static str>,
+        /// `route -n get` / `ip ... show` answers by the last argument.
         lookups: Vec<(&'static str, &'static str)>,
+        /// Optional `ip -6 ... show` answers by the last argument (falls back to `lookups`).
+        v6_lookups: Vec<(&'static str, &'static str)>,
+        /// Optional stderr returned when an IPv4 `ip ... show` lookup is missing.
+        v4_show_stderr: Option<&'static str>,
+        /// Optional stderr returned when an `ip -6 ... show` lookup is missing.
+        v6_show_stderr: Option<&'static str>,
         /// The half routes of macOS and the interface each goes into.
         halves: Mutex<BTreeMap<String, String>>,
     }
@@ -1107,17 +1340,46 @@ mod tests {
                     stderr: String::new(),
                 });
             }
-            if matches!(args.get(1).map(String::as_str), Some("get" | "show")) {
+            let is_v6 = args.first().map(String::as_str) == Some("-6");
+            let is_lookup = if is_v6 {
+                matches!(args.get(2).map(String::as_str), Some("get" | "show"))
+            } else {
+                matches!(args.get(1).map(String::as_str), Some("get" | "show"))
+            };
+            if is_lookup {
                 let target = args.last().cloned().unwrap_or_default();
-                let answer = self
-                    .lookups
-                    .iter()
-                    .find(|(address, _)| *address == target)
-                    .map(|(_, answer)| *answer);
+                let answer = if is_v6 {
+                    self.v6_lookups
+                        .iter()
+                        .find(|(address, _)| *address == target)
+                        .map(|(_, answer)| *answer)
+                        .or_else(|| {
+                            self.v6_show_stderr.is_none().then(|| {
+                                self.lookups
+                                    .iter()
+                                    .find(|(address, _)| *address == target)
+                                    .map(|(_, answer)| *answer)
+                            })?
+                        })
+                } else {
+                    self.lookups
+                        .iter()
+                        .find(|(address, _)| *address == target)
+                        .map(|(_, answer)| *answer)
+                };
+                let stderr = if answer.is_none() {
+                    if is_v6 {
+                        self.v6_show_stderr.unwrap_or_default().to_owned()
+                    } else {
+                        self.v4_show_stderr.unwrap_or_default().to_owned()
+                    }
+                } else {
+                    String::new()
+                };
                 return Ok(CommandOutput {
                     success: answer.is_some(),
                     stdout: answer.unwrap_or_default().to_owned(),
-                    stderr: String::new(),
+                    stderr,
                 });
             }
             let failed = self.fail_on.is_some_and(|needle| line.contains(needle));
@@ -1129,7 +1391,7 @@ mod tests {
                 success: !failed,
                 stdout: String::new(),
                 stderr: String::from(if failed {
-                    "RTNETLINK answers: error"
+                    self.fail_stderr.unwrap_or("RTNETLINK answers: error")
                 } else {
                     ""
                 }),
@@ -1171,8 +1433,8 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        // Leftovers of an earlier run are cleared first.
-        assert_eq!(take(&recorder).len(), 3);
+        // Leftovers of an earlier run are cleared first (3 IPv6 + 3 IPv4).
+        assert_eq!(take(&recorder).len(), 6);
         rules.set(false, &[], &recorder);
         assert!(take(&recorder).is_empty());
         rules.set(true, &[], &recorder);
@@ -1182,21 +1444,29 @@ mod tests {
                 "ip route replace default dev latchet0 table 19540",
                 "ip rule add pref 32700 table main suppress_prefixlength 0",
                 "ip rule add pref 32710 not fwmark 0x4c54 table 19540",
+                "ip -6 route replace default dev latchet0 table 19540",
+                "ip -6 rule add pref 32700 table main suppress_prefixlength 0",
+                "ip -6 rule add pref 32710 not fwmark 0x4c54 table 19540",
             ]
         );
         assert!(rules.installed());
+        assert!(rules.ipv6_installed);
         rules.set(true, &[], &recorder);
         assert!(take(&recorder).is_empty());
         rules.set(false, &[], &recorder);
         assert_eq!(
             take(&recorder),
             [
+                "ip -6 rule del pref 32710 table 19540",
+                "ip -6 rule del pref 32700 table main suppress_prefixlength 0",
+                "ip -6 route del default dev latchet0 table 19540",
                 "ip rule del pref 32710 table 19540",
                 "ip rule del pref 32700 table main suppress_prefixlength 0",
                 "ip route del default dev latchet0 table 19540",
             ]
         );
         assert!(!rules.installed());
+        assert!(!rules.ipv6_installed);
     }
 
     const HOST: [(&str, &str); 2] = [
@@ -1231,18 +1501,19 @@ mod tests {
             ]
         );
         assert!(calls[4].starts_with("ip rule add pref 32710"));
-        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls.len(), 8, "{calls:?}");
         rules.set(false, &[], &recorder);
         let calls = take(&recorder);
-        assert!(calls[0].starts_with("ip rule del pref 32710"));
+        assert!(calls[0].starts_with("ip -6 rule del pref 32710"));
+        assert!(calls[3].starts_with("ip rule del pref 32710"));
         assert_eq!(
-            calls[1..3],
+            calls[4..6],
             [
                 "ip rule del pref 32705 from 192.0.2.7 table main",
                 "ip rule del pref 32705 from 198.51.100.8 table main",
             ]
         );
-        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls.len(), 8, "{calls:?}");
     }
 
     /// A new lease or a second address gets its rule while the exit is on, and
@@ -1316,7 +1587,7 @@ mod tests {
             lookups: vec![HOST[0], ("eth0", Box::leak(many.into_boxed_str()))],
             ..Recorder::default()
         };
-        let found = host_sources("latchet0", &recorder).expect("addresses");
+        let found = host_sources(Family::V4, "latchet0", &recorder).expect("addresses");
         assert_eq!(found.len(), MAX_SOURCES);
     }
 
@@ -1336,6 +1607,444 @@ mod tests {
         assert!(!rules.installed());
         assert_eq!(calls.len(), 6, "{calls:?}");
         assert!(calls[3..].iter().all(|line| line.contains(" del ")));
+    }
+
+    /// Replies to incoming IPv6 connections stay reachable via `PREF_SOURCE`
+    /// rules for non-link-local addresses on IPv6 default-route interfaces,
+    /// while link-local (`fe80::`) and TUN addresses are skipped.
+    #[test]
+    fn ipv6_own_addresses_stay_reachable_and_follow_changes() {
+        let mut recorder = Recorder {
+            lookups: vec![("default", "")],
+            v6_lookups: vec![
+                (
+                    "default",
+                    "default via fe80::1 dev eth0 proto ra metric 100\ndefault dev latchet0 metric 900\n",
+                ),
+                (
+                    "eth0",
+                    "2: eth0@if9: <BROADCAST,UP> mtu 1500\n    inet6 2001:db8:1::20/64 scope global\n    inet6 fd00:42::20/64 scope global\n    inet6 fe80::1/64 scope link\n",
+                ),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        let calls = take(&recorder);
+        assert!(rules.installed() && rules.ipv6_installed);
+        assert_eq!(
+            calls[3..],
+            [
+                "ip -6 route replace default dev latchet0 table 19540",
+                "ip -6 rule add pref 32700 table main suppress_prefixlength 0",
+                "ip -6 rule add pref 32705 from 2001:db8:1::20 table main",
+                "ip -6 rule add pref 32705 from fd00:42::20 table main",
+                "ip -6 rule add pref 32710 not fwmark 0x4c54 table 19540",
+            ]
+        );
+
+        // Dynamic IPv6 address change updates only the diff.
+        recorder.v6_lookups[1].1 =
+            "    inet6 fd00:42::20/64 scope global\n    inet6 2001:db8:1::99/64 scope global\n";
+        rules.follow_addresses(&recorder);
+        assert_eq!(
+            take(&recorder),
+            [
+                "ip -6 rule add pref 32705 from 2001:db8:1::99 table main",
+                "ip -6 rule del pref 32705 from 2001:db8:1::20 table main",
+            ]
+        );
+
+        rules.set(false, &[], &recorder);
+        let calls = take(&recorder);
+        assert_eq!(
+            calls[..5],
+            [
+                "ip -6 rule del pref 32710 table 19540",
+                "ip -6 rule del pref 32705 from fd00:42::20 table main",
+                "ip -6 rule del pref 32705 from 2001:db8:1::99 table main",
+                "ip -6 rule del pref 32700 table main suppress_prefixlength 0",
+                "ip -6 route del default dev latchet0 table 19540",
+            ]
+        );
+    }
+
+    /// Leftover IPv6 `PREF_SOURCE` rules from a killed daemon are cleaned up
+    /// on the next start.
+    #[test]
+    fn ipv6_address_rules_of_a_killed_daemon_are_removed() {
+        let recorder = Recorder {
+            v6_lookups: vec![(
+                "show",
+                "0:\tfrom all lookup local\n32705:\tfrom 2001:db8:1::77 lookup main\n32766:\tfrom all lookup main\n",
+            )],
+            ..Recorder::default()
+        };
+        linux(&recorder, 7);
+        let removed: Vec<String> = take(&recorder)
+            .into_iter()
+            .filter(|line| line.contains("-6") && line.contains("32705"))
+            .collect();
+        assert_eq!(
+            removed,
+            ["ip -6 rule del pref 32705 from 2001:db8:1::77 table main"]
+        );
+    }
+
+    /// Kernels booted with `ipv6.disable=1` (or without IPv6 policy routing)
+    /// skip the IPv6 rules cleanly and keep IPv4 exit routing working without
+    /// triggering stale-rule loops.
+    #[test]
+    fn ipv6_disabled_kernel_keeps_ipv4_exit_active() {
+        // Case 1: `ip -6 route show default` fails with EAFNOSUPPORT.
+        let recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main\n32710:\tfrom all lookup 19540\n",
+                ),
+            ],
+            v6_show_stderr: Some("RTNETLINK answers: Address family not supported by protocol"),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert!(rules.problem.is_none());
+        assert_eq!(
+            take(&recorder),
+            [
+                "ip route replace default dev latchet0 table 19540",
+                "ip rule add pref 32700 table main suppress_prefixlength 0",
+                "ip rule add pref 32710 not fwmark 0x4c54 table 19540",
+            ]
+        );
+        assert!(!rules.stale(&[], &recorder));
+
+        // Case 2: `ip -6 route show default` succeeds empty, then `ip -6 rule add`
+        // fails with "Rule family not supported" (e.g. CONFIG_IPV6_MULTIPLE_TABLES=n).
+        let recorder2 = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main\n32710:\tfrom all lookup 19540\n",
+                ),
+            ],
+            fail_on: Some("-6 rule add"),
+            fail_stderr: Some("Error: Rule family not supported."),
+            ..Recorder::default()
+        };
+        let mut rules2 = linux(&recorder2, 0x4c54);
+        take(&recorder2);
+        rules2.set(true, &[], &recorder2);
+        assert!(rules2.installed());
+        assert!(!rules2.ipv6_installed);
+        assert!(rules2.problem.is_none());
+        assert!(!rules2.stale(&[], &recorder2));
+    }
+
+    /// Removing the IPv6 rules externally marks the exit routing stale so it is
+    /// reinstalled on the next check.
+    #[test]
+    fn missing_ipv6_rules_are_detected_as_stale() {
+        let mut recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+            ],
+            v6_lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed() && rules.ipv6_installed);
+        assert!(!rules.stale(&[], &recorder));
+
+        recorder.v6_lookups[1].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
+        assert!(rules.stale(&[], &recorder));
+    }
+
+    /// With `net.ipv6.conf.all.disable_ipv6=1` and `default.disable_ipv6=1`,
+    /// `ip -6 route replace default dev latchet0 table 19540` fails with
+    /// `Error: IPv6 is disabled on nexthop device.` IPv4 exit routing stays
+    /// active and status reports `active` when no public IPv6 can leave.
+    #[test]
+    fn ipv6_disabled_via_sysctl_on_host_keeps_ipv4_exit_active() {
+        let recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+                ("19540", "default dev latchet0 scope link \n"),
+            ],
+            v6_lookups: vec![("default", "")],
+            fail_on: Some("-6 route replace"),
+            fail_stderr: Some("Error: IPv6 is disabled on nexthop device."),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert!(rules.problem.is_none());
+        let calls = take(&recorder);
+        // IPv4 rules were installed and never removed.
+        assert!(calls
+            .iter()
+            .any(|c| c == "ip rule add pref 32710 not fwmark 0x4c54 table 19540"));
+        assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
+        assert!(!calls.iter().any(|c| c.starts_with("ip route del")));
+        assert!(!rules.stale(&[], &recorder));
+
+        let view = crate::daemon::view::exit_node_view(
+            true,
+            &crate::daemon::view::AccessView {
+                wanted: String::from("tun"),
+                mode: String::from("tun"),
+                ..Default::default()
+            },
+            &ExitOutcome {
+                wanted: true,
+                installed: rules.installed(),
+                problem: rules.problem.clone(),
+            },
+            &(Vec::new(), false),
+            false,
+            None,
+            &[crate::daemon::view::RouteView {
+                name: String::from("exit"),
+                via: String::from("gateway1"),
+                targets: vec![String::from("0.0.0.0/0")],
+                ports: Vec::new(),
+                router_enabled: true,
+                routers: vec![crate::daemon::view::RouterView {
+                    name: String::from("gateway1"),
+                    state: String::from("in_use"),
+                }],
+            }],
+        );
+        assert_eq!(view.state, "active");
+    }
+
+    /// With IPv6 disabled only on the TUN device (`latchet0`), `ip -6 route
+    /// replace` fails while the host still has a public IPv6 default route on
+    /// `eth0`. IPv4 exit routing stays active, IPv6 rules are not left
+    /// half-installed, and the egress check makes status report `partial`.
+    #[test]
+    fn ipv6_disabled_only_on_tun_keeps_ipv4_exit_active_and_reports_partial() {
+        let recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+                ("19540", "default dev latchet0 scope link \n"),
+            ],
+            v6_lookups: vec![
+                ("default", "default via fe80::1 dev eth0 proto ra metric 100\n"),
+                (
+                    "eth0",
+                    "2: eth0: <BROADCAST,UP> mtu 1500\n    inet6 2001:db8:1::20/64 scope global\n",
+                ),
+            ],
+            fail_on: Some("-6 route replace"),
+            fail_stderr: Some("Error: IPv6 is disabled on nexthop device."),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert!(rules.problem.is_none());
+        assert!(rules.sources6.is_empty());
+        let calls = take(&recorder);
+        assert!(calls
+            .iter()
+            .any(|c| c == "ip rule add pref 32710 not fwmark 0x4c54 table 19540"));
+        assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
+        assert!(!calls.iter().any(|c| c.starts_with("ip route del")));
+        assert!(!rules.stale(&[], &recorder));
+
+        let view = crate::daemon::view::exit_node_view(
+            true,
+            &crate::daemon::view::AccessView {
+                wanted: String::from("tun"),
+                mode: String::from("tun"),
+                ..Default::default()
+            },
+            &ExitOutcome {
+                wanted: true,
+                installed: rules.installed(),
+                problem: rules.problem.clone(),
+            },
+            &(Vec::new(), false),
+            false,
+            Some("eth0"),
+            &[crate::daemon::view::RouteView {
+                name: String::from("exit"),
+                via: String::from("gateway1"),
+                targets: vec![String::from("0.0.0.0/0")],
+                ports: Vec::new(),
+                router_enabled: true,
+                routers: vec![crate::daemon::view::RouterView {
+                    name: String::from("gateway1"),
+                    state: String::from("in_use"),
+                }],
+            }],
+        );
+        assert_eq!(view.state, "partial");
+        assert!(
+            view.reason.as_deref().unwrap_or_default().contains("eth0"),
+            "{:?}",
+            view.reason
+        );
+    }
+
+    /// If IPv6 is disabled when the exit node starts and is enabled later, the
+    /// next periodic check installs the IPv6 route and rules without requiring
+    /// a daemon restart.
+    #[test]
+    fn ipv6_enabled_later_is_installed_on_periodic_check() {
+        let mut recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+                ("19540", "default dev latchet0 scope link \n"),
+            ],
+            v6_lookups: vec![
+                ("default", "default via fe80::1 dev eth0 proto ra metric 100\n"),
+                (
+                    "eth0",
+                    "2: eth0: <BROADCAST,UP> mtu 1500\n    inet6 2001:db8:1::20/64 scope global\n",
+                ),
+            ],
+            fail_on: Some("-6 route replace"),
+            fail_stderr: Some("Error: IPv6 is disabled on nexthop device."),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        take(&recorder);
+
+        // Periodic check while IPv6 is still disabled leaves IPv4 untouched.
+        rules.follow_addresses(&recorder);
+        assert!(!rules.ipv6_installed);
+        let calls = take(&recorder);
+        assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
+        assert!(!calls.iter().any(|c| c.starts_with("ip -6 rule del")));
+
+        // IPv6 is enabled on the host/TUN: the next periodic check installs it.
+        recorder.fail_on = None;
+        recorder.fail_stderr = None;
+        rules.follow_addresses(&recorder);
+        assert!(rules.ipv6_installed);
+        assert_eq!(
+            take(&recorder),
+            [
+                "ip -6 route replace default dev latchet0 table 19540",
+                "ip -6 rule add pref 32700 table main suppress_prefixlength 0",
+                "ip -6 rule add pref 32705 from 2001:db8:1::20 table main",
+                "ip -6 rule add pref 32710 not fwmark 0x4c54 table 19540",
+            ]
+        );
+    }
+
+    /// Any failure while installing the IPv6 exit rules leaves the IPv4 rules
+    /// intact rather than tearing down the whole exit node.
+    #[test]
+    fn unexpected_ipv6_install_failure_keeps_ipv4_exit_active() {
+        let recorder = Recorder {
+            lookups: vec![("default", "")],
+            v6_lookups: vec![("default", "")],
+            fail_on: Some("-6 rule add pref 32710"),
+            fail_stderr: Some("RTNETLINK answers: Operation not permitted"),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        take(&recorder);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert!(rules.problem.is_none());
+        let calls = take(&recorder);
+        assert!(calls
+            .iter()
+            .any(|c| c == "ip rule add pref 32710 not fwmark 0x4c54 table 19540"));
+        assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
+        assert!(!calls.iter().any(|c| c.starts_with("ip route del")));
+        assert!(calls.iter().any(|c| c.starts_with("ip -6 rule del")));
+    }
+
+    /// Flushing the default route in table 19540 (for either IPv4 or IPv6)
+    /// marks the exit routing stale and restores the route on the next check.
+    #[test]
+    fn flushed_table_route_is_detected_as_stale_and_restored() {
+        let rules_present = "0:\tfrom all lookup local\n32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n";
+        let mut recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                ("show", rules_present),
+                ("19540", "default dev latchet0 scope link \n"),
+            ],
+            v6_lookups: vec![
+                ("default", ""),
+                ("show", rules_present),
+                ("19540", "default dev latchet0 metric 1024 pref medium\n"),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        rules.set(true, &[], &recorder);
+        take(&recorder);
+        assert!(rules.installed() && rules.ipv6_installed);
+        assert!(!rules.stale(&[], &recorder));
+
+        // IPv6 table 19540 flushed (empty output).
+        recorder.v6_lookups[2].1 = "";
+        assert!(rules.stale(&[], &recorder));
+        rules.set(true, &[], &recorder);
+        assert!(take(&recorder).contains(&String::from(
+            "ip -6 route replace default dev latchet0 table 19540"
+        )));
+
+        // Restore IPv6 table, then flush IPv4 table 19540 (empty output).
+        recorder.v6_lookups[2].1 = "default dev latchet0 metric 1024 pref medium\n";
+        assert!(!rules.stale(&[], &recorder));
+        recorder.lookups[2].1 = "";
+        assert!(rules.stale(&[], &recorder));
+        rules.set(true, &[], &recorder);
+        assert!(take(&recorder).contains(&String::from(
+            "ip route replace default dev latchet0 table 19540"
+        )));
+
+        // IPv4 table absent (iproute2 exits non-zero with "FIB table does not exist").
+        recorder.lookups.pop();
+        recorder.v4_show_stderr = Some("Error: ipv4: FIB table does not exist.\nDump terminated");
+        assert!(rules.stale(&[], &recorder));
     }
 
     const DEFAULT_ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n";
@@ -1472,7 +2181,7 @@ mod tests {
             record_path("stale"),
             &recorder,
         );
-        assert_eq!(take(&recorder).len(), 3);
+        assert_eq!(take(&recorder).len(), 6);
         rules.set(true, &[], &recorder);
         assert!(rules.installed());
     }
