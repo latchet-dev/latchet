@@ -288,16 +288,29 @@ impl ExitNodeView {
     }
 }
 
-/// Works out the exit node view. `outcome` is what the bridge did, `taken` the
-/// interfaces that carry public traffic instead of the TUN device and whether
-/// they carry all of it. `fake_ip` says that names resolve to placeholder
-/// addresses the router cannot reach.
+/// Live checks of whether any traffic or DNS queries bypass an active exit node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitAudit {
+    /// Interfaces that carry public IPv4 samples instead of the TUN device,
+    /// and whether they carry all of them.
+    pub taken: (Vec<String>, bool),
+    /// True when the system resolver answers with fake-ip addresses.
+    pub fake_ip: bool,
+    /// Non-loopback interface that still carries public IPv6 (`2000::/3`),
+    /// when the IPv6 block is not in effect.
+    pub ipv6_leak: Option<String>,
+    /// Active DNS resolvers routed outside the TUN device, as `(server, iface)`.
+    pub lan_dns: Vec<(String, String)>,
+}
+
+/// Works out the exit node view. `outcome` is what the bridge did, and `audit`
+/// reports any IPv4 split, fake-ip resolver, unblocked IPv6 egress, or LAN DNS
+/// bypass found on this host.
 pub fn exit_node_view(
     wanted: bool,
     access: &AccessView,
     outcome: &crate::sys::tun_bridge::exit::ExitOutcome,
-    taken: &(Vec<String>, bool),
-    fake_ip: bool,
+    audit: &ExitAudit,
     routes: &[RouteView],
 ) -> ExitNodeView {
     let in_use = |route: &&RouteView| route.routers.iter().any(|router| router.state == "in_use");
@@ -346,7 +359,7 @@ pub fn exit_node_view(
         });
         return view("not_working", Some(reason));
     }
-    let (others, all) = taken;
+    let (others, all) = &audit.taken;
     if !others.is_empty() {
         return view(
             if *all { "not_working" } else { "partial" },
@@ -372,13 +385,34 @@ pub fn exit_node_view(
         };
         return view("not_working", Some(reason));
     }
-    if fake_ip {
+    if audit.fake_ip {
         return view(
             "partial",
             Some(String::from(
-                "a proxy on this network answers name lookups with fake-ip addresses, which only it can reach, so sites opened by name do not load. Set this machine's DNS server to a public one, such as 1.1.1.1",
+                "a proxy on this network answers name lookups with fake-ip addresses, which only it can reach, so sites opened by name do not load. Set this machine's DNS server to a public one, such as 1.1.1.1, or run latchet set exit-dns 1.1.1.1",
             )),
         );
+    }
+    let mut partial_reasons = Vec::new();
+    if let Some(iface) = &audit.ipv6_leak {
+        partial_reasons.push(format!(
+            "public IPv6 traffic still leaves through {iface} outside the exit node (check for routes or rules overriding the 2000::/3 block)"
+        ));
+    }
+    if !audit.lan_dns.is_empty() {
+        let listed = audit
+            .lan_dns
+            .iter()
+            .take(3)
+            .map(|(server, iface)| format!("{server} via {iface}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        partial_reasons.push(format!(
+            "DNS queries to {listed} bypass the exit node; switch to a public DNS server or run latchet set exit-dns 1.1.1.1"
+        ));
+    }
+    if !partial_reasons.is_empty() {
+        return view("partial", Some(partial_reasons.join("; ")));
     }
     view("active", None)
 }
@@ -1400,55 +1434,73 @@ mod tests {
             problem: Some(String::from("no default route")),
             ..ExitOutcome::default()
         };
-        let free = (Vec::new(), false);
-        let taken = |all| (vec![String::from("utun7")], all);
+        let clean = ExitAudit::default();
+        let fake_ip = ExitAudit {
+            fake_ip: true,
+            ..ExitAudit::default()
+        };
+        let taken = |all| ExitAudit {
+            taken: (vec![String::from("utun7")], all),
+            ..ExitAudit::default()
+        };
+        let ipv6_leak = ExitAudit {
+            ipv6_leak: Some(String::from("eth0")),
+            ..ExitAudit::default()
+        };
+        let lan_dns = ExitAudit {
+            lan_dns: vec![(String::from("192.168.1.1"), String::from("eth0"))],
+            ..ExitAudit::default()
+        };
         let tun = access("tun", "tun");
         let routes = exit_routes("in_use");
         for (view, state, text) in [
             (
-                exit_node_view(true, &tun, &installed, &free, false, &routes),
+                exit_node_view(true, &tun, &installed, &clean, &routes),
                 "active",
                 "through gw",
             ),
             (
-                exit_node_view(true, &tun, &installed, &free, true, &routes),
+                exit_node_view(true, &tun, &installed, &fake_ip, &routes),
                 "partial",
                 "DNS server",
             ),
             (
-                exit_node_view(true, &tun, &installed, &taken(false), false, &routes),
+                exit_node_view(true, &tun, &installed, &ipv6_leak, &routes),
+                "partial",
+                "public IPv6 traffic still leaves through eth0",
+            ),
+            (
+                exit_node_view(true, &tun, &installed, &lan_dns, &routes),
+                "partial",
+                "192.168.1.1 via eth0",
+            ),
+            (
+                exit_node_view(true, &tun, &installed, &taken(false), &routes),
                 "partial",
                 "utun7",
             ),
             (
-                exit_node_view(true, &tun, &installed, &taken(true), false, &routes),
+                exit_node_view(true, &tun, &installed, &taken(true), &routes),
                 "not_working",
                 "utun7",
             ),
             (
-                exit_node_view(true, &tun, &refused, &free, false, &routes),
+                exit_node_view(true, &tun, &refused, &clean, &routes),
                 "not_working",
                 "no default route",
             ),
             (
-                exit_node_view(true, &tun, &installed, &free, false, &exit_routes("down")),
+                exit_node_view(true, &tun, &installed, &clean, &exit_routes("down")),
                 "not_working",
                 "gw is not reachable",
             ),
             (
-                exit_node_view(
-                    true,
-                    &tun,
-                    &installed,
-                    &free,
-                    false,
-                    &exit_routes("router_off"),
-                ),
+                exit_node_view(true, &tun, &installed, &clean, &exit_routes("router_off")),
                 "not_working",
                 "latchet set router on",
             ),
             (
-                exit_node_view(true, &tun, &ExitOutcome::default(), &free, false, &[]),
+                exit_node_view(true, &tun, &ExitOutcome::default(), &clean, &[]),
                 "no_route",
                 "no approved exit route",
             ),
@@ -1457,8 +1509,7 @@ mod tests {
                     true,
                     &access("local-proxy", "local-proxy"),
                     &ExitOutcome::default(),
-                    &free,
-                    false,
+                    &clean,
                     &routes,
                 ),
                 "not_working",
@@ -1478,9 +1529,9 @@ mod tests {
     #[test]
     fn an_unused_exit_route_comes_with_the_command_to_use_it() {
         let outcome = crate::sys::tun_bridge::exit::ExitOutcome::default();
-        let free = (Vec::new(), false);
+        let clean = ExitAudit::default();
         let tun = access("tun", "tun");
-        let off = exit_node_view(false, &tun, &outcome, &free, false, &exit_routes("in_use"));
+        let off = exit_node_view(false, &tun, &outcome, &clean, &exit_routes("in_use"));
         assert_eq!((off.enabled, off.state.as_str()), (false, "off"));
         assert_eq!(off.status_line(), None);
         if crate::sys::tun_bridge::exit_available() {
@@ -1491,7 +1542,7 @@ mod tests {
                 .expect("an offer")
                 .contains("latchet set tun on"));
         }
-        let none = exit_node_view(false, &tun, &outcome, &free, false, &[]);
+        let none = exit_node_view(false, &tun, &outcome, &clean, &[]);
         assert_eq!(none.offer(true), None);
     }
 

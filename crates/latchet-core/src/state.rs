@@ -321,6 +321,10 @@ pub struct NodePreferences {
     /// approved route offers one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exit_node: bool,
+    /// Optional public IPv4 DNS server routed through the exit node while
+    /// exit-node mode is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dns: Option<std::net::Ipv4Addr>,
 }
 
 impl NodePreferences {
@@ -1250,6 +1254,7 @@ mod tests {
             local_addr_seed: Some([0xab; 16]),
             relay: Some(false),
             exit_node: true,
+            exit_dns: Some("1.1.1.1".parse().expect("dns")),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);

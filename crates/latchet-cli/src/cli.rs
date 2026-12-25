@@ -427,27 +427,29 @@ pub enum Command {
         #[command(subcommand)]
         action: PolicyCommand,
     },
-    /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
+    /// Change a setting of this node: router, tun, exit-node, exit-dns, gateway, local-proxy or relay.
     ///
     /// A persistent node keeps settings across restarts. On an ephemeral node,
-    /// only router, exit-node and relay can change at runtime, until the node
-    /// stops. Pass --tun, --gateway or --local-proxy when starting it.
+    /// only router, exit-node, exit-dns and relay can change at runtime, until
+    /// the node stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
     /// exit-node sends this machine's traffic through the router of an approved
     /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    /// exit-dns optionally routes host DNS queries to a public IPv4 resolver
+    /// through the exit tunnel while exit-node is active.
     ///
-    /// router, exit-node and relay switch at once; the others start the node
-    /// again inside the daemon, which takes a few seconds and keeps its
+    /// router, exit-node, exit-dns and relay switch at once; the others start
+    /// the node again inside the daemon, which takes a few seconds and keeps its
     /// identity. tun and
     /// gateway need the permission the installer grants with --tun and
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
-        /// router, tun, exit-node, gateway, local-proxy or relay.
+        /// router, tun, exit-node, exit-dns, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
-        /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
-        #[arg(value_name = "on|off")]
+        /// on or off; exit-dns takes a public IPv4 address or off; local-proxy also takes a loopback ADDRESS:PORT.
+        #[arg(value_name = "VALUE")]
         value: String,
     },
     /// Print the app proxy URL: a password in the URL, reaches all this node can.
@@ -1458,6 +1460,7 @@ pub(crate) async fn start_up(
         cross_org_dir,
         bypass_mark,
         exit_node,
+        exit_dns: None,
         config_file: config,
         static_config,
         state_secret,
@@ -3613,11 +3616,13 @@ fn parse_target(text: &str) -> Result<(String, u16), ErrorObject> {
 /// The settings as one line, by the names `latchet set` takes.
 fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     let on_off = |on: bool| if on { "on" } else { "off" };
+    let exit_dns = settings.exit_dns.as_deref().unwrap_or("off");
     let local_proxy = settings.local_proxy.as_deref().unwrap_or("off");
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
         ("exit-node", on_off(settings.exit_node)),
+        ("exit-dns", exit_dns),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -3732,7 +3737,7 @@ async fn set_command(
         if name == "router" && settings.router {
             println!("This node may forward traffic now. Nothing is forwarded until an administrator adds a route through it.");
         }
-        if settings.exit_node && matches!(name, "exit-node" | "tun") {
+        if settings.exit_node && matches!(name, "exit-node" | "exit-dns" | "tun") {
             let status: StatusView =
                 protocol::call_typed_once(state_dir, Method::Status, json!({})).await?;
             if let Some(line) = status.exit_node.and_then(|exit| exit.status_line()) {
@@ -3795,7 +3800,11 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
-    if change == crate::daemon::settings::Change::ExitNode(true) {
+    if matches!(
+        change,
+        crate::daemon::settings::Change::ExitNode(true)
+            | crate::daemon::settings::Change::ExitDns(Some(_))
+    ) {
         crate::daemon::settings::exit_node_supported()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
@@ -3813,6 +3822,7 @@ fn set_saved(
         router: saved.router,
         tun: saved.tun,
         exit_node: saved.exit_node,
+        exit_dns: saved.exit_dns.map(|ip| ip.to_string()),
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),

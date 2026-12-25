@@ -150,12 +150,13 @@ latchet set relay off                                 # stop peer-relay hosting 
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
 latchet set exit-node on                              # this machine's traffic through an exit node
+latchet set exit-dns 1.1.1.1                          # optional: force host DNS through exit node (or off)
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The six settings are `router`, `relay`, `tun`, `exit-node`, `gateway` and `local-proxy`. A persistent node
-saves them in its state directory and keeps them across restarts. `router`, `relay` and `exit-node` switch at once
+The seven settings are `router`, `relay`, `tun`, `exit-node`, `exit-dns`, `gateway` and `local-proxy`. A persistent node
+saves them in its state directory and keeps them across restarts. `router`, `relay`, `exit-node` and `exit-dns` switch at once
 without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
 tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
@@ -170,18 +171,23 @@ started. With no daemon running, `latchet set` saves the setting for the next st
 
 `exit-node` sends the traffic of this machine that no more specific route claims
 through the router of an approved route to `0.0.0.0/0`. It is off until you turn
-it on, needs TUN mode, and works on Linux and macOS. While it is on, `latchet
+it on, needs TUN mode, and works on Linux and macOS. While it is on, public
+IPv6 (`2000::/3`) is blocked automatically so dual-stack traffic does not leak
+outside the tunnel while `fd00::/8` and `fe80::/10` keep working, and `latchet
 status` shows an `exit` line that names the router, or says why the exit node
-does not work. While it is off and such a route exists, `latchet routes` prints
-the command that turns it on. See
+does not work (including IPv6 leaks or LAN DNS bypass). `exit-dns` is optional
+and off by default; set it to a public IPv4 resolver (for example `1.1.1.1`) to
+route host DNS through the exit tunnel when `exit-node` is active (requires
+`udp:53` or `tcp:53` in your exit route policy). While `exit-node` is off and
+an exit route exists, `latchet routes` prints the command that turns it on. See
 [Recipe: send all of a machine's traffic through an exit node](recipe-full-tunnel-linux.md).
 
 On a node started with `--ephemeral`, `latchet set` can change `router`,
-`exit-node` and `relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
+`exit-node`, `exit-dns` and `relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
 startup.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, exit-node off, gateway off, local-proxy off, relay on`, plus a
+`settings router off, tun off, exit-node off, exit-dns off, gateway off, local-proxy off, relay on`, plus a
 `relay` line. Both `excluded_admin` and `ineligible` in JSON appear as
 `relay    ineligible`. The server checks settings and network conditions.
 Sessions share spare bandwidth without a fixed cap. The daemon

@@ -52,15 +52,30 @@ use crate::tun::{CommandOutput, CommandRunner, RouteTool};
 pub const EXIT_TABLE: u32 = super::EXIT_MARK;
 /// Preference of the rule that lets the main table's specific routes win.
 pub const PREF_SPECIFIC: u32 = 32700;
+/// Preference of the IPv6 link-local bypass rule (`fe80::/10`).
+pub const PREF_LINK_LOCAL: u32 = 32701;
 /// Preference of the rules that keep the machine's own addresses reachable.
 pub const PREF_SOURCE: u32 = 32705;
 /// Most addresses with such a rule: the kernel walks the rules one by one.
 pub const MAX_SOURCES: usize = 64;
 /// Preference of the rule that sends unmarked traffic to [EXIT_TABLE].
 pub const PREF_TUNNEL: u32 = 32710;
-/// Where macOS records the host routes that keep the transport out of the
-/// device. `/var/run` is emptied at boot, exactly when the routes are gone too.
+/// Public IPv6 unicast range blocked while exit-node mode is active so
+/// traffic cannot bypass the IPv4 exit tunnel.
+pub const PUBLIC_IPV6: &str = "2000::/3";
+/// Latchet's IPv6 overlay range, explicitly excluded from the IPv6 block.
+pub const OVERLAY_IPV6: &str = "fd00::/8";
+/// IPv6 link-local range, explicitly excluded so neighbor discovery keeps working.
+pub const LINK_LOCAL_IPV6: &str = "fe80::/10";
+/// Where macOS records the host routes and IPv6 block route that keep the
+/// transport out of the device. `/var/run` is emptied at boot, exactly when
+/// the routes are gone too.
 pub const BYPASS_RECORD: &str = "/var/run/latchet-exit-routes";
+/// Where opt-in strict `exit-dns` records the previous resolver state for
+/// crash recovery.
+pub const EXIT_DNS_RECORD: &str = "/var/run/latchet-exit-dns";
+/// Marker written into `/etc/resolv.conf` when opt-in `exit-dns` manages it.
+const EXIT_DNS_MARKER: &str = "# latchet-exit-dns: managed while exit-node is active, do not edit";
 /// Most transport addresses kept out of the device; the rest of a very large
 /// map reaches its peers through a relay.
 pub const MAX_BYPASS: usize = 64;
@@ -84,11 +99,19 @@ const SAMPLES: [Ipv4Addr; 8] = [
     Ipv4Addr::new(200, 255, 0, 1),
 ];
 
+/// Desired exit-node state shared between `latchet set`, `latchet status` and
+/// the bridge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExitConfig {
+    wanted: bool,
+    dns: Option<Ipv4Addr>,
+}
+
 /// Whether this machine wants its traffic to go through an exit node, shared
 /// by `latchet set`, `latchet status` and the bridge, which does the routing.
 #[derive(Debug)]
 pub struct ExitSwitch {
-    wanted: watch::Sender<bool>,
+    config: watch::Sender<ExitConfig>,
     outcome: watch::Sender<ExitOutcome>,
 }
 
@@ -97,32 +120,52 @@ pub struct ExitSwitch {
 pub struct ExitOutcome {
     /// The setting the bridge acted on.
     pub wanted: bool,
+    /// The `exit-dns` setting the bridge acted on.
+    pub dns: Option<Ipv4Addr>,
     /// The routing is in place.
     pub installed: bool,
+    /// Public IPv4 DNS server currently enforced by `exit-dns`, when active.
+    pub dns_active: Option<Ipv4Addr>,
     /// Why it is not, when an exit route is offered.
     pub problem: Option<String>,
 }
 
 impl ExitSwitch {
     /// A switch in the position the node starts with.
-    pub fn new(wanted: bool) -> Self {
+    pub fn new(wanted: bool, dns: Option<Ipv4Addr>) -> Self {
         Self {
-            wanted: watch::Sender::new(wanted),
+            config: watch::Sender::new(ExitConfig { wanted, dns }),
             outcome: watch::Sender::default(),
         }
     }
 
     /// The position of the switch.
     pub fn wanted(&self) -> bool {
-        *self.wanted.borrow()
+        self.config.borrow().wanted
+    }
+
+    /// The configured strict exit DNS server, when set.
+    pub fn dns(&self) -> Option<Ipv4Addr> {
+        self.config.borrow().dns
     }
 
     /// Moves the switch and, with a running bridge, waits until it acted.
     pub async fn set(&self, wanted: bool, bridge_runs: bool) {
-        self.wanted.send_replace(wanted);
+        self.config.send_modify(|cfg| cfg.wanted = wanted);
         if bridge_runs {
             let mut outcome = self.outcome.subscribe();
             let acted = outcome.wait_for(|outcome| outcome.wanted == wanted);
+            let _ = tokio::time::timeout(SWITCH_WAIT, acted).await;
+        }
+    }
+
+    /// Updates the opt-in strict exit DNS server and, with a running bridge,
+    /// waits until it acted.
+    pub async fn set_dns(&self, dns: Option<Ipv4Addr>, bridge_runs: bool) {
+        self.config.send_modify(|cfg| cfg.dns = dns);
+        if bridge_runs {
+            let mut outcome = self.outcome.subscribe();
+            let acted = outcome.wait_for(|outcome| outcome.dns == dns);
             let _ = tokio::time::timeout(SWITCH_WAIT, acted).await;
         }
     }
@@ -135,7 +178,7 @@ impl ExitSwitch {
 
 /// Wakes a bridge when the switch moved or the exit routing is due for a look.
 pub struct ExitClock {
-    wanted: watch::Receiver<bool>,
+    config: watch::Receiver<ExitConfig>,
     every: tokio::time::Interval,
 }
 
@@ -143,7 +186,7 @@ impl ExitClock {
     /// Waits for the next wake-up. Cancelling it loses none.
     pub async fn due(&mut self) {
         tokio::select! {
-            Ok(()) = self.wanted.changed() => {}
+            Ok(()) = self.config.changed() => {}
             _ = self.every.tick() => {}
         }
     }
@@ -154,6 +197,7 @@ impl ExitClock {
 pub struct ExitNode {
     switch: Arc<ExitSwitch>,
     rules: ExitRules,
+    dns: ExitDnsOverride,
 }
 
 impl ExitNode {
@@ -161,10 +205,17 @@ impl ExitNode {
     /// crashed run left behind.
     pub fn new(switch: Arc<ExitSwitch>, device: &str, runner: &dyn CommandRunner) -> Self {
         let mark = latchet_core::egress::bypass_mark().unwrap_or(super::EXIT_MARK);
-        Self {
-            switch,
-            rules: ExitRules::new(device, mark, runner),
+        let rules = ExitRules::new(device, mark, runner);
+        let mut dns = ExitDnsOverride::new(
+            crate::sys::tun::ROUTE_TOOL,
+            device,
+            PathBuf::from(crate::tun::RESOLV_PATH),
+            PathBuf::from(EXIT_DNS_RECORD),
+        );
+        if rules.held_elsewhere(runner).is_none() {
+            dns.recover(runner);
         }
+        Self { switch, rules, dns }
     }
 
     /// The clock that says when to call [ExitNode::check].
@@ -173,7 +224,7 @@ impl ExitNode {
         let mut every = tokio::time::interval_at(start, CHECK_PERIOD);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ExitClock {
-            wanted: self.switch.wanted.subscribe(),
+            config: self.switch.config.subscribe(),
             every,
         }
     }
@@ -188,7 +239,9 @@ impl ExitNode {
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
-        let settled = wanted == self.switch.outcome().wanted;
+        let dns = self.switch.dns();
+        let last = self.switch.outcome();
+        let settled = wanted == last.wanted && dns == last.dns;
         let due = wanted
             && if self.rules.installed() {
                 self.rules.moved(runner) || self.rules.stale(&transport(), runner)
@@ -211,11 +264,13 @@ impl ExitNode {
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
+        let dns = self.switch.dns();
         let active = wanted && offered(map);
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
-            self.report(wanted, Some(String::from(MARK_REFUSED)));
+            self.dns.remove(runner);
+            self.report(wanted, dns, Some(String::from(MARK_REFUSED)));
             return;
         }
         let mut outside = Vec::new();
@@ -228,19 +283,31 @@ impl ExitNode {
             outside.extend(transport());
         }
         self.rules.set(active, &outside, runner);
-        self.report(wanted, self.rules.problem.clone());
+        if self.rules.installed() {
+            if let Some(server) = dns {
+                self.dns.apply(server, runner);
+            } else {
+                self.dns.remove(runner);
+            }
+        } else {
+            self.dns.remove(runner);
+        }
+        self.report(wanted, dns, self.rules.problem.clone());
     }
 
     /// Restores the machine's own routing when the bridge stops.
     pub fn stop(&mut self, runner: &dyn CommandRunner) {
+        self.dns.remove(runner);
         self.rules.set(false, &[], runner);
-        self.report(self.switch.wanted(), None);
+        self.report(self.switch.wanted(), self.switch.dns(), None);
     }
 
-    fn report(&self, wanted: bool, problem: Option<String>) {
+    fn report(&self, wanted: bool, dns: Option<Ipv4Addr>, problem: Option<String>) {
         self.switch.outcome.send_replace(ExitOutcome {
             wanted,
+            dns,
             installed: self.rules.installed(),
+            dns_active: self.dns.active(),
             problem,
         });
     }
@@ -290,6 +357,12 @@ pub fn peer_endpoints(map: &Netmap) -> Vec<Ipv4Addr> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// True for a publicly routable IPv4 address (not private, loopback,
+/// link-local, unspecified, broadcast, multicast, or CGNAT `100.64.0.0/10`).
+pub fn is_public_ipv4(address: Ipv4Addr) -> bool {
+    is_public(address)
 }
 
 fn is_public(address: Ipv4Addr) -> bool {
@@ -347,6 +420,8 @@ struct Split {
     bypass: Vec<Ipv4Addr>,
     /// The transport addresses the host routes were last made for.
     transport: Vec<Ipv4Addr>,
+    /// Whether the `2000::/3` IPv6 reject route is currently installed.
+    ipv6_blocked: bool,
 }
 
 /// The exit node routing of one TUN device, installed while an exit route is
@@ -559,12 +634,23 @@ impl ExitRules {
     /// addresses now.
     fn stale(&self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) -> bool {
         match self.tool {
-            RouteTool::Ip => read(runner, &["rule", "show"]).is_ok_and(|listed| {
-                [PREF_SPECIFIC, PREF_TUNNEL].iter().any(|pref| {
-                    let prefix = format!("{pref}:");
-                    !listed.lines().any(|line| line.starts_with(&prefix))
-                })
-            }),
+            RouteTool::Ip => {
+                let v4_stale = read(runner, &["rule", "show"]).is_ok_and(|listed| {
+                    [PREF_SPECIFIC, PREF_TUNNEL].iter().any(|pref| {
+                        let prefix = format!("{pref}:");
+                        !listed.lines().any(|line| line.starts_with(&prefix))
+                    })
+                });
+                let v6_stale = read(runner, &["-6", "rule", "show"]).is_ok_and(|listed| {
+                    [PREF_SPECIFIC, PREF_LINK_LOCAL, PREF_TUNNEL]
+                        .iter()
+                        .any(|pref| {
+                            let prefix = format!("{pref}:");
+                            !listed.lines().any(|line| line.starts_with(&prefix))
+                        })
+                });
+                v4_stale || v6_stale
+            }
             RouteTool::Bsd => transport != self.split.transport,
             RouteTool::Netsh => false,
         }
@@ -619,6 +705,12 @@ impl ExitRules {
         };
         for args in self.add_commands() {
             if let Err(error) = run(runner, "ip", &args) {
+                if args.first().map(String::as_str) == Some("-6")
+                    && error.to_string().contains("Address family not supported")
+                {
+                    warn!(%error, "IPv6 is unavailable in this kernel; skipping IPv6 exit block");
+                    continue;
+                }
                 self.fail(format!("its routing rules could not be installed: {error}"));
                 self.remove_policy(runner);
                 return;
@@ -641,9 +733,12 @@ impl ExitRules {
     }
 
     /// The `ip` arguments that install the rules. The tunnel rule is the last:
-    /// before it nothing changes its path.
+    /// before it nothing changes its path. Public IPv6 (`2000::/3`) is
+    /// blackholed for unmarked traffic while preserving `fd00::/8` and
+    /// `fe80::/10`.
     fn add_commands(&self) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
+        let mark_hex = format!("{:#x}", self.mark);
         let mut commands = vec![
             strings(&[
                 "route",
@@ -673,10 +768,57 @@ impl ExitRules {
             &PREF_TUNNEL.to_string(),
             "not",
             "fwmark",
-            &format!("{:#x}", self.mark),
+            &mark_hex,
             "table",
             &table,
         ]));
+        commands.extend([
+            strings(&[
+                "-6",
+                "route",
+                "replace",
+                "blackhole",
+                PUBLIC_IPV6,
+                "table",
+                &table,
+            ]),
+            strings(&[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                &PREF_SPECIFIC.to_string(),
+                "to",
+                OVERLAY_IPV6,
+                "table",
+                "main",
+            ]),
+            strings(&[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                &PREF_LINK_LOCAL.to_string(),
+                "to",
+                LINK_LOCAL_IPV6,
+                "table",
+                "main",
+            ]),
+            strings(&[
+                "-6",
+                "rule",
+                "add",
+                "pref",
+                &PREF_TUNNEL.to_string(),
+                "to",
+                PUBLIC_IPV6,
+                "not",
+                "fwmark",
+                &mark_hex,
+                "table",
+                &table,
+            ]),
+        ]);
         commands
     }
 
@@ -684,14 +826,56 @@ impl ExitRules {
     /// and whatever its mark: a killed daemon may have used another one.
     fn remove_commands(&self) -> Vec<Vec<String>> {
         let table = EXIT_TABLE.to_string();
-        let mut commands = vec![strings(&[
-            "rule",
-            "del",
-            "pref",
-            &PREF_TUNNEL.to_string(),
-            "table",
-            &table,
-        ])];
+        let mut commands = vec![
+            strings(&[
+                "-6",
+                "rule",
+                "del",
+                "pref",
+                &PREF_TUNNEL.to_string(),
+                "table",
+                &table,
+            ]),
+            strings(&[
+                "-6",
+                "rule",
+                "del",
+                "pref",
+                &PREF_LINK_LOCAL.to_string(),
+                "to",
+                LINK_LOCAL_IPV6,
+                "table",
+                "main",
+            ]),
+            strings(&[
+                "-6",
+                "rule",
+                "del",
+                "pref",
+                &PREF_SPECIFIC.to_string(),
+                "to",
+                OVERLAY_IPV6,
+                "table",
+                "main",
+            ]),
+            strings(&[
+                "-6",
+                "route",
+                "del",
+                "blackhole",
+                PUBLIC_IPV6,
+                "table",
+                &table,
+            ]),
+            strings(&[
+                "rule",
+                "del",
+                "pref",
+                &PREF_TUNNEL.to_string(),
+                "table",
+                &table,
+            ]),
+        ];
         commands.extend(self.sources.iter().map(|from| source_rule("del", *from)));
         commands.extend([
             strings(&[
@@ -747,6 +931,14 @@ impl ExitRules {
                 return;
             }
         }
+        if let Err(error) = run(runner, "route", &ipv6_block_command(true)) {
+            self.fail(format!(
+                "the IPv6 block route for {PUBLIC_IPV6} could not be installed: {error}"
+            ));
+            self.remove_split(runner);
+            return;
+        }
+        self.split.ipv6_blocked = true;
         self.installed = true;
         self.problem = None;
         if let Some(next_hop) = self.split.next_hop.clone() {
@@ -852,6 +1044,10 @@ impl ExitRules {
     }
 
     fn remove_split(&mut self, runner: &dyn CommandRunner) {
+        if self.split.ipv6_blocked {
+            let _ = run(runner, "route", &ipv6_block_command(false));
+            self.split.ipv6_blocked = false;
+        }
         for half in HALVES {
             // The system removes a route by its destination alone, so one that
             // another program put in its place must be left out here.
@@ -867,12 +1063,18 @@ impl ExitRules {
         let _ = std::fs::remove_file(&self.split.record);
     }
 
-    /// Removes the host routes a previous run recorded.
+    /// Removes the host routes and IPv6 block route a previous run recorded.
     fn remove_recorded(&mut self, runner: &dyn CommandRunner) {
         let Ok(text) = std::fs::read_to_string(&self.split.record) else {
             return;
         };
-        for line in text.lines().take(MAX_BYPASS) {
+        for line in text.lines().take(MAX_BYPASS + 4) {
+            if let Some(prefix) = line.strip_prefix("ipv6-block ") {
+                if prefix.trim() == PUBLIC_IPV6 {
+                    let _ = run(runner, "route", &ipv6_block_command(false));
+                }
+                continue;
+            }
             let mut words = line.split_whitespace();
             let (Some(address), Some(kind), Some(value)) =
                 (words.next(), words.next(), words.next())
@@ -889,14 +1091,18 @@ impl ExitRules {
         let _ = std::fs::remove_file(&self.split.record);
     }
 
-    /// Records the device and the host routes. The device line tells another
-    /// daemon on this host that this one's exit routing is in place.
+    /// Records the device, the IPv6 block route, and the host routes. The
+    /// device line tells another daemon on this host that this one's exit
+    /// routing is in place.
     fn write_record(&self, next_hop: &NextHop) {
-        if self.split.bypass.is_empty() && !self.installed {
+        if self.split.bypass.is_empty() && !self.installed && !self.split.ipv6_blocked {
             let _ = std::fs::remove_file(&self.split.record);
             return;
         }
         let mut text = format!("device {}\n", self.device);
+        if self.split.ipv6_blocked {
+            text.push_str(&format!("ipv6-block {PUBLIC_IPV6}\n"));
+        }
         text.extend(
             self.split
                 .bypass
@@ -934,6 +1140,14 @@ fn half_holder(half: &str, runner: &dyn CommandRunner) -> Option<String> {
         .map(|route| route.device)
 }
 
+fn ipv6_block_command(add: bool) -> Vec<String> {
+    if add {
+        strings(&["-n", "add", "-inet6", "-net", PUBLIC_IPV6, "::1", "-reject"])
+    } else {
+        strings(&["-n", "delete", "-inet6", "-net", PUBLIC_IPV6])
+    }
+}
+
 fn bypass_command(address: Ipv4Addr, next_hop: &NextHop, add: bool) -> Vec<String> {
     let mut args = strings(&[
         "-n",
@@ -944,6 +1158,293 @@ fn bypass_command(address: Ipv4Addr, next_hop: &NextHop, add: bool) -> Vec<Strin
     ]);
     args.extend(next_hop.args());
     args
+}
+
+/// Manages opt-in strict DNS routing (`latchet set exit-dns <public-ip>`) while
+/// exit-node mode is active. Never modifies host resolvers unless the operator
+/// explicitly configures `exit-dns`.
+struct ExitDnsOverride {
+    tool: RouteTool,
+    device: String,
+    resolv_conf: PathBuf,
+    record: PathBuf,
+    active: Option<Ipv4Addr>,
+    mode: Option<ExitDnsMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExitDnsMode {
+    Resolved,
+    ResolvConf,
+    MacOs {
+        service: String,
+        previous: Vec<String>,
+    },
+}
+
+impl ExitDnsOverride {
+    fn new(tool: RouteTool, device: &str, resolv_conf: PathBuf, record: PathBuf) -> Self {
+        Self {
+            tool,
+            device: device.to_owned(),
+            resolv_conf,
+            record,
+            active: None,
+            mode: None,
+        }
+    }
+
+    fn active(&self) -> Option<Ipv4Addr> {
+        self.active
+    }
+
+    /// Applies the opt-in strict DNS override for `server`.
+    fn apply(&mut self, server: Ipv4Addr, runner: &dyn CommandRunner) {
+        if self.active == Some(server) {
+            return;
+        }
+        match self.tool {
+            RouteTool::Ip => self.apply_linux(server, runner),
+            RouteTool::Bsd => self.apply_macos(server, runner),
+            RouteTool::Netsh => {}
+        }
+    }
+
+    /// Restores the host's previous DNS configuration.
+    fn remove(&mut self, runner: &dyn CommandRunner) {
+        let Some(mode) = self.mode.take() else {
+            self.active = None;
+            return;
+        };
+        match mode {
+            ExitDnsMode::Resolved => {
+                let _ = run(
+                    runner,
+                    "resolvectl",
+                    &strings(&["default-route", &self.device, "false"]),
+                );
+                let _ = run(runner, "resolvectl", &strings(&["revert", &self.device]));
+                let _ = std::fs::remove_file(&self.record);
+            }
+            ExitDnsMode::ResolvConf => {
+                self.restore_resolv_conf();
+            }
+            ExitDnsMode::MacOs { service, previous } => {
+                self.restore_macos_dns(&service, &previous, runner);
+                let _ = std::fs::remove_file(&self.record);
+            }
+        }
+        self.active = None;
+    }
+
+    /// Cleans up an override left behind by a crashed daemon.
+    fn recover(&mut self, runner: &dyn CommandRunner) {
+        let Ok(text) = std::fs::read_to_string(&self.record) else {
+            return;
+        };
+        if let Some(rest) = text.strip_prefix("resolved ") {
+            let device = rest.trim();
+            if valid_interface(device) {
+                let _ = run(
+                    runner,
+                    "resolvectl",
+                    &strings(&["default-route", device, "false"]),
+                );
+                let _ = run(runner, "resolvectl", &strings(&["revert", device]));
+            }
+            let _ = std::fs::remove_file(&self.record);
+        } else if let Some(rest) = text.strip_prefix("macos\t") {
+            let mut parts = rest.lines().next().unwrap_or_default().split('\t');
+            if let Some(service) = parts.next().filter(|s| !s.is_empty()) {
+                let previous: Vec<String> = parts.map(str::to_owned).collect();
+                self.restore_macos_dns(service, &previous, runner);
+            }
+            let _ = std::fs::remove_file(&self.record);
+        } else {
+            self.restore_resolv_conf();
+        }
+    }
+
+    fn apply_linux(&mut self, server: Ipv4Addr, runner: &dyn CommandRunner) {
+        let uses_resolved = std::fs::read_to_string(&self.resolv_conf)
+            .map(|text| {
+                text.lines().any(|line| {
+                    let mut w = line.split_whitespace();
+                    w.next() == Some("nameserver") && w.next() == Some("127.0.0.53")
+                })
+            })
+            .unwrap_or(false);
+        if uses_resolved {
+            let ok = run(
+                runner,
+                "resolvectl",
+                &strings(&["dns", &self.device, &server.to_string()]),
+            )
+            .and_then(|()| {
+                run(
+                    runner,
+                    "resolvectl",
+                    &strings(&["default-route", &self.device, "true"]),
+                )
+            })
+            .and_then(|()| {
+                run(
+                    runner,
+                    "resolvectl",
+                    &strings(&["domain", &self.device, "~."]),
+                )
+            });
+            match ok {
+                Ok(()) => {
+                    let _ = std::fs::write(&self.record, format!("resolved {}\n", self.device));
+                    self.mode = Some(ExitDnsMode::Resolved);
+                    self.active = Some(server);
+                }
+                Err(error) => {
+                    warn!(%error, %server, "strict exit-dns could not be applied via resolvectl");
+                }
+            }
+            return;
+        }
+        // Plain /etc/resolv.conf: back up original once, then write marked override.
+        if self.mode != Some(ExitDnsMode::ResolvConf) {
+            if let Ok(original) = std::fs::read(&self.resolv_conf) {
+                let original_text = String::from_utf8_lossy(&original);
+                if !original_text.contains(EXIT_DNS_MARKER) {
+                    if let Err(error) = std::fs::write(&self.record, &original) {
+                        warn!(%error, "could not back up resolv.conf for strict exit-dns");
+                        return;
+                    }
+                }
+            }
+        }
+        let original = std::fs::read_to_string(&self.record).unwrap_or_default();
+        let mut rendered = format!("{EXIT_DNS_MARKER}\nnameserver {server}\n");
+        for line in original.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("nameserver ")
+                || trimmed.starts_with("nameserver\t")
+            {
+                continue;
+            }
+            rendered.push_str(line);
+            rendered.push('\n');
+        }
+        match std::fs::write(&self.resolv_conf, rendered) {
+            Ok(()) => {
+                self.mode = Some(ExitDnsMode::ResolvConf);
+                self.active = Some(server);
+            }
+            Err(error) => {
+                warn!(%error, %server, "strict exit-dns could not update resolv.conf");
+            }
+        }
+    }
+
+    fn restore_resolv_conf(&self) {
+        let Ok(original) = std::fs::read(&self.record) else {
+            return;
+        };
+        let still_ours = std::fs::read_to_string(&self.resolv_conf)
+            .map(|current| current.contains(EXIT_DNS_MARKER))
+            .unwrap_or(false);
+        if still_ours {
+            let _ = std::fs::write(&self.resolv_conf, original);
+        }
+        let _ = std::fs::remove_file(&self.record);
+    }
+
+    fn apply_macos(&mut self, server: Ipv4Addr, runner: &dyn CommandRunner) {
+        let (service, previous) = match &self.mode {
+            Some(ExitDnsMode::MacOs { service, previous }) => (service.clone(), previous.clone()),
+            _ => {
+                let Some(service) = primary_macos_service(runner) else {
+                    warn!("strict exit-dns could not identify the primary macOS network service");
+                    return;
+                };
+                let previous = macos_dns_servers(&service, runner);
+                (service, previous)
+            }
+        };
+        if let Err(error) = run(
+            runner,
+            "networksetup",
+            &strings(&["-setdnsservers", &service, &server.to_string()]),
+        ) {
+            warn!(%error, %server, %service, "strict exit-dns could not be applied via networksetup");
+            return;
+        }
+        let mut record_line = format!("macos\t{service}");
+        for entry in &previous {
+            record_line.push('\t');
+            record_line.push_str(entry);
+        }
+        record_line.push('\n');
+        let _ = std::fs::write(&self.record, record_line);
+        self.mode = Some(ExitDnsMode::MacOs { service, previous });
+        self.active = Some(server);
+    }
+
+    fn restore_macos_dns(&self, service: &str, previous: &[String], runner: &dyn CommandRunner) {
+        let mut args = vec![String::from("-setdnsservers"), service.to_owned()];
+        if previous.is_empty() {
+            args.push(String::from("empty"));
+        } else {
+            args.extend(previous.iter().cloned());
+        }
+        let _ = run(runner, "networksetup", &args);
+    }
+}
+
+fn primary_macos_service(runner: &dyn CommandRunner) -> Option<String> {
+    let route_out = runner
+        .run("route", &strings(&["-n", "get", "-inet", "default"]))
+        .ok()
+        .filter(|o| o.success)?;
+    let iface = BsdRoute::parse(&route_out.stdout)?.interface?;
+    let order = runner
+        .run("networksetup", &strings(&["-listnetworkserviceorder"]))
+        .ok()
+        .filter(|o| o.success)?;
+    parse_macos_service_for_device(&order.stdout, &iface)
+}
+
+fn parse_macos_service_for_device(text: &str, device: &str) -> Option<String> {
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((_, rest)) = trimmed.split_once(") ") {
+            if trimmed.starts_with('(') {
+                current = Some(rest.trim().to_owned());
+                continue;
+            }
+        }
+        if let Some(dev_part) = trimmed.split("Device: ").nth(1) {
+            let dev = dev_part.trim_end_matches(')').trim();
+            if dev == device {
+                return current;
+            }
+        }
+    }
+    None
+}
+
+fn macos_dns_servers(service: &str, runner: &dyn CommandRunner) -> Vec<String> {
+    let Ok(output) = runner.run("networksetup", &strings(&["-getdnsservers", service])) else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -1107,12 +1608,23 @@ mod tests {
                     stderr: String::new(),
                 });
             }
-            if matches!(args.get(1).map(String::as_str), Some("get" | "show")) {
-                let target = args.last().cloned().unwrap_or_default();
+            if matches!(args.get(1).map(String::as_str), Some("get" | "show"))
+                || (args.first().map(String::as_str) == Some("-6")
+                    && args.get(2).map(String::as_str) == Some("show"))
+            {
+                let key = if args.first().map(String::as_str) == Some("-6") {
+                    String::from("-6 show")
+                } else {
+                    args.last().cloned().unwrap_or_default()
+                };
                 let answer = self
                     .lookups
                     .iter()
-                    .find(|(address, _)| *address == target)
+                    .find(|(address, _)| *address == key)
+                    .or_else(|| {
+                        let target = args.last().cloned().unwrap_or_default();
+                        self.lookups.iter().find(|(address, _)| *address == target)
+                    })
                     .map(|(_, answer)| *answer);
                 return Ok(CommandOutput {
                     success: answer.is_some(),
@@ -1171,8 +1683,8 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        // Leftovers of an earlier run are cleared first.
-        assert_eq!(take(&recorder).len(), 3);
+        // Leftovers of an earlier run are cleared first (4 IPv6 + 3 IPv4).
+        assert_eq!(take(&recorder).len(), 7);
         rules.set(false, &[], &recorder);
         assert!(take(&recorder).is_empty());
         rules.set(true, &[], &recorder);
@@ -1182,6 +1694,10 @@ mod tests {
                 "ip route replace default dev latchet0 table 19540",
                 "ip rule add pref 32700 table main suppress_prefixlength 0",
                 "ip rule add pref 32710 not fwmark 0x4c54 table 19540",
+                "ip -6 route replace blackhole 2000::/3 table 19540",
+                "ip -6 rule add pref 32700 to fd00::/8 table main",
+                "ip -6 rule add pref 32701 to fe80::/10 table main",
+                "ip -6 rule add pref 32710 to 2000::/3 not fwmark 0x4c54 table 19540",
             ]
         );
         assert!(rules.installed());
@@ -1191,6 +1707,10 @@ mod tests {
         assert_eq!(
             take(&recorder),
             [
+                "ip -6 rule del pref 32710 table 19540",
+                "ip -6 rule del pref 32701 to fe80::/10 table main",
+                "ip -6 rule del pref 32700 to fd00::/8 table main",
+                "ip -6 route del blackhole 2000::/3 table 19540",
                 "ip rule del pref 32710 table 19540",
                 "ip rule del pref 32700 table main suppress_prefixlength 0",
                 "ip route del default dev latchet0 table 19540",
@@ -1231,18 +1751,19 @@ mod tests {
             ]
         );
         assert!(calls[4].starts_with("ip rule add pref 32710"));
-        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls.len(), 9, "{calls:?}");
         rules.set(false, &[], &recorder);
         let calls = take(&recorder);
-        assert!(calls[0].starts_with("ip rule del pref 32710"));
+        assert!(calls[0].starts_with("ip -6 rule del pref 32710"));
+        assert!(calls[4].starts_with("ip rule del pref 32710"));
         assert_eq!(
-            calls[1..3],
+            calls[5..7],
             [
                 "ip rule del pref 32705 from 192.0.2.7 table main",
                 "ip rule del pref 32705 from 198.51.100.8 table main",
             ]
         );
-        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls.len(), 9, "{calls:?}");
     }
 
     /// A new lease or a second address gets its rule while the exit is on, and
@@ -1334,7 +1855,7 @@ mod tests {
         rules.set(true, &[], &recorder);
         let calls = take(&recorder);
         assert!(!rules.installed());
-        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls.len(), 10, "{calls:?}");
         assert!(calls[3..].iter().all(|line| line.contains(" del ")));
     }
 
@@ -1376,11 +1897,12 @@ mod tests {
                 "route -n add -inet -host 203.0.113.7 172.20.10.1",
                 "route -n add -inet -net 0.0.0.0/1 -interface utun5",
                 "route -n add -inet -net 128.0.0.0/1 -interface utun5",
+                "route -n add -inet6 -net 2000::/3 ::1 -reject",
             ]
         );
         assert_eq!(
             std::fs::read_to_string(&record).expect("record"),
-            "device utun5\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
+            "device utun5\nipv6-block 2000::/3\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
         );
         // A relay that left the map loses its host route.
         rules.set(true, &transport[..2], &recorder);
@@ -1393,6 +1915,7 @@ mod tests {
         assert_eq!(
             take(&recorder),
             [
+                "route -n delete -inet6 -net 2000::/3",
                 "route -n delete -inet -net 0.0.0.0/1 -interface utun5",
                 "route -n delete -inet -net 128.0.0.0/1 -interface utun5",
                 "route -n delete -inet -host 10.9.120.103 172.20.10.1",
@@ -1472,7 +1995,7 @@ mod tests {
             record_path("stale"),
             &recorder,
         );
-        assert_eq!(take(&recorder).len(), 3);
+        assert_eq!(take(&recorder).len(), 7);
         rules.set(true, &[], &recorder);
         assert!(rules.installed());
     }
@@ -1498,14 +2021,14 @@ mod tests {
         let _ = std::fs::remove_file(&record);
     }
 
-    /// The host routes outlive a crash; the next start removes what the record
-    /// of the previous run lists, and nothing else.
+    /// The host routes and IPv6 block route outlive a crash; the next start
+    /// removes what the record of the previous run lists, and nothing else.
     #[test]
     fn macos_removes_the_recorded_routes_of_a_crashed_run() {
         let record = record_path("crash");
         std::fs::write(
             &record,
-            "10.9.120.103 gateway 172.20.10.1\n198.51.100.4 interface en0\nnonsense\n",
+            "device utun7\nipv6-block 2000::/3\n10.9.120.103 gateway 172.20.10.1\n198.51.100.4 interface en0\nnonsense\n",
         )
         .expect("record");
         let recorder = Recorder::default();
@@ -1514,6 +2037,7 @@ mod tests {
         assert_eq!(
             take(&recorder),
             [
+                "route -n delete -inet6 -net 2000::/3",
                 "route -n delete -inet -host 10.9.120.103 172.20.10.1",
                 "route -n delete -inet -host 198.51.100.4 -interface en0",
             ]
@@ -1614,8 +2138,14 @@ mod tests {
 
     fn mac_exit(tag: &str, wanted: bool, recorder: &Recorder) -> ExitNode {
         ExitNode {
-            switch: Arc::new(ExitSwitch::new(wanted)),
+            switch: Arc::new(ExitSwitch::new(wanted, None)),
             rules: ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
+            dns: ExitDnsOverride::new(
+                RouteTool::Bsd,
+                "utun5",
+                record_path("resolv"),
+                record_path("dns"),
+            ),
         }
     }
 
@@ -1635,10 +2165,11 @@ mod tests {
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
-        switch.wanted.send_replace(true);
+        switch.config.send_modify(|cfg| cfg.wanted = true);
         exit.check(&map, Vec::new, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
-        assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
+        // Two IPv4 halves (0.0.0.0/1, 128.0.0.0/1) plus the IPv6 2000::/3 reject route.
+        assert_eq!(recorder.halves.lock().expect("lock").len(), 3);
 
         let without = latchet_tun::dns::block_fixture().2;
         exit.apply(&without, Vec::new, &recorder);
@@ -1647,7 +2178,7 @@ mod tests {
         exit.apply(&map, Vec::new, &recorder);
         assert!(switch.outcome().installed);
 
-        switch.wanted.send_replace(false);
+        switch.config.send_modify(|cfg| cfg.wanted = false);
         exit.check(&map, Vec::new, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
@@ -1659,8 +2190,14 @@ mod tests {
     fn linux_without_the_mark_installs_nothing() {
         let recorder = Recorder::default();
         let mut exit = ExitNode {
-            switch: Arc::new(ExitSwitch::new(true)),
+            switch: Arc::new(ExitSwitch::new(true, None)),
             rules: linux(&recorder, 0x4c54),
+            dns: ExitDnsOverride::new(
+                RouteTool::Ip,
+                "latchet0",
+                record_path("resolv"),
+                record_path("dns"),
+            ),
         };
         take(&recorder);
         exit.apply(&exit_map(), Vec::new, &recorder);
@@ -1700,9 +2237,10 @@ mod tests {
     /// systemd-networkd removes rules it did not add when it restarts.
     #[test]
     fn linux_adds_rules_again_that_another_program_removed() {
-        let there = "0:\tfrom all lookup local\n32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n";
+        let v4_there = "0:\tfrom all lookup local\n32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n";
+        let v6_there = "0:\tfrom all lookup local\n32700:\tfrom all to fd00::/8 lookup main\n32701:\tfrom all to fe80::/10 lookup main\n32710:\tnot from all to 2000::/3 fwmark 0x4c54 lookup 19540\n";
         let mut recorder = Recorder {
-            lookups: vec![("default", ""), ("show", there)],
+            lookups: vec![("default", ""), ("show", v4_there), ("-6 show", v6_there)],
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
@@ -1712,12 +2250,23 @@ mod tests {
         rules.set(true, &[], &recorder);
         assert!(take(&recorder).is_empty());
 
+        // Removing IPv4 rules marks stale.
         recorder.lookups[1].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
         assert!(rules.stale(&[], &recorder));
         rules.set(true, &[], &recorder);
         assert!(rules.installed());
         assert!(take(&recorder).contains(&String::from(
             "ip rule add pref 32710 not fwmark 0x4c54 table 19540"
+        )));
+
+        // Restoring IPv4 but removing IPv6 rules also marks stale and reinstalls.
+        recorder.lookups[1].1 = v4_there;
+        recorder.lookups[2].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
+        assert!(rules.stale(&[], &recorder));
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(take(&recorder).contains(&String::from(
+            "ip -6 rule add pref 32710 to 2000::/3 not fwmark 0x4c54 table 19540"
         )));
     }
 
@@ -1781,5 +2330,108 @@ mod tests {
         assert!(!is_public(Ipv4Addr::new(100, 100, 1, 4)));
         assert!(!is_public(Ipv4Addr::new(169, 254, 1, 4)));
         assert!(!is_public(Ipv4Addr::new(10, 0, 0, 1)));
+    }
+
+    #[test]
+    fn macos_a_failed_ipv6_block_rolls_back_the_halves() {
+        let record = record_path("v6fail");
+        let recorder = Recorder {
+            fail_on: Some("add -inet6 -net 2000::/3"),
+            lookups: vec![("default", DEFAULT_ROUTE), ("10.9.120.103", VIA_DEFAULT)],
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        rules.set(true, &[Ipv4Addr::new(10, 9, 120, 103)], &recorder);
+        assert!(!rules.installed());
+        assert!(rules.problem.expect("reason").contains("2000::/3"));
+        assert!(recorder.halves.lock().expect("lock").is_empty());
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn exit_dns_override_backs_up_and_restores_plain_resolv_conf() {
+        let resolv = record_path("exit-dns-resolv");
+        let record = record_path("exit-dns-bak");
+        let original = "search corp.example\nnameserver 192.168.1.1\n";
+        std::fs::write(&resolv, original).expect("write original");
+        let recorder = Recorder::default();
+        let mut dns =
+            ExitDnsOverride::new(RouteTool::Ip, "latchet0", resolv.clone(), record.clone());
+        dns.apply(Ipv4Addr::new(1, 1, 1, 1), &recorder);
+        assert_eq!(dns.active(), Some(Ipv4Addr::new(1, 1, 1, 1)));
+        let updated = std::fs::read_to_string(&resolv).expect("updated");
+        assert!(updated.contains(EXIT_DNS_MARKER));
+        assert!(updated.contains("nameserver 1.1.1.1"));
+        assert!(updated.contains("search corp.example"));
+        assert!(!updated.contains("192.168.1.1"));
+
+        dns.remove(&recorder);
+        assert_eq!(dns.active(), None);
+        assert_eq!(
+            std::fs::read_to_string(&resolv).expect("restored"),
+            original
+        );
+        assert!(!record.exists());
+        let _ = std::fs::remove_file(&resolv);
+    }
+
+    #[test]
+    fn exit_dns_override_uses_resolvectl_for_systemd_resolved() {
+        let resolv = record_path("exit-dns-stub");
+        let record = record_path("exit-dns-stub-rec");
+        std::fs::write(&resolv, "nameserver 127.0.0.53\n").expect("write stub");
+        let recorder = Recorder::default();
+        let mut dns =
+            ExitDnsOverride::new(RouteTool::Ip, "latchet0", resolv.clone(), record.clone());
+        dns.apply(Ipv4Addr::new(9, 9, 9, 9), &recorder);
+        assert_eq!(dns.active(), Some(Ipv4Addr::new(9, 9, 9, 9)));
+        assert_eq!(
+            take(&recorder),
+            [
+                "resolvectl dns latchet0 9.9.9.9",
+                "resolvectl default-route latchet0 true",
+                "resolvectl domain latchet0 ~.",
+            ]
+        );
+        dns.remove(&recorder);
+        assert_eq!(
+            take(&recorder),
+            [
+                "resolvectl default-route latchet0 false",
+                "resolvectl revert latchet0",
+            ]
+        );
+        assert!(!record.exists());
+        let _ = std::fs::remove_file(&resolv);
+    }
+
+    #[test]
+    fn exit_dns_override_recovers_after_crash_only_if_marker_present() {
+        let resolv = record_path("exit-dns-crash-resolv");
+        let record = record_path("exit-dns-crash-bak");
+        let original = "nameserver 192.168.1.1\n";
+        std::fs::write(&record, original).expect("backup");
+        std::fs::write(&resolv, format!("{EXIT_DNS_MARKER}\nnameserver 1.1.1.1\n"))
+            .expect("marked");
+        let recorder = Recorder::default();
+        let mut dns =
+            ExitDnsOverride::new(RouteTool::Ip, "latchet0", resolv.clone(), record.clone());
+        dns.recover(&recorder);
+        assert_eq!(
+            std::fs::read_to_string(&resolv).expect("restored"),
+            original
+        );
+        assert!(!record.exists());
+
+        // If user edited resolv.conf after crash, leave their edits intact.
+        std::fs::write(&record, original).expect("backup2");
+        std::fs::write(&resolv, "nameserver 8.8.8.8\n").expect("user edit");
+        dns.recover(&recorder);
+        assert_eq!(
+            std::fs::read_to_string(&resolv).expect("kept"),
+            "nameserver 8.8.8.8\n"
+        );
+        assert!(!record.exists());
+        let _ = std::fs::remove_file(&resolv);
     }
 }

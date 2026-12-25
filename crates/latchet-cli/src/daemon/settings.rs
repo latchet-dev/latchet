@@ -8,7 +8,7 @@
 //! refuses to change a declared setting, so there is one answer to which
 //! value is in force.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use latchet_core::state::NodePreferences;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -22,6 +22,7 @@ pub const NAMES: &[&str] = &[
     "router",
     "tun",
     "exit-node",
+    "exit-dns",
     "gateway",
     "local-proxy",
     "relay",
@@ -52,6 +53,9 @@ pub struct SettingsView {
     /// offers one.
     #[serde(default)]
     pub exit_node: bool,
+    /// Optional public IPv4 DNS server forced through the exit tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dns: Option<String>,
     /// The node serves public ingress entries.
     pub gateway: bool,
     /// Address of the local proxy, when it runs.
@@ -75,6 +79,7 @@ impl Default for SettingsView {
             router: false,
             tun: false,
             exit_node: false,
+            exit_dns: None,
             gateway: false,
             local_proxy: None,
             relay: true,
@@ -93,6 +98,9 @@ pub enum Change {
     Tun(bool),
     /// Send this machine's traffic through an exit node.
     ExitNode(bool),
+    /// Force DNS through the exit tunnel using a user-chosen public IPv4 server,
+    /// or disable the override.
+    ExitDns(Option<Ipv4Addr>),
     /// Switch the public ingress gateway.
     Gateway(bool),
     /// Serve the local proxy on this address, or stop it.
@@ -108,6 +116,7 @@ impl Change {
             Change::Router(_) => "router",
             Change::Tun(_) => "tun",
             Change::ExitNode(_) => "exit-node",
+            Change::ExitDns(_) => "exit-dns",
             Change::Gateway(_) => "gateway",
             Change::LocalProxy(_) => "local-proxy",
             Change::Relay(_) => "relay",
@@ -129,6 +138,28 @@ impl Change {
             "router" => Ok(Change::Router(switch()?)),
             "tun" => Ok(Change::Tun(switch()?)),
             "exit-node" => Ok(Change::ExitNode(switch()?)),
+            "exit-dns" => match params.value.as_str() {
+                "off" => Ok(Change::ExitDns(None)),
+                other => {
+                    let ip: Ipv4Addr = other.parse().map_err(|_| {
+                        ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            format!("{other} is not off or a public IPv4 address."),
+                        )
+                        .with_hint("Run latchet set exit-dns 1.1.1.1, or off.")
+                    })?;
+                    if !crate::sys::tun_bridge::exit::is_public_ipv4(ip) {
+                        return Err(ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "{ip} is not a public IPv4 address; a local address bypasses the exit node."
+                            ),
+                        )
+                        .with_hint("Pick a public IPv4 DNS server, such as 1.1.1.1 or 9.9.9.9, or run latchet set exit-dns off."));
+                    }
+                    Ok(Change::ExitDns(Some(ip)))
+                }
+            },
             "gateway" => Ok(Change::Gateway(switch()?)),
             "local-proxy" => match params.value.as_str() {
                 "off" => Ok(Change::LocalProxy(None)),
@@ -157,6 +188,7 @@ impl Change {
             Change::Router(on) => preferences.router = on,
             Change::Tun(on) => preferences.tun = on,
             Change::ExitNode(on) => preferences.exit_node = on,
+            Change::ExitDns(dns) => preferences.exit_dns = dns,
             Change::Gateway(on) => preferences.gateway = on,
             Change::LocalProxy(addr) => preferences.local_proxy = addr,
             Change::Relay(on) => preferences.relay = Some(on),
@@ -223,6 +255,9 @@ pub fn with_saved(options: &UpOptions, saved: &NodePreferences) -> UpOptions {
         effective.dns = true;
     }
     effective.exit_node |= saved.exit_node;
+    if effective.exit_dns.is_none() {
+        effective.exit_dns = saved.exit_dns;
+    }
     effective.gateway |= saved.gateway;
     effective
 }
@@ -241,12 +276,36 @@ mod tests {
     #[test]
     fn every_setting_takes_on_and_off() {
         for name in NAMES {
+            if *name == "exit-dns" {
+                let ip = Change::parse(&params(name, "1.1.1.1")).expect("public ip");
+                let off = Change::parse(&params(name, "off")).expect("off");
+                assert_eq!(ip.name(), *name);
+                assert_eq!(off.name(), *name);
+                assert_ne!(ip, off);
+                continue;
+            }
             let on = Change::parse(&params(name, "on")).expect("on");
             let off = Change::parse(&params(name, "off")).expect("off");
             assert_eq!(on.name(), *name);
             assert_eq!(off.name(), *name);
             assert_ne!(on, off);
         }
+    }
+
+    #[test]
+    fn exit_dns_requires_a_public_ipv4_address_or_off() {
+        assert_eq!(
+            Change::parse(&params("exit-dns", "1.1.1.1")).expect("public"),
+            Change::ExitDns(Some(Ipv4Addr::new(1, 1, 1, 1)))
+        );
+        assert_eq!(
+            Change::parse(&params("exit-dns", "off")).expect("off"),
+            Change::ExitDns(None)
+        );
+        assert!(Change::parse(&params("exit-dns", "192.168.1.1")).is_err());
+        assert!(Change::parse(&params("exit-dns", "127.0.0.53")).is_err());
+        assert!(Change::parse(&params("exit-dns", "100.64.0.1")).is_err());
+        assert!(Change::parse(&params("exit-dns", "on")).is_err());
     }
 
     #[test]
@@ -264,7 +323,7 @@ mod tests {
         let error = Change::parse(&params("exit", "on")).expect_err("unknown");
         assert!(error
             .hint
-            .contains("router, tun, exit-node, gateway, local-proxy, relay"));
+            .contains("router, tun, exit-node, exit-dns, gateway, local-proxy, relay"));
         assert!(Change::parse(&params("tun", "yes")).is_err());
         assert!(Change::parse(&params("relay", "maybe")).is_err());
     }
@@ -281,5 +340,8 @@ mod tests {
         let after = Change::ExitNode(true).applied_to(before);
         assert!(after.router && after.exit_node && !after.tun);
         assert!(!Change::ExitNode(false).applied_to(after).exit_node);
+        let after = Change::ExitDns(Some(Ipv4Addr::new(1, 1, 1, 1))).applied_to(before);
+        assert_eq!(after.exit_dns, Some(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(Change::ExitDns(None).applied_to(after).exit_dns, None);
     }
 }
