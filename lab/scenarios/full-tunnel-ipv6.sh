@@ -82,6 +82,14 @@ stop_client() {
 client_lan_if=""
 router_lan_if=""
 router_wan_if=""
+v6_sysctls_set=false
+
+set_container_sysctls() {
+    local container="$1"
+    shift
+    docker run --rm --privileged --network "container:$container" "$LATCHET_LAB_IMAGE" \
+        sysctl -qw "$@"
+}
 
 remove_v6_setup() {
     client sh -c "
@@ -95,6 +103,16 @@ remove_v6_setup() {
         [ -n '$router_lan_if' ] && ip -6 addr del $ROUTER_LAN_IP6/64 dev '$router_lan_if' >/dev/null 2>&1
         [ -n '$router_wan_if' ] && ip -6 addr del $ROUTER_WAN_IP6/64 dev '$router_wan_if' >/dev/null 2>&1
         true" >/dev/null 2>&1 || true
+    if [ "$v6_sysctls_set" = true ]; then
+        [ -n "$client_lan_if" ] && set_container_sysctls "$(lab_container node_a)" \
+            "net.ipv6.conf.${client_lan_if}.disable_ipv6=1" >/dev/null 2>&1 || true
+        if [ -n "$router_lan_if" ] && [ -n "$router_wan_if" ]; then
+            set_container_sysctls "$(lab_container router_a)" \
+                "net.ipv6.conf.${router_lan_if}.disable_ipv6=1" \
+                "net.ipv6.conf.${router_wan_if}.disable_ipv6=1" \
+                "net.ipv6.conf.all.forwarding=0" >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 cleanup() {
@@ -193,8 +211,29 @@ router_lan_if="$(lab_compose exec -T router_a ip -o -4 addr show | awk -v ip="${
 router_wan_if="$(lab_compose exec -T router_a ip -o -4 addr show | awk -v ip="${LAB_NET_WAN}.10/" 'index($0, ip) {print $2; exit}' | tr -d '\r')"
 pub_wan_if="$(docker exec "$PUBLIC_HOST" ip -o -4 addr show | awk -v ip="$PUBLIC_HOST_IP/" 'index($0, ip) {print $2; exit}' | tr -d '\r')"
 
+# Docker disables IPv6 on interfaces of IPv4-only networks and mounts /proc/sys
+# read-only inside non-privileged containers, so enable IPv6 and router_a
+# forwarding in each container's network namespace without touching compose.yml.
+v6_sysctls_set=true
+if ! set_container_sysctls "$(lab_container node_a)" \
+        net.ipv6.conf.all.disable_ipv6=0 \
+        net.ipv6.conf.default.disable_ipv6=0 \
+        "net.ipv6.conf.${client_lan_if}.disable_ipv6=0" \
+    || ! set_container_sysctls "$(lab_container router_a)" \
+        net.ipv6.conf.all.disable_ipv6=0 \
+        net.ipv6.conf.default.disable_ipv6=0 \
+        "net.ipv6.conf.${router_lan_if}.disable_ipv6=0" \
+        "net.ipv6.conf.${router_wan_if}.disable_ipv6=0" \
+        net.ipv6.conf.all.forwarding=1 \
+    || ! set_container_sysctls "$PUBLIC_HOST" \
+        net.ipv6.conf.all.disable_ipv6=0 \
+        net.ipv6.conf.default.disable_ipv6=0 \
+        "net.ipv6.conf.${pub_wan_if}.disable_ipv6=0"; then
+    fail_step "baseline-v6" "could not enable IPv6 sysctls in lab container network namespaces"
+    exit 1
+fi
+
 client sh -c "
-    sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.${client_lan_if}.disable_ipv6=0
     ip -6 addr replace $CLIENT_IP6/64 dev $client_lan_if nodad
     ip -6 route replace default via $ROUTER_LAN_IP6 dev $client_lan_if
     ip link add ftvpn6 type dummy && ip link set ftvpn6 up
@@ -202,9 +241,6 @@ client sh -c "
     ip -6 route replace $VPN_NET6 dev ftvpn6
 "
 lab_compose exec -T router_a sh -c "
-    sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
-        net.ipv6.conf.${router_lan_if}.disable_ipv6=0 net.ipv6.conf.${router_wan_if}.disable_ipv6=0 \
-        net.ipv6.conf.all.forwarding=1
     ip -6 addr replace $ROUTER_LAN_IP6/64 dev $router_lan_if nodad
     ip -6 addr replace $ROUTER_WAN_IP6/64 dev $router_wan_if nodad
     ip -6 route replace $PUBLIC_IP6/128 via $PUBLIC_WAN_IP6 dev $router_wan_if
@@ -212,7 +248,6 @@ lab_compose exec -T router_a sh -c "
 "
 lab_compose exec -T router_d ip route replace "$PUBLIC_IP4/32" via "$PUBLIC_HOST_IP"
 docker exec "$PUBLIC_HOST" sh -c "
-    sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.${pub_wan_if}.disable_ipv6=0
     ip addr replace $PUBLIC_IP4/32 dev lo
     ip -6 addr replace $PUBLIC_WAN_IP6/64 dev $pub_wan_if nodad
     ip -6 addr replace $PUBLIC_IP6/128 dev lo nodad
@@ -289,7 +324,8 @@ base_in="$(docker exec "$PUBLIC_HOST" curl -6 --interface "$PUBLIC_IP6" -sS -m 5
 if [ "$base_tcp" = "$CLIENT_IP6" ] && [ "$base_udp" = "$CLIENT_IP6" ] && [ "$base_in" = "incoming-ok:$PUBLIC_IP6" ]; then
     pass_step "baseline-v6"
 else
-    fail_step "baseline-v6" "tcp=[$base_tcp] udp=[$base_udp] incoming=[$base_in]"
+    fail_step "baseline-v6" "no working IPv6 baseline before exit-node (tcp=[$base_tcp] udp=[$base_udp] incoming=[$base_in]); stopping"
+    exit 1
 fi
 
 # --- Start exit router and apply exit route policy ---------------------------

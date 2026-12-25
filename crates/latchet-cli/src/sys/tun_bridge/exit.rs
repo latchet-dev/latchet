@@ -591,6 +591,17 @@ impl ExitRules {
         self.follow_family(Family::V4, runner);
         if self.ipv6_installed {
             self.follow_family(Family::V6, runner);
+        } else {
+            self.retry_ipv6(runner);
+        }
+    }
+
+    fn retry_ipv6(&mut self, runner: &dyn CommandRunner) {
+        if self.install_family(Family::V6, runner, true).is_ok() && self.ipv6_installed {
+            info!(
+                device = %self.device,
+                "IPv6 exit routing is now installed"
+            );
         }
     }
 
@@ -641,11 +652,11 @@ impl ExitRules {
     }
 
     fn install_policy(&mut self, runner: &dyn CommandRunner) {
-        if let Err(problem) = self.install_family(Family::V4, runner) {
+        if let Err(problem) = self.install_family(Family::V4, runner, false) {
             self.fail(problem);
             return;
         }
-        if let Err(problem) = self.install_family(Family::V6, runner) {
+        if let Err(problem) = self.install_family(Family::V6, runner, false) {
             warn!(%problem, "IPv6 exit routing could not be installed; keeping IPv4 exit active");
         }
         self.installed = true;
@@ -657,11 +668,18 @@ impl ExitRules {
         );
     }
 
-    fn install_family(&mut self, family: Family, runner: &dyn CommandRunner) -> Result<(), String> {
+    fn install_family(
+        &mut self,
+        family: Family,
+        runner: &dyn CommandRunner,
+        quiet: bool,
+    ) -> Result<(), String> {
         let sources = match host_sources(family, &self.device, runner) {
             Ok(sources) => sources,
             Err(error) if family == Family::V6 && is_ipv6_unsupported(&error) => {
-                info!(%error, "IPv6 is unavailable in this kernel; skipping IPv6 exit rules");
+                if !quiet {
+                    info!(%error, "IPv6 is unavailable in this kernel; skipping IPv6 exit rules");
+                }
                 self.ipv6_installed = false;
                 return Ok(());
             }
@@ -676,11 +694,20 @@ impl ExitRules {
             }
         };
         *self.sources_mut(family) = sources;
-        for args in self.add_commands(family) {
+        for (index, args) in self.add_commands(family).into_iter().enumerate() {
             if let Err(error) = run(runner, "ip", &args) {
-                self.remove_family(family, runner);
+                if index > 0 {
+                    self.remove_family(family, runner);
+                } else {
+                    self.sources_mut(family).clear();
+                    if family == Family::V6 {
+                        self.ipv6_installed = false;
+                    }
+                }
                 if family == Family::V6 && is_ipv6_unsupported(&error) {
-                    info!(%error, "IPv6 policy routing is unavailable in this kernel; skipping IPv6 exit rules");
+                    if !quiet {
+                        info!(%error, "IPv6 policy routing is unavailable in this kernel; skipping IPv6 exit rules");
+                    }
                     return Ok(());
                 }
                 return Err(format!(
@@ -1889,6 +1916,60 @@ mod tests {
             view.reason.as_deref().unwrap_or_default().contains("eth0"),
             "{:?}",
             view.reason
+        );
+    }
+
+    /// If IPv6 is disabled when the exit node starts and is enabled later, the
+    /// next periodic check installs the IPv6 route and rules without requiring
+    /// a daemon restart.
+    #[test]
+    fn ipv6_enabled_later_is_installed_on_periodic_check() {
+        let mut recorder = Recorder {
+            lookups: vec![
+                ("default", ""),
+                (
+                    "show",
+                    "32700:\tfrom all lookup main suppress_prefixlength 0\n32710:\tnot from all fwmark 0x4c54 lookup 19540\n",
+                ),
+                ("19540", "default dev latchet0 scope link \n"),
+            ],
+            v6_lookups: vec![
+                ("default", "default via fe80::1 dev eth0 proto ra metric 100\n"),
+                (
+                    "eth0",
+                    "2: eth0: <BROADCAST,UP> mtu 1500\n    inet6 2001:db8:1::20/64 scope global\n",
+                ),
+            ],
+            fail_on: Some("-6 route replace"),
+            fail_stderr: Some("Error: IPv6 is disabled on nexthop device."),
+            ..Recorder::default()
+        };
+        let mut rules = linux(&recorder, 0x4c54);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        take(&recorder);
+
+        // Periodic check while IPv6 is still disabled leaves IPv4 untouched.
+        rules.follow_addresses(&recorder);
+        assert!(!rules.ipv6_installed);
+        let calls = take(&recorder);
+        assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
+        assert!(!calls.iter().any(|c| c.starts_with("ip -6 rule del")));
+
+        // IPv6 is enabled on the host/TUN: the next periodic check installs it.
+        recorder.fail_on = None;
+        recorder.fail_stderr = None;
+        rules.follow_addresses(&recorder);
+        assert!(rules.ipv6_installed);
+        assert_eq!(
+            take(&recorder),
+            [
+                "ip -6 route replace default dev latchet0 table 19540",
+                "ip -6 rule add pref 32700 table main suppress_prefixlength 0",
+                "ip -6 rule add pref 32705 from 2001:db8:1::20 table main",
+                "ip -6 rule add pref 32710 not fwmark 0x4c54 table 19540",
+            ]
         );
     }
 
