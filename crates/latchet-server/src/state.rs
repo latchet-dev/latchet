@@ -12379,6 +12379,21 @@ mod tests {
             .expect("node outside the over-limit pair must still get its map");
         assert_eq!(other_map.peers.len(), 2);
 
+        // The affected nodes get a map they can read, or they would drop the
+        // connection and come back for the same map without end.
+        for affected in [key(1), key(2)] {
+            let map = reopened.netmap_for(affected).expect("affected map");
+            let text = serde_json::to_vec(&map).expect("encode");
+            let read: Netmap = serde_json::from_slice(&text).expect("a node reads its map");
+            assert_eq!(read.peers.len(), 2);
+            let ports: Vec<usize> = read
+                .peers
+                .iter()
+                .map(|peer| peer.allow_in.len().max(peer.allow_out.len()))
+                .collect();
+            assert!(ports.contains(&256), "the pair keeps what fits: {ports:?}");
+        }
+
         // A corrected policy can be proposed and applied to replace the stored one.
         let fix = reopened
             .propose(corrected_json.as_bytes())
