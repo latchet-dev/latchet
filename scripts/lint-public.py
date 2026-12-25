@@ -790,6 +790,83 @@ def prebuilt_errors(root, names):
         yield "lib/SOURCE: missing next to lib/SHA256SUMS"
 
 
+API_PARITY_DOC = "docs/api-parity.md"
+API_PARITY_COLUMNS = {
+    "Rust": "agent-kit/skills/latchet/reference/api-rust.md",
+    "Python": "agent-kit/skills/latchet/reference/api-python.md",
+    "Node.js": "agent-kit/skills/latchet/reference/api-node.md",
+    "Go": "agent-kit/skills/latchet/reference/api-go.md",
+    "Kotlin": "agent-kit/skills/latchet/reference/api-kotlin.md",
+    "Swift": "agent-kit/skills/latchet/reference/api-swift.md",
+}
+
+
+def _parity_identifiers(cell):
+    stripped = cell.strip()
+    if not stripped or stripped.lower().startswith("not available"):
+        return []
+    result = []
+    for raw in re.findall(r"\x60([^\x60]+)\x60", stripped):
+        parts = raw.split("...") if "..." in raw else [raw]
+        for part in parts:
+            ident = re.sub(r"\([^)]*\)$", "", part.strip())
+            ident = ident.rsplit("::", 1)[-1].rsplit(".", 1)[-1].strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                result.append((raw, ident))
+    return result
+
+
+def api_parity_errors(root):
+    parity_path = root / API_PARITY_DOC
+    if not parity_path.is_file():
+        return
+    in_names = False
+    col_idx = {}
+    rows = []
+    for line_no, line in markdown_lines(parity_path.read_text(encoding="utf-8")):
+        heading = HEADING.match(line)
+        if heading:
+            level = len(line.lstrip()) - len(line.lstrip().lstrip("#"))
+            if not in_names and level == 2 and heading[1].strip() == "Names":
+                in_names = True
+                continue
+            if in_names and level <= 2:
+                break
+        if not in_names:
+            continue
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if col_idx:
+                break
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not col_idx:
+            col_idx = {name: i for i, name in enumerate(cells) if name in API_PARITY_COLUMNS}
+            continue
+        if all(set(cell) <= {"-", ":", " "} for cell in cells):
+            continue
+        rows.append((line_no, cells))
+
+    ref_texts = {}
+    for lang in col_idx:
+        ref_rel = API_PARITY_COLUMNS[lang]
+        ref_path = root / ref_rel
+        if not ref_path.is_file():
+            yield f"{ref_rel}: missing SDK reference file listed in {API_PARITY_DOC}"
+        else:
+            ref_texts[ref_rel] = ref_path.read_text(encoding="utf-8")
+
+    for line_no, cells in rows:
+        for lang, idx in col_idx.items():
+            ref_rel = API_PARITY_COLUMNS[lang]
+            if ref_rel not in ref_texts or idx >= len(cells):
+                continue
+            text = ref_texts[ref_rel]
+            for raw, ident in _parity_identifiers(cells[idx]):
+                if not re.search(rf"\b{re.escape(ident)}\b", text):
+                    yield f"{ref_rel}: missing {lang} API symbol `{raw}` listed in {API_PARITY_DOC}:{line_no}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--static", action="store_true", help="used by the shell wrapper to skip external tools")
@@ -801,6 +878,7 @@ def main():
         errors = list(content_errors(root, text)) + site_errors(root)
         errors += list(prebuilt_errors(root, set(public)))
         errors += list(link_errors(root, {name: name for name in public}, generated=()))
+        errors += list(api_parity_errors(root))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1

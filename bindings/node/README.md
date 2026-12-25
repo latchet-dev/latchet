@@ -161,7 +161,7 @@ Every failure is a `LatchetError` with a stable `code` and a `hint`.
 
 ## Platforms
 
-Prebuilt addons for Linux x64 (glibc and musl) and arm64 (glibc), macOS x64/arm64 and Windows x64/arm64; Node.js 22 or newer. TUN mode
+Prebuilt addons for Linux x64 (glibc and musl), Linux arm64 and riscv64 (glibc), macOS x64/arm64 and Windows x64/arm64; Node.js 22 or newer. TUN mode
 is not part of the Node.js SDK.
 
 ## Limits

@@ -95,6 +95,7 @@ let datagram = try await listener.recvFrom()            // suspends; datagram.da
 try listener.sendTo(datagram.peer, datagram.data)       // reply to that member
 
 let socket = try await node.dialUdp("dns", port: 53)
+let routedUdp = try await node.dialUdpVia(router: "connector1", target: "10.20.0.7", port: 9300)
 try socket.send(query)
 let reply = try await socket.recv(timeout: 5)           // nil once the association ended
 ```
@@ -116,6 +117,7 @@ Pass the minted token to the child through its environment; never log or commit 
 let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
+let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -129,10 +131,17 @@ for try await event in node.events() {
     case .peerChanged: ...
     }
 }
+
+for try await event in node.nativeEvents() {
+    if event.kind == "lagged" {
+        let snapshot = try await node.status()   // events were dropped
+    }
+}
 ```
 
-`events()` polls the node (every second by default) and ends on shutdown or
-task cancellation.
+`events()` ends with the node; `interval` (default `1` second) sets the clock
+jump reported as `.resumed(pausedMs:)`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `try await node.status()`.
 
 ## Mobile
 
