@@ -27,6 +27,9 @@ Two commands answer most questions:
 * `latchet status --json`: shows node state (`control.state` is `connecting`,
   `registered`, `reconnecting`, `paused`, `failed`, or `stopped`).
 
+On the hosted service, <https://status.latchet.dev> shows whether something is down
+on our side.
+
 See [Error codes](spec/errors.md) for the normative code table.
 
 ## Common problems
