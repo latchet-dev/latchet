@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use latchet_core::node::{Node, NodeConfig, NodeStats};
 use latchet_core::state::{self, StateLocation};
 use latchet_proto::discovery::JoinCredential;
@@ -63,6 +63,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        hide = true,
         env = naming::JOIN_TOKEN_ENV,
         value_name = "KEY",
         hide_env_values = true
@@ -101,13 +102,17 @@ pub enum RelayMode {
 }
 
 /// What starts a node: shared by `up` and `login`.
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Debug, Clone, Default, clap::Args)]
 pub struct UpArgs {
     /// Ask the network for this node name.
-    #[arg(long, env = "LATCHET_NAME")]
+    #[arg(long, env = "LATCHET_NAME", help_heading = "Node options")]
     pub name: Option<String>,
+    /// Keep the node key in memory and leave nothing on disk.
+    #[arg(long, help_heading = "Node options")]
+    pub ephemeral: bool,
+
     /// Create a TUN device so local applications reach the network by name.
-    #[arg(long)]
+    #[arg(long, help_heading = "Access and networking")]
     pub tun: bool,
     /// Connect the DNS answerer to the system instead of relying on the hosts file.
     ///
@@ -126,20 +131,11 @@ pub struct UpArgs {
         long,
         value_enum,
         num_args = 0..=1,
-        require_equals = true,
         default_missing_value = "auto",
-        value_name = "MODE"
+        value_name = "MODE",
+        help_heading = "Access and networking"
     )]
     pub dns: Option<DnsMode>,
-    /// Also answer DNS on this local address, for containers on this host.
-    ///
-    /// Needs --dns and the default system-stack mode. Point a container's
-    /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
-    /// same names with the same rules, and passes every other name on to the
-    /// host's name servers, so list only this address. Use the bridge address
-    /// of the containers, for example 172.17.0.1:53.
-    #[arg(long, value_name = "ADDRESS:PORT")]
-    pub dns_listen: Option<std::net::SocketAddrV4>,
     /// Serve a local proxy for browsers and proxy applications on this machine.
     ///
     /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
@@ -161,53 +157,11 @@ pub struct UpArgs {
         env = "LATCHET_LOCAL_PROXY",
         value_name = "ADDRESS:PORT",
         num_args = 0..=1,
-        require_equals = true,
         default_missing_value = crate::config::DEFAULT_LOCAL_PROXY,
-        value_parser = crate::config::parse_local_proxy
+        value_parser = crate::config::parse_local_proxy,
+        help_heading = "Access and networking"
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
-    /// Use the userspace packet stack instead of the default system-stack mode.
-    ///
-    /// Needs --tun. The default rewrites packets so the kernel's own TCP stack
-    /// terminates every flow; this option keeps the userspace stack instead.
-    #[arg(long)]
-    pub tun_userspace: bool,
-    /// Keep the node key in memory and leave nothing on disk.
-    #[arg(long)]
-    pub ephemeral: bool,
-    /// Serve the public ingress entries the network map assigns to this node.
-    #[arg(long)]
-    pub gateway: bool,
-    /// Forward routed requests to external targets, and keep doing so at
-    /// the next start.
-    ///
-    /// Same as latchet set router on. Your consent only: nothing is
-    /// forwarded until an administrator approves a route through this node.
-    #[arg(long)]
-    pub router: bool,
-    /// Limit an ephemeral router to these IPv4 networks, even under a broader route.
-    #[arg(long, requires_all = ["router", "ephemeral"], value_name = "CIDR,...")]
-    pub router_cidrs: Option<String>,
-    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
-    ///
-    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
-    /// `latchet set relay` cannot override it.
-    #[arg(long, env = "LATCHET_RELAY", value_enum, value_name = "on|off")]
-    pub relay: Option<RelayMode>,
-    /// Run the cross-organization mode with the objects in this directory.
-    ///
-    /// Needs --router: the connector judges every routed request against
-    /// the signed authorizations in the directory before its policy route.
-    #[arg(long, value_name = "DIR")]
-    pub cross_org_dir: Option<PathBuf>,
-    /// Mark every socket the daemon opens, so a policy routing rule can keep
-    /// its traffic out of the TUN device (Linux only).
-    ///
-    /// Needs the network administration capability, which TUN mode already
-    /// has. Accepts a decimal or 0x-prefixed number other than zero. Without
-    /// it no socket is marked.
-    #[arg(long, value_name = "MARK", value_parser = parse_mark)]
-    pub bypass_mark: Option<u32>,
     /// Send this machine's traffic through an exit node, and keep doing so at
     /// the next start (Linux and macOS, needs TUN mode).
     ///
@@ -219,47 +173,170 @@ pub struct UpArgs {
     /// 0x4c54; on macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the device and
     /// keeps the control plane, relays and peers on the original gateway. It
     /// removes all of it when the route goes away or it stops. IPv4 only.
-    #[arg(long)]
+    #[arg(long, help_heading = "Access and networking")]
     pub exit_node: bool,
+
+    /// Serve the public ingress entries the network map assigns to this node.
+    #[arg(long, help_heading = "Routing and relay")]
+    pub gateway: bool,
+    /// Forward routed requests to external targets, and keep doing so at
+    /// the next start.
+    ///
+    /// Same as latchet set router on. Your consent only: nothing is
+    /// forwarded until an administrator approves a route through this node.
+    #[arg(long, help_heading = "Routing and relay")]
+    pub router: bool,
+    /// Limit an ephemeral router to these IPv4 networks, even under a broader route.
+    #[arg(
+        long,
+        requires_all = ["router", "ephemeral"],
+        value_name = "CIDR,...",
+        help_heading = "Routing and relay"
+    )]
+    pub router_cidrs: Option<String>,
+    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
+    ///
+    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
+    /// `latchet set relay` cannot override it.
+    #[arg(
+        long,
+        env = "LATCHET_RELAY",
+        value_enum,
+        value_name = "on|off",
+        help_heading = "Routing and relay"
+    )]
+    pub relay: Option<RelayMode>,
+
     /// File path holding the join key; waited on at first start until non-empty.
-    #[arg(long, env = "LATCHET_JOIN_FILE", value_name = "FILE")]
+    #[arg(
+        long,
+        env = "LATCHET_JOIN_FILE",
+        value_name = "FILE",
+        help_heading = "Authentication"
+    )]
     pub join_file: Option<PathBuf>,
+    /// Informational hostname reported during registration instead of the OS hostname.
+    #[arg(
+        long,
+        env = "LATCHET_HOSTNAME",
+        value_name = "HOSTNAME",
+        help_heading = "Authentication"
+    )]
+    pub hostname: Option<String>,
+
     /// Config file with the exposed services, forwards, router role and local proxy.
     ///
     /// Watched for live reloads without restarting the daemon (including
     /// Kubernetes ConfigMap symlink updates).
-    #[arg(long, env = "LATCHET_CONFIG", value_name = "FILE")]
+    #[arg(
+        long,
+        env = "LATCHET_CONFIG",
+        value_name = "FILE",
+        help_heading = "Daemon and declarative config"
+    )]
     pub config: Option<PathBuf>,
     /// Declare an exposed service with the arguments of latchet expose add (repeatable; env splits on `;` or newline).
-    #[arg(long = "expose", env = "LATCHET_EXPOSE", value_name = "SPEC")]
+    #[arg(
+        long = "expose",
+        env = "LATCHET_EXPOSE",
+        value_name = "SPEC",
+        help_heading = "Daemon and declarative config"
+    )]
     pub expose: Vec<String>,
     /// Declare a local forward with the arguments of latchet forward add (repeatable; env splits on `;` or newline).
-    #[arg(long = "forward", env = "LATCHET_FORWARD", value_name = "SPEC")]
+    #[arg(
+        long = "forward",
+        env = "LATCHET_FORWARD",
+        value_name = "SPEC",
+        help_heading = "Daemon and declarative config"
+    )]
     pub forward: Vec<String>,
-    /// Persist node identity and state in a Kubernetes Secret instead of a volume.
-    #[arg(long, env = "LATCHET_STATE_SECRET", value_name = "SECRET")]
-    pub state_secret: Option<String>,
-    /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
-    #[arg(long, env = "LATCHET_STATE_SECRET_NAMESPACE", value_name = "NAMESPACE")]
-    pub state_secret_namespace: Option<String>,
-    /// Informational hostname reported during registration instead of the OS hostname.
-    #[arg(long, env = "LATCHET_HOSTNAME", value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
     /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
     ///
     /// Intended for Kubernetes operator egress proxies that listen on their pod IP
     /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
     /// addresses are refused.
-    #[arg(long, env = "LATCHET_FORWARD_BIND", value_name = "IP", value_parser = parse_forward_bind)]
+    #[arg(
+        long,
+        env = "LATCHET_FORWARD_BIND",
+        value_name = "IP",
+        value_parser = parse_forward_bind,
+        help_heading = "Daemon and declarative config"
+    )]
     pub forward_bind: Option<std::net::IpAddr>,
+    /// Also answer DNS on this local address, for containers on this host.
+    ///
+    /// Needs --dns and the default system-stack mode. Point a container's
+    /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
+    /// same names with the same rules, and passes every other name on to the
+    /// host's name servers, so list only this address. Use the bridge address
+    /// of the containers, for example 172.17.0.1:53.
+    #[arg(
+        long,
+        value_name = "ADDRESS:PORT",
+        help_heading = "Daemon and declarative config"
+    )]
+    pub dns_listen: Option<std::net::SocketAddrV4>,
+    /// Use the userspace packet stack instead of the default system-stack mode.
+    ///
+    /// Needs --tun. The default rewrites packets so the kernel's own TCP stack
+    /// terminates every flow; this option keeps the userspace stack instead.
+    #[arg(long, help_heading = "Daemon and declarative config")]
+    pub tun_userspace: bool,
+    /// Mark every socket the daemon opens, so a policy routing rule can keep
+    /// its traffic out of the TUN device (Linux only).
+    ///
+    /// Needs the network administration capability, which TUN mode already
+    /// has. Accepts a decimal or 0x-prefixed number other than zero. Without
+    /// it no socket is marked.
+    #[arg(
+        long,
+        value_name = "MARK",
+        value_parser = parse_mark,
+        help_heading = "Daemon and declarative config"
+    )]
+    pub bypass_mark: Option<u32>,
+    /// Run the cross-organization mode with the objects in this directory.
+    ///
+    /// Needs --router: the connector judges every routed request against
+    /// the signed authorizations in the directory before its policy route.
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Daemon and declarative config"
+    )]
+    pub cross_org_dir: Option<PathBuf>,
+
+    /// Persist node identity and state in a Kubernetes Secret instead of a volume.
+    #[arg(
+        long,
+        env = "LATCHET_STATE_SECRET",
+        value_name = "SECRET",
+        help_heading = "Kubernetes"
+    )]
+    pub state_secret: Option<String>,
+    /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
+    #[arg(
+        long,
+        env = "LATCHET_STATE_SECRET_NAMESPACE",
+        value_name = "NAMESPACE",
+        help_heading = "Kubernetes"
+    )]
+    pub state_secret_namespace: Option<String>,
     /// Mirror public node identity (name, suffix, Latchet IP, online) to a Kubernetes ConfigMap.
-    #[arg(long, env = "LATCHET_STATUS_CONFIGMAP", value_name = "CONFIGMAP")]
+    #[arg(
+        long,
+        env = "LATCHET_STATUS_CONFIGMAP",
+        value_name = "CONFIGMAP",
+        help_heading = "Kubernetes"
+    )]
     pub status_configmap: Option<String>,
     /// Namespace of the status ConfigMap (defaults to the pod's ServiceAccount namespace).
     #[arg(
         long,
         env = "LATCHET_STATUS_CONFIGMAP_NAMESPACE",
-        value_name = "NAMESPACE"
+        value_name = "NAMESPACE",
+        help_heading = "Kubernetes"
     )]
     pub status_configmap_namespace: Option<String>,
 }
@@ -283,10 +360,16 @@ pub enum Command {
     /// --router, --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
-        #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
+        #[arg(
+            long,
+            env = naming::LOGIN_SERVER_ENV,
+            value_name = "URL",
+            default_value = naming::login_base(),
+            help_heading = "Sign-in options"
+        )]
         server: String,
         /// Print the link and code without opening a browser.
-        #[arg(long)]
+        #[arg(long, help_heading = "Sign-in options")]
         no_browser: bool,
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
@@ -294,7 +377,12 @@ pub enum Command {
         #[arg(long, hide = true)]
         kind: Option<String>,
         /// Network the confirmation page should preselect; you still confirm it.
-        #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]
+        #[arg(
+            long,
+            value_name = "ID",
+            value_parser = crate::login::parse_network_hint,
+            help_heading = "Sign-in options"
+        )]
         network: Option<String>,
         #[command(flatten)]
         args: UpArgs,
@@ -746,14 +834,134 @@ fn version_json() -> Value {
     })
 }
 
+/// Functional groupings for top-level `latchet --help`.
+///
+/// Clap 4 does not support grouping `Subcommand` variants with `help_heading`,
+/// so `cli_command` builds the grouped command listing from `Cli::command()`
+/// metadata while leaving `Cli::command().find_subcommand(...)` and subcommand
+/// help untouched.
+const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Getting started",
+        &["login", "up", "status", "down", "logout"],
+    ),
+    (
+        "Network & traffic",
+        &[
+            "peers",
+            "services",
+            "expose",
+            "forward",
+            "routes",
+            "proxy",
+            "local-proxy",
+            "set",
+            "ping",
+        ],
+    ),
+    (
+        "Access & policy",
+        &["request", "policy", "audit", "cross-org"],
+    ),
+    (
+        "Diagnostics & maintenance",
+        &[
+            "doctor",
+            "events",
+            "admin",
+            "update",
+            "uninstall",
+            "version",
+        ],
+    ),
+];
+
+fn format_grouped_subcommands(command: &clap::Command) -> String {
+    let mut abouts: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for sub in command.get_subcommands() {
+        let name = sub.get_name();
+        if name == "help" {
+            continue;
+        }
+        let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+        abouts.insert(name, about);
+    }
+    let width = abouts
+        .keys()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .max("help".len());
+    let mut out = String::new();
+    for (heading, names) in SUBCOMMAND_GROUPS {
+        out.push_str(heading);
+        out.push_str(":\n");
+        for name in *names {
+            if let Some(about) = abouts.get(name) {
+                out.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Daemon, container, and Kubernetes flags on `UpArgs` that `latchet login`
+/// accepts (and forwards to `start_up` when running in the foreground) but
+/// hides from `latchet login --help` to keep onboarding help focused.
+const LOGIN_HIDDEN_ARGS: &[&str] = &[
+    "join_file",
+    "hostname",
+    "config",
+    "expose",
+    "forward",
+    "forward_bind",
+    "dns_listen",
+    "tun_userspace",
+    "bypass_mark",
+    "cross_org_dir",
+    "state_secret",
+    "state_secret_namespace",
+    "status_configmap",
+    "status_configmap_namespace",
+];
+
+/// Builds the top-level `clap::Command` with grouped subcommand help and
+/// focused per-subcommand option visibility.
+pub(crate) fn cli_command() -> clap::Command {
+    let command = Cli::command();
+    let grouped = format_grouped_subcommands(&command);
+    let template = format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{grouped}Options:\n{{options}}\n"
+    );
+    let visible_join = command
+        .get_arguments()
+        .find(|arg| arg.get_id() == "join")
+        .expect("global --join arg")
+        .clone()
+        .hide(false);
+    command
+        .help_template(template)
+        .mut_subcommand("login", |mut sub| {
+            for id in LOGIN_HIDDEN_ARGS {
+                sub = sub.mut_arg(id, |arg| arg.hide(true));
+            }
+            sub
+        })
+        .mut_subcommand("up", |sub| {
+            sub.arg(visible_join.clone().help_heading("Authentication"))
+        })
+        .mut_subcommand("doctor", |sub| sub.arg(visible_join))
+}
+
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
     exit_on_panic();
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
+    let matches = match cli_command().try_get_matches_from(&args) {
+        Ok(matches) => matches,
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
             let _ = error.print();
             return ExitCode::SUCCESS;
@@ -777,6 +985,10 @@ pub fn main() -> ExitCode {
             }
             error.exit();
         }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
     };
     if matches!(cli.command, Command::Version) {
         if cli.json {
@@ -6025,5 +6237,231 @@ mod tests {
         );
         let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
         assert_eq!(encoded_unknown["widening"], json!(null));
+    }
+
+    fn render_cli_help(argv: &[&str]) -> String {
+        let error = cli_command()
+            .try_get_matches_from(argv)
+            .expect_err("expected help output");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        error.render().to_string()
+    }
+
+    #[test]
+    fn top_level_help_groups_all_subcommands_and_keeps_subcommand_help_intact() {
+        let help = render_cli_help(&["latchet", "--help"]);
+
+        for heading in [
+            "Getting started:",
+            "Network & traffic:",
+            "Access & policy:",
+            "Diagnostics & maintenance:",
+        ] {
+            assert!(help.contains(heading), "missing heading {heading}:\n{help}");
+        }
+
+        // Onboarding section comes first.
+        let getting_started_pos = help.find("Getting started:").expect("getting started");
+        let network_pos = help.find("Network & traffic:").expect("network");
+        assert!(getting_started_pos < network_pos);
+
+        // Every registered subcommand (except clap's synthetic `help`) is grouped once.
+        let raw = Cli::command();
+        let registered: std::collections::BTreeSet<&str> = raw
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        let mut grouped = std::collections::BTreeSet::new();
+        for (_, names) in SUBCOMMAND_GROUPS {
+            for name in *names {
+                assert!(
+                    grouped.insert(*name),
+                    "subcommand {name} listed more than once"
+                );
+                assert!(
+                    help.contains(&format!("  {name} ")),
+                    "subcommand {name} missing from top-level help:\n{help}"
+                );
+            }
+        }
+        assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
+        assert_eq!(registered.len(), 24);
+
+        // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
+        // and hidden on unrelated subcommands.
+        let up_help = render_cli_help(&["latchet", "up", "--help"]);
+        assert!(up_help.contains("--join <KEY>"), "{up_help}");
+        assert!(up_help.contains("--state-secret <SECRET>"), "{up_help}");
+        assert!(up_help.contains("Authentication:"), "{up_help}");
+        assert!(up_help.contains("Kubernetes:"), "{up_help}");
+        let auth_pos = up_help.find("Authentication:").expect("Authentication");
+        let join_pos = up_help.find("--join <KEY>").expect("--join");
+        let daemon_pos = up_help
+            .find("Daemon and declarative config:")
+            .expect("Daemon heading");
+        assert!(
+            auth_pos < join_pos && join_pos < daemon_pos,
+            "expected --join under Authentication:\n{up_help}"
+        );
+
+        let doctor_help = render_cli_help(&["latchet", "doctor", "--help"]);
+        assert!(doctor_help.contains("--join <KEY>"), "{doctor_help}");
+
+        let status_help = render_cli_help(&["latchet", "status", "--help"]);
+        assert!(!status_help.contains("--join"), "{status_help}");
+
+        let expose_add_help = render_cli_help(&["latchet", "expose", "add", "--help"]);
+        assert!(!expose_add_help.contains("--join"), "{expose_add_help}");
+    }
+
+    #[test]
+    fn login_help_shows_shared_options_and_hides_daemon_and_k8s_flags() {
+        let help = render_cli_help(&["latchet", "login", "--help"]);
+
+        for heading in [
+            "Sign-in options:",
+            "Node options:",
+            "Access and networking:",
+            "Routing and relay:",
+        ] {
+            assert!(help.contains(heading), "missing heading {heading}:\n{help}");
+        }
+        for flag in [
+            "--server",
+            "--no-browser",
+            "--network",
+            "--name",
+            "--ephemeral",
+            "--tun",
+            "--dns",
+            "--local-proxy",
+            "--exit-node",
+            "--gateway",
+            "--router",
+            "--router-cidrs",
+            "--relay",
+        ] {
+            assert!(help.contains(flag), "missing flag {flag}:\n{help}");
+        }
+        for omitted in [
+            "--join",
+            "--join-file",
+            "--bypass-mark",
+            "--tun-userspace",
+            "--dns-listen",
+            "--config",
+            "--expose",
+            "--forward",
+            "--forward-bind",
+            "--cross-org-dir",
+            "--state-secret",
+            "--state-secret-namespace",
+            "--status-configmap",
+            "--status-configmap-namespace",
+            "--hostname",
+        ] {
+            assert!(
+                !help.contains(&format!("{omitted} ")) && !help.contains(&format!("{omitted}\n")),
+                "login --help must omit {omitted}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_and_local_proxy_accept_space_and_equals_values_on_up_and_login() {
+        let default_proxy: std::net::SocketAddr = crate::config::DEFAULT_LOCAL_PROXY
+            .parse()
+            .expect("default local proxy");
+
+        for sub in ["up", "login"] {
+            let parse_up_args = |extra: &[&str]| -> UpArgs {
+                let mut argv = vec!["latchet", sub];
+                argv.extend_from_slice(extra);
+                let matches = cli_command()
+                    .try_get_matches_from(&argv)
+                    .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+                let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+                match cli.command {
+                    Command::Up { args } | Command::Login { args, .. } => args,
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            };
+
+            assert_eq!(parse_up_args(&["--dns"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns", "auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns=auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(
+                parse_up_args(&["--dns", "resolv-conf"]).dns,
+                Some(DnsMode::ResolvConf)
+            );
+            assert_eq!(
+                parse_up_args(&["--dns=resolv-conf"]).dns,
+                Some(DnsMode::ResolvConf)
+            );
+
+            let dns_then_tun = parse_up_args(&["--dns", "--tun"]);
+            assert_eq!(dns_then_tun.dns, Some(DnsMode::Auto));
+            assert!(dns_then_tun.tun);
+
+            assert_eq!(
+                parse_up_args(&["--local-proxy"]).local_proxy,
+                Some(default_proxy)
+            );
+            assert_eq!(
+                parse_up_args(&["--local-proxy", "127.0.0.1:7378"]).local_proxy,
+                Some(default_proxy)
+            );
+            assert_eq!(
+                parse_up_args(&["--local-proxy=127.0.0.1:7378"]).local_proxy,
+                Some(default_proxy)
+            );
+        }
+    }
+
+    #[test]
+    fn global_join_and_login_hidden_up_flags_still_parse() {
+        for argv in [
+            ["latchet", "--join", "KEY", "up"],
+            ["latchet", "up", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Up { .. }));
+        }
+
+        for argv in [
+            ["latchet", "--join", "KEY", "doctor"],
+            ["latchet", "doctor", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Doctor { .. }));
+        }
+
+        let login_matches = cli_command()
+            .try_get_matches_from([
+                "latchet",
+                "login",
+                "--expose",
+                "8080",
+                "--hostname",
+                "devbox",
+            ])
+            .expect("login with hidden UpArgs flags");
+        let login_cli = Cli::from_arg_matches(&login_matches).expect("from_arg_matches");
+        match login_cli.command {
+            Command::Login { args, .. } => {
+                assert_eq!(args.expose, vec![String::from("8080")]);
+                assert_eq!(args.hostname.as_deref(), Some("devbox"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

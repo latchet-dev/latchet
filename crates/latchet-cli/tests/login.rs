@@ -368,8 +368,18 @@ fn a_join_key_and_login_do_not_mix() {
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(mock.authorizations.load(Ordering::SeqCst), 0);
-    assert!(!text(&output.stdout).contains("latchet1_whatever"));
-    assert!(!text(&output.stderr).contains("latchet1_whatever"));
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(!stdout.contains("latchet1_whatever"));
+    assert!(!stderr.contains("latchet1_whatever"));
+    let error: Value = serde_json::from_str(stdout.trim()).expect("error JSON");
+    assert_eq!(error["code"], "invalid_argument");
+    assert!(
+        error["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("LATCHET_JOIN")),
+        "expected LATCHET_JOIN unset hint: {error}"
+    );
 }
 
 #[test]
@@ -391,4 +401,49 @@ fn plain_http_to_a_real_host_is_refused() {
     assert_eq!(output.status.code(), Some(1));
     let error: Value = serde_json::from_str(text(&output.stdout).trim()).expect("error JSON");
     assert_eq!(error["code"], "invalid_argument");
+}
+
+#[test]
+fn expose_flag_and_env_reach_the_daemon_started_by_login() {
+    for (name, extra_args, env_expose) in [
+        ("flag", vec!["--expose", "not-a-valid-port"], None),
+        ("env", vec![], Some("not-a-valid-port")),
+    ] {
+        let mock = start(
+            authorize_ok(),
+            Box::leak(vec![granted()].into_boxed_slice()),
+        );
+        let dir = support::TempDir::new(&format!("login-expose-{name}"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latchet"));
+        cmd.args(["login", "--no-browser", "--json", "--server"])
+            .arg(format!("http://127.0.0.1:{}", mock.port))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .args(&extra_args)
+            .env_remove("LATCHET_JOIN")
+            .env_remove("LATCHET_LOGIN_SERVER")
+            .env_remove("LATCHET_EXPOSE");
+        if let Some(value) = env_expose {
+            cmd.env("LATCHET_EXPOSE", value);
+        }
+        let output = cmd.output().expect("run latchet login");
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = text(&output.stdout);
+        let lines: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+            .collect();
+        // Login completed and handed off to `start_up`, where `parse_static_config`
+        // parsed `--expose` / `LATCHET_EXPOSE` before failing on the mock join key.
+        assert_eq!(lines.len(), 3, "{name}: {stdout}");
+        assert_eq!(lines[0]["login"], "pending", "{name}: {stdout}");
+        assert_eq!(lines[1]["login"], "approved", "{name}: {stdout}");
+        assert_eq!(lines[2]["code"], "invalid_argument", "{name}: {stdout}");
+        assert!(
+            lines[2]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("LATCHET_EXPOSE")),
+            "{name}: expected LATCHET_EXPOSE validation error from start_up, got: {stdout}"
+        );
+    }
 }
