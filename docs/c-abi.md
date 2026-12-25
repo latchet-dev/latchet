@@ -81,10 +81,12 @@ An approved exit route captures nothing by itself. A host that wants it adds
   network unless the host captures `::/0` too, where it is dropped.
 - leaves the local network's ranges outside the tunnel, because a router refuses
   private addresses under an exit route. Every entry of `routes` stays inside.
-- arranges DNS. The resolver at `dns` refuses public names. Queries sent to a
-  public resolver address through the interface go through the exit router, which
-  needs `udp:53` and `tcp:53` in the route; queries forwarded from a socket
-  outside the tunnel do not.
+- arranges DNS. The resolver at `dns` refuses public names. Call
+  `latchet_packet_set_exit()` with a non-zero value while routing internet
+  traffic through an exit node so the library forwards refused non-mesh UDP and
+  TCP DNS queries over the exit tunnel (`udp:53` and `tcp:53`) and fails closed
+  when the exit node is unreachable or blocks port 53. Pass zero when leaving
+  exit mode to restore host-side forwarding.
 
 TCP to an address and port no route allows is accepted and then reset, and UDP
 is dropped. An echo request to an address outside the network is answered only
@@ -164,6 +166,7 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 
 - `latchet_packet_attach`
 - `latchet_packet_input`
+- `latchet_packet_set_exit`
 - `latchet_packet_detach`
 - `latchet_packet_wait`
 - `latchet_packet_can_forward`

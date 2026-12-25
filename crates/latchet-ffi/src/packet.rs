@@ -78,10 +78,12 @@
 //! physical network in either case.
 //!
 //! The resolver at `dns` answers only the network's own names and refuses all
-//! others, and the library chooses no public resolver. Queries the host sends
-//! to a public resolver address through the interface go through the exit
-//! router, which needs `udp:53` (and `tcp:53` for large answers) in the route.
-//! Queries the host forwards from a socket outside the tunnel do not.
+//! others. While exit mode is enabled via [latchet_packet_set_exit], the
+//! library intercepts refused non-mesh UDP and TCP DNS queries and forwards
+//! only the normalized question through the exit router (`udp:53` and
+//! `tcp:53`), failing closed when the exit node is unreachable or blocks port
+//! 53. When exit mode is disabled, queries forwarded by the host from a socket
+//! outside the tunnel use the device's physical network.
 //!
 //! # Buffers
 //!
@@ -91,6 +93,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -158,6 +161,16 @@ const PING_LIMIT: usize = 8;
 /// How long a routed echo request waits for its answer.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Public recursive resolver dialed through the exit router for non-mesh DNS
+/// queries while exit mode is active.
+const EXIT_DNS_UPSTREAM: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+/// Maximum number of concurrent tunneled DNS exchanges while exit mode is active.
+const EXIT_DNS_LIMIT: usize = 32;
+
+/// Short deadline for one tunneled DNS exchange over the exit node.
+const EXIT_DNS_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
 
@@ -202,6 +215,10 @@ pub(crate) struct PacketState {
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
     dns: OnceLock<Arc<Mutex<LiveDns>>>,
+    /// True while the host is routing internet traffic through an exit node.
+    /// When set, refused non-mesh DNS queries are forwarded through the exit
+    /// tunnel instead of the host's physical network.
+    exiting: Arc<AtomicBool>,
     /// The node is held so the interface keeps working even when the caller
     /// releases the node handle first.
     _node: Option<Arc<Node>>,
@@ -218,8 +235,17 @@ impl PacketState {
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
             dns: OnceLock::new(),
+            exiting: Arc::new(AtomicBool::new(false)),
             _node: node,
         }
+    }
+
+    fn set_exiting(&self, exiting: bool) {
+        self.exiting.store(exiting, Ordering::Release);
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 
     /// The node handle this interface was attached to.
@@ -373,6 +399,9 @@ unsafe impl Send for WriteHandle {}
 struct PacketIo {
     inbound: mpsc::Receiver<Vec<u8>>,
     write: WriteHandle,
+    dns: Ipv4Addr,
+    exiting: Arc<AtomicBool>,
+    exit_dns: mpsc::Sender<Vec<u8>>,
 }
 
 impl AsyncRead for PacketIo {
@@ -409,6 +438,13 @@ impl AsyncWrite for PacketIo {
         use std::task::Poll;
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        // In exit mode, intercept the stack's own REFUSED replies for non-mesh
+        // UDP DNS queries so they are tunneled through the exit node instead of
+        // reaching the host's physical-network forwarder.
+        if self.exiting.load(Ordering::Acquire) && is_refused_udp_dns(buffer, self.dns) {
+            let _ = self.exit_dns.try_send(buffer.to_vec());
+            return Poll::Ready(Ok(buffer.len()));
         }
         let _accepted = self.write.write(buffer);
         Poll::Ready(Ok(buffer.len()))
@@ -813,13 +849,18 @@ fn start_interface(
     let mut stack = stack;
     stack.set_defer_routed_icmp(true);
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
-    let (updates, update_queue) = mpsc::channel(PING_LIMIT);
+    let (updates, update_queue) = mpsc::channel(PING_LIMIT + EXIT_DNS_LIMIT);
+    let (exit_dns, exit_dns_queue) = mpsc::channel(EXIT_DNS_LIMIT);
+    let exiting = Arc::clone(&state.exiting);
     let io = PacketIo {
         inbound: inbound_queue,
         write: WriteHandle {
             function,
             context: context as usize,
         },
+        dns: block.dns(),
+        exiting: Arc::clone(&exiting),
+        exit_dns,
     };
     let runtime = runtime()?;
     let started = state.start(|| {
@@ -830,10 +871,12 @@ fn start_interface(
         });
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
+            exit_dns_queue,
             updates,
             node.clone(),
             names,
             resolver,
+            exiting,
         ));
         // The extension consumes map notifications itself. Only publish
         // records when it takes the matching system settings snapshot.
@@ -895,6 +938,33 @@ pub unsafe extern "C" fn latchet_packet_input(
             )),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(unknown_packet()),
         }
+    })
+}
+
+/// Updates whether the attached packet interface is routing internet traffic
+/// through an exit node.
+///
+/// When `exiting` is non-zero, refused non-mesh UDP and TCP DNS queries are
+/// forwarded through the exit tunnel and fail closed if the exit node is
+/// unreachable or blocks port 53. When zero, refused queries are left for the
+/// host resolver.
+///
+/// # Safety
+///
+/// `handle` must be a value returned by `latchet_packet_attach`.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_set_exit(
+    handle: LatchetPacket,
+    exiting: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        if !state.accepts_input() {
+            return Err(unknown_packet());
+        }
+        state.set_exiting(exiting != 0);
+        Ok(())
     })
 }
 
@@ -1024,6 +1094,9 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
         let Some(state) = registry().packet_for(node.raw()) else {
             return Ok(());
         };
+        if state.is_exiting() {
+            return Ok(());
+        }
         if let Some(dns) = state.dns.get() {
             let live = dns.lock().unwrap_or_else(|e| e.into_inner());
             let node = node_of(node)?;
@@ -1170,19 +1243,28 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 /// Serves new flows until the event queue closes.
 async fn pump_flows(
     mut events: mpsc::Receiver<Event>,
+    mut exit_dns: mpsc::Receiver<Vec<u8>>,
     updates: mpsc::Sender<StackUpdate>,
     node: Arc<Node>,
     names: Names,
     resolver: Arc<Mutex<Responder>>,
+    exiting: Arc<AtomicBool>,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(Semaphore::new(PING_LIMIT));
+    let exit_dns_limit = Arc::new(Semaphore::new(EXIT_DNS_LIMIT));
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
                     if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
-                        flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
+                        flows.spawn(crate::sys::serve_dns(
+                            flow,
+                            resolver.clone(),
+                            node.clone(),
+                            exiting.clone(),
+                            exit_dns_limit.clone(),
+                        ));
                     } else {
                         flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
                     }
@@ -1207,10 +1289,289 @@ async fn pump_flows(
                 }
                 None => break,
             },
+            Some(refused) = exit_dns.recv() => {
+                if let Ok(permit) = exit_dns_limit.clone().try_acquire_owned() {
+                    let (node, updates) = (node.clone(), updates.clone());
+                    flows.spawn(async move {
+                        serve_udp_dns_exit(refused, &node, &updates).await;
+                        drop(permit);
+                    });
+                } else if let Some(reply) = build_udp_dns_reply(
+                    &refused,
+                    &servfail_answer(&normalize_refused_question(&refused[28..])),
+                ) {
+                    let _ = updates.try_send(StackUpdate::Packet(reply));
+                }
+            }
             Some(_finished) = flows.join_next(), if !flows.is_empty() => {}
         }
     }
     flows.shutdown().await;
+}
+
+/// True when `packet` is one of the stack's own UDP DNS `REFUSED` replies.
+fn is_refused_udp_dns(packet: &[u8], resolver: Ipv4Addr) -> bool {
+    packet.len() >= 40
+        && packet[0] == 0x45
+        && packet[9] == 17
+        && packet[12..16] == resolver.octets()
+        && packet[20..22] == [0, latchet_tun::dns::PORT as u8]
+        && packet[30] & 0x80 != 0
+        && packet[31] & 0x0f == 5
+}
+
+/// Turns a `REFUSED` reply produced by `latchet_tun::Responder` into the
+/// normalized recursive query that may be forwarded upstream.
+fn normalize_refused_question(refused_dns: &[u8]) -> Vec<u8> {
+    let mut query = refused_dns.to_vec();
+    query[2] = 1;
+    query[3] = 0;
+    query
+}
+
+/// Builds a `SERVFAIL` response for a normalized DNS question so exit-mode
+/// failures fail closed immediately instead of falling back to the host.
+fn servfail_answer(question: &[u8]) -> Vec<u8> {
+    let mut reply = question.to_vec();
+    reply[2] = 0x81; // QR=1, RD=1
+    reply[3] = 0x82; // RA=1, RCODE=SERVFAIL
+    reply
+}
+
+/// Enforces the 512-byte UDP answer limit and prevents an upstream `REFUSED`
+/// from re-entering exit-mode interception.
+fn udp_dns_answer(question: &[u8], answer: &[u8]) -> Vec<u8> {
+    if answer.len() < 12 || answer[3] & 0x0f == 5 {
+        return servfail_answer(question);
+    }
+    if answer.len() <= latchet_tun::dns::MAX_MESSAGE {
+        let mut out = answer.to_vec();
+        out[..2].copy_from_slice(&question[..2]);
+        return out;
+    }
+    let mut truncated = question.to_vec();
+    truncated[2] = 0x83; // QR=1, TC=1, RD=1
+    truncated[3] = 0x80; // RA=1, RCODE=NOERROR
+    truncated
+}
+
+/// Wraps a DNS payload into the IPv4+UDP headers of the original local reply.
+fn build_udp_dns_reply(refused_packet: &[u8], dns_payload: &[u8]) -> Option<Vec<u8>> {
+    if refused_packet.len() < 28
+        || dns_payload.len() < 12
+        || dns_payload.len() > latchet_tun::dns::MAX_MESSAGE
+    {
+        return None;
+    }
+    let total_len = 28usize.checked_add(dns_payload.len())?;
+    if total_len > MTU {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&refused_packet[..28]);
+    out.extend_from_slice(dns_payload);
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[24..26].copy_from_slice(&((total_len - 20) as u16).to_be_bytes());
+    out[26..28].copy_from_slice(&[0, 0]);
+    out[10..12].copy_from_slice(&[0, 0]);
+    let mut sum: u32 = out[..20]
+        .chunks_exact(2)
+        .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    out[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    Some(out)
+}
+
+/// Sends one normalized DNS question over UDP through the exit tunnel.
+async fn exit_dns_udp(node: &Node, question: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(timeout, async {
+        let socket = node
+            .dial_udp_to(EXIT_DNS_UPSTREAM, latchet_tun::dns::PORT)
+            .await
+            .ok()?;
+        let sent = socket.send(question).is_ok();
+        let reply = if sent {
+            loop {
+                let datagram = socket.recv().await?;
+                if datagram.len() >= 12 && datagram[2] & 0x80 != 0 && datagram[..2] == question[..2]
+                {
+                    break Some(datagram);
+                }
+            }
+        } else {
+            None
+        };
+        socket.close();
+        reply
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Forwards one refused UDP DNS query over the exit tunnel and injects the
+/// answer (or `SERVFAIL`) back into the local stack.
+async fn serve_udp_dns_exit(
+    refused_packet: Vec<u8>,
+    node: &Node,
+    updates: &mpsc::Sender<StackUpdate>,
+) {
+    let question = normalize_refused_question(&refused_packet[28..]);
+    let payload = match exit_dns_udp(node, &question, EXIT_DNS_TIMEOUT).await {
+        Some(answer) => udp_dns_answer(&question, &answer),
+        None => servfail_answer(&question),
+    };
+    if let Some(reply) = build_udp_dns_reply(&refused_packet, &payload) {
+        let _ = updates.send(StackUpdate::Packet(reply)).await;
+    }
+}
+
+/// Performs one length-prefixed TCP DNS exchange on an upstream stream.
+#[cfg(any(target_os = "android", test))]
+async fn exchange_tcp_dns_upstream<S>(stream: &mut S, question: &[u8]) -> Option<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let qlen = u16::try_from(question.len()).ok()?;
+    stream.write_u16(qlen).await.ok()?;
+    stream.write_all(question).await.ok()?;
+    let alen = usize::from(stream.read_u16().await.ok()?);
+    if alen < 12 {
+        return None;
+    }
+    let mut answer = vec![0; alen];
+    stream.read_exact(&mut answer).await.ok()?;
+    let _ = stream.shutdown().await;
+    if answer[2] & 0x80 == 0 || answer[..2] != question[..2] {
+        return None;
+    }
+    Some(answer)
+}
+
+/// Sends one normalized DNS question over TCP through the exit tunnel.
+#[cfg(target_os = "android")]
+async fn exit_dns_tcp(node: &Node, question: &[u8], timeout: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = node
+            .dial_to(EXIT_DNS_UPSTREAM, latchet_tun::dns::PORT)
+            .await
+            .ok()?;
+        exchange_tcp_dns_upstream(&mut stream, question).await
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Serves one TCP DNS connection to the local resolver address.
+///
+/// Owned mesh, custom, and routed names are answered locally. Refused non-mesh
+/// queries are forwarded over the exit tunnel when `exiting` is set (failing
+/// closed with `SERVFAIL` on error), or through `system_forwarder` otherwise.
+#[cfg(target_os = "android")]
+pub(crate) async fn serve_dns_tcp<F, Fut>(
+    flow: TcpFlow,
+    resolver: Arc<Mutex<Responder>>,
+    node: Arc<Node>,
+    exiting: Arc<AtomicBool>,
+    limit: Arc<Semaphore>,
+    system_forwarder: F,
+) where
+    F: Fn(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    serve_dns_tcp_with(
+        flow,
+        resolver,
+        exiting,
+        limit,
+        move |question| {
+            let node = Arc::clone(&node);
+            async move { exit_dns_tcp(&node, &question, EXIT_DNS_TIMEOUT).await }
+        },
+        system_forwarder,
+    )
+    .await;
+}
+
+#[cfg(any(target_os = "android", test))]
+async fn serve_dns_tcp_with<Flow, E, EFut, S, SFut>(
+    mut flow: Flow,
+    resolver: Arc<Mutex<Responder>>,
+    exiting: Arc<AtomicBool>,
+    limit: Arc<Semaphore>,
+    exit_forwarder: E,
+    system_forwarder: S,
+) where
+    Flow: AsyncRead + AsyncWrite + Unpin,
+    E: Fn(Vec<u8>) -> EFut,
+    EFut: std::future::Future<Output = Option<Vec<u8>>>,
+    S: Fn(Vec<u8>) -> SFut,
+    SFut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn exchange<Flow, E, EFut, S, SFut>(
+        flow: &mut Flow,
+        resolver: &Mutex<Responder>,
+        exiting: &AtomicBool,
+        limit: &Semaphore,
+        exit_forwarder: &E,
+        system_forwarder: &S,
+    ) -> Option<()>
+    where
+        Flow: AsyncRead + AsyncWrite + Unpin,
+        E: Fn(Vec<u8>) -> EFut,
+        EFut: std::future::Future<Output = Option<Vec<u8>>>,
+        S: Fn(Vec<u8>) -> SFut,
+        SFut: std::future::Future<Output = Option<Vec<u8>>>,
+    {
+        let len = usize::from(flow.read_u16().await.ok()?);
+        if len > latchet_tun::dns::MAX_MESSAGE {
+            return None;
+        }
+        let mut query = vec![0; len];
+        flow.read_exact(&mut query).await.ok()?;
+        let answer = lock_responder(resolver).packet_answer(&query, latchet_tun::now_ms())?;
+        let answer = if answer[3] & 15 == 5 {
+            // Send only the normalized question produced by the responder.
+            let question = normalize_refused_question(&answer);
+            if exiting.load(Ordering::Acquire) {
+                match limit.try_acquire() {
+                    Ok(_permit) => exit_forwarder(question.clone())
+                        .await
+                        .unwrap_or_else(|| servfail_answer(&question)),
+                    Err(_) => servfail_answer(&question),
+                }
+            } else {
+                system_forwarder(question).await?
+            }
+        } else {
+            answer
+        };
+        let reply_len = u16::try_from(answer.len()).ok()?;
+        flow.write_u16(reply_len).await.ok()?;
+        flow.write_all(&answer).await.ok()
+    }
+
+    while let Ok(Some(())) = tokio::time::timeout(
+        Duration::from_secs(15),
+        exchange(
+            &mut flow,
+            &resolver,
+            &exiting,
+            &limit,
+            &exit_forwarder,
+            &system_forwarder,
+        ),
+    )
+    .await
+    {}
+    let _ = flow.shutdown().await;
 }
 
 /// The one router whose routes allow ICMP to an address, or to the host name
@@ -1857,5 +2218,326 @@ mod tests {
         );
         routes.pop();
         assert_eq!(icmp_router(&routes, public, None), None);
+    }
+
+    fn dns_query_bytes(id: u16, name: &str) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&id.to_be_bytes());
+        msg.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.split('.') {
+            msg.push(label.len() as u8);
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.push(0);
+        msg.extend_from_slice(&latchet_tun::dns::TYPE_A.to_be_bytes());
+        msg.extend_from_slice(&latchet_tun::dns::CLASS_IN.to_be_bytes());
+        msg
+    }
+
+    fn udp_dns_reply_packet(
+        resolver: Ipv4Addr,
+        app: Ipv4Addr,
+        app_port: u16,
+        dns: &[u8],
+    ) -> Vec<u8> {
+        let mut udp = Vec::with_capacity(8 + dns.len());
+        udp.extend_from_slice(&latchet_tun::dns::PORT.to_be_bytes());
+        udp.extend_from_slice(&app_port.to_be_bytes());
+        udp.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(dns);
+        ipv4(17, app, resolver, &udp)
+    }
+
+    #[test]
+    fn set_exit_toggles_state_and_rejects_invalid_or_detached_handle() {
+        let (handle, state) = attached_with(|| {});
+        assert!(!state.is_exiting());
+        // SAFETY: handle is valid and null out_error is allowed.
+        assert_eq!(
+            unsafe { latchet_packet_set_exit(handle, 1, std::ptr::null_mut()) },
+            crate::error::STATUS_OK
+        );
+        assert!(state.is_exiting());
+        // SAFETY: handle is valid and null out_error is allowed.
+        assert_eq!(
+            unsafe { latchet_packet_set_exit(handle, 0, std::ptr::null_mut()) },
+            crate::error::STATUS_OK
+        );
+        assert!(!state.is_exiting());
+        assert_eq!(detach(handle), crate::error::STATUS_OK);
+        // SAFETY: detached handle is rejected.
+        assert_eq!(
+            unsafe { latchet_packet_set_exit(handle, 1, std::ptr::null_mut()) },
+            crate::error::STATUS_INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn udp_dns_answer_truncates_over_512_and_converts_upstream_refused_to_servfail() {
+        let question = dns_query_bytes(0x1234, "example.com");
+
+        let mut small = question.clone();
+        small[0..2].copy_from_slice(&[0x99, 0x99]);
+        small[2] = 0x81;
+        small[3] = 0x80;
+        let out = udp_dns_answer(&question, &small);
+        assert_eq!(&out[..2], &[0x12, 0x34]);
+        assert_eq!(out[3] & 0x0f, 0);
+
+        let big = vec![0x80u8; 600];
+        let truncated = udp_dns_answer(&question, &big);
+        assert_eq!(&truncated[..2], &[0x12, 0x34]);
+        assert_eq!(truncated[2], 0x83);
+        assert_eq!(truncated[3], 0x80);
+        assert_eq!(&truncated[4..], &question[4..]);
+
+        let mut upstream_refused = question.clone();
+        upstream_refused[2] = 0x81;
+        upstream_refused[3] = 0x85;
+        let servfail = udp_dns_answer(&question, &upstream_refused);
+        assert_eq!(&servfail[..2], &[0x12, 0x34]);
+        assert_eq!(servfail[3] & 0x0f, 2);
+    }
+
+    #[tokio::test]
+    async fn packet_io_intercepts_refused_udp_dns_only_when_exiting() {
+        use tokio::io::AsyncWriteExt;
+
+        static WRITTEN: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn capture(_ctx: *mut c_void, packet: *const u8, len: usize) -> i32 {
+            // SAFETY: PacketIo passes a valid slice for the call.
+            let slice = unsafe { std::slice::from_raw_parts(packet, len) };
+            WRITTEN.lock().unwrap().push(slice.to_vec());
+            0
+        }
+
+        let block = LocalBlock::candidates()[0];
+        let resolver = block.dns();
+        let app = block.self_addr();
+        let question = dns_query_bytes(0x4242, "public.example");
+        let mut refused_dns = question.clone();
+        refused_dns[2] = 0x85;
+        refused_dns[3] = 0x05;
+        let refused_pkt = udp_dns_reply_packet(resolver, app, 54321, &refused_dns);
+        assert!(is_refused_udp_dns(&refused_pkt, resolver));
+
+        let mut ok_dns = question.clone();
+        ok_dns[2] = 0x85;
+        ok_dns[3] = 0x80;
+        let ok_pkt = udp_dns_reply_packet(resolver, app, 54321, &ok_dns);
+        assert!(!is_refused_udp_dns(&ok_pkt, resolver));
+
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        let (dns_tx, mut dns_rx) = mpsc::channel(1);
+        let exiting = Arc::new(AtomicBool::new(true));
+        let mut io = PacketIo {
+            inbound: in_rx,
+            write: WriteHandle {
+                function: capture,
+                context: 0,
+            },
+            dns: resolver,
+            exiting: Arc::clone(&exiting),
+            exit_dns: dns_tx,
+        };
+        WRITTEN.lock().unwrap().clear();
+
+        // While exiting: refused UDP DNS is intercepted, non-refused passes through.
+        io.write_all(&refused_pkt).await.unwrap();
+        assert!(WRITTEN.lock().unwrap().is_empty());
+        assert_eq!(dns_rx.try_recv().unwrap(), refused_pkt);
+
+        // When the bounded exit_dns queue is full, refused UDP DNS is dropped, not leaked.
+        io.write_all(&refused_pkt).await.unwrap();
+        io.write_all(&refused_pkt).await.unwrap();
+        assert!(WRITTEN.lock().unwrap().is_empty());
+        let _ = dns_rx.try_recv();
+
+        // Non-refused local answer passes straight to the host write callback.
+        io.write_all(&ok_pkt).await.unwrap();
+        assert_eq!(WRITTEN.lock().unwrap().len(), 1);
+        assert_eq!(WRITTEN.lock().unwrap()[0], ok_pkt);
+        WRITTEN.lock().unwrap().clear();
+
+        // When exiting is toggled off, refused UDP DNS passes to the host again.
+        exiting.store(false, Ordering::Release);
+        io.write_all(&refused_pkt).await.unwrap();
+        assert_eq!(WRITTEN.lock().unwrap().len(), 1);
+        assert_eq!(WRITTEN.lock().unwrap()[0], refused_pkt);
+        assert!(dns_rx.try_recv().is_err());
+
+        // Built SERVFAIL reply has valid IPv4 header checksum and is not intercepted.
+        let sf = build_udp_dns_reply(&refused_pkt, &servfail_answer(&question)).unwrap();
+        assert!(!is_refused_udp_dns(&sf, resolver));
+        assert_eq!(sf[31] & 0x0f, 2);
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_routes_refused_queries_through_exit_and_fails_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (block, _, map) = latchet_tun::dns::block_fixture();
+        let mut responder = Responder::for_block(block, 8, 60_000);
+        let names = names_for(block, &["db.latchet.internal", "web.latchet.internal"]);
+        let records = dns_records(&map, &names);
+        responder.set_records(records);
+        let resolver = Arc::new(Mutex::new(responder));
+
+        async fn roundtrip(client: &mut tokio::io::DuplexStream, query: &[u8]) -> Vec<u8> {
+            client.write_u16(query.len() as u16).await.unwrap();
+            client.write_all(query).await.unwrap();
+            let len = usize::from(client.read_u16().await.unwrap());
+            let mut reply = vec![0u8; len];
+            client.read_exact(&mut reply).await.unwrap();
+            reply
+        }
+
+        // 1. Exiting = true: mesh name resolves locally; public name uses exit forwarder
+        //    only (supporting >512B TCP answers); exit failure returns SERVFAIL without
+        //    calling the system forwarder.
+        let exit_calls = Arc::new(AtomicUsize::new(0));
+        let sys_calls = Arc::new(AtomicUsize::new(0));
+        let fail_exit = Arc::new(AtomicBool::new(false));
+        let exiting = Arc::new(AtomicBool::new(true));
+        let limit = Arc::new(Semaphore::new(1));
+        let (mut client, server) = tokio::io::duplex(4096);
+
+        let task = {
+            let resolver = Arc::clone(&resolver);
+            let exiting = Arc::clone(&exiting);
+            let limit = Arc::clone(&limit);
+            let exit_calls = Arc::clone(&exit_calls);
+            let sys_calls = Arc::clone(&sys_calls);
+            let fail_exit = Arc::clone(&fail_exit);
+            tokio::spawn(async move {
+                serve_dns_tcp_with(
+                    server,
+                    resolver,
+                    exiting,
+                    limit,
+                    move |q| {
+                        let exit_calls = Arc::clone(&exit_calls);
+                        let fail_exit = Arc::clone(&fail_exit);
+                        async move {
+                            exit_calls.fetch_add(1, Ordering::SeqCst);
+                            if fail_exit.load(Ordering::SeqCst) {
+                                return None;
+                            }
+                            // Return a large (>512 byte) TCP answer to verify framing.
+                            let mut ans = vec![0u8; 700];
+                            ans[..2].copy_from_slice(&q[..2]);
+                            ans[2] = 0x81;
+                            ans[3] = 0x80;
+                            Some(ans)
+                        }
+                    },
+                    move |q| {
+                        let sys_calls = Arc::clone(&sys_calls);
+                        async move {
+                            sys_calls.fetch_add(1, Ordering::SeqCst);
+                            let mut ans = q;
+                            ans[2] = 0x81;
+                            ans[3] = 0x80;
+                            Some(ans)
+                        }
+                    },
+                )
+                .await;
+            })
+        };
+
+        // Mesh name: answered locally, zero forwarder calls.
+        let mesh_q = dns_query_bytes(0x0001, "db.latchet.internal");
+        let mesh_r = roundtrip(&mut client, &mesh_q).await;
+        assert_eq!(mesh_r[3] & 0x0f, 0);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sys_calls.load(Ordering::SeqCst), 0);
+
+        // Public name while exiting: goes to exit forwarder, never system forwarder.
+        let pub_q = dns_query_bytes(0x0002, "example.com");
+        let pub_r = roundtrip(&mut client, &pub_q).await;
+        assert_eq!(pub_r.len(), 700);
+        assert_eq!(&pub_r[..2], &[0x00, 0x02]);
+        assert_eq!(pub_r[3] & 0x0f, 0);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sys_calls.load(Ordering::SeqCst), 0);
+
+        // Exit node offline / blocked: fails closed with SERVFAIL, never system forwarder.
+        fail_exit.store(true, Ordering::SeqCst);
+        let offline_q = dns_query_bytes(0x0003, "offline.example");
+        let offline_r = roundtrip(&mut client, &offline_q).await;
+        assert_eq!(&offline_r[..2], &[0x00, 0x03]);
+        assert_eq!(offline_r[3] & 0x0f, 2);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sys_calls.load(Ordering::SeqCst), 0);
+
+        // Concurrency limit exhausted: fails closed with SERVFAIL without calling either.
+        fail_exit.store(false, Ordering::SeqCst);
+        let held = limit.acquire().await.unwrap();
+        let busy_q = dns_query_bytes(0x0004, "busy.example");
+        let busy_r = roundtrip(&mut client, &busy_q).await;
+        assert_eq!(&busy_r[..2], &[0x00, 0x04]);
+        assert_eq!(busy_r[3] & 0x0f, 2);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sys_calls.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        // Toggling exit mode off restores system forwarder without restarting.
+        exiting.store(false, Ordering::Release);
+        let normal_q = dns_query_bytes(0x0005, "normal.example");
+        let normal_r = roundtrip(&mut client, &normal_q).await;
+        assert_eq!(&normal_r[..2], &[0x00, 0x05]);
+        assert_eq!(normal_r[3] & 0x0f, 0);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sys_calls.load(Ordering::SeqCst), 1);
+
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_upstream_exchange_validates_id_and_response_flag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let question = dns_query_bytes(0xabcd, "example.com");
+
+        // Valid response passes.
+        let (mut client, mut server) = tokio::io::duplex(2048);
+        let q_clone = question.clone();
+        let peer = tokio::spawn(async move {
+            let len = usize::from(server.read_u16().await.unwrap());
+            let mut got = vec![0u8; len];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, q_clone);
+            let mut ans = vec![0u8; 640];
+            ans[..2].copy_from_slice(&q_clone[..2]);
+            ans[2] = 0x81;
+            ans[3] = 0x80;
+            server.write_u16(ans.len() as u16).await.unwrap();
+            server.write_all(&ans).await.unwrap();
+        });
+        let ans = exchange_tcp_dns_upstream(&mut client, &question)
+            .await
+            .unwrap();
+        assert_eq!(ans.len(), 640);
+        peer.await.unwrap();
+
+        // Mismatched transaction ID is rejected.
+        let (mut client, mut server) = tokio::io::duplex(2048);
+        let peer = tokio::spawn(async move {
+            let len = usize::from(server.read_u16().await.unwrap());
+            let mut got = vec![0u8; len];
+            server.read_exact(&mut got).await.unwrap();
+            let mut ans = vec![0u8; 20];
+            ans[..2].copy_from_slice(&[0x00, 0x00]);
+            ans[2] = 0x81;
+            server.write_u16(ans.len() as u16).await.unwrap();
+            server.write_all(&ans).await.unwrap();
+        });
+        assert!(exchange_tcp_dns_upstream(&mut client, &question)
+            .await
+            .is_none());
+        peer.await.unwrap();
     }
 }

@@ -80,6 +80,21 @@ int32_t latchet_packet_attach(latchet_node node, latchet_packet_write write_func
 int32_t latchet_packet_input(latchet_packet handle, const uint8_t * bytes, size_t len, char ** out_error);
 
 /*
+ * Updates whether the attached packet interface is routing internet traffic
+ * through an exit node.
+ *
+ * When exiting is non-zero, refused non-mesh UDP and TCP DNS queries are
+ * forwarded through the exit tunnel and fail closed if the exit node is
+ * unreachable or blocks port 53. When zero, refused queries are left for the
+ * host resolver.
+ *
+ * Safety:
+ *
+ * handle must be a value returned by latchet_packet_attach.
+ */
+int32_t latchet_packet_set_exit(latchet_packet handle, int32_t exiting, char ** out_error);
+
+/*
  * Detaches one packet interface and releases its handle.
  *
  * When this returns LATCHET_OK the write callback is not running and will

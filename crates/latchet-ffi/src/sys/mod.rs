@@ -25,6 +25,9 @@ pub(crate) use android_dns::serve_dns;
 pub(crate) async fn serve_dns(
     flow: latchet_tun::TcpFlow,
     _resolver: std::sync::Arc<std::sync::Mutex<latchet_tun::Responder>>,
+    _node: std::sync::Arc<latchet::Node>,
+    _exiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _limit: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
     flow.abort();
 }
