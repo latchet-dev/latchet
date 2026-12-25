@@ -2171,6 +2171,7 @@ pub fn remove_binary(
         match schedule_windows_self_delete(
             &layout.binary,
             purge.then_some(layout.install_dir.as_deref()).flatten(),
+            std::process::id(),
         ) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
@@ -2251,12 +2252,13 @@ pub(crate) fn build_windows_self_delete_script(
 }
 
 #[cfg(windows)]
-fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> io::Result<()> {
+fn schedule_windows_self_delete(
+    binary: &Path,
+    empty_parent: Option<&Path>,
+    pid: u32,
+) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let pid = std::process::id();
     let script = build_windows_self_delete_script(binary, empty_parent, pid);
     crate::sys::tool::command(&crate::sys::tun::powershell())
         .args([
@@ -2270,7 +2272,9 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        // PowerShell exits at once without a console, so it gets a hidden one
+        // and not DETACHED_PROCESS.
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
 }
@@ -2928,6 +2932,27 @@ mod tests {
         assert!(task_probe.contains("'Latchet\u{2019}\u{2019}Evil'"));
         let task_remove = build_windows_task_remove_script("Latchet\u{2019}Evil");
         assert!(task_remove.contains("'Latchet\u{2019}\u{2019}Evil'"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_delete_helper_removes_the_binary_and_its_empty_folder() {
+        let dir = temp_dir("self-delete");
+        let bin = dir.join("latchet.exe");
+        std::fs::write(&bin, b"x").expect("write");
+        let mut exited = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .expect("spawn");
+        let pid = exited.id();
+        exited.wait().expect("wait");
+        schedule_windows_self_delete(&bin, Some(&dir), pid).expect("schedule");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!bin.exists(), "the program file is still there");
+        assert!(!dir.exists(), "the empty folder is still there");
     }
 
     #[test]

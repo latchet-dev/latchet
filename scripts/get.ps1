@@ -442,6 +442,21 @@ function Write-LatchetCommand {
     Write-Output ('    ' + $Command)
 }
 
+# The command to show a person: "latchet ..." when that runs this install, and
+# the full path and state folder when PATH finds another copy, or none, or when
+# a second install on this machine could answer instead.
+function Get-LatchetCommandText {
+    param([string]$Arguments)
+    $otherRoot = [Environment]::GetFolderPath($(if ($User) { 'ProgramFiles' } else { 'LocalApplicationData' }))
+    $other = $otherRoot -and (Test-Path -LiteralPath (Join-Path $otherRoot 'Latchet\latchet.exe') -PathType Leaf)
+    $found = (Get-Command latchet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    # The administrator window closes after the install; the window the person
+    # returns to has the new PATH, although this one does not.
+    $onPath = if ($found) { $found -ieq $exe } else { [bool]$global:LatchetElevated }
+    if ($onPath -and -not $other) { return "latchet $Arguments" }
+    return '& "{0}" {1} --state-dir "{2}"' -f $exe, $Arguments, $state
+}
+
 function Get-LatchetProxyNote {
     $ErrorActionPreference = 'Continue'
     $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
@@ -460,14 +475,14 @@ function Write-LatchetProxyHint {
             Write-LatchetParagraph $proxyNote
         } else {
             Write-LatchetParagraph 'Check browser proxy status and addresses:'
-            Write-LatchetCommand ('& "{0}" local-proxy --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'local-proxy')
         }
     }
     if ($Access.mode -eq 'tun') {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
         Write-LatchetParagraph 'Publish a port so others can reach it:'
-        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'expose add PORT')
     }
 }
 
@@ -1243,7 +1258,8 @@ try {
         Write-LatchetPathNote
         Write-LatchetOtherDaemonWarning
         Write-LatchetParagraph 'The node runs in the background. To stop it:'
-        Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'down')
+        $global:LASTEXITCODE = 0
         return
     }
 
@@ -1355,7 +1371,7 @@ try {
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
-            Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
@@ -1375,3 +1391,5 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
     Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
 }
+# The checks above leave the exit code of their last command behind.
+$global:LASTEXITCODE = 0
