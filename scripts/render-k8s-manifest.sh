@@ -44,11 +44,19 @@ EOF
     if ! command -v helm >/dev/null 2>&1; then
         chart_arg="packaging/helm/latchet"
     fi
+    # Helm 4 inserts a blank line before each "---" separator while Helm 3 does
+    # not; drop blank lines immediately preceding "---" so both versions render
+    # identical manifests.
     run_helm template latchet "$chart_arg" \
         --namespace latchet \
         --set namespace.create=true \
         | sed '/^# Source:/d' \
-        | awk 'NR==1 && $0=="---" { next } { print }'
+        | awk '
+            NR==1 && $0=="---" { next }
+            $0=="" { blank = blank "\n"; next }
+            $0=="---" { blank = ""; print; next }
+            { if (blank != "") { printf "%s", blank; blank = "" } print }
+        '
 }
 
 tmp="$(mktemp)"
