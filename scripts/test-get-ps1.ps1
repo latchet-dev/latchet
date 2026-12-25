@@ -112,8 +112,8 @@ $launcherSource = & ([scriptblock]::Create($text.Substring($lsStart, $lsEnd - $l
 $launcherDir = Join-Path $root 'launcher'
 [void][IO.Directory]::CreateDirectory($launcherDir)
 $launcherFile = Join-Path $launcherDir 'daemon.ps1'
-[IO.File]::WriteAllText($launcherFile, $launcherSource)
 $launcherState = Join-Path $launcherDir 'state'
+[IO.File]::WriteAllText($launcherFile, $launcherSource.Replace('#STATE#', $launcherState))
 $fakeDown = Join-Path $launcherDir 'fake-down.ps1'
 $harness = Join-Path $launcherDir 'harness.ps1'
 $fakeProcs = @(
@@ -268,7 +268,7 @@ $resultEnd = $text.IndexOf('function Wait-LatchetStatus')
 if ($resultStart -lt 0 -or $resultEnd -le $resultStart) { throw 'get.ps1 no longer has the output functions this test reads.' }
 . ([scriptblock]::Create($text.Substring($resultStart, $resultEnd - $resultStart)))
 $exe = 'C:\Program Files\Latchet\latchet.exe'
-$state = 'C:\Program Files\Latchet\state'
+$state = 'C:\ProgramData\Latchet\state'
 function Layout($label, $expected, [scriptblock]$run) {
     $script:printed = $false
     $lines = @(& $run | ForEach-Object { "$_" })
@@ -282,7 +282,7 @@ $registered = $false; $proxyHint = $false; $tunOn = $false; $networkName = ''; $
 $status = [pscustomobject]@{ name = 'laptop' }
 Layout 'key install, system service' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '', 'The node starts at boot. To stop it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
+    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\ProgramData\Latchet\state"') {
     Write-LatchetResult $status
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
@@ -294,7 +294,7 @@ Layout 'account login, name taken, local proxy' @(
     'Upgraded Latchet from 0.1.0-rc.1 to 0.1.0-rc.2.', 'Connected to staging as laptop.', 'The name desk was taken, so this node got laptop.', '',
     'Browsers on this machine can now open private DNS names through the local proxy.', '',
     'The node runs in the background. To stop it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
+    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\ProgramData\Latchet\state"') {
     Write-LatchetResult $status
     Write-LatchetParagraph 'The node runs in the background. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
@@ -306,9 +306,9 @@ Layout 'TUN install' @(
     'Reach other nodes by name, for example:', '',
     '    ping NAME', '',
     'Publish a port so others can reach it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\ProgramData\Latchet\state"', '',
     'The node starts at boot. To stop it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
+    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\ProgramData\Latchet\state"') {
     Write-LatchetResult $status
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
@@ -330,7 +330,7 @@ function Get-LatchetProxyNote { '' }
 Layout 'local proxy fallback when note is unavailable' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Check browser proxy status and addresses:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --state-dir "C:\Program Files\Latchet\state"') {
+    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --state-dir "C:\ProgramData\Latchet\state"') {
     Write-LatchetResult $status
 }
 $status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'none' } }
@@ -341,15 +341,45 @@ $registered = $true; $networkName = ''; $proxyHint = $false
 Layout 'upgrade says nothing about the name' @(
     'Latchet 0.1.0 is already installed.', 'Connected as laptop.', '',
     'The node starts at boot. To stop it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
+    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\ProgramData\Latchet\state"') {
     Write-LatchetResult $status
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+# Which state folder an install uses, and which one it moves to.
+$placeStart = $text.IndexOf('$state = Join-Path $installDir')
+$placeEnd = $text.IndexOf('$exe = Join-Path $installDir')
+if ($placeStart -lt 0 -or $placeEnd -le $placeStart) { throw 'get.ps1 no longer has the state folder choice this test reads.' }
+$placeSource = $text.Substring($placeStart, $placeEnd - $placeStart).Replace("[Environment]::GetFolderPath('CommonApplicationData')", '$programData')
+$place = [scriptblock]::Create("param(`$installDir, `$programData, [bool]`$User, `$Version)`n$placeSource`n`$state; `$machineState")
+$moveStart = $text.IndexOf('function Move-LatchetState')
+$moveEnd = $text.IndexOf('function Invoke-LatchetTaskCommand')
+. ([scriptblock]::Create($text.Substring($moveStart, $moveEnd - $moveStart)))
+$placeRoot = Join-Path $root 'place'
+$placeInstall = Join-Path $placeRoot 'program'
+$placeData = Join-Path $placeRoot 'data'
+$placeOld = Join-Path $placeInstall 'state'
+$placeNew = Join-Path $placeData 'Latchet\state'
+[void][IO.Directory]::CreateDirectory($placeInstall)
+[void][IO.Directory]::CreateDirectory((Split-Path -Parent $placeNew))
+function Place($label, [bool]$user, $version, $expectedState, $expectedMachine) {
+    $got = @(& $place $placeInstall $placeData $user $version)
+    if ($got[0] -eq $expectedState -and $got[1] -eq $expectedMachine) { Write-Output "PASS state folder: $label" } else { Write-Output "FAIL state folder: $label gave $($got -join ' | ')"; $script:failures++ }
+}
+Place 'a new system install uses ProgramData' $false '' $placeNew $placeNew
+Place 'a pinned earlier release keeps the old folder' $false '0.2.6' $placeOld ''
+Place 'a user install stays in its own folder' $true '' $placeOld ''
+[void][IO.Directory]::CreateDirectory($placeOld)
+[IO.File]::WriteAllText((Join-Path $placeOld 'state.json'), 'saved')
+Place 'an upgrade starts from the old folder' $false '0.2.7' $placeOld $placeNew
+Place '0.2.10 is not an earlier release' $false '0.2.10' $placeOld $placeNew
+Move-LatchetState $placeOld $placeNew
+if (-not (Test-Path -LiteralPath $placeOld) -and [IO.File]::ReadAllText((Join-Path $placeNew 'state.json')) -eq 'saved') { Write-Output 'PASS the state moves with its contents' } else { Write-Output 'FAIL the state did not move'; $failures++ }
+Place 'a pinned earlier release keeps state that already moved' $false '0.2.6' $placeNew $placeNew
 # The commands shown at the end are short when typing latchet runs this install,
 # and name it in full when another copy could answer.
 & {
-    $full = '& "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"'
+    $full = '& "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\ProgramData\Latchet\state"'
     $User = $false; $otherCopy = $false; $onPath = $exe
     function Get-Command { if ($onPath) { [pscustomobject]@{ Source = $onPath } } }
     function Test-Path { $otherCopy }
@@ -407,7 +437,7 @@ if ($wrongSids.Count -eq 0) { Write-Output 'PASS account SID check: accounts acc
 # A system install records the account that started the installer, as the
 # administrator copy was told, and keeps an earlier record when run as SYSTEM.
 $recordStart = $text.IndexOf('    # The account that started the installer controls the node from a normal')
-$recordEnd = $text.IndexOf('    [IO.File]::WriteAllText($launcher, $launcherSource)')
+$recordEnd = $text.IndexOf('    [IO.File]::WriteAllText($launcher, $launcherSource.Replace')
 if ($recordStart -lt 0 -or $recordEnd -le $recordStart) { throw 'get.ps1 no longer has the operator record this test reads.' }
 $recordBlock = [scriptblock]::Create("param(`$state)`n" + $text.Substring($recordStart, $recordEnd - $recordStart))
 $recordState = Join-Path $root 'record-state'
@@ -819,7 +849,7 @@ $warnProg = Join-Path $root 'warn-prog'
 $warnSysState = Join-Path (Join-Path $warnProg 'Latchet') 'state'
 $warnCallerDefault = Join-Path $warnCaller 'latchet'
 $script:printed = $false
-$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $false -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramFilesDir $warnProg -Probe { param($d) $d -eq $warnCallerDefault }) -join ' '
+$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $false -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramDataDir $warnProg -Probe { param($d) $d -eq $warnCallerDefault }) -join ' '
 if ($out -like "*Another Latchet daemon is running in $warnCallerDefault*" -and $out -like "*down --state-dir `"$warnCallerDefault`"*") {
     Write-Output 'PASS ps1 other-daemon: system install warns about caller default-dir daemon'
 } else {
@@ -827,14 +857,14 @@ if ($out -like "*Another Latchet daemon is running in $warnCallerDefault*" -and 
 }
 $warnUserState = Join-Path (Join-Path $warnLocal 'Latchet') 'state'
 $script:printed = $false
-$out = (Write-LatchetOtherDaemonWarning -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -SelectedStateDir $warnUserState -LocalAppData $warnLocal -ProgramFilesDir $warnProg -Probe { param($d) $d -eq $warnSysState }) -join ' '
+$out = (Write-LatchetOtherDaemonWarning -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -SelectedStateDir $warnUserState -LocalAppData $warnLocal -ProgramDataDir $warnProg -Probe { param($d) $d -eq $warnSysState }) -join ' '
 if ($out -like "*Another Latchet daemon is running in $warnSysState*" -and $out -like '*administrator PowerShell*') {
     Write-Output 'PASS ps1 other-daemon: user install warns about running system daemon'
 } else {
     Write-Output "FAIL ps1 other-daemon user: $out"; $failures++
 }
 $script:printed = $false
-$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $true -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramFilesDir $warnProg -Probe { param($d) $true }) -join ' '
+$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $true -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramDataDir $warnProg -Probe { param($d) $true }) -join ' '
 if (-not $out) {
     Write-Output 'PASS ps1 other-daemon: ephemeral install stays silent'
 } else {

@@ -968,6 +968,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         for item in purge_skipped {
             push_skipped_unique(&mut skipped, item);
         }
+        sys_uninstall::try_remove_empty_state_parent(&plan.layout, &mut removed);
         if !binary_deferred {
             sys_uninstall::try_remove_empty_install_dir(&plan.layout, &mut removed);
         }
