@@ -909,7 +909,8 @@ async fn a_registered_node_reconnects_to_the_restored_second_address() {
     );
     let socket = admin::socket_path(&primary_dir);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !socket.exists() {
+        // The file appears at bind, a moment before the server listens on it.
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
