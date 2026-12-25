@@ -22,16 +22,48 @@ pub fn fetch(address: &str) -> Result<String, String> {
     String::from_utf8(result.stdout).map_err(|_| String::from("the answer is not text"))
 }
 
+/// True in our container image, which is replaced as a whole. The image carries
+/// this file, because the program itself is where the installer would put it.
+pub fn is_packaged() -> bool {
+    cfg!(unix) && std::path::Path::new("/usr/local/share/latchet/packaged").exists()
+}
+
+/// The proxy settings of this session, as `NAME=value`. sudo drops them, and
+/// the download would then fail on a network that needs the proxy.
+#[cfg(unix)]
+fn proxy_settings(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    // curl reads http_proxy only in lower case.
+    [
+        "http_proxy",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let value = get(name).filter(|value| !value.is_empty())?;
+        let mut setting = std::ffi::OsString::from(format!("{name}="));
+        setting.push(value);
+        Some(setting)
+    })
+    .collect()
+}
+
 /// Runs `latchet update` again as root, asking for the password on this
 /// terminal, and says whether it succeeded. None without sudo on this machine.
 #[cfg(unix)]
 pub fn run_with_sudo(version: &str) -> Option<bool> {
     let program = std::env::current_exe().ok()?;
     let mut command = std::process::Command::new(tool::find("sudo")?);
-    command
-        .arg("--")
-        .arg(program)
-        .args(["update", "--version", version]);
+    command.arg("--");
+    let proxy = proxy_settings(|name| std::env::var_os(name));
+    if !proxy.is_empty() {
+        command.arg("env").args(proxy);
+    }
+    command.arg(program).args(["update", "--version", version]);
     Some(command.status().ok()?.success())
 }
 
@@ -151,4 +183,26 @@ pub fn start_installer(
             folder: None,
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_gets_the_proxy_settings_that_are_set() {
+        let settings = proxy_settings(|name| match name {
+            "https_proxy" => Some("http://proxy.example:3128".into()),
+            "NO_PROXY" => Some("localhost,.example".into()),
+            "all_proxy" => Some("".into()),
+            _ => None,
+        });
+        assert_eq!(
+            settings,
+            [
+                "https_proxy=http://proxy.example:3128",
+                "NO_PROXY=localhost,.example"
+            ]
+        );
+    }
 }

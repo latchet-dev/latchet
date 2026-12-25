@@ -11,6 +11,8 @@
 #   needs-root    without a terminal an unprivileged user is told to use sudo,
 #                 and nothing changes
 #   not-installed a copy the installer did not make says it cannot update itself
+#   packaged      our container image is replaced as a whole, so it says the same
+#   signed-out    a machine without a node is told to sign in, and nothing changes
 #   own-session   the update is started in a terminal session that runs through
 #                 the node itself. Stopping the node ends the session, and the
 #                 update still finishes: new binary, node back, same identity
@@ -49,7 +51,7 @@ cleanup() {
     lab_stop_helpers node_wan
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$SCENARIO" true 'notice, root check, foreign copy, update and installer through their own session, up to date'
+        lab_result "$SCENARIO" true 'notice, root check, foreign copy, container image, signed out, update and installer through their own session, up to date'
     else
         lab_result "$SCENARIO" false "failed at $step"
     fi
@@ -143,6 +145,24 @@ sysx cp "$BIN" /tmp/latchet-copy
 refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd /tmp/latchet-copy --json update 2>&1) && exit 1
 [ "$(field '["code"]' <<<"$refused")" = unsupported ]
 [ "$(installed)" = "$old" ]
+
+step=packaged
+packaged=/usr/local/share/latchet/packaged
+sysx install -D /dev/null "$packaged"
+refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update 2>&1) && exit 1
+[ "$(field '["code"]' <<<"$refused")" = unsupported ]
+sysx rm "$packaged"
+[ "$(installed)" = "$old" ]
+
+step=signed-out
+sysx systemctl stop latchet.service
+sysx mv "$STATE/state.json" "$STATE/state.json.aside"
+refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update 2>&1) && exit 1
+[ "$(field '["code"]' <<<"$refused")" = not_running ]
+[ "$(installed)" = "$old" ]
+sysx mv "$STATE/state.json.aside" "$STATE/state.json"
+sysx systemctl start latchet.service
+wait_registered
 
 # A root shell on a terminal of its own, as an SSH login gives, reached through
 # the node. When the connection ends the terminal hangs up.

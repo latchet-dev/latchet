@@ -18,6 +18,10 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Which installer-made install this program is. None for a container, a
 /// package or a build of one's own, which cannot update themselves.
 pub fn installed_scope() -> Option<InstallScope> {
+    // Our container image has the program where the installer would put it.
+    if sys_update::is_packaged() {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     [InstallScope::System, InstallScope::User]
         .into_iter()
@@ -102,6 +106,8 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         .with_hint("Run the command again with sudo or as root."));
     }
 
+    check_target(scope)?;
+
     if !json {
         println!(
             "Updating Latchet {CURRENT} to {target}. The node restarts, which ends connections through it."
@@ -128,6 +134,35 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Refuses an update that the installer would turn into something else: a node
+/// of another account that starts as root, or a sign-in that waits for someone
+/// while the node is stopped.
+fn check_target(scope: InstallScope) -> Result<(), ErrorObject> {
+    let layout = install::layout_for(scope)?;
+    if install::is_root_with_foreign_home(&layout) {
+        return Err(ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            "This Latchet belongs to a user account, so root cannot update it.",
+        )
+        .with_hint("Run latchet update without sudo."));
+    }
+    // A folder this account cannot read says nothing about the node.
+    if matches!(
+        layout.default_state_dir.join("state.json").try_exists(),
+        Ok(false)
+    ) {
+        return Err(ErrorObject::new(
+            ErrorCode::NotRunning,
+            "This machine is not signed in to a network, so there is no node to update.",
+        )
+        .with_hint(format!(
+            "Run latchet login first. To replace only the program, install it again: {}/operator/install",
+            naming::docs_base()
+        )));
+    }
+    Ok(())
 }
 
 /// Shows what the installer prints until it ends, and whether it succeeded.
