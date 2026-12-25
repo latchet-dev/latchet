@@ -365,6 +365,7 @@ jobs:
             [IO.File]::WriteAllText($launcherFile, [IO.File]::ReadAllText($launcherFile).Replace($installedState, $earlier))
             Start-ScheduledTask -TaskName Latchet
             Wait-Until 'the node to run from the earlier folder' { & $installedExe status --json --state-dir $earlier 2>$null | Out-Null; $LASTEXITCODE -eq 0 } 40
+            Remove-Item Env:LATCHET_JOIN
             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer'; if (`$global:LatchetFailed) { exit 1 }"
             if ($LASTEXITCODE -ne 0) { throw 'the installer failed to move the state' }
             if ((Test-Path -LiteralPath $earlier) -or -not (Test-Path -LiteralPath (Join-Path $installedState 'state.json'))) { throw 'the state did not move to ProgramData' }
