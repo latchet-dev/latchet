@@ -10635,7 +10635,9 @@ mod tests {
         let admin = tokio::spawn(crate::admin::serve(Arc::clone(&server), receiver));
         let socket = crate::admin::socket_path(&directory);
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !socket.exists() {
+            // The file appears before the socket listens, so only a connection
+            // that is accepted shows that the server answers.
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
                 tokio::task::yield_now().await;
             }
         })
