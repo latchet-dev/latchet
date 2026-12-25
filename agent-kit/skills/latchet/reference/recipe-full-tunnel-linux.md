@@ -1,51 +1,65 @@
 # Recipe: send all of a machine's traffic through an exit node (Linux and macOS)
 
-This sends a Linux or macOS machine's IPv4 traffic through a router node, so
-remote hosts see the router's address. Your local network and other VPNs keep
-working; only default-route traffic uses the exit node.
+This sends the IPv4 traffic of a Linux or macOS machine through a router node,
+so remote hosts see the router's address instead of yours. Your local network
+and other VPNs keep working; only traffic that would use the default route goes
+to the exit node.
 
-If only some programs need the router, use `latchet proxy` instead (see
-[The proxy address](cli.md#the-proxy-address)).
+If only some programs need the router, give them the URL of `latchet proxy`
+instead (see [The proxy address](cli.md#the-proxy-address)).
 
 ## What you need
 
 - A router node started with `--router` (see [Recipe: deploy a router node](recipe-router.md)).
-- An approved policy route to it with `0.0.0.0/0` in `targets`, the ports you
-  want in `ports` (e.g. `tcp:80`, `tcp:443`, `udp:53`), and this machine in
-  `src`. Approve it under **Access** in the panel (https://app.latchet.dev).
-  Private, loopback, link-local, multicast and `100.64.0.0/10` ranges stay
-  refused.
+- A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
+  ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
+  names this machine. An exit route widens access, so a person must approve it
+  under **Access** in the panel (https://app.latchet.dev). Private, loopback,
+  link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay refused
+  under an exit route.
 - Root on this machine, for TUN mode.
 
 ## Steps
 
-An approved exit route alone changes nothing. Enable it on the client:
+An approved exit route alone changes nothing. Turn the exit node on, on the
+machine whose traffic should use it:
 
 ```sh
 sudo latchet set exit-node on
 ```
 
-This takes effect at once without closing the daemon's connections and persists
-across restarts. Disable it with `sudo latchet set exit-node off`. If a service
-starts the node with `--exit-node`, remove that flag first (`latchet set` does
-not override a start flag).
+It takes effect at once, without closing the daemon's connections, and is saved
+for the next start. Turn it off with `sudo latchet set exit-node off`; the
+machine then uses its own connection again. If the node is started with
+`--exit-node`, for example by a service you set up that way earlier, remove the
+option from the start command first: `latchet set` does not change a setting the
+start command holds.
 
-Exit-node mode requires TUN mode (`sudo latchet set tun on`). You can also pass
-`--tun --exit-node` to `sudo latchet login` or `sudo latchet up`.
+The exit node needs TUN mode. If the command says that TUN mode is off, run
+`sudo latchet set tun on` first.
 
-Check with `latchet status`:
+To turn it on while signing in, run
+`sudo latchet login --tun --exit-node --name laptop`. Without a service,
+`sudo latchet up --tun --exit-node --name laptop` does the same as the setting
+and saves it.
+
+Check it with `latchet status`:
 
 ```text
 exit     this machine's traffic goes through gateway1
 ```
 
-If it does not work, that line explains why (no approved route, unreachable
-router, TUN off, or another VPN). `latchet doctor` reports it as `exit-node`.
+If the exit node is on and does not work, the same line says why: there is no
+approved exit route for this machine, the router is not reachable or does not
+forward, TUN mode is off, or another VPN takes the traffic. `latchet doctor`
+shows it as `exit-node`.
 
 ## On Linux
 
-While active, the daemon adds these IPv4 policy rules (plus matching `ip -6`
-rules when IPv6 is enabled) and removes them when turned off or stopped:
+While the exit node is on and the exit route is approved, the daemon adds these
+policy routing rules for IPv4, plus matching `ip -6` rules when IPv6 is enabled.
+It removes them when you turn the exit node off, the route goes away or the
+daemon stops:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -53,68 +67,101 @@ rules when IPv6 is enabled) and removes them when turned off or stopped:
 32710:  from all not fwmark 0x4c54 lookup 19540
 ```
 
-Rule `32700` keeps every more specific route (LAN, other VPNs, Latchet IPs in
-`fd00::/8`, container networks) in `main`. Rule `32705` keeps traffic from each
-address on the default-route interface on the normal default route. Rule
-`32710` sends unmarked default traffic to table `19540` (`default dev
-latchet0` for IPv4 and IPv6). Non-Latchet IPv6 packets entering `latchet0` are
-rejected with ICMPv6 administratively prohibited, so dual-stack apps fall back
-to IPv4 instead of leaking or timing out. The daemon marks its own sockets with
-`0x4c54` (override with `--bypass-mark MARK`), requiring `CAP_NET_ADMIN`;
-without it, `latchet set exit-node on` fails and changes nothing.
+The first rule uses the normal routing table but skips its default route, so
+every more specific route (the LAN, another VPN, Latchet IPs in `fd00::/8`,
+a container network) wins. The second keeps traffic from this machine's own
+addresses on the normal default route; there is one for each address on the
+interface of that route. The last sends everything else without the daemon's
+mark to table `19540`, which holds the IPv4 and IPv6 default routes through
+`latchet0`. Non-Latchet IPv6 packets entering `latchet0` are rejected with
+ICMPv6 administratively prohibited, so dual-stack apps fall back to IPv4 instead
+of leaking or timing out. The daemon marks its own
+sockets with `0x4c54`, so its connections to the control server, the relays and
+its peers skip the last rule and leave through your normal default route. It
+starts to mark them when the exit node is turned on, which needs
+`CAP_NET_ADMIN`; without it, `latchet set exit-node on` fails and nothing
+changes. Start the daemon with `--bypass-mark MARK` to use a different mark.
 
-**Connections from outside.** Existing and new incoming connections to this
-machine's own addresses (such as SSH) keep working; their replies use the
-normal default route. Address changes are tracked within ~10 seconds (up to 64
-addresses). Exceptions: a program binding one of those addresses bypasses the
-exit node; a UDP service answering from another address or a NAT-published
-container port (e.g. Docker) sends replies through the exit node and breaks.
+**Connections from outside.** Someone connected to this machine's own address,
+for example over SSH to a cloud server, stays connected when you turn the exit
+node on, and new connections to it work too. Their replies leave through your
+normal default route. So do connections that were already open. The daemon
+follows address changes within about 10 seconds and adds rules for at most 64
+addresses.
+
+A few cases differ:
+
+- A program that binds one of these addresses itself sends its traffic outside
+  the exit node.
+- A UDP service that does not answer from the address it was asked on, and a
+  container port published through NAT, such as with Docker, send their replies
+  through the exit node. Clients on the internet get no usable answer from them.
 
 Check it:
 
 ```sh
-ip rule                               # IPv4 rules above
-ip -6 rule                            # matching IPv6 rules
+ip rule                               # the IPv4 rules above
+ip -6 rule                            # the matching IPv6 rules
 ip route get 203.0.113.9              # dev latchet0
-ip route get 203.0.113.9 mark 0x4c54  # original interface
+ip route get 203.0.113.9 mark 0x4c54  # the original interface
 ip -6 route get 2606:4700:4700::1111  # dev latchet0
-curl https://example.com/             # router's address
+curl https://example.com/             # the router's address, not yours
 ```
 
 `latchet peers` shows the path to the router.
 
 ## Other VPNs and proxy apps
 
-Longest-prefix matching keeps routes for another VPN's own networks working.
-Run only one full tunnel at a time:
+Routes are chosen by the longest prefix, so a VPN that adds routes for its own
+networks keeps them: those routes are more specific than the default route the
+exit node takes over.
 
-- Policy-rule VPNs with a preference lower than `32700` take priority over
-  Latchet's `32700`–`32710` rules.
-- Tools that only replace the `main` default route lose to Latchet because rule
-  `32700` skips `main` default routes.
+Run one full tunnel at a time. When another VPN or a proxy app in TUN mode also
+sends all traffic through its own tunnel:
 
-When another tool takes all or part of the traffic, `latchet status` names its
-interface; turn off full tunnel or TUN mode in one of the two. For a proxy app
-in TUN mode, bypass the Latchet process as in [Browser access](browser-access.md).
+- If it uses policy rules, the rule with the smaller preference number wins
+  (`ip rule` lists them in order). Latchet's are at 32700 to 32710, just before
+  the main table's rule at 32766, so most other tools' rules come first.
+- If it only replaces the default route in the main table, Latchet wins while
+  the exit route is active, because the first rule skips every default route of
+  the main table.
+
+`latchet status` checks where this machine's traffic goes. When another program
+takes all of it, or some of it, the `exit` line says so and names the network
+interface. Latchet does not remove or replace the routes of another program: turn
+off full tunnel or TUN mode in one of the two.
+
+A proxy app in TUN mode also captures the UDP that Latchet uses to reach other
+nodes. Add the rule that sends the Latchet process around the app, as described
+in [Browser access](browser-access.md).
 
 ## What you must handle yourself
 
-**DNS.** LAN resolvers keep their more specific route. Public resolvers go
-through the exit node, so allow `udp:53`. Local stub resolvers (e.g.
-systemd-resolved) forward to their upstream (`resolvectl status`). If a router
-proxy returns fake-ip addresses (`198.18.0.0/15`), `latchet status` warns; set
-a public DNS server such as `1.1.1.1`. If your only DNS server has a public
-IPv6 address, queries are rejected on `latchet0`; configure an IPv4 DNS server
-(with `udp:53` allowed) or a LAN resolver.
+**DNS.** Queries to a resolver on your LAN keep going there, since its route is
+more specific than the default route. Queries to a public resolver go through
+the exit node, so allow `udp:53` in the route. A resolver on this machine, such
+as systemd-resolved, passes queries on; what counts is the server it uses, which
+`resolvectl status` shows.
 
-**IPv6.** Exit routes carry IPv4 only; Linux blocks default IPv6 egress
-automatically. Do not set `net.ipv6.conf.*.disable_ipv6=1`, which breaks
-Latchet IPs in `fd00::/8`. If another rule still leaks public IPv6, `latchet
-status` reports `partial` and names the interface.
+If a proxy on your router answers DNS with fake-ip addresses (`198.18.0.0/15`),
+only that proxy can reach them. Sites opened by name then do not load through
+the exit node, and `latchet status` says so. Set this machine's DNS server to a
+public one, such as `1.1.1.1`.
 
-**When the tunnel is down.** Stopping the daemon removes the rules; if killed,
-`latchet0` disappears so table `19540` empties and traffic falls back to the
-normal default route. For a kill switch instead, add:
+If this machine's only DNS server has a public IPv6 address, queries are
+rejected on `latchet0` while the exit node is on; configure an IPv4 DNS server
+(with `udp:53` allowed) or a local-network resolver.
+
+**IPv6.** Exit routes cover IPv4 only; on Linux, default IPv6 egress is blocked
+automatically as above. Do not set `net.ipv6.conf.*.disable_ipv6=1`, as that
+disables Latchet IPs in `fd00::/8`. If another rule still sends public IPv6 out
+a physical interface, `latchet status` reports `partial` and names it.
+
+**When the tunnel is down.** When the daemon stops, the rules go away and
+traffic uses the normal default route again. If the daemon is killed, the rules
+stay until the next start, but table `19540` is empty without the device, so
+traffic still falls back to the normal default route. To block traffic instead,
+add an `unreachable` rule after the tunnel rule yourself:
 
 ```sh
 ip rule add pref 32720 not fwmark 0x4c54 unreachable
@@ -122,34 +169,45 @@ ip rule add pref 32720 not fwmark 0x4c54 unreachable
 
 ## macOS
 
-macOS has no socket marks or policy rules, so the daemon uses routes:
+The command is the same. macOS has no
+socket marks or policy rules, so the daemon works with routes alone:
 
-- `0.0.0.0/1` and `128.0.0.0/1` into `utun` cover default traffic while keeping
-  more specific routes (LAN, other VPNs).
-- Each transport address (control plane, relays, peer endpoints) that would use
-  the default route gets a host route via the original gateway.
+- It routes `0.0.0.0/1` and `128.0.0.0/1` into the `utun` device. Together they
+  cover everything, and each is more specific than the default route, so the
+  default route stays in place and every more specific route (the LAN, another
+  VPN) still wins.
+- Before that, every address its own connections use (the control server, the
+  relays, the public addresses of peers) that the default route would carry
+  gets a host route through your original gateway, so the tunnel never carries
+  itself. Addresses on your LAN or behind another VPN keep their path and get
+  no host route.
 
-Replies to incoming public connections go through the exit node and will not
-work; LAN and Latchet connections still work. If another VPN holds `0.0.0.0/1`
-or `128.0.0.0/1`, Latchet leaves it alone, `latchet status` names it, and the
-daemon retries every few seconds.
+Replies to connections that someone on the internet opened to this machine's
+public address go through the exit node too, so those connections do not work
+while it is on. Connections from the same local network and over Latchet do.
+
+Another VPN may already hold one of those two routes. Latchet then leaves it
+alone and does not turn the exit node on; `latchet status` names the interface,
+and the daemon tries again every few seconds until that VPN is off.
 
 Check it:
 
 ```sh
-netstat -rn -f inet | grep utun   # 0/1, 128.0/1 and peer host routes
+netstat -rn -f inet | grep utun   # 0/1, 128.0/1 and one entry per peer
 route -n get 203.0.113.9          # interface: utunN
-route -n get <relay address>      # original gateway
-curl https://example.com/         # router's address
+route -n get <relay address>      # your original gateway
+curl https://example.com/         # the router's address, not yours
 ```
 
-Turning exit-node off or stopping removes all routes. If killed, the `/1`
-routes vanish with `utun` and the next start cleans host routes listed in
-`/var/run/latchet-exit-routes`. Network changes update host routes within a few
-seconds.
+When you turn the exit node off, the route goes away or the daemon stops, it
+removes the two halves and the host routes. If the daemon is killed, the halves go with the device, and the
+next start removes the host routes it recorded in `/var/run/latchet-exit-routes`.
+When you move to another network, the daemon sets the host routes again through the
+new gateway within a few seconds.
 
-macOS does not block IPv6; disable it on the service while active
-(`networksetup -setv6off Wi-Fi`) if needed.
+IPv6 is not covered on macOS either; turn it off for the network service while
+the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.
 
-On Windows, exit-node mode is refused; use `latchet proxy` instead (see
-[The proxy address](cli.md#the-proxy-address)).
+On Windows `latchet set exit-node on` and `--exit-node` are refused; use `latchet proxy` through the router
+there. The proxy address stays the same across restarts, so you can store it in the
+proxy app; see [The proxy address](cli.md#the-proxy-address).
