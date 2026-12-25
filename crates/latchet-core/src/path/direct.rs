@@ -3097,11 +3097,11 @@ mod tests {
         let now = Instant::now();
         let netmap = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([4; 16]),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: latchet_proto::identity::NodeName::parse("self").unwrap(),
                 tags: Vec::new(),
@@ -3112,8 +3112,8 @@ mod tests {
                     &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
                     &NodeId::from_bytes([1; 32]),
                 ),
-            },
-            peers: vec![latchet_proto::netmap::Peer {
+            }),
+            peers: vec![std::sync::Arc::new(latchet_proto::netmap::Peer {
                 key: peer,
                 name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
                 ip6: latchet_proto::names::node_ip6(
@@ -3134,13 +3134,13 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: "AA".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: std::sync::Arc::new(Vec::new()),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,
@@ -3175,11 +3175,11 @@ mod tests {
         let now = Instant::now();
         let netmap = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([4; 16]),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: latchet_proto::identity::NodeName::parse("self").unwrap(),
                 tags: Vec::new(),
@@ -3190,8 +3190,8 @@ mod tests {
                     &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
                     &NodeId::from_bytes([1; 32]),
                 ),
-            },
-            peers: vec![latchet_proto::netmap::Peer {
+            }),
+            peers: vec![std::sync::Arc::new(latchet_proto::netmap::Peer {
                 key: peer,
                 name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
                 ip6: latchet_proto::names::node_ip6(
@@ -3212,13 +3212,13 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: "AA".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: std::sync::Arc::new(Vec::new()),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,
@@ -3256,11 +3256,11 @@ mod tests {
         let net_id = latchet_proto::identity::NetworkId::from_bytes([4; 16]);
         let netmap = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: net_id,
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: local,
                 name: latchet_proto::identity::NodeName::parse("self").unwrap(),
                 tags: Vec::new(),
@@ -3268,9 +3268,9 @@ mod tests {
                 routes_out: None,
                 routes_in: None,
                 ip6: latchet_proto::names::node_ip6(&net_id, &local),
-            },
+            }),
             peers: vec![
-                latchet_proto::netmap::Peer {
+                std::sync::Arc::new(latchet_proto::netmap::Peer {
                     key: peer_no_cand,
                     name: latchet_proto::identity::NodeName::parse("nocand").unwrap(),
                     ip6: latchet_proto::names::node_ip6(&net_id, &peer_no_cand),
@@ -3285,8 +3285,8 @@ mod tests {
                     lock: None,
                     offers: Default::default(),
                     shared: false,
-                },
-                latchet_proto::netmap::Peer {
+                }),
+                std::sync::Arc::new(latchet_proto::netmap::Peer {
                     key: peer_with_cand,
                     name: latchet_proto::identity::NodeName::parse("cand").unwrap(),
                     ip6: latchet_proto::names::node_ip6(&net_id, &peer_with_cand),
@@ -3304,14 +3304,14 @@ mod tests {
                     lock: None,
                     offers: Default::default(),
                     shared: false,
-                },
+                }),
             ],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: "AA".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: std::sync::Arc::new(Vec::new()),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,

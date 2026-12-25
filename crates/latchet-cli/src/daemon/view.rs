@@ -1068,7 +1068,8 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
     };
     map.peers
         .iter()
-        .map(|peer: &Peer| {
+        .map(|peer| {
+            let peer: &Peer = peer;
             let (online, path, kx) =
                 paths
                     .get(&peer.key)

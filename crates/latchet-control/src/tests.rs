@@ -410,11 +410,11 @@ fn make_netmap(version: u64, key: NodeKey) -> Netmap {
 fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
     Netmap {
         version,
-        network: Network {
+        network: Arc::new(Network {
             id: network,
             suffix: SUFFIX.to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: NodeId::from_slice(&key).unwrap(),
             name: NodeName::parse("node-a").unwrap(),
             tags: vec![Tag::parse("svc").unwrap()],
@@ -422,10 +422,10 @@ fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
             routes_out: None,
             routes_in: None,
             ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&key).unwrap()),
-        },
+        }),
         peers: vec![],
-        relays: vec![],
-        relay_ticket: {
+        relays: Arc::new(vec![]),
+        relay_ticket: Arc::new({
             let payload = latchet_proto::netmap::RelayTicketPayload::new(
                 NodeId::from_slice(&key).unwrap(),
                 network,
@@ -433,8 +433,8 @@ fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
             );
             let bytes = serde_json::to_vec(&payload).unwrap();
             RelayTicket::from_raw(&bytes, &[0u8; 64])
-        },
-        endpoints: vec![],
+        }),
+        endpoints: Arc::new(vec![]),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,

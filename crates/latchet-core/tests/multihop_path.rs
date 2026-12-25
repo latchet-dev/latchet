@@ -456,11 +456,11 @@ fn build_netmap(
 
     Netmap {
         version,
-        network: Network {
+        network: Arc::new(Network {
             id: net_id,
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: self_id,
             name: NodeName::parse(self_name).expect("self name"),
             ip6: latchet_proto::names::node_ip6(&net_id, &self_id),
@@ -468,8 +468,8 @@ fn build_netmap(
             expires_at: None,
             routes_out: None,
             routes_in: None,
-        },
-        peers: vec![Peer {
+        }),
+        peers: vec![Arc::new(Peer {
             key: peer_id,
             name: NodeName::parse(peer_name).expect("peer name"),
             ip6: latchet_proto::names::node_ip6(&net_id, &peer_id),
@@ -484,15 +484,15 @@ fn build_netmap(
             lock: None,
             offers: Default::default(),
             shared: false,
-        }],
-        relays: relays_sorted,
-        relay_ticket: RelayTicket::from_raw(&ticket_bytes, &sig),
-        endpoints: Vec::new(),
+        })],
+        relays: Arc::new(relays_sorted),
+        relay_ticket: Arc::new(RelayTicket::from_raw(&ticket_bytes, &sig)),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
         names: None,
-        multihop_offers: offers,
+        multihop_offers: offers.map(Arc::new),
     }
 }
 

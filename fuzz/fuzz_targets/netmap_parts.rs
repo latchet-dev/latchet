@@ -32,11 +32,11 @@ fn network_id() -> NetworkId {
 fn map_event_payload(self_id: NodeId, version: u64) -> Vec<u8> {
     let map = Netmap {
         version,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: network_id(),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: self_id,
             name: NodeName::parse("node-a").expect("name"),
             tags: Vec::new(),
@@ -44,18 +44,18 @@ fn map_event_payload(self_id: NodeId, version: u64) -> Vec<u8> {
             routes_out: None,
             routes_in: None,
             ip6: latchet_proto::names::node_ip6(&network_id(), &self_id),
-        },
+        }),
         peers: Vec::new(),
-        relays: Vec::new(),
-        relay_ticket: {
+        relays: std::sync::Arc::new(Vec::new()),
+        relay_ticket: std::sync::Arc::new({
             let payload = latchet_proto::netmap::RelayTicketPayload::new(
                 self_id,
                 network_id(),
                 1_760_003_600,
             );
             RelayTicket::from_raw(&serde_json::to_vec(&payload).expect("ticket"), &[0u8; 64])
-        },
-        endpoints: Vec::new(),
+        }),
+        endpoints: std::sync::Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,

@@ -410,7 +410,7 @@ impl Records {
                 records.names.insert(fqdn, None);
             }
         }
-        records.custom = map.names.clone().unwrap_or_default();
+        records.custom = map.names.as_deref().cloned().unwrap_or_default();
         records
     }
 
@@ -467,7 +467,7 @@ impl Records {
         }
         records.block = Some(block);
         records.overlay = Some(block.cidr());
-        records.custom = map.names.clone().unwrap_or_default();
+        records.custom = map.names.as_deref().cloned().unwrap_or_default();
         records.overlay_v6 = Some(network_prefix(&map.network.id));
         records
     }
@@ -1154,11 +1154,11 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
     .expect("the fixture route is valid");
     let map = Netmap {
         version: 1,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: network,
             suffix: String::from("latchet.internal"),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: key(1),
             name: name("me"),
             ip6: latchet_proto::names::node_ip6(&network, &key(1)),
@@ -1166,15 +1166,18 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
             expires_at: None,
             routes_out: Some(vec![route]),
             routes_in: None,
-        },
-        peers: vec![peer(2, "db"), peer(3, "web")],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-        endpoints: Vec::new(),
+        }),
+        peers: vec![
+            std::sync::Arc::new(peer(2, "db")),
+            std::sync::Arc::new(peer(3, "web")),
+        ],
+        relays: std::sync::Arc::new(Vec::new()),
+        relay_ticket: std::sync::Arc::new(RelayTicket::from_raw(b"{}", &[0; 64])),
+        endpoints: std::sync::Arc::new(Vec::new()),
         server_time: 0,
         server_key_next: None,
         lock_policy: None,
-        names: Some(vec![
+        names: Some(std::sync::Arc::new(vec![
             NameEntry {
                 name: String::from("*.dev.example.com"),
                 targets: vec![NameTarget::Node { key: key(3) }],
@@ -1183,7 +1186,7 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
                 name: String::from("api.example.com"),
                 targets: vec![NameTarget::Node { key: key(2) }],
             },
-        ]),
+        ])),
         multihop_offers: None,
     };
     let mut pinned = PinnedNames::new(block, [3; 16]);

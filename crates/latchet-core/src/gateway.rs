@@ -337,7 +337,7 @@ struct GatewaySink {
 impl NetmapSink for GatewaySink {
     fn apply_netmap(&self, netmap: &Arc<Netmap>) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.set_desired(netmap.endpoints.clone());
+            inner.set_desired((*netmap.endpoints).clone());
         }
     }
 }

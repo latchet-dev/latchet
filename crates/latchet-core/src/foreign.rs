@@ -58,9 +58,9 @@ impl ForeignPeers {
         // builds on, whose time keeps running.
         let known = lease
             .take()
-            .filter(|lease| lease.ticket == map.relay_ticket)
+            .filter(|lease| lease.ticket == *map.relay_ticket)
             .unwrap_or_else(|| Lease {
-                ticket: map.relay_ticket.clone(),
+                ticket: (*map.relay_ticket).clone(),
                 valid_for: valid_for(&map),
                 arrived: now,
                 arrived_wall: wall,
@@ -178,11 +178,11 @@ mod tests {
         let ticket = RelayTicketPayload::new(id(1), net, exp).encode().unwrap();
         Arc::new(Netmap {
             version,
-            network: Network {
+            network: Arc::new(Network {
                 id: net,
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: id(1),
                 name: NodeName::parse("self").unwrap(),
                 tags: Vec::new(),
@@ -190,11 +190,11 @@ mod tests {
                 routes_out: None,
                 routes_in: None,
                 ip6: latchet_proto::names::node_ip6(&net, &id(1)),
-            },
-            peers,
-            relays: Vec::new(),
-            relay_ticket: RelayTicket::from_raw(&ticket, &[0; 64]),
-            endpoints: Vec::new(),
+            }),
+            peers: peers.into_iter().map(Arc::new).collect(),
+            relays: Arc::new(Vec::new()),
+            relay_ticket: Arc::new(RelayTicket::from_raw(&ticket, &[0; 64])),
+            endpoints: Arc::new(Vec::new()),
             server_time,
             server_key_next: None,
             lock_policy: None,

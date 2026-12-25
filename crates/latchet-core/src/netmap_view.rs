@@ -117,7 +117,7 @@ pub fn merge_delta(base: &Netmap, delta: &NetmapDelta) -> Result<Netmap, NetmapE
         .filter(|peer| changed.binary_search(&peer.key).is_err())
         .peekable();
     let mut upserts = delta.upsert.iter().peekable();
-    let mut peers: Vec<Peer> = Vec::with_capacity(base.peers.len() + delta.upsert.len());
+    let mut peers: Vec<Arc<Peer>> = Vec::with_capacity(base.peers.len() + delta.upsert.len());
     loop {
         let next = match (kept.peek(), upserts.peek()) {
             (Some(old), Some(new)) => match old
@@ -126,17 +126,17 @@ pub fn merge_delta(base: &Netmap, delta: &NetmapDelta) -> Result<Netmap, NetmapE
                 .as_bytes()
                 .cmp(new.name.as_str().as_bytes())
             {
-                std::cmp::Ordering::Less => kept.next(),
-                std::cmp::Ordering::Greater => upserts.next(),
+                std::cmp::Ordering::Less => kept.next().map(Arc::clone),
+                std::cmp::Ordering::Greater => upserts.next().map(|peer| Arc::new(peer.clone())),
                 // An upsert that takes the name of a peer it does not replace.
                 std::cmp::Ordering::Equal => return Err(NetmapError::PeersNotSorted),
             },
-            (Some(_), None) => kept.next(),
-            (None, Some(_)) => upserts.next(),
+            (Some(_), None) => kept.next().map(Arc::clone),
+            (None, Some(_)) => upserts.next().map(|peer| Arc::new(peer.clone())),
             (None, None) => break,
         };
         if let Some(peer) = next {
-            peers.push(peer.clone());
+            peers.push(peer);
         }
     }
     // The base is a validated map, so its peers are strictly ordered; this
@@ -149,19 +149,19 @@ pub fn merge_delta(base: &Netmap, delta: &NetmapDelta) -> Result<Netmap, NetmapE
     }
     Ok(Netmap {
         version: delta.version,
-        network: base.network.clone(),
-        self_node: base.self_node.clone(),
+        network: Arc::clone(&base.network),
+        self_node: Arc::clone(&base.self_node),
         peers,
-        relays: base.relays.clone(),
-        relay_ticket: base.relay_ticket.clone(),
-        endpoints: base.endpoints.clone(),
+        relays: Arc::clone(&base.relays),
+        relay_ticket: Arc::clone(&base.relay_ticket),
+        endpoints: Arc::clone(&base.endpoints),
         server_time: base.server_time,
         server_key_next: base.server_key_next.clone(),
-        lock_policy: base.lock_policy.clone(),
+        lock_policy: base.lock_policy.as_ref().map(Arc::clone),
         // A change to the names is never expressed as a delta, so the base's
         // names are still the names of the new version.
-        names: base.names.clone(),
-        multihop_offers: base.multihop_offers.clone(),
+        names: base.names.as_ref().map(Arc::clone),
+        multihop_offers: base.multihop_offers.as_ref().map(Arc::clone),
     })
 }
 
@@ -462,11 +462,11 @@ mod tests {
     fn map(version: u64, peers: Vec<Peer>) -> Netmap {
         Netmap {
             version,
-            network: Network {
+            network: Arc::new(Network {
                 id: NetworkId::from_slice(&[9u8; 16]).unwrap(),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: key(1),
                 name: NodeName::parse("node-a").unwrap(),
                 tags: Vec::new(),
@@ -477,10 +477,10 @@ mod tests {
                     &NetworkId::from_slice(&[9u8; 16]).unwrap(),
                     &key(1),
                 ),
-            },
-            peers,
-            relays: Vec::new(),
-            relay_ticket: {
+            }),
+            peers: peers.into_iter().map(Arc::new).collect(),
+            relays: Arc::new(Vec::new()),
+            relay_ticket: Arc::new({
                 // The map validator parses the ticket payload, so a fixture has
                 // to carry the real object and not one opaque placeholder.
                 let payload = latchet_proto::netmap::RelayTicketPayload::new(
@@ -489,8 +489,8 @@ mod tests {
                     1_760_003_600,
                 );
                 RelayTicket::from_raw(&serde_json::to_vec(&payload).unwrap(), &[0u8; 64])
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: Arc::new(Vec::new()),
             server_time: 1_760_000_000,
             server_key_next: None,
             lock_policy: None,
@@ -623,7 +623,7 @@ mod tests {
     fn a_map_for_another_node_is_rejected() {
         let mut view = MapView::new(key(1));
         let mut other = map(1, vec![]);
-        other.self_node.key = key(9);
+        Arc::make_mut(&mut other.self_node).key = key(9);
         let outcome = view.on_full(other);
         assert!(matches!(outcome, ViewOutcome::Reject(_)), "{outcome:?}");
         assert_eq!(view.applied_version(), 0);

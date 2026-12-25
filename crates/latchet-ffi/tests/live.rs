@@ -291,8 +291,8 @@ impl Handler for MiniControlHandler {
             .as_secs();
         let netmap = Netmap {
             version: st.version,
-            network: self.network.clone(),
-            self_node: SelfNode {
+            network: std::sync::Arc::new(self.network.clone()),
+            self_node: std::sync::Arc::new(SelfNode {
                 key: me.key,
                 name: me.name.clone(),
                 ip6: node_ip6(&self.network.id, &me.key),
@@ -300,10 +300,10 @@ impl Handler for MiniControlHandler {
                 expires_at: None,
                 routes_out,
                 routes_in,
-            },
-            peers,
-            relays: Vec::new(),
-            relay_ticket: {
+            }),
+            peers: peers.into_iter().map(std::sync::Arc::new).collect(),
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new({
                 let payload = RelayTicketPayload::new(me.key, self.network.id, now + 3600)
                     .encode()
                     .expect("encode ticket payload");
@@ -311,8 +311,8 @@ impl Handler for MiniControlHandler {
                 let mut sig = [0u8; 64];
                 sig.copy_from_slice(self.signer.sign(&signing_input).as_ref());
                 RelayTicket::from_raw(&payload, &sig)
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: std::sync::Arc::new(Vec::new()),
             server_time: now,
             server_key_next: None,
             lock_policy: None,

@@ -642,7 +642,10 @@ impl VisibleNode {
 /// The peers this network's policy is about. What a node of another network may
 /// reach here is that network's policy within the ports this node shares.
 fn own_peers(map: &Netmap) -> impl Iterator<Item = &Peer> {
-    map.peers.iter().filter(|peer| !peer.shared)
+    map.peers
+        .iter()
+        .map(std::sync::Arc::as_ref)
+        .filter(|peer| !peer.shared)
 }
 
 fn visible_nodes(map: &Netmap) -> Vec<VisibleNode> {
@@ -1125,7 +1128,7 @@ fn resolve<'a>(map: &'a Netmap, text: &str) -> Option<Endpoint<'a>> {
             .peers
             .iter()
             .find(|peer| peer.key == key)
-            .map(Endpoint::Peer);
+            .map(|peer| Endpoint::Peer(peer));
     }
     let suffix = map.network.suffix.as_str();
     let plain = trimmed
@@ -1137,7 +1140,7 @@ fn resolve<'a>(map: &'a Netmap, text: &str) -> Option<Endpoint<'a>> {
     map.peers
         .iter()
         .find(|peer| peer.name.as_str() == plain)
-        .map(Endpoint::Peer)
+        .map(|peer| Endpoint::Peer(peer))
 }
 
 #[cfg(test)]
@@ -1178,11 +1181,11 @@ mod tests {
         let own = NodeId::from_bytes([1u8; 32]);
         let map = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: network,
                 suffix: String::from("latchet.internal"),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: own,
                 name: NodeName::parse("db").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &own),
@@ -1190,15 +1193,18 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-            },
-            peers: vec![peer(2, "app-lab", true), peer(3, "web", false)],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            }),
+            peers: vec![
+                std::sync::Arc::new(peer(2, "app-lab", true)),
+                std::sync::Arc::new(peer(3, "web", false)),
+            ],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: String::new(),
                 sig: String::new(),
-            },
+            }),
             server_time: 1_700_000_000,
-            endpoints: Vec::new(),
+            endpoints: std::sync::Arc::new(Vec::new()),
             lock_policy: None,
             server_key_next: None,
             names: None,
@@ -1289,11 +1295,11 @@ mod tests {
         let router_key = NodeId::from_bytes([2u8; 32]);
         let make_map = |ports: Vec<PortSpec>| Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([9u8; 16]),
                 suffix: String::from("latchet.internal"),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: self_key,
                 name: NodeName::parse("client").unwrap(),
                 ip6: latchet_proto::names::node_ip6(
@@ -1310,8 +1316,8 @@ mod tests {
                     standby: Vec::new(),
                 }]),
                 routes_in: None,
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![std::sync::Arc::new(Peer {
                 key: router_key,
                 name: NodeName::parse("router").unwrap(),
                 ip6: latchet_proto::names::node_ip6(
@@ -1329,14 +1335,14 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: String::new(),
                 sig: String::new(),
-            },
+            }),
             server_time: 1_700_000_000,
-            endpoints: Vec::new(),
+            endpoints: std::sync::Arc::new(Vec::new()),
             lock_policy: None,
             server_key_next: None,
             names: None,
@@ -1381,11 +1387,11 @@ mod tests {
         };
         let make_map = |routes_out: Vec<latchet_proto::routes::RouteOut>| Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: network,
                 suffix: String::from("latchet.internal"),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: self_key,
                 name: NodeName::parse("client").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &self_key),
@@ -1393,8 +1399,8 @@ mod tests {
                 expires_at: None,
                 routes_out: Some(routes_out),
                 routes_in: None,
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![std::sync::Arc::new(Peer {
                 key: router_key,
                 name: NodeName::parse("router").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &router_key),
@@ -1409,14 +1415,14 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: String::new(),
                 sig: String::new(),
-            },
+            }),
             server_time: 1_700_000_000,
-            endpoints: Vec::new(),
+            endpoints: std::sync::Arc::new(Vec::new()),
             lock_policy: None,
             server_key_next: None,
             names: None,
@@ -1463,11 +1469,11 @@ mod tests {
         let peer_key = NodeId::from_bytes([2u8; 32]);
         let map = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: network,
                 suffix: String::from("latchet.internal"),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: own,
                 name: NodeName::parse("web").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &own),
@@ -1475,8 +1481,8 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![std::sync::Arc::new(Peer {
                 key: peer_key,
                 name: NodeName::parse("api").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &peer_key),
@@ -1491,14 +1497,14 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: String::new(),
                 sig: String::new(),
-            },
+            }),
             server_time: 1_700_000_000,
-            endpoints: Vec::new(),
+            endpoints: std::sync::Arc::new(Vec::new()),
             lock_policy: None,
             server_key_next: None,
             names: None,
@@ -1568,11 +1574,11 @@ mod tests {
         let api_key = NodeId::from_bytes([2u8; 32]);
         let map = Netmap {
             version: 1,
-            network: latchet_proto::netmap::Network {
+            network: std::sync::Arc::new(latchet_proto::netmap::Network {
                 id: network,
                 suffix: String::from("latchet.internal"),
-            },
-            self_node: latchet_proto::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(latchet_proto::netmap::SelfNode {
                 key: own,
                 name: NodeName::parse("web").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &own),
@@ -1586,8 +1592,8 @@ mod tests {
                     standby: Vec::new(),
                 }]),
                 routes_in: None,
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![std::sync::Arc::new(Peer {
                 key: api_key,
                 name: NodeName::parse("api").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&network, &api_key),
@@ -1602,14 +1608,14 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            }],
-            relays: Vec::new(),
-            relay_ticket: latchet_proto::netmap::RelayTicket {
+            })],
+            relays: std::sync::Arc::new(Vec::new()),
+            relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket {
                 payload: String::new(),
                 sig: String::new(),
-            },
+            }),
             server_time: 1_700_000_000,
-            endpoints: vec![latchet_proto::netmap::IngressEndpoint {
+            endpoints: std::sync::Arc::new(vec![latchet_proto::netmap::IngressEndpoint {
                 name: String::from("public-api"),
                 listen: PortSpec::tcp(8443),
                 target: api_key,
@@ -1620,7 +1626,7 @@ mod tests {
                         .unwrap()
                         .unix(),
                 ),
-            }],
+            }]),
             lock_policy: None,
             server_key_next: None,
             names: None,

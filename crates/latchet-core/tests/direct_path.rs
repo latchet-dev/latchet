@@ -7,6 +7,7 @@
 //! messages carry.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_core::path::direct::{
@@ -140,11 +141,11 @@ fn netmap(me: &Node, peers: Vec<Peer>) -> Netmap {
     );
     Netmap {
         version: 1,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: me.id,
             name: NodeName::parse("me").expect("name"),
             tags: Vec::new(),
@@ -155,11 +156,11 @@ fn netmap(me: &Node, peers: Vec<Peer>) -> Netmap {
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &me.id,
             ),
-        },
-        peers,
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
-        endpoints: Vec::new(),
+        }),
+        peers: peers.into_iter().map(Arc::new).collect(),
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,

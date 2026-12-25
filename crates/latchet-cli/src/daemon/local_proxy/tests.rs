@@ -48,11 +48,11 @@ fn route(name: &str, targets: &[&str]) -> RouteOut {
 fn map() -> Netmap {
     Netmap {
         version: 1,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: NetworkId::from_bytes([7; 16]),
             suffix: String::from("acme.latchet"),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: NodeId::from_bytes([1; 32]),
             name: NodeName::parse("me").expect("name"),
             ip6: latchet_proto::names::node_ip6(
@@ -70,18 +70,21 @@ fn map() -> Netmap {
                 route("exit", &["0.0.0.0/0"]),
             ]),
             routes_in: None,
-        },
-        peers: vec![peer("db", 2), peer("wiki", 3)],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket {
+        }),
+        peers: vec![
+            std::sync::Arc::new(peer("db", 2)),
+            std::sync::Arc::new(peer("wiki", 3)),
+        ],
+        relays: std::sync::Arc::new(Vec::new()),
+        relay_ticket: std::sync::Arc::new(RelayTicket {
             payload: String::new(),
             sig: String::new(),
-        },
+        }),
         server_time: 1_700_000_000,
-        endpoints: Vec::new(),
+        endpoints: std::sync::Arc::new(Vec::new()),
         lock_policy: None,
         server_key_next: None,
-        names: Some(vec![
+        names: Some(std::sync::Arc::new(vec![
             NameEntry {
                 name: String::from("*.apps.example.org"),
                 targets: vec![NameTarget::Node {
@@ -94,7 +97,7 @@ fn map() -> Netmap {
                     key: NodeId::from_bytes([3; 32]),
                 }],
             },
-        ]),
+        ])),
         multihop_offers: None,
     }
 }
@@ -106,7 +109,7 @@ fn local() -> SocketAddr {
 #[test]
 fn short_service_names_stay_inside_the_proxy() {
     let mut map = map();
-    map.names.as_mut().unwrap()[1].name = "web.acme.latchet".into();
+    std::sync::Arc::make_mut(map.names.as_mut().unwrap())[1].name = "web.acme.latchet".into();
     assert!(is_private(&map, "web"));
     assert!(PrivateNames::from_netmap(&map)
         .exact
@@ -120,7 +123,7 @@ fn a_name_from_another_network_is_not_private() {
     let mut map = map();
     let mut foreign = peer("intranet-prod", 4);
     foreign.shared = true;
-    map.peers.push(foreign);
+    map.peers.push(std::sync::Arc::new(foreign));
     let listed = |map: &Netmap| {
         PrivateNames::from_netmap(map)
             .exact
@@ -128,7 +131,7 @@ fn a_name_from_another_network_is_not_private() {
     };
     assert!(!is_private(&map, "intranet-prod") && !listed(&map));
     // This node may connect to it as well.
-    map.peers[2].allow_out =
+    std::sync::Arc::make_mut(&mut map.peers[2]).allow_out =
         AllowList::canonicalise(vec![latchet_proto::policy::PortSpec::tcp(22)]);
     assert!(is_private(&map, "intranet-prod") && listed(&map));
 }
@@ -159,7 +162,8 @@ fn private_names_are_private() {
 #[test]
 fn a_suffix_that_is_not_a_domain_never_reaches_the_rule_files() {
     let mut forged = map();
-    forged.network.suffix = String::from("x.example\n  - DOMAIN-SUFFIX,evil.test,DIRECT");
+    std::sync::Arc::make_mut(&mut forged.network).suffix =
+        String::from("x.example\n  - DOMAIN-SUFFIX,evil.test,DIRECT");
     let names = PrivateNames::from_netmap(&forged);
     assert!(names.suffixes.is_empty(), "{:?}", names.suffixes);
     for path in ["/latchet/rules/clash.yaml", "/latchet/dns/surge.conf"] {
@@ -223,7 +227,8 @@ fn everything_else_is_public() {
 #[test]
 fn localhost_stays_this_machine_when_a_node_has_that_name() {
     let mut map = map();
-    map.peers[0].name = latchet_proto::identity::NodeName::parse("localhost").expect("name");
+    std::sync::Arc::make_mut(&mut map.peers[0]).name =
+        latchet_proto::identity::NodeName::parse("localhost").expect("name");
     let full = map.peers[0].name.with_suffix(&map.network.suffix);
     assert!(!is_private(&map, "localhost"));
     assert!(!is_private(&map, "LocalHost."));
@@ -235,7 +240,7 @@ fn localhost_stays_this_machine_when_a_node_has_that_name() {
 #[test]
 fn a_map_without_routes_or_names_names_only_nodes() {
     let mut map = map();
-    map.self_node.routes_out = None;
+    std::sync::Arc::make_mut(&mut map.self_node).routes_out = None;
     map.names = None;
     assert!(is_private(&map, "db"));
     assert!(!is_private(&map, "100.64.0.3"));

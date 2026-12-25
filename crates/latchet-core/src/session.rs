@@ -1551,7 +1551,7 @@ impl NetmapView {
                     .as_ref()
                     .is_some_and(|foreign| foreign.refuses(peer))
             })
-            .cloned()
+            .map(|peer| (**peer).clone())
     }
 
     /// True for a map that changes nothing. Foreign peers are dropped, and may
@@ -3368,7 +3368,7 @@ impl Inner {
         if service_unavailable(&entry, proto, port) {
             return Err(SessionError::ServiceUnavailable);
         }
-        Ok(entry)
+        Ok((*entry).clone())
     }
 
     /// Writes one dial header and reads the destination's status byte.
@@ -6113,11 +6113,11 @@ mod tests {
         use latchet_proto::netmap::{Network, RelayTicket, SelfNode};
         Arc::new(Netmap {
             version,
-            network: Network {
+            network: Arc::new(Network {
                 id: NetworkId::from_bytes([9; 16]),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: NodeName::parse("self").expect("name"),
                 tags: Vec::new(),
@@ -6128,14 +6128,14 @@ mod tests {
                     &NetworkId::from_bytes([9; 16]),
                     &NodeId::from_bytes([1; 32]),
                 ),
-            },
+            }),
             peers: Vec::new(),
-            relays: Vec::new(),
-            relay_ticket: RelayTicket {
+            relays: Arc::new(Vec::new()),
+            relay_ticket: Arc::new(RelayTicket {
                 payload: "AA".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: Arc::new(Vec::new()),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,
@@ -6170,8 +6170,10 @@ mod tests {
         use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
         let mut map = Netmap::clone(&test_map(version));
         let payload = RelayTicketPayload::new(map.self_node.key, map.network.id, 1_760_003_600);
-        map.relay_ticket =
-            RelayTicket::from_raw(&serde_json::to_vec(&payload).expect("ticket"), &[0u8; 64]);
+        map.relay_ticket = Arc::new(RelayTicket::from_raw(
+            &serde_json::to_vec(&payload).expect("ticket"),
+            &[0u8; 64],
+        ));
         Arc::new(map)
     }
 
@@ -6226,7 +6228,7 @@ mod tests {
         // No admission key of this network signed a node of another one.
         let mut foreign = map.clone();
         foreign.version += 1;
-        foreign.peers[0].shared = true;
+        Arc::make_mut(&mut foreign.peers[0]).shared = true;
         let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
@@ -6452,7 +6454,7 @@ mod tests {
 
         let peer_id = NodeId::from_bytes([2; 32]);
         let mut map = Netmap::clone(&valid_map(1));
-        map.peers.push(latchet_proto::netmap::Peer {
+        map.peers.push(Arc::new(latchet_proto::netmap::Peer {
             key: peer_id,
             name: NodeName::parse("mobile").expect("name"),
             ip6: latchet_proto::names::node_ip6(
@@ -6472,7 +6474,7 @@ mod tests {
             lock: None,
             offers: Default::default(),
             shared: false,
-        });
+        }));
         let transport = Arc::new(NeverDialTransport::default());
         let (_tx, rx) = watch::channel(Arc::new(map));
         let layer = SessionLayer::with_transport([1; 32], transport.clone(), rx).expect("layer");

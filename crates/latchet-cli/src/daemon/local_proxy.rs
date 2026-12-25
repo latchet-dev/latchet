@@ -103,7 +103,7 @@ impl PrivateNames {
         for peer in map.named_peers() {
             names.exact.push(peer.name.as_str().to_ascii_lowercase());
         }
-        for entry in map.names.as_deref().unwrap_or_default() {
+        for entry in map.names.as_deref().map(Vec::as_slice).unwrap_or_default() {
             names.add_pattern(&entry.name);
             if let Some((label, suffix)) = entry.name.split_once('.') {
                 if suffix == map.network.suffix
@@ -195,7 +195,7 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
     {
         return true;
     }
-    let custom: &[NameEntry] = map.names.as_deref().unwrap_or_default();
+    let custom: &[NameEntry] = map.names.as_deref().map(Vec::as_slice).unwrap_or_default();
     if lookup_name(custom, &host).is_some()
         || (!host.contains('.')
             && custom

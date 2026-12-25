@@ -345,8 +345,8 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         };
         let map = Netmap {
             version: self.inputs.version.max(1),
-            network: self.inputs.network.clone(),
-            self_node: SelfNode {
+            network: std::sync::Arc::new(self.inputs.network.clone()),
+            self_node: std::sync::Arc::new(SelfNode {
                 key: self_node.id,
                 name: self_node.name.clone(),
                 ip6: node_ip6(&self.inputs.network.id, &self_node.id),
@@ -354,17 +354,21 @@ impl<N: NodeSource> NetmapContext<'_, N> {
                 expires_at: self_node.expires_at,
                 routes_out: (!routes_out.is_empty()).then_some(routes_out),
                 routes_in: (!routes_in.is_empty()).then_some(routes_in),
-            },
-            peers,
-            relays: map_relays,
-            relay_ticket: material.relay_ticket,
-            endpoints,
+            }),
+            peers: peers.into_iter().map(std::sync::Arc::new).collect(),
+            relays: std::sync::Arc::new(map_relays),
+            relay_ticket: std::sync::Arc::new(material.relay_ticket),
+            endpoints: std::sync::Arc::new(endpoints),
             server_time: self.inputs.now,
             server_key_next: material.server_key_next,
             // A locked network always carries its current signed policy.
-            lock_policy: self.inputs.lock.map(|lock| lock.signed_policy.to_owned()),
-            names: (!names.is_empty()).then_some(names),
-            multihop_offers: (!multihop_offers.is_empty()).then_some(multihop_offers),
+            lock_policy: self
+                .inputs
+                .lock
+                .map(|lock| std::sync::Arc::from(lock.signed_policy)),
+            names: (!names.is_empty()).then(|| std::sync::Arc::new(names)),
+            multihop_offers: (!multihop_offers.is_empty())
+                .then(|| std::sync::Arc::new(multihop_offers)),
         };
         map.validate().map_err(|error| {
             ErrorObject::new(

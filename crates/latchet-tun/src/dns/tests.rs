@@ -807,7 +807,8 @@ fn a_node_name_answers_a_with_the_pinned_address_and_aaaa_with_ip6() {
     // A peer the pinned table does not hold yet still exists, without an A
     // record, instead of falling through to "no such name".
     let mut map = map;
-    map.peers[1].name = latchet_proto::identity::NodeName::parse("new").expect("name");
+    std::sync::Arc::make_mut(&mut map.peers[1]).name =
+        latchet_proto::identity::NodeName::parse("new").expect("name");
     let mut responder = Responder::for_block(block, 8, 60_000);
     responder.set_records(Records::from_block(&map, block, &pinned));
     let reply = responder
@@ -825,7 +826,7 @@ fn a_node_name_answers_a_with_the_pinned_address_and_aaaa_with_ip6() {
 #[test]
 fn names_from_another_network_are_not_answered() {
     let (block, pinned, mut map) = block_fixture();
-    map.peers[0].shared = true;
+    std::sync::Arc::make_mut(&mut map.peers[0]).shared = true;
     let exists = |map: &Netmap, name: &str| {
         [
             Records::from_block(map, block, &pinned),
@@ -836,7 +837,7 @@ fn names_from_another_network_are_not_answered() {
     assert_eq!(exists(&map, "db.latchet.internal"), [false; 2]);
     assert_eq!(exists(&map, "web.latchet.internal"), [true; 2]);
     // This node may connect to it as well.
-    map.peers[0].allow_out =
+    std::sync::Arc::make_mut(&mut map.peers[0]).allow_out =
         latchet_proto::policy::AllowList::canonicalise(vec![latchet_proto::policy::PortSpec::tcp(
             22,
         )]);

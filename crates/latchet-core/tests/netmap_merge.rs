@@ -12,6 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use latchet_core::netmap_view::merge_delta;
@@ -128,11 +129,11 @@ fn base_map() -> Netmap {
     let network = NetworkId::from_bytes([9; 16]);
     Netmap {
         version: 10,
-        network: Network {
+        network: Arc::new(Network {
             id: network,
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: key(u32::MAX),
             name: NodeName::parse("self").expect("name"),
             tags: Vec::new(),
@@ -140,10 +141,12 @@ fn base_map() -> Netmap {
             routes_out: None,
             routes_in: None,
             ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &key(u32::MAX)),
-        },
-        peers: (0..PEERS).map(|index| peer(index, &name(index))).collect(),
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(
+        }),
+        peers: (0..PEERS)
+            .map(|index| Arc::new(peer(index, &name(index))))
+            .collect(),
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(
             &serde_json::to_vec(&RelayTicketPayload::new(
                 key(u32::MAX),
                 network,
@@ -151,8 +154,8 @@ fn base_map() -> Netmap {
             ))
             .expect("ticket"),
             &[0u8; 64],
-        ),
-        endpoints: Vec::new(),
+        )),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -210,15 +213,18 @@ fn a_small_delta_copies_the_map_at_most_once() {
     eprintln!(
         "merge of a {PEERS}-peer map: one copy {one_copy} B; rename {rename_bytes} B {rename_ms:.3} ms; remove {remove_bytes} B {remove_ms:.3} ms"
     );
-    // One new peer list plus the small members around it.
-    let bound = one_copy + one_copy / 4;
+    // Unchanged peers and map sections are shared via Arc, so a 1-peer delta
+    // only allocates the Vec<Arc<Peer>> pointer array plus the changed peer.
+    // An absolute cap ensures reverting to deep-cloning peers fails this test.
+    const MAX_SMALL_DELTA_BYTES: usize = 32_000;
+    let bound = (one_copy + one_copy / 4).min(MAX_SMALL_DELTA_BYTES);
     assert!(
         rename_bytes <= bound,
-        "a rename allocated {rename_bytes} B, one copy of the map is {one_copy} B"
+        "a rename allocated {rename_bytes} B (limit {bound} B; one copy of the map is {one_copy} B)"
     );
     assert!(
         remove_bytes <= bound,
-        "a removal allocated {remove_bytes} B, one copy of the map is {one_copy} B"
+        "a removal allocated {remove_bytes} B (limit {bound} B; one copy of the map is {one_copy} B)"
     );
 }
 

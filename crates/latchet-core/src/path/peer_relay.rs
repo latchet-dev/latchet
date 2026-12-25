@@ -2937,11 +2937,11 @@ mod tests {
         let r1 = RelayId::parse("r1").unwrap();
         let make_netmap = |with_r1: bool| Netmap {
             version: 1,
-            network: Network {
+            network: std::sync::Arc::new(Network {
                 id: net,
                 suffix: "example.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: std::sync::Arc::new(SelfNode {
                 key: nid(&node_a),
                 name: NodeName::parse("a").unwrap(),
                 tags: vec![],
@@ -2949,8 +2949,8 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![std::sync::Arc::new(Peer {
                 key: nid(&peer_b),
                 name: NodeName::parse("b").unwrap(),
                 tags: vec![],
@@ -2965,8 +2965,8 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 shared: false,
-            }],
-            relays: if with_r1 {
+            })],
+            relays: std::sync::Arc::new(if with_r1 {
                 vec![Relay {
                     id: r1.clone(),
                     key: nid(&plat_key),
@@ -2977,12 +2977,12 @@ mod tests {
                 }]
             } else {
                 vec![]
-            },
-            relay_ticket: RelayTicket {
+            }),
+            relay_ticket: std::sync::Arc::new(RelayTicket {
                 payload: "e30".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: vec![],
+            }),
+            endpoints: std::sync::Arc::new(vec![]),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,

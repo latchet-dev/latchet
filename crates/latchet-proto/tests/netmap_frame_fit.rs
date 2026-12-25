@@ -125,14 +125,16 @@ fn a_realistic_map_at_the_peer_cap_fits_one_frame() {
     // Two thousand is the convergence size the plan measures; the peer cap
     // itself is a collection bound, and the frame limit stays the wire bound
     // the control plane enforces per map.
-    let peers: Vec<Peer> = (1..=2000).map(realistic_peer).collect();
+    let peers: Vec<std::sync::Arc<Peer>> = (1..=2000)
+        .map(|i| std::sync::Arc::new(realistic_peer(i)))
+        .collect();
     let map = Netmap {
         version: 1,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: NetworkId::from_bytes(network),
             suffix: format!("{0}.{0}.{0}.{1}", "s".repeat(63), "s".repeat(7)),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: node_id(0),
             name: NodeName::parse(&"n".repeat(63)).expect("name"),
             tags: widest_tags(),
@@ -140,11 +142,14 @@ fn a_realistic_map_at_the_peer_cap_fits_one_frame() {
             routes_out: None,
             routes_in: None,
             ip6: node_ip6(&test_network(), &node_id(0)),
-        },
+        }),
         peers,
-        relays: Vec::new(),
-        relay_ticket: latchet_proto::netmap::RelayTicket::from_raw(&ticket_payload(), &[1u8; 64]),
-        endpoints: Vec::new(),
+        relays: std::sync::Arc::new(Vec::new()),
+        relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket::from_raw(
+            &ticket_payload(),
+            &[1u8; 64],
+        )),
+        endpoints: std::sync::Arc::new(Vec::new()),
         server_time: 1_700_000_000,
         lock_policy: None,
         names: None,

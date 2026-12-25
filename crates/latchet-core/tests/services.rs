@@ -114,11 +114,11 @@ fn build_map(
     );
     Netmap {
         version,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
             tags: plan.tags.clone(),
@@ -129,8 +129,8 @@ fn build_map(
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &NodeId::from_bytes(self_key),
             ),
-        },
-        peers: vec![Peer {
+        }),
+        peers: vec![Arc::new(Peer {
             ip6: latchet_proto::names::node_ip6(
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &NodeId::from_bytes(peer_key),
@@ -148,10 +148,10 @@ fn build_map(
             lock: None,
             offers: Default::default(),
             shared: false,
-        }],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
-        endpoints: Vec::new(),
+        })],
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -878,7 +878,7 @@ async fn an_offline_peer_with_stale_service_health_is_not_refused_as_service_una
     pair.b.shutdown();
     let mut updated = Netmap::clone(&pair.a.netmap.borrow());
     updated.version += 1;
-    updated.peers[0].online = false;
+    Arc::make_mut(&mut updated.peers[0]).online = false;
     pair.a.layer.update_netmap(&updated).expect("update netmap");
     assert_eq!(pair.a.layer.applied_version(), updated.version);
 

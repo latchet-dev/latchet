@@ -29,7 +29,7 @@ documentation = "https://docs.latchet.dev"
 
 [workspace.dependencies]
 # Encoding and data types.
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 bytes = "1"
 thiserror = "2"

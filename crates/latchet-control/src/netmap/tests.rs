@@ -100,11 +100,11 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
     );
     let map = Netmap {
         version: 1,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: network,
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: NodeId::from_slice(&self_key).unwrap(),
             name: NodeName::parse("node-a").unwrap(),
             tags: vec![],
@@ -112,14 +112,14 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
             routes_out: None,
             routes_in: None,
             ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&self_key).unwrap()),
-        },
-        peers,
-        relays: vec![],
-        relay_ticket: latchet_proto::netmap::RelayTicket::from_raw(
+        }),
+        peers: peers.into_iter().map(std::sync::Arc::new).collect(),
+        relays: std::sync::Arc::new(vec![]),
+        relay_ticket: std::sync::Arc::new(latchet_proto::netmap::RelayTicket::from_raw(
             &serde_json::to_vec(&ticket_payload).unwrap(),
             &[0u8; 64],
-        ),
-        endpoints: vec![],
+        )),
+        endpoints: std::sync::Arc::new(vec![]),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -275,7 +275,10 @@ fn multihop_offers_require_capability_and_ticket_claim() {
             },
         )
         .unwrap();
-    assert_eq!(map_yes.multihop_offers.as_deref(), Some(&[offer][..]));
+    assert_eq!(
+        map_yes.multihop_offers.as_deref().map(Vec::as_slice),
+        Some(&[offer][..])
+    );
 
     // A receiver without mh: true on its ticket receives no offers.
     let map_no_mh = ctx
@@ -1136,7 +1139,7 @@ mod sharing {
         assert_eq!(shared.receivers, [ReceiverState::default()]);
         let map = decode(&shared.push);
         assert_eq!((map.version, map.peers.len()), (11, 1));
-        assert_eq!(map.relays, x.relays);
+        assert_eq!(*map.relays, x.relays);
     }
 
     #[test]
@@ -1149,11 +1152,11 @@ mod sharing {
             .unwrap();
         // Peers the caller adds after the build, large enough together to leave
         // too little room for the foreign one.
-        let mut edge = own.peers[0].clone();
+        let mut edge = (*own.peers[0]).clone();
         edge.key = id(500);
         edge.name = name("a-edge");
         edge.ip6 = node_ip6(&x.network.id, &edge.key);
-        own.peers.push(edge.clone());
+        own.peers.push(std::sync::Arc::new(edge.clone()));
         let pushed = push_with_shared(own.clone(), &view, 11).unwrap();
         let names: Vec<String> = decode(&pushed.push)
             .peers
@@ -1178,7 +1181,7 @@ mod sharing {
                 edge.key = id(seed);
                 edge.name = name(&format!("e{seed}"));
                 edge.ip6 = node_ip6(&x.network.id, &edge.key);
-                own.peers.push(edge.clone());
+                own.peers.push(std::sync::Arc::new(edge.clone()));
             }
         }
         view.peers[0].allow_in = long;

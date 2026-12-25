@@ -106,11 +106,11 @@ fn build_map(
     );
     Netmap {
         version,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
             tags: Vec::new(),
@@ -121,8 +121,8 @@ fn build_map(
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &NodeId::from_bytes(self_key),
             ),
-        },
-        peers: vec![Peer {
+        }),
+        peers: vec![Arc::new(Peer {
             ip6: latchet_proto::names::node_ip6(
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &NodeId::from_bytes(peer_key),
@@ -140,10 +140,10 @@ fn build_map(
             lock: None,
             offers: Default::default(),
             shared: false,
-        }],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
-        endpoints: Vec::new(),
+        })],
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -160,11 +160,11 @@ fn build_empty_map(version: u64, self_key: PeerKey, plan: &NodePlan) -> Netmap {
     );
     Netmap {
         version,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
             tags: Vec::new(),
@@ -175,11 +175,11 @@ fn build_empty_map(version: u64, self_key: PeerKey, plan: &NodePlan) -> Netmap {
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &NodeId::from_bytes(self_key),
             ),
-        },
+        }),
         peers: Vec::new(),
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
-        endpoints: Vec::new(),
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -519,7 +519,7 @@ async fn open_routed_udp(cross_org: bool, switched_off: bool) -> RoutedUdp {
     let port = backend.local_addr().expect("UDP address").port();
     let mut map = Netmap::clone(&pair.acceptor.netmap.borrow());
     map.version += 1;
-    map.self_node.routes_in = Some(vec![RouteIn {
+    Arc::make_mut(&mut map.self_node).routes_in = Some(vec![RouteIn {
         name: "customer-service".into(),
         src: vec![source],
         targets: vec![RouteTarget::parse("127.0.0.1").expect("target")],
@@ -654,7 +654,7 @@ async fn a_route_removed_while_its_target_connects_opens_nothing() {
             pair.raw.key(),
             &NodePlan::new("raw"),
         );
-        map.self_node.routes_in = Some(if open {
+        Arc::make_mut(&mut map.self_node).routes_in = Some(if open {
             vec![RouteIn {
                 name: "local".to_owned(),
                 src: vec![NodeId::from_bytes(pair.raw.key())],

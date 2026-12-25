@@ -32,6 +32,7 @@ fn names_of(server: &Server, index: u32) -> Vec<(String, Vec<NodeId>)> {
         .netmap_for(node_key(index))
         .expect("map")
         .names
+        .map(std::sync::Arc::unwrap_or_clone)
         .unwrap_or_default()
         .into_iter()
         .map(|entry| {
@@ -102,7 +103,7 @@ fn the_ipv6_address_in_the_map_is_the_derived_one() {
     assert_eq!(map.peers[0].ip6, node_ip6(&network, &id(2)));
     // A server that attached the address of another key would be rejected.
     let mut forged = map.clone();
-    forged.peers[0].ip6 = node_ip6(&network, &id(3));
+    std::sync::Arc::make_mut(&mut forged.peers[0]).ip6 = node_ip6(&network, &id(3));
     assert_eq!(
         forged.validate(),
         Err(latchet_proto::netmap::NetmapError::Ip6)

@@ -550,11 +550,11 @@ fn set_services_and_events_validate_their_batches() {
 fn netmap_event_round_trips_and_unknown_events_are_ignored() {
     let map = crate::netmap::Netmap {
             version: 1,
-            network: Network {
+            network: std::sync::Arc::new(Network {
                 id: crate::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: crate::netmap::SelfNode {
+            }),
+            self_node: std::sync::Arc::new(crate::netmap::SelfNode {
                 key: key(),
                 name: NodeName::parse("api").unwrap(),
                 tags: vec![Tag::parse("svc").unwrap()],
@@ -565,14 +565,14 @@ fn netmap_event_round_trips_and_unknown_events_are_ignored() {
                     &crate::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
                     &key(),
                 ),
-            },
+            }),
             peers: vec![],
-            relays: vec![],
-            relay_ticket: crate::netmap::RelayTicket::from_raw(
+            relays: std::sync::Arc::new(vec![]),
+            relay_ticket: std::sync::Arc::new(crate::netmap::RelayTicket::from_raw(
                 br#"{"node":"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}"#,
                 &[0x44; 64],
-            ),
-            endpoints: vec![],
+            )),
+            endpoints: std::sync::Arc::new(vec![]),
             server_time: 1_760_000_000,
             server_key_next: None,
             lock_policy: None,

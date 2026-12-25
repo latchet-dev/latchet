@@ -1429,7 +1429,7 @@ mod tests {
             peer_names(&map),
             ["db.latchet.internal", "web.latchet.internal"]
         );
-        map.peers[0].shared = true;
+        Arc::make_mut(&mut map.peers[0]).shared = true;
         assert_eq!(peer_names(&map), ["web.latchet.internal"]);
     }
 
@@ -1754,7 +1754,7 @@ mod tests {
             );
             latchet_proto::json::from_slice::<RouteOut>(text.as_bytes()).expect("route")
         };
-        map.self_node.routes_out = Some(vec![
+        Arc::make_mut(&mut map.self_node).routes_out = Some(vec![
             route("lan", 3, "10.20.0.0/24", r#""tcp:22","icmp""#),
             route("out", 2, "0.0.0.0/0", r#""tcp:443","udp:53","icmp""#),
         ]);
@@ -1776,7 +1776,11 @@ mod tests {
             config["routes"],
             serde_json::json!([block.cidr().to_string(), "10.20.0.0/24"])
         );
-        map.self_node.routes_out.as_mut().expect("routes").pop();
+        Arc::make_mut(&mut map.self_node)
+            .routes_out
+            .as_mut()
+            .expect("routes")
+            .pop();
         assert_eq!(read(&map)["exit"], serde_json::Value::Null);
     }
 
@@ -1848,7 +1852,10 @@ mod tests {
     fn public_echo_goes_to_the_exit_router_only_when_the_route_allows_it() {
         let (_, mut map) = exit_map();
         let public = Ipv4Addr::new(1, 1, 1, 1);
-        let mut routes = map.self_node.routes_out.take().expect("routes");
+        let mut routes = Arc::make_mut(&mut map.self_node)
+            .routes_out
+            .take()
+            .expect("routes");
         assert_eq!(icmp_router(&routes, public, None), Some(routes[1].via));
         // Private addresses are not reachable through an exit route.
         assert_eq!(

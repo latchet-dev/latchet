@@ -38,11 +38,11 @@ fn signed_ticket(node: NodeId, exp: u64) -> RelayTicket {
 fn sample_map(self_id: NodeId) -> Netmap {
     Netmap {
         version: 1,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: self_id,
             name: NodeName::parse("api").expect("name"),
             tags: Vec::new(),
@@ -53,11 +53,11 @@ fn sample_map(self_id: NodeId) -> Netmap {
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &self_id,
             ),
-        },
+        }),
         peers: Vec::new(),
-        relays: Vec::new(),
-        relay_ticket: signed_ticket(self_id, 1_760_003_600),
-        endpoints: Vec::new(),
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(signed_ticket(self_id, 1_760_003_600)),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,
@@ -177,7 +177,7 @@ fn a_map_with_a_tampered_ticket_is_rejected() {
     let payload = map.relay_ticket.payload_bytes().expect("payload");
     let mut signature = map.relay_ticket.signature().expect("signature");
     signature[0] ^= 1;
-    map.relay_ticket = RelayTicket::from_raw(&payload, &signature);
+    map.relay_ticket = Arc::new(RelayTicket::from_raw(&payload, &signature));
     let error = verify_netmap(&map, self_id, &ServerKeyTrust::new(server_key(), None))
         .expect_err("tampered ticket");
     assert_eq!(error.code, ErrorCode::NetmapInvalid);
@@ -250,7 +250,7 @@ async fn frame_reader_surfaces_netmap_invalid_for_forged_ip6_map() {
     let mut map = sample_map(node);
     let mut forged = latchet_proto::names::node_ip6(&map.network.id, &node).octets();
     forged[15] ^= 0xff;
-    map.self_node.ip6 = std::net::Ipv6Addr::from(forged);
+    Arc::make_mut(&mut map.self_node).ip6 = std::net::Ipv6Addr::from(forged);
     let payload = PushEvent::Netmap(Box::new(map)).encode().expect("encode");
     let frame = encode_frame(&payload).expect("frame");
     peer.write_all(&frame).await.expect("write");

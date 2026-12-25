@@ -470,8 +470,9 @@ pub fn push_with_shared(
     let push = loop {
         let mut map = own.clone();
         if keep > 0 {
-            map.relays.extend(view.relays.iter().cloned());
-            map.relays.sort_by(|left, right| left.id.cmp(&right.id));
+            let relays = std::sync::Arc::make_mut(&mut map.relays);
+            relays.extend(view.relays.iter().cloned());
+            relays.sort_by(|left, right| left.id.cmp(&right.id));
         }
         merge_shared(&mut map.peers, &view.peers[..keep]);
         map.validate().map_err(|error| {
@@ -499,7 +500,7 @@ pub fn push_with_shared(
 /// A node shared in the other direction is already listed under its share's
 /// name, with the ports this node may reach; it gains the ports it may use
 /// here and the mark, and stays one entry.
-fn merge_shared(peers: &mut Vec<Peer>, foreign: &[Peer]) {
+fn merge_shared(peers: &mut Vec<std::sync::Arc<Peer>>, foreign: &[Peer]) {
     let known: HashMap<NodeId, usize> = peers
         .iter()
         .enumerate()
@@ -508,10 +509,11 @@ fn merge_shared(peers: &mut Vec<Peer>, foreign: &[Peer]) {
     for entry in foreign {
         match known.get(&entry.key) {
             Some(&position) => {
-                peers[position].allow_in = entry.allow_in.clone();
-                peers[position].shared = true;
+                let peer = std::sync::Arc::make_mut(&mut peers[position]);
+                peer.allow_in = entry.allow_in.clone();
+                peer.shared = true;
             }
-            None => peers.push(entry.clone()),
+            None => peers.push(std::sync::Arc::new(entry.clone())),
         }
     }
     peers.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));

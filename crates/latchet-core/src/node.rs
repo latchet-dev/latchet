@@ -1616,7 +1616,7 @@ impl Node {
 
     /// The network this node joined, once registered.
     pub fn network(&self) -> Option<Network> {
-        self.netmap().map(|map| map.network.clone()).or_else(|| {
+        self.netmap().map(|map| (*map.network).clone()).or_else(|| {
             read(&self.inner.registered)
                 .as_ref()
                 .map(|result| result.network.clone())
@@ -1643,7 +1643,12 @@ impl Node {
     /// The visible peers, in network map order.
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.netmap()
-            .map(|map| map.peers.iter().map(PeerInfo::from_peer).collect())
+            .map(|map| {
+                map.peers
+                    .iter()
+                    .map(|peer| PeerInfo::from_peer(peer))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1704,7 +1709,7 @@ impl Node {
         let ip6 = map.as_ref().map(|map| map.self_node.ip6);
         let network = map
             .as_ref()
-            .map(|map| map.network.clone())
+            .map(|map| (*map.network).clone())
             .or_else(|| registered.as_ref().map(|result| result.network.clone()));
         let session = read(&self.inner.network).clone();
         let peers = map
@@ -3650,8 +3655,8 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     let updated_registration = {
         let mut guard = write(&inner.registered);
         if let Some(registered) = guard.as_mut() {
-            if registered.network != map.network {
-                registered.network = map.network.clone();
+            if registered.network != *map.network {
+                registered.network = (*map.network).clone();
                 Some(registered.clone())
             } else {
                 None
@@ -4457,11 +4462,11 @@ mod tests {
         };
         let mut map = Netmap {
             version: 1,
-            network: Network {
+            network: Arc::new(Network {
                 id,
                 suffix: "latchet.internal".into(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: key(9),
                 name: NodeName::parse("caller").unwrap(),
                 ip6: addr(9),
@@ -4469,16 +4474,16 @@ mod tests {
                 expires_at: None,
                 routes_in: None,
                 routes_out: None,
-            },
+            }),
             peers: vec![
-                peer(1, "api", false),
-                peer(2, "api-2", true),
-                peer(3, "api-db", true),
-                peer(4, "web", true),
+                Arc::new(peer(1, "api", false)),
+                Arc::new(peer(2, "api-2", true)),
+                Arc::new(peer(3, "api-db", true)),
+                Arc::new(peer(4, "web", true)),
             ],
-            relays: vec![],
-            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-            endpoints: vec![],
+            relays: Arc::new(vec![]),
+            relay_ticket: Arc::new(RelayTicket::from_raw(b"{}", &[0; 64])),
+            endpoints: Arc::new(vec![]),
             server_time: 0,
             server_key_next: None,
             lock_policy: None,
@@ -4501,7 +4506,7 @@ mod tests {
         assert!(offline_peer(&map, key(4)).is_none());
         assert!(offline_peer(&map, key(7)).is_none());
         // Without a numbered namesake that is online, only the peer is named.
-        map.peers[1].online = false;
+        Arc::make_mut(&mut map.peers[1]).online = false;
         let error = offline_peer(&map, key(1)).expect("offline");
         assert!(!error.message.contains("api-"), "{}", error.message);
     }
@@ -4516,11 +4521,11 @@ mod tests {
         let addr = |i| latchet_proto::names::node_ip6(&id, &key(i));
         let mut map = Netmap {
             version: 1,
-            network: Network {
+            network: Arc::new(Network {
                 id,
                 suffix: "latchet.internal".into(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: key(9),
                 name: NodeName::parse("caller").unwrap(),
                 ip6: addr(9),
@@ -4528,36 +4533,38 @@ mod tests {
                 expires_at: None,
                 routes_in: None,
                 routes_out: None,
-            },
+            }),
             peers: (1..=8)
-                .map(|i| Peer {
-                    name: NodeName::parse(&format!("web-{i}")).unwrap(),
-                    key: key(i),
-                    ip6: addr(i),
-                    tags: vec![],
-                    online: i != 1,
-                    paused: i == 2,
-                    endpoints: vec![],
-                    home_relay: None,
-                    services: vec![Service {
-                        proto: Proto::Tcp,
-                        port: if i == 3 { 81 } else { 80 },
-                        available: (i == 4).then_some(false),
-                    }],
-                    allow_in: AllowList::empty(),
-                    allow_out: if i == 5 {
-                        AllowList::empty()
-                    } else {
-                        AllowList::canonicalise(vec![PortSpec::tcp(80)])
-                    },
-                    lock: None,
-                    offers: Default::default(),
-                    shared: false,
+                .map(|i| {
+                    Arc::new(Peer {
+                        name: NodeName::parse(&format!("web-{i}")).unwrap(),
+                        key: key(i),
+                        ip6: addr(i),
+                        tags: vec![],
+                        online: i != 1,
+                        paused: i == 2,
+                        endpoints: vec![],
+                        home_relay: None,
+                        services: vec![Service {
+                            proto: Proto::Tcp,
+                            port: if i == 3 { 81 } else { 80 },
+                            available: (i == 4).then_some(false),
+                        }],
+                        allow_in: AllowList::empty(),
+                        allow_out: if i == 5 {
+                            AllowList::empty()
+                        } else {
+                            AllowList::canonicalise(vec![PortSpec::tcp(80)])
+                        },
+                        lock: None,
+                        offers: Default::default(),
+                        shared: false,
+                    })
                 })
                 .collect(),
-            relays: vec![],
-            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-            endpoints: vec![],
+            relays: Arc::new(vec![]),
+            relay_ticket: Arc::new(RelayTicket::from_raw(b"{}", &[0; 64])),
+            endpoints: Arc::new(vec![]),
             server_time: 0,
             server_key_next: None,
             lock_policy: None,
@@ -4588,6 +4595,7 @@ mod tests {
             vec![key(7), key(8)]
         );
         for peer in &mut map.peers[5..] {
+            let peer = Arc::make_mut(peer);
             peer.allow_out = AllowList::canonicalise(vec![
                 PortSpec::tcp(80),
                 PortSpec::tcp(81),
@@ -4619,7 +4627,7 @@ mod tests {
                 .unwrap()[0],
             key(6)
         );
-        map.peers[0].online = true;
+        Arc::make_mut(&mut map.peers[0]).online = true;
         let ordered = Replicas::default()
             .order(&map, "web", candidates(), Proto::Tcp, 80)
             .unwrap();
@@ -4630,7 +4638,7 @@ mod tests {
         assert_eq!(remaining.next(), Some(key(1)));
         withdrawn.set(true);
         assert_eq!(remaining.collect::<Vec<_>>(), vec![key(8)]);
-        map.peers[0].online = false;
+        Arc::make_mut(&mut map.peers[0]).online = false;
         for (i, code) in [
             (1, ErrorCode::PeerUnreachable),
             (2, ErrorCode::PeerPaused),

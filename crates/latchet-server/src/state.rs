@@ -9868,7 +9868,7 @@ mod tests {
         // Both routers serve the route for the source.
         for router in [1, 3] {
             let map = server.netmap_for(node_key(router)).expect("map");
-            let inbound = map.self_node.routes_in.expect("routes_in");
+            let inbound = map.self_node.routes_in.as_ref().expect("routes_in");
             assert_eq!(inbound[0].src, vec![NodeId::from_bytes(node_key(2))]);
         }
     }

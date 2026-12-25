@@ -1602,9 +1602,10 @@ mod tests {
 
     fn exit_map() -> Netmap {
         let mut map = latchet_tun::dns::block_fixture().2;
-        map.self_node.routes_out = Some(vec![RouteOut {
+        let via = map.peers[0].key;
+        std::sync::Arc::make_mut(&mut map.self_node).routes_out = Some(vec![RouteOut {
             name: String::from("exit"),
-            via: map.peers[0].key,
+            via,
             targets: vec![RouteTarget::parse("0.0.0.0/0").expect("target")],
             ports: latchet_proto::policy::AllowList::canonicalise(Vec::new()),
             standby: Vec::new(),

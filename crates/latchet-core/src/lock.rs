@@ -858,6 +858,7 @@ impl NetworkLock {
             let Some(verified_peer) = verified.get(&peer.key) else {
                 continue;
             };
+            let peer = std::sync::Arc::make_mut(peer);
             peer.tags = sorted_tags(&verified_peer.tags);
             peer.allow_out = allow_out.remove(&peer.key).unwrap_or_default();
             peer.allow_in = allow_in.remove(&peer.key).unwrap_or_default();
@@ -870,11 +871,14 @@ impl NetworkLock {
                 || !peer.allow_in.is_empty()
                 || route_related.contains(&peer.key)
         });
-        map.self_node.name = self_name.clone();
-        map.self_node.tags = own_tags;
-        map.self_node.routes_out = (!routes_out.is_empty()).then_some(routes_out);
-        map.self_node.routes_in = (!routes_in.is_empty()).then_some(routes_in);
-        map.endpoints = endpoints;
+        {
+            let self_node = std::sync::Arc::make_mut(&mut map.self_node);
+            self_node.name = self_name.clone();
+            self_node.tags = own_tags;
+            self_node.routes_out = (!routes_out.is_empty()).then_some(routes_out);
+            self_node.routes_in = (!routes_in.is_empty()).then_some(routes_in);
+        }
+        map.endpoints = std::sync::Arc::new(endpoints);
         // The server may withhold peers but cannot choose the binding.
         use latchet_proto::names::{signed_service_tags, NameEntry, NameTarget, MAX_NAME_TARGETS};
         let mut names = Vec::new();
@@ -913,7 +917,12 @@ impl NetworkLock {
                 });
             }
         }
-        for mut entry in map.names.take().unwrap_or_default() {
+        for mut entry in map
+            .names
+            .take()
+            .map(std::sync::Arc::unwrap_or_clone)
+            .unwrap_or_default()
+        {
             if !latchet_proto::names::outside_suffix(&entry.name, &map.network.suffix) {
                 continue;
             }
@@ -929,7 +938,7 @@ impl NetworkLock {
             }
         }
         sort_by(&mut names, |a, b| a.name.cmp(&b.name));
-        map.names = (!names.is_empty()).then_some(names);
+        map.names = (!names.is_empty()).then(|| std::sync::Arc::new(names));
         map.validate().map_err(|_| LockReject::UnusableMap)?;
         self.commit_policy(&policy, &digest)?;
         self.policy_not_after = policy.not_after;
@@ -1286,6 +1295,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     pub(crate) fn locked_session_fixture(
@@ -1675,11 +1686,11 @@ pub(crate) mod tests {
         use latchet_proto::netmap::{Network, RelayTicket, SelfNode};
         Netmap {
             version: 7,
-            network: Network {
+            network: Arc::new(Network {
                 id: latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: NodeId::from_bytes([0x11; 32]),
                 name: NodeName::parse("api").expect("name"),
                 // Hostile tags: a locked node must replace them with its grant's.
@@ -1687,17 +1698,17 @@ pub(crate) mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"), &NodeId::from_bytes([0x11; 32])),},
-            peers,
-            relays: vec![],
-            relay_ticket: RelayTicket::from_raw(
+                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"), &NodeId::from_bytes([0x11; 32])),}),
+            peers: peers.into_iter().map(Arc::new).collect(),
+            relays: Arc::new(vec![]),
+            relay_ticket: Arc::new(RelayTicket::from_raw(
                 br#"{"node":"1111111111111111111111111111111111111111111111111111111111111111","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}"#,
                 &[0x44; 64],
-            ),
-            endpoints: vec![],
+            )),
+            endpoints: Arc::new(vec![]),
             server_time: 1_760_000_000,
             server_key_next: None,
-            lock_policy: Some(policy),
+            lock_policy: Some(Arc::from(policy)),
             names: None,
             multihop_offers: None,
         }
@@ -1745,7 +1756,7 @@ pub(crate) mod tests {
             ],
         );
         let mut oversized = map.clone();
-        oversized.network.suffix = [
+        Arc::make_mut(&mut oversized.network).suffix = [
             "a".repeat(63),
             "b".repeat(63),
             "c".repeat(63),
@@ -1757,12 +1768,12 @@ pub(crate) mod tests {
             Err(LockReject::UnusableMap)
         ));
         let mut collision = map.clone();
-        collision.peers[1] = peer_entry(
+        collision.peers[1] = Arc::new(peer_entry(
             0x33,
             "web",
             &[],
             Some(peer_lock(&network, &admission, fake, "web", &["other"], 10)),
-        );
+        ));
         assert!(matches!(
             lock.apply_to_map(&mut collision, 1_760_000_001),
             Err(LockReject::UnusableMap)
@@ -1772,7 +1783,7 @@ pub(crate) mod tests {
             name: "www.example.org".to_owned(),
             targets: vec![NameTarget::Node { key: real }],
         };
-        map.names = Some(vec![
+        map.names = Some(Arc::new(vec![
             NameEntry {
                 name: "*.internal".to_owned(),
                 targets: vec![NameTarget::Node { key: real }],
@@ -1782,11 +1793,11 @@ pub(crate) mod tests {
                 targets: vec![NameTarget::Node { key: fake }],
             },
             external.clone(),
-        ]);
+        ]));
         lock.apply_to_map(&mut map, 1_760_000_001).unwrap();
         assert_eq!(
-            map.names.unwrap(),
-            vec![
+            map.names.unwrap().as_ref(),
+            &vec![
                 NameEntry {
                     name,
                     targets: vec![NameTarget::Node { key: real }]
@@ -1821,7 +1832,7 @@ pub(crate) mod tests {
 
         let mut mismatched = original.clone();
         mismatched.version += 1;
-        mismatched.peers[0].name = NodeName::parse("other").unwrap();
+        Arc::make_mut(&mut mismatched.peers[0]).name = NodeName::parse("other").unwrap();
         lock.apply_to_map(&mut mismatched, 1_760_000_001).unwrap();
         assert!(mismatched.peers.is_empty());
         assert!(lock.dial_name(peer_key).is_none());
@@ -2229,7 +2240,7 @@ pub(crate) mod tests {
         .expect("locked");
         let policy = signed_policy(&network_document, 1, policy_json("agent", "db", 5432));
         let mut map = test_map(policy, vec![]);
-        map.self_node.name = NodeName::parse("other").expect("name");
+        Arc::make_mut(&mut map.self_node).name = NodeName::parse("other").expect("name");
         assert_eq!(
             lock.apply_to_map(&mut map, 1_760_000_001),
             Err(LockReject::NameMismatch {

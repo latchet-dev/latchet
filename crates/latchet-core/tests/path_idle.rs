@@ -67,11 +67,11 @@ fn netmap(me: NodeId, peers: usize) -> Netmap {
     );
     Netmap {
         version: 1,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse(NETWORK_ID).expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: me,
             name: NodeName::parse("me").expect("name"),
             tags: Vec::new(),
@@ -82,11 +82,11 @@ fn netmap(me: NodeId, peers: usize) -> Netmap {
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &me,
             ),
-        },
-        peers: (0..peers).map(peer).collect(),
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
-        endpoints: Vec::new(),
+        }),
+        peers: (0..peers).map(|i| Arc::new(peer(i))).collect(),
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,

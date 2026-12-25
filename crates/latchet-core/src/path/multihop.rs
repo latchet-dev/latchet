@@ -262,7 +262,7 @@ impl MultihopRouter {
         let has_flows = stats.active_peers > 0;
         tracing::debug!(
             ticket_mh,
-            offers = netmap.multihop_offers.as_ref().map_or(0, Vec::len),
+            offers = netmap.multihop_offers.as_deref().map_or(0, Vec::len),
             eligible = eligible_offers.len(),
             map_active,
             "multihop on_netmap"
@@ -732,11 +732,11 @@ mod tests {
         }
         Netmap {
             version: 1,
-            network: Network {
+            network: std::sync::Arc::new(Network {
                 id: net_id,
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: std::sync::Arc::new(SelfNode {
                 key: self_id,
                 name: NodeName::parse("self").unwrap(),
                 ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([0x11; 16]), &self_id),
@@ -744,16 +744,19 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-            },
-            peers: vec![peer_entry(0x02, "peer-e", "r3")],
-            relays: vec![ra, rc],
-            relay_ticket: RelayTicket::from_raw(&serde_json::to_vec(&ticket).unwrap(), &[0u8; 64]),
-            endpoints: Vec::new(),
+            }),
+            peers: vec![std::sync::Arc::new(peer_entry(0x02, "peer-e", "r3"))],
+            relays: std::sync::Arc::new(vec![ra, rc]),
+            relay_ticket: std::sync::Arc::new(RelayTicket::from_raw(
+                &serde_json::to_vec(&ticket).unwrap(),
+                &[0u8; 64],
+            )),
+            endpoints: std::sync::Arc::new(Vec::new()),
             server_time: 1_760_000_000,
             server_key_next: None,
             lock_policy: None,
             names: None,
-            multihop_offers: Some(vec![offer]),
+            multihop_offers: Some(std::sync::Arc::new(vec![offer])),
         }
     }
 

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use latchet_core::node::{Node, NodeConfig, Target};
 use latchet_core::state::{self, NodeState, StateLocation, NODE_KEY_FILE, STATE_FILE};
@@ -333,11 +334,11 @@ async fn start_reports_a_state_file_from_another_release_as_old_not_damaged() {
 fn sample_netmap() -> Netmap {
     Netmap {
         version: 3,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: node_id(1),
             name: NodeName::parse("self").expect("name"),
             tags: Vec::new(),
@@ -348,8 +349,8 @@ fn sample_netmap() -> Netmap {
                 &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
                 &node_id(1),
             ),
-        },
-        peers: vec![Peer {
+        }),
+        peers: vec![Arc::new(Peer {
             ip6: latchet_proto::names::node_ip6(
                 &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
                 &node_id(2),
@@ -367,13 +368,13 @@ fn sample_netmap() -> Netmap {
             lock: None,
             offers: Default::default(),
             shared: false,
-        }],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket {
+        })],
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket {
             payload: "AA".to_owned(),
             sig: "AA".to_owned(),
-        },
-        endpoints: Vec::new(),
+        }),
+        endpoints: Arc::new(Vec::new()),
         server_time: 1_760_000_000,
         server_key_next: None,
         lock_policy: None,

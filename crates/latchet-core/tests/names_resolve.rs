@@ -1,5 +1,7 @@
 //! How a dial target is resolved against a map that carries custom names.
 
+use std::sync::Arc;
+
 use latchet_core::node::Target;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NetworkId, NodeId, NodeName};
@@ -43,11 +45,11 @@ fn entry(name: &str, targets: &[u8]) -> NameEntry {
 fn map() -> Netmap {
     Netmap {
         version: 1,
-        network: Network {
+        network: Arc::new(Network {
             id: NetworkId::from_bytes([7; 16]),
             suffix: String::from("latchet.internal"),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: key(1),
             name: NodeName::parse("me").expect("name"),
             ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([7; 16]), &key(1)),
@@ -55,22 +57,22 @@ fn map() -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-        },
-        peers: vec![peer(2, "web1"), peer(3, "web2")],
-        relays: Vec::new(),
-        relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-        endpoints: Vec::new(),
+        }),
+        peers: vec![Arc::new(peer(2, "web1")), Arc::new(peer(3, "web2"))],
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(RelayTicket::from_raw(b"{}", &[0; 64])),
+        endpoints: Arc::new(Vec::new()),
         server_time: 0,
         server_key_next: None,
         lock_policy: None,
-        names: Some(vec![
+        names: Some(Arc::new(vec![
             entry("*.dev.example.com", &[2]),
             entry("api.example.com", &[2, 3]),
             entry("api.dev.example.com", &[3]),
             // The map never carries a custom name equal to a node name, but a
             // dial must still prefer the node if one did.
             entry("web1.latchet.internal", &[3]),
-        ]),
+        ])),
         multihop_offers: None,
     }
 }
@@ -117,7 +119,7 @@ fn an_exact_name_beats_a_wildcard_and_a_wildcard_covers_what_is_below() {
 #[test]
 fn a_node_name_wins_over_a_custom_name() {
     let mut map = map();
-    map.names.as_mut().unwrap().push(entry("*.internal", &[3]));
+    Arc::make_mut(map.names.as_mut().unwrap()).push(entry("*.internal", &[3]));
     assert_eq!(
         Target::from("WEB1.Latchet.internal.")
             .resolve(&map)
@@ -189,12 +191,12 @@ fn a_delta_cannot_attach_an_ipv6_address_to_the_wrong_key() {
 #[test]
 fn short_services_require_exact_entries_and_never_shadow_nodes() {
     let mut m = map();
-    m.names = Some(vec![
+    m.names = Some(Arc::new(vec![
         entry("*.latchet.internal", &[2]),
         entry("db.latchet.internal", &[2, 3]),
         entry("me.latchet.internal", &[3]),
         entry("web1.latchet.internal", &[3]),
-    ]);
+    ]));
     for name in ["db", "db.latchet.internal"] {
         assert_eq!(
             Target::from(name).candidates(&m).unwrap(),

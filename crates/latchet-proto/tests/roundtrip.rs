@@ -144,11 +144,11 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                 let payload = serde_json::to_vec(&ticket).expect("ticket serialises");
                 Netmap {
                     version,
-                    network: Network {
+                    network: std::sync::Arc::new(Network {
                         id: network_id,
                         suffix: "latchet.internal".to_owned(),
-                    },
-                    self_node: SelfNode {
+                    }),
+                    self_node: std::sync::Arc::new(SelfNode {
                         key: self_key,
                         name: NodeName::parse("self").expect("valid"),
                         tags,
@@ -156,8 +156,8 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                         routes_out: None,
                         routes_in: None,
                         ip6: node_ip6(&network_id, &self_key),
-                    },
-                    peers: vec![Peer {
+                    }),
+                    peers: vec![std::sync::Arc::new(Peer {
                         ip6: node_ip6(&network_id, &NodeId::from_bytes([0x22; 32])),
                         key: NodeId::from_bytes([0x22; 32]),
                         name: peer_name,
@@ -179,17 +179,17 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                         offers: Default::default(),
                         paused: false,
                         shared: shared_peer,
-                    }],
-                    relays: vec![Relay {
+                    })],
+                    relays: std::sync::Arc::new(vec![Relay {
                         id: RelayId::parse("r1").expect("valid"),
                         key: NodeId::from_bytes([0x33; 32]),
                         udp: vec![EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 1), 7301)],
                         tcp: vec![EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 1), 7301)],
                         region: "default".to_owned(),
                         shared: shared_relay,
-                    }],
-                    relay_ticket: RelayTicket::from_raw(&payload, &[0x44; 64]),
-                    endpoints: vec![],
+                    }]),
+                    relay_ticket: std::sync::Arc::new(RelayTicket::from_raw(&payload, &[0x44; 64])),
+                    endpoints: std::sync::Arc::new(vec![]),
                     server_time,
                     server_key_next: None,
                     lock_policy: None,
@@ -557,15 +557,15 @@ proptest! {
         expires in proptest::option::of(arb_safe_int()),
     ) {
         // Ingress never targets a node of another network.
-        map.peers[0].shared = false;
-        map.endpoints = vec![IngressEndpoint {
+        std::sync::Arc::make_mut(&mut map.peers[0]).shared = false;
+        map.endpoints = std::sync::Arc::new(vec![IngressEndpoint {
             name,
             listen: PortSpec::tcp(listen),
             target: NodeId::from_bytes([0x22; 32]),
             port: PortSpec::tcp(port),
             allow_cidrs: vec![latchet_proto::ip::Ipv4Cidr::parse("0.0.0.0/0").unwrap()],
             expires_at: expires,
-        }];
+        }]);
         map.validate().unwrap();
         let bytes = map.encode();
         prop_assert_eq!(Netmap::decode(&bytes).unwrap(), map);
@@ -901,13 +901,13 @@ proptest! {
         };
         let entry = latchet_proto::relay::relay_wire_id(netmap.relays[0].key);
         let exit = latchet_proto::relay::relay_wire_id(r2.key);
-        netmap.relays.push(r2);
-        netmap.multihop_offers = Some(vec![MultihopOffer {
+        std::sync::Arc::make_mut(&mut netmap.relays).push(r2);
+        netmap.multihop_offers = Some(std::sync::Arc::new(vec![MultihopOffer {
             entry,
             exit,
             predicted_ms,
             share,
-        }]);
+        }]));
         let encoded = netmap.encode();
         let decoded = Netmap::decode(&encoded).expect("multihop netmap decodes");
         prop_assert_eq!(decoded, netmap);

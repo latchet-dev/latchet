@@ -275,11 +275,11 @@ impl RelayPoolFixture {
         let sig = server_key.sign(&latchet_proto::sign::relay_ticket_signing_input(&payload));
         Ok(Netmap {
             version: 1,
-            network: Network {
+            network: Arc::new(Network {
                 id: net,
                 suffix: NETWORK_SUFFIX.to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: node,
                 name: NodeName::parse("node").map_err(|error| error.to_string())?,
                 tags: Vec::new(),
@@ -287,11 +287,11 @@ impl RelayPoolFixture {
                 routes_out: None,
                 routes_in: None,
                 ip6: latchet_proto::names::node_ip6(&net, &node),
-            },
+            }),
             peers: Vec::new(),
-            relays: self.relays.clone(),
-            relay_ticket: RelayTicket::from_raw(&payload, &sig),
-            endpoints: Vec::new(),
+            relays: Arc::new(self.relays.clone()),
+            relay_ticket: Arc::new(RelayTicket::from_raw(&payload, &sig)),
+            endpoints: Arc::new(Vec::new()),
             server_time: now,
             server_key_next: None,
             lock_policy: None,
@@ -641,11 +641,11 @@ impl MultihopHub {
         };
         let map = Netmap {
             version: self.current_version(),
-            network: Network {
+            network: Arc::new(Network {
                 id: net,
                 suffix: NETWORK_SUFFIX.to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: node,
                 name: self_rec.name.clone(),
                 tags: vec![Tag::parse("app").expect("tag")],
@@ -653,16 +653,16 @@ impl MultihopHub {
                 routes_out: None,
                 routes_in: None,
                 ip6: latchet_proto::names::node_ip6(&net, &node),
-            },
-            peers,
-            relays: fixture.relays,
-            relay_ticket: RelayTicket::from_raw(&payload, &sig),
-            endpoints: Vec::new(),
+            }),
+            peers: peers.into_iter().map(Arc::new).collect(),
+            relays: Arc::new(fixture.relays),
+            relay_ticket: Arc::new(RelayTicket::from_raw(&payload, &sig)),
+            endpoints: Arc::new(Vec::new()),
             server_time: now,
             server_key_next: None,
             lock_policy: None,
             names: None,
-            multihop_offers,
+            multihop_offers: multihop_offers.map(Arc::new),
         };
         map.validate().map_err(|error| error.to_string())?;
         Ok(map)
@@ -1332,11 +1332,11 @@ fn build_maps(
     let map = |version: u64, policy: Option<String>| -> Result<Netmap, ErrorObject> {
         Ok(Netmap {
             version,
-            network: Network {
+            network: Arc::new(Network {
                 id: network_id,
                 suffix: NETWORK_SUFFIX.to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: node,
                 // Every lock lock scenario starts its nodes as "node"; the
                 // self-rename attack is the one case that claims another name.
@@ -1351,24 +1351,26 @@ fn build_maps(
                 routes_out: None,
                 routes_in: None,
                 ip6: latchet_proto::names::node_ip6(&network_id, &node),
-            },
-            peers: peers.clone(),
-            relays: Vec::new(),
-            relay_ticket: server_key
-                .relay_ticket(
-                    node,
-                    network_id,
-                    now,
-                    latchet_server::keys::TICKET_LIFETIME_SECS,
-                )
-                .map_err(|_| internal("ticket"))?,
-            endpoints: Vec::new(),
+            }),
+            peers: peers.iter().cloned().map(Arc::new).collect(),
+            relays: Arc::new(Vec::new()),
+            relay_ticket: Arc::new(
+                server_key
+                    .relay_ticket(
+                        node,
+                        network_id,
+                        now,
+                        latchet_server::keys::TICKET_LIFETIME_SECS,
+                    )
+                    .map_err(|_| internal("ticket"))?,
+            ),
+            endpoints: Arc::new(Vec::new()),
             server_time: now,
             // A rotation announcement the pinned server key did not sign: the
             // node must ignore the member, still apply the map and never record
             // a next key from it.
             server_key_next: forged_next_key(attack, now).map_err(|message| internal(&message))?,
-            lock_policy: policy,
+            lock_policy: policy.map(Arc::from),
             names: None,
             multihop_offers: None,
         })
@@ -1410,11 +1412,11 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
     let forged_peer = std::net::Ipv6Addr::from(forged_peer_octets);
     Ok(Netmap {
         version: 2,
-        network: Network {
+        network: Arc::new(Network {
             id: network_id,
             suffix: NETWORK_SUFFIX.to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: Arc::new(SelfNode {
             key: node,
             name: NodeName::parse("node").map_err(|error| error.to_string())?,
             tags: Vec::new(),
@@ -1422,8 +1424,8 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
             routes_out: None,
             routes_in: None,
             ip6: forged_self,
-        },
-        peers: vec![Peer {
+        }),
+        peers: vec![Arc::new(Peer {
             key: peer_key,
             name: NodeName::parse("db").map_err(|error| error.to_string())?,
             ip6: forged_peer,
@@ -1438,17 +1440,19 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
             lock: None,
             offers: Default::default(),
             shared: false,
-        }],
-        relays: Vec::new(),
-        relay_ticket: server_key
-            .relay_ticket(
-                node,
-                network_id,
-                now,
-                latchet_server::keys::TICKET_LIFETIME_SECS,
-            )
-            .map_err(|error| error.to_string())?,
-        endpoints: Vec::new(),
+        })],
+        relays: Arc::new(Vec::new()),
+        relay_ticket: Arc::new(
+            server_key
+                .relay_ticket(
+                    node,
+                    network_id,
+                    now,
+                    latchet_server::keys::TICKET_LIFETIME_SECS,
+                )
+                .map_err(|error| error.to_string())?,
+        ),
+        endpoints: Arc::new(Vec::new()),
         server_time: now,
         server_key_next: None,
         lock_policy: None,

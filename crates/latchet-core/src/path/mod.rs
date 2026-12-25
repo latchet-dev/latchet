@@ -1204,9 +1204,9 @@ impl PathLayer {
             "applying a network map to the path layer"
         );
         self.ticket.send_if_modified(|ticket| {
-            let changed = ticket.as_ref() != Some(&netmap.relay_ticket);
+            let changed = ticket.as_ref() != Some(netmap.relay_ticket.as_ref());
             if changed {
-                *ticket = Some(netmap.relay_ticket.clone());
+                *ticket = Some((*netmap.relay_ticket).clone());
             }
             changed
         });
@@ -1317,7 +1317,7 @@ impl PathLayer {
         let mut sources = Vec::new();
         #[cfg(feature = "daemon")]
         let mut platform = Vec::with_capacity(netmap.relays.len());
-        for relay in &netmap.relays {
+        for relay in netmap.relays.iter() {
             #[cfg(feature = "daemon")]
             if !relay.shared {
                 platform.push((relay.id.clone(), relay.key));
@@ -1381,7 +1381,7 @@ impl PathLayer {
         if self.is_paused() || self.closed.load(Ordering::Acquire) {
             return;
         }
-        for relay in &netmap.relays {
+        for relay in netmap.relays.iter() {
             // The id outlives the key: a server's built-in relay takes a new
             // key on every start, and the old client would be refused forever.
             if relays
@@ -4087,11 +4087,11 @@ mod tests {
     fn netmap_with_one_relay() -> Netmap {
         Netmap {
             version: 1,
-            network: Network {
+            network: Arc::new(Network {
                 id: NetworkId::from_bytes([9; 16]),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: NodeName::parse("self").expect("name"),
                 tags: Vec::new(),
@@ -4102,21 +4102,21 @@ mod tests {
                     &NetworkId::from_bytes([9; 16]),
                     &NodeId::from_bytes([1; 32]),
                 ),
-            },
+            }),
             peers: Vec::new(),
-            relays: vec![Relay {
+            relays: Arc::new(vec![Relay {
                 id: RelayId::parse("r1").expect("relay id"),
                 key: NodeId::from_bytes([2; 32]),
                 udp: vec![EndpointAddr::new(Ipv4Addr::LOCALHOST, 7301)],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
                 shared: false,
-            }],
-            relay_ticket: RelayTicket {
+            }]),
+            relay_ticket: Arc::new(RelayTicket {
                 payload: "AA".to_owned(),
                 sig: "AA".to_owned(),
-            },
-            endpoints: Vec::new(),
+            }),
+            endpoints: Arc::new(Vec::new()),
             server_time: 1,
             server_key_next: None,
             lock_policy: None,
@@ -4135,7 +4135,7 @@ mod tests {
 
     fn netmap_with_peer(home_relay: Option<RelayId>) -> Netmap {
         let mut netmap = netmap_with_one_relay();
-        netmap.peers.push(Peer {
+        netmap.peers.push(Arc::new(Peer {
             ip6: latchet_proto::names::node_ip6(
                 &NetworkId::from_bytes([9; 16]),
                 &NodeId::from_bytes([3; 32]),
@@ -4153,7 +4153,7 @@ mod tests {
             lock: None,
             offers: Default::default(),
             shared: false,
-        });
+        }));
         netmap
     }
 
@@ -4382,7 +4382,7 @@ mod tests {
             key[1] = (index >> 8) as u8;
             let key = NodeId::from_bytes(key);
             keys.push(key);
-            netmap.peers.push(Peer {
+            netmap.peers.push(Arc::new(Peer {
                 ip6: latchet_proto::names::node_ip6(&netmap.network.id, &key),
                 key,
                 name: NodeName::parse(&format!("peer{index}")).expect("name"),
@@ -4400,7 +4400,7 @@ mod tests {
                 lock: None,
                 offers: Default::default(),
                 shared: false,
-            });
+            }));
         }
         (netmap, keys)
     }
@@ -4694,7 +4694,7 @@ mod tests {
         layer.update_netmap(netmap.clone());
         let first = layer.relay_handle(&id).expect("relay client");
 
-        netmap.relays[0].region = "renamed".to_owned();
+        Arc::make_mut(&mut netmap.relays)[0].region = "renamed".to_owned();
         layer.update_netmap(netmap.clone());
         let same = layer.relay_handle(&id).expect("relay client");
         assert!(
@@ -4702,7 +4702,7 @@ mod tests {
             "a map that leaves the key and the addresses alone keeps the session"
         );
 
-        netmap.relays[0].key = NodeId::from_bytes([0x5a; 32]);
+        Arc::make_mut(&mut netmap.relays)[0].key = NodeId::from_bytes([0x5a; 32]);
         layer.update_netmap(netmap.clone());
         let second = layer.relay_handle(&id).expect("relay client");
         assert!(!first.actions.same_channel(&second.actions));
@@ -4711,7 +4711,8 @@ mod tests {
             latchet_proto::relay::relay_wire_id(netmap.relays[0].key)
         );
 
-        netmap.relays[0].udp = vec![EndpointAddr::parse("198.51.100.77:7301").unwrap()];
+        Arc::make_mut(&mut netmap.relays)[0].udp =
+            vec![EndpointAddr::parse("198.51.100.77:7301").unwrap()];
         layer.update_netmap(netmap);
         let third = layer.relay_handle(&id).expect("relay client");
         assert!(!second.actions.same_channel(&third.actions));
@@ -4727,11 +4728,11 @@ mod tests {
         foreign_relay.id = RelayId::parse("r2").unwrap();
         foreign_relay.key = NodeId::from_bytes([0x5a; 32]);
         foreign_relay.shared = true;
-        netmap.relays.push(foreign_relay);
+        Arc::make_mut(&mut netmap.relays).push(foreign_relay);
         let foreign = RelayId::parse("r2").unwrap();
-        netmap.peers[0].home_relay = Some(foreign.clone());
-        netmap.peers[1].home_relay = Some(foreign.clone());
-        netmap.peers[1].shared = true;
+        Arc::make_mut(&mut netmap.peers[0]).home_relay = Some(foreign.clone());
+        Arc::make_mut(&mut netmap.peers[1]).home_relay = Some(foreign.clone());
+        Arc::make_mut(&mut netmap.peers[1]).shared = true;
         assert_eq!(super::home_relay_of(&netmap, &netmap.peers[0]), None);
         assert_eq!(
             super::home_relay_of(&netmap, &netmap.peers[1]),
@@ -4744,7 +4745,7 @@ mod tests {
 
         // The same relay, once it is the network's own, gets a session that
         // may become the home.
-        netmap.relays[1].shared = false;
+        Arc::make_mut(&mut netmap.relays)[1].shared = false;
         layer.update_netmap(netmap.clone());
         let second = layer.relay_handle(&foreign).expect("relay client");
         assert!(!first.actions.same_channel(&second.actions));

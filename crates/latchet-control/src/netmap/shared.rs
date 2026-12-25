@@ -247,7 +247,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         if !names.is_empty() {
             validate_names(&names)
                 .map_err(|error| map_invalid(&NetmapError::from(error).to_string()))?;
-            map.names = Some(names);
+            map.names = Some(std::sync::Arc::new(names));
         }
         let skeleton = encode_map_event(&map)?;
         let marker = b"\"peers\":[]";

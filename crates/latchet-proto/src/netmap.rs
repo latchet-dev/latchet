@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -970,18 +971,18 @@ pub struct Netmap {
     /// Monotonic map version, 1..2^53-1.
     pub version: u64,
     /// The network.
-    pub network: Network,
+    pub network: Arc<Network>,
     /// This node.
     #[serde(rename = "self")]
-    pub self_node: SelfNode,
+    pub self_node: Arc<SelfNode>,
     /// Visible peers, sorted by name.
-    pub peers: Vec<Peer>,
+    pub peers: Vec<Arc<Peer>>,
     /// Relays, sorted by id.
-    pub relays: Vec<Relay>,
+    pub relays: Arc<Vec<Relay>>,
     /// This node's relay ticket.
-    pub relay_ticket: RelayTicket,
+    pub relay_ticket: Arc<RelayTicket>,
     /// Public ingress assigned to this node, empty unless it is a gateway.
-    pub endpoints: Vec<IngressEndpoint>,
+    pub endpoints: Arc<Vec<IngressEndpoint>>,
     /// UNIX seconds when the server produced the map.
     pub server_time: u64,
     /// The next server key, announced before the switch.
@@ -996,11 +997,11 @@ pub struct Netmap {
     /// uses anything inside, and rejects a version below the highest one it
     /// has already accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock_policy: Option<String>,
+    pub lock_policy: Option<Arc<str>>,
     /// The custom names this receiver can see, sorted by name; present only
     /// when it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub names: Option<Vec<NameEntry>>,
+    pub names: Option<Arc<Vec<NameEntry>>>,
     /// Eligible directed multihop offers sorted by `(entry, exit)`; present
     /// only when the network is entitled.
     #[serde(
@@ -1008,7 +1009,7 @@ pub struct Netmap {
         deserialize_with = "deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub multihop_offers: Option<Vec<MultihopOffer>>,
+    pub multihop_offers: Option<Arc<Vec<MultihopOffer>>>,
 }
 
 /// Stable peer-relay display identifier: `"pr-"` + first 16 lowercase hex chars of `key`.
@@ -1152,6 +1153,7 @@ impl Netmap {
     pub fn named_peers(&self) -> impl Iterator<Item = &Peer> {
         self.peers
             .iter()
+            .map(Arc::as_ref)
             .filter(|peer| !peer.shared || !peer.allow_out.is_empty())
     }
 
@@ -1246,7 +1248,7 @@ impl Netmap {
             }
             peer.validate()?;
         }
-        for entry in self.names.iter().flatten() {
+        for entry in self.names.as_deref().into_iter().flatten() {
             for target in &entry.targets {
                 let key = target.node();
                 if key != self.self_node.key && !seen_keys.contains(&key) {
@@ -1256,7 +1258,7 @@ impl Netmap {
         }
         self.validate_shared_peers()?;
         let mut previous_id: Option<&RelayId> = None;
-        for relay in &self.relays {
+        for relay in self.relays.iter() {
             if let Some(previous) = previous_id {
                 if previous >= &relay.id {
                     return Err(NetmapError::RelaysNotSorted);
@@ -1290,7 +1292,7 @@ impl Netmap {
             }
         }
         let mut ingress_names: Vec<&str> = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
+        for endpoint in self.endpoints.iter() {
             if endpoint.name.is_empty() || endpoint.name.len() > MAX_INGRESS_NAME_LEN {
                 return Err(NetmapError::IngressName);
             }
@@ -1340,7 +1342,8 @@ impl Netmap {
             .any(|key| shared.contains(key))
             || self
                 .names
-                .iter()
+                .as_deref()
+                .into_iter()
                 .flatten()
                 .flat_map(|entry| &entry.targets)
                 .any(|target| shared.contains(&target.node()));
@@ -1374,7 +1377,10 @@ impl Netmap {
 
     /// The visible peer with this name, if any.
     pub fn peer_by_name(&self, name: &str) -> Option<&Peer> {
-        self.peers.iter().find(|peer| peer.name.as_str() == name)
+        self.peers
+            .iter()
+            .find(|peer| peer.name.as_str() == name)
+            .map(Arc::as_ref)
     }
 }
 
@@ -1751,25 +1757,25 @@ mod tests {
             "..",
         ] {
             let mut map = sample_map();
-            map.network.suffix = bad.to_owned();
+            Arc::make_mut(&mut map.network).suffix = bad.to_owned();
             assert!(
                 matches!(map.validate(), Err(NetmapError::NetworkSuffix)),
                 "{bad:?}"
             );
         }
         let mut map = sample_map();
-        map.network.suffix = "acme-1".to_owned();
+        Arc::make_mut(&mut map.network).suffix = "acme-1".to_owned();
         assert!(map.validate().is_ok());
     }
 
     fn sample_map() -> Netmap {
         Netmap {
             version: 42,
-            network: Network {
+            network: Arc::new(Network {
                 id: NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
                 suffix: "latchet.internal".to_owned(),
-            },
-            self_node: SelfNode {
+            }),
+            self_node: Arc::new(SelfNode {
                 key: key(0x11),
                 name: NodeName::parse("api").unwrap(),
                 tags: vec![Tag::parse("svc").unwrap()],
@@ -1777,8 +1783,8 @@ mod tests {
                 routes_out: None,
                 routes_in: None,
                 ip6: ip6_of(&key(0x11)),
-            },
-            peers: vec![Peer {
+            }),
+            peers: vec![Arc::new(Peer {
                 ip6: ip6_of(&key(0x22)),
                 key: key(0x22),
                 name: NodeName::parse("db").unwrap(),
@@ -1798,20 +1804,20 @@ mod tests {
                 allow_out: AllowList::empty(),
                 lock: None, offers: Default::default(), paused: false,
                 shared: false,
-            }],
-            relays: vec![Relay {
+            })],
+            relays: Arc::new(vec![Relay {
                 id: RelayId::parse("r1").unwrap(),
                 key: key(0x33),
                 udp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
                 tcp: vec![EndpointAddr::parse("198.51.100.1:7301").unwrap()],
                 region: "default".to_owned(),
                 shared: false,
-            }],
-            relay_ticket: RelayTicket::from_raw(
+            }]),
+            relay_ticket: Arc::new(RelayTicket::from_raw(
                 br#"{"node":"1111111111111111111111111111111111111111111111111111111111111111","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}"#,
                 &[0x44; 64],
-            ),
-            endpoints: vec![],
+            )),
+            endpoints: Arc::new(vec![]),
             server_time: 1_760_000_000,
             server_key_next: None,
             lock_policy: None,
@@ -1836,7 +1842,7 @@ mod tests {
     #[test]
     fn map_rejects_unsorted_peers_services_and_tags() {
         let mut map = sample_map();
-        map.peers.push(Peer {
+        map.peers.push(Arc::new(Peer {
             ip6: ip6_of(&key(0x23)),
             key: key(0x23),
             name: NodeName::parse("aa").unwrap(),
@@ -1851,11 +1857,11 @@ mod tests {
             offers: Default::default(),
             paused: false,
             shared: false,
-        });
+        }));
         assert_eq!(map.validate(), Err(NetmapError::PeersNotSorted));
 
         let mut map = sample_map();
-        map.peers[0].services.push(Service {
+        Arc::make_mut(&mut map.peers[0]).services.push(Service {
             proto: Proto::Tcp,
             port: 22,
             available: None,
@@ -1863,7 +1869,8 @@ mod tests {
         assert_eq!(map.validate(), Err(NetmapError::ServicesNotSorted));
 
         let mut map = sample_map();
-        map.self_node.tags = vec![Tag::parse("z").unwrap(), Tag::parse("a").unwrap()];
+        Arc::make_mut(&mut map.self_node).tags =
+            vec![Tag::parse("z").unwrap(), Tag::parse("a").unwrap()];
         assert_eq!(map.validate(), Err(NetmapError::TagsNotSorted));
     }
 
@@ -1900,7 +1907,7 @@ mod tests {
         let mut map = sample_map();
         // host 9.0.0.1 < reflexive 10.0.0.1 by numeric address bytes even though
         // the text form of the second sorts first, and kind rank comes first.
-        map.peers[0].endpoints = vec![
+        Arc::make_mut(&mut map.peers[0]).endpoints = vec![
             Endpoint {
                 addr: EndpointAddr::parse("9.0.0.1:7301").unwrap(),
                 kind: EndpointKind::Host,
@@ -1920,11 +1927,11 @@ mod tests {
         ];
         map.validate().unwrap();
         // Addressing order is by IP octets, not by the text form.
-        map.peers[0].endpoints.swap(0, 1);
+        Arc::make_mut(&mut map.peers[0]).endpoints.swap(0, 1);
         assert_eq!(map.validate(), Err(NetmapError::EndpointsNotSorted));
         // A duplicate is not strictly ordered.
         let mut map = sample_map();
-        map.peers[0].endpoints = vec![
+        Arc::make_mut(&mut map.peers[0]).endpoints = vec![
             Endpoint {
                 addr: EndpointAddr::parse("10.0.0.1:7301").unwrap(),
                 kind: EndpointKind::Host,
@@ -1940,12 +1947,15 @@ mod tests {
     #[test]
     fn map_rejects_unknown_home_relay_and_self_peer() {
         let mut map = sample_map();
-        map.peers[0].home_relay = Some(RelayId::parse("r9").unwrap());
+        Arc::make_mut(&mut map.peers[0]).home_relay = Some(RelayId::parse("r9").unwrap());
         assert_eq!(map.validate(), Err(NetmapError::UnknownHomeRelay));
 
         let mut map = sample_map();
-        map.peers[0].key = map.self_node.key;
-        map.peers[0].ip6 = map.self_node.ip6;
+        let self_key = map.self_node.key;
+        let self_ip6 = map.self_node.ip6;
+        let peer = Arc::make_mut(&mut map.peers[0]);
+        peer.key = self_key;
+        peer.ip6 = self_ip6;
         assert_eq!(map.validate(), Err(NetmapError::SelfInPeers));
     }
 
@@ -1964,21 +1974,21 @@ mod tests {
     #[test]
     fn ticket_payload_must_be_strict() {
         let mut map = sample_map();
-        map.relay_ticket = RelayTicket::from_raw(
+        map.relay_ticket = Arc::new(RelayTicket::from_raw(
             br#"{"node":"1111111111111111111111111111111111111111111111111111111111111111","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1,"x":2}"#,
             &[0x44; 64],
-        );
+        ));
         assert_eq!(map.validate(), Err(NetmapError::TicketPayload));
 
         let mut map = sample_map();
-        map.relay_ticket.sig = "AAAA".to_owned();
+        Arc::make_mut(&mut map.relay_ticket).sig = "AAAA".to_owned();
         assert_eq!(map.validate(), Err(NetmapError::TicketSignature));
     }
 
     #[test]
     fn ingress_compiled_form_validates() {
         let mut map = sample_map();
-        map.endpoints.push(IngressEndpoint {
+        Arc::make_mut(&mut map.endpoints).push(IngressEndpoint {
             name: "demo".to_owned(),
             listen: PortSpec::tcp(8443),
             target: key(0x22),
@@ -1987,12 +1997,12 @@ mod tests {
             expires_at: Some(1_796_083_200),
         });
         map.validate().unwrap();
-        map.endpoints[0].listen = PortSpec::Udp { lo: 8443, hi: 8443 };
+        Arc::make_mut(&mut map.endpoints)[0].listen = PortSpec::Udp { lo: 8443, hi: 8443 };
         assert_eq!(map.validate(), Err(NetmapError::IngressListen));
-        map.endpoints[0].listen = PortSpec::Tcp { lo: 0, hi: 0 };
+        Arc::make_mut(&mut map.endpoints)[0].listen = PortSpec::Tcp { lo: 0, hi: 0 };
         assert_eq!(map.validate(), Err(NetmapError::IngressListen));
-        map.endpoints[0].listen = PortSpec::tcp(8443);
-        map.endpoints[0].port = PortSpec::Tcp { lo: 0, hi: 0 };
+        Arc::make_mut(&mut map.endpoints)[0].listen = PortSpec::tcp(8443);
+        Arc::make_mut(&mut map.endpoints)[0].port = PortSpec::Tcp { lo: 0, hi: 0 };
         assert_eq!(map.validate(), Err(NetmapError::IngressPort));
     }
 
@@ -2339,7 +2349,7 @@ mod tests {
         // The whole-map validator must keep rejecting a malformed entry now that
         // the per-entry checks live in Peer::validate.
         let mut map = sample_map();
-        map.peers[0].services = vec![
+        Arc::make_mut(&mut map.peers[0]).services = vec![
             Service {
                 proto: Proto::Udp,
                 port: 53,
@@ -2379,7 +2389,8 @@ mod tests {
     #[test]
     fn a_udp_service_never_carries_reachability() {
         let mut map = sample_map();
-        map.peers[0].services = vec![Service::with_health(Proto::Udp, 53, false)];
+        Arc::make_mut(&mut map.peers[0]).services =
+            vec![Service::with_health(Proto::Udp, 53, false)];
         assert_eq!(map.validate(), Err(NetmapError::ServiceHealthOnUdp));
     }
 
@@ -2395,25 +2406,28 @@ mod tests {
         let sample = sample_map();
         let peer_key = sample.peers[0].key;
         let mut map = sample.clone();
-        map.names = Some(vec![name_entry("api.example.com", peer_key)]);
+        map.names = Some(Arc::new(vec![name_entry("api.example.com", peer_key)]));
         assert_eq!(map.validate(), Ok(()));
         // The receiver itself is a valid target.
         let mut own = map.clone();
-        own.names = Some(vec![name_entry("api.example.com", own.self_node.key)]);
+        own.names = Some(Arc::new(vec![name_entry(
+            "api.example.com",
+            own.self_node.key,
+        )]));
         assert_eq!(own.validate(), Ok(()));
         // A target the receiver cannot see is refused.
         let mut unknown = map.clone();
-        unknown.names = Some(vec![name_entry(
+        unknown.names = Some(Arc::new(vec![name_entry(
             "api.example.com",
             NodeId::from_bytes([0x77; 32]),
-        )]);
+        )]));
         assert_eq!(unknown.validate(), Err(NetmapError::NameTargetUnknown));
         // The list rules of the name module apply to the map.
         let mut unsorted = map.clone();
-        unsorted.names = Some(vec![
+        unsorted.names = Some(Arc::new(vec![
             name_entry("b.example.com", peer_key),
             name_entry("a.example.com", peer_key),
-        ]);
+        ]));
         assert!(matches!(unsorted.validate(), Err(NetmapError::Names(_))));
         // The wire shape survives a round trip.
         let again = Netmap::decode(&map.encode()).expect("round trip");
@@ -2425,15 +2439,19 @@ mod tests {
         let sample = sample_map();
         let network = sample.network.id;
         let mut map = sample;
-        map.self_node.ip6 = crate::names::node_ip6(&network, &map.self_node.key);
+        let self_key = map.self_node.key;
+        Arc::make_mut(&mut map.self_node).ip6 = crate::names::node_ip6(&network, &self_key);
         let peer_key = map.peers[0].key;
-        map.peers[0].ip6 = crate::names::node_ip6(&network, &peer_key);
+        Arc::make_mut(&mut map.peers[0]).ip6 = crate::names::node_ip6(&network, &peer_key);
         assert_eq!(map.validate(), Ok(()));
         let mut forged = map.clone();
-        forged.peers[0].ip6 = crate::names::node_ip6(&network, &forged.self_node.key);
+        let forged_self_key = forged.self_node.key;
+        Arc::make_mut(&mut forged.peers[0]).ip6 =
+            crate::names::node_ip6(&network, &forged_self_key);
         assert_eq!(forged.validate(), Err(NetmapError::Ip6));
         let mut own = map.clone();
-        own.self_node.ip6 = own.peers[0].ip6;
+        let peer_ip6 = own.peers[0].ip6;
+        Arc::make_mut(&mut own.self_node).ip6 = peer_ip6;
         assert_eq!(own.validate(), Err(NetmapError::Ip6));
     }
 
@@ -2448,7 +2466,7 @@ mod tests {
             region: "east".to_owned(),
             shared: false,
         };
-        map.relays.push(r2);
+        Arc::make_mut(&mut map.relays).push(r2);
         let r1_wire = relay_wire_id(map.relays[0].key);
         let r2_wire = relay_wire_id(map.relays[1].key);
         let offer_ab = MultihopOffer {
@@ -2463,7 +2481,7 @@ mod tests {
             predicted_ms: 25,
             share: 1000,
         };
-        map.multihop_offers = Some(vec![offer_ab, offer_ba]);
+        map.multihop_offers = Some(Arc::new(vec![offer_ab, offer_ba]));
         assert_eq!(map.validate(), Ok(()));
 
         let encoded = map.encode();
@@ -2489,43 +2507,43 @@ mod tests {
 
         // Unsorted / duplicate offers are rejected.
         let mut unsorted = map.clone();
-        unsorted.multihop_offers = Some(vec![offer_ba, offer_ab]);
+        unsorted.multihop_offers = Some(Arc::new(vec![offer_ba, offer_ab]));
         assert_eq!(
             unsorted.validate(),
             Err(NetmapError::MultihopOffersNotSorted)
         );
 
         let mut dup = map.clone();
-        dup.multihop_offers = Some(vec![offer_ab, offer_ab]);
+        dup.multihop_offers = Some(Arc::new(vec![offer_ab, offer_ab]));
         assert_eq!(dup.validate(), Err(NetmapError::MultihopOffersNotSorted));
 
         // Same relay entry==exit, share > 1000, and unknown relay wire id are rejected.
         let mut same = map.clone();
-        same.multihop_offers = Some(vec![MultihopOffer {
+        same.multihop_offers = Some(Arc::new(vec![MultihopOffer {
             entry: r1_wire,
             exit: r1_wire,
             predicted_ms: 10,
             share: 100,
-        }]);
+        }]));
         assert_eq!(same.validate(), Err(NetmapError::InvalidMultihopOffer));
 
         let mut bad_share = map.clone();
-        bad_share.multihop_offers = Some(vec![MultihopOffer {
+        bad_share.multihop_offers = Some(Arc::new(vec![MultihopOffer {
             share: MAX_MULTIHOP_SHARE + 1,
             ..offer_ab
-        }]);
+        }]));
         assert_eq!(bad_share.validate(), Err(NetmapError::InvalidMultihopOffer));
 
         let mut unknown = map.clone();
-        unknown.multihop_offers = Some(vec![MultihopOffer {
+        unknown.multihop_offers = Some(Arc::new(vec![MultihopOffer {
             exit: [0x99; 8],
             ..offer_ab
-        }]);
+        }]));
         assert_eq!(unknown.validate(), Err(NetmapError::InvalidMultihopOffer));
 
         // Oversized offer list above MAX_MULTIHOP_OFFERS is rejected.
         let mut oversized = map.clone();
-        oversized.multihop_offers = Some(vec![offer_ab; MAX_MULTIHOP_OFFERS + 1]);
+        oversized.multihop_offers = Some(Arc::new(vec![offer_ab; MAX_MULTIHOP_OFFERS + 1]));
         assert_eq!(
             oversized.validate(),
             Err(NetmapError::TooManyMultihopOffers)
@@ -2567,8 +2585,9 @@ mod tests {
         assert!(back.paused);
 
         let mut map = sample_map();
-        map.peers[0].paused = true;
-        map.peers[0].online = false;
+        let peer = Arc::make_mut(&mut map.peers[0]);
+        peer.paused = true;
+        peer.online = false;
         assert_eq!(map.validate(), Ok(()));
         let round_tripped = Netmap::decode(&map.encode()).unwrap();
         assert!(round_tripped.peers[0].paused);
@@ -2602,9 +2621,10 @@ mod tests {
 
     fn shared_map() -> Netmap {
         let mut map = sample_map();
-        map.peers[0].tags.clear();
-        map.peers[0].services.clear();
-        map.peers[0].shared = true;
+        let peer = Arc::make_mut(&mut map.peers[0]);
+        peer.tags.clear();
+        peer.services.clear();
+        peer.shared = true;
         map
     }
 
@@ -2616,10 +2636,10 @@ mod tests {
         let refused = |map: &Netmap| assert_eq!(map.validate(), Err(NetmapError::SharedPeer));
 
         let mut bad = map.clone();
-        bad.peers[0].tags = vec![Tag::parse("db").unwrap()];
+        Arc::make_mut(&mut bad.peers[0]).tags = vec![Tag::parse("db").unwrap()];
         refused(&bad);
         let mut bad = map.clone();
-        bad.peers[0].offers = Offers::with_router(true);
+        Arc::make_mut(&mut bad.peers[0]).offers = Offers::with_router(true);
         refused(&bad);
 
         let ports = AllowList::canonicalise(vec![PortSpec::tcp(443)]);
@@ -2634,18 +2654,18 @@ mod tests {
         let mut own = plain_peer(0x55, "gw");
         own.ip6 = ip6_of(&own.key);
         let mut with_own = map.clone();
-        with_own.peers.push(own);
-        with_own.self_node.routes_out = Some(vec![route_out(0x55, vec![])]);
+        with_own.peers.push(Arc::new(own));
+        Arc::make_mut(&mut with_own.self_node).routes_out = Some(vec![route_out(0x55, vec![])]);
         assert_eq!(with_own.validate(), Ok(()));
         let mut bad = with_own.clone();
-        bad.self_node.routes_out = Some(vec![route_out(0x22, vec![])]);
+        Arc::make_mut(&mut bad.self_node).routes_out = Some(vec![route_out(0x22, vec![])]);
         refused(&bad);
         let mut bad = with_own.clone();
-        bad.self_node.routes_out = Some(vec![route_out(0x55, vec![key(0x22)])]);
+        Arc::make_mut(&mut bad.self_node).routes_out = Some(vec![route_out(0x55, vec![key(0x22)])]);
         refused(&bad);
 
         let mut bad = map.clone();
-        bad.self_node.routes_in = Some(vec![RouteIn {
+        Arc::make_mut(&mut bad.self_node).routes_in = Some(vec![RouteIn {
             name: "lan".to_owned(),
             src: vec![key(0x22)],
             targets: targets.clone(),
@@ -2653,23 +2673,23 @@ mod tests {
         }]);
         refused(&bad);
         let mut bad = map.clone();
-        bad.names = Some(vec![NameEntry {
+        bad.names = Some(Arc::new(vec![NameEntry {
             name: "wiki.example.com".to_owned(),
             targets: vec![crate::names::NameTarget::Node { key: key(0x22) }],
-        }]);
+        }]));
         refused(&bad);
         let mut bad = map.clone();
-        bad.endpoints = vec![IngressEndpoint {
+        bad.endpoints = Arc::new(vec![IngressEndpoint {
             name: "web".to_owned(),
             listen: PortSpec::tcp(443),
             target: key(0x22),
             port: PortSpec::tcp(80),
             allow_cidrs: vec![Ipv4Cidr::parse("0.0.0.0/0").unwrap()],
             expires_at: None,
-        }];
+        }]);
         refused(&bad);
         let mut bad = map.clone();
-        bad.lock_policy = Some(b64::encode(b"policy"));
+        bad.lock_policy = Some(Arc::from(b64::encode(b"policy")));
         refused(&bad);
     }
 
@@ -2692,7 +2712,7 @@ mod tests {
     #[test]
     fn a_shared_relay_is_marked() {
         let mut map = shared_map();
-        map.relays[0].shared = true;
+        Arc::make_mut(&mut map.relays)[0].shared = true;
         let text = String::from_utf8(map.encode()).unwrap();
         assert!(
             text.contains(r#""region":"default","shared":true"#),

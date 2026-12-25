@@ -85,11 +85,11 @@ fn sample_map(self_id: NodeId, name: &str) -> Netmap {
     let net_id = NetworkId::parse(NETWORK_ID).expect("network id");
     Netmap {
         version: 1,
-        network: Network {
+        network: std::sync::Arc::new(Network {
             id: net_id,
             suffix: "latchet.internal".to_owned(),
-        },
-        self_node: SelfNode {
+        }),
+        self_node: std::sync::Arc::new(SelfNode {
             key: self_id,
             name: NodeName::parse(name).expect("name"),
             tags: Vec::new(),
@@ -97,11 +97,11 @@ fn sample_map(self_id: NodeId, name: &str) -> Netmap {
             routes_out: None,
             routes_in: None,
             ip6: latchet_proto::names::node_ip6(&net_id, &self_id),
-        },
+        }),
         peers: Vec::new(),
-        relays: Vec::new(),
-        relay_ticket: signed_ticket(self_id),
-        endpoints: Vec::new(),
+        relays: std::sync::Arc::new(Vec::new()),
+        relay_ticket: std::sync::Arc::new(signed_ticket(self_id)),
+        endpoints: std::sync::Arc::new(Vec::new()),
         server_time: 1_790_000_000,
         server_key_next: None,
         lock_policy: None,

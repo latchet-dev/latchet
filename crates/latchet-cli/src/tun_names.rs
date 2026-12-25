@@ -164,7 +164,7 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
             ));
         }
     }
-    for entry in map.names.iter().flatten() {
+    for entry in map.names.as_deref().into_iter().flatten() {
         if entry.name.starts_with("*.") {
             continue;
         }
@@ -1176,19 +1176,19 @@ mod tests {
     fn names_from_another_network_stay_out_of_the_hosts_block() {
         let mut map = map();
         let own = map.peers.clone();
-        let mut foreign = own[0].clone();
+        let mut foreign = (*own[0]).clone();
         foreign.shared = true;
         foreign.allow_out = Default::default();
         for index in 0..MAX_HOSTS_NAMES {
             foreign.name = NodeName::parse(&format!("a{index:04}-lab")).expect("name");
-            map.peers.push(foreign.clone());
+            map.peers.push(Arc::new(foreign.clone()));
         }
         // A node shared in both directions is one this node connects to.
         foreign.name = NodeName::parse("mutual").expect("name");
         foreign.allow_out = latchet_proto::policy::AllowList::canonicalise(vec![
             latchet_proto::policy::PortSpec::tcp(22),
         ]);
-        map.peers.push(foreign);
+        map.peers.push(Arc::new(foreign));
         let names = names_for(&map);
         let entries = hosts_entries(&map, block(), &names.pinned(), true);
         let listed = |text: &str| entries.iter().any(|(_, name)| name == text);
@@ -1206,10 +1206,10 @@ mod tests {
         let suffix = map.network.suffix.clone();
         let first = map.peers[0].key;
         let second = map.peers[1].key;
-        map.peers[0].online = false;
-        map.peers[1].online = true;
+        Arc::make_mut(&mut map.peers[0]).online = false;
+        Arc::make_mut(&mut map.peers[1]).online = true;
         let own = map.self_node.key;
-        map.names = Some(vec![
+        map.names = Some(Arc::new(vec![
             NameEntry {
                 name: format!("api.{suffix}"),
                 targets: vec![
@@ -1225,7 +1225,7 @@ mod tests {
                 name: format!("*.wild.{suffix}"),
                 targets: vec![NameTarget::Node { key: first }],
             },
-        ]);
+        ]));
         let names = names_for(&map);
         let pinned = names.pinned();
         let entries = hosts_entries(&map, block(), &pinned, false);
@@ -1251,7 +1251,7 @@ mod tests {
     #[test]
     fn the_hosts_block_never_names_proxy_discovery_labels() {
         let mut map = map();
-        map.peers[0].name = NodeName::parse("wpad").expect("name");
+        Arc::make_mut(&mut map.peers[0]).name = NodeName::parse("wpad").expect("name");
         let names = names_for(&map);
         let entries = hosts_entries(&map, block(), &names.pinned(), false);
         assert!(!entries
@@ -1262,7 +1262,7 @@ mod tests {
     #[test]
     fn a_node_called_localhost_keeps_only_its_full_name() {
         let mut map = map();
-        map.peers[0].name = NodeName::parse("localhost").expect("name");
+        Arc::make_mut(&mut map.peers[0]).name = NodeName::parse("localhost").expect("name");
         let full = map.peers[0].name.with_suffix(&map.network.suffix);
         let names = names_for(&map);
         let entries = hosts_entries(&map, block(), &names.pinned(), false);
@@ -1273,13 +1273,13 @@ mod tests {
     #[test]
     fn the_hosts_block_stops_at_the_name_limit_in_name_order() {
         let mut map = map();
-        let template = map.peers[0].clone();
+        let template = (*map.peers[0]).clone();
         map.peers.clear();
         for index in 0..(MAX_HOSTS_NAMES + 10) {
             let mut peer: Peer = template.clone();
             peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
             peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
-            map.peers.push(peer);
+            map.peers.push(Arc::new(peer));
         }
         let names = names_for(&map);
         let entries = hosts_entries(&map, block(), &names.pinned(), false);
@@ -1298,14 +1298,14 @@ mod tests {
     #[test]
     fn the_hosts_block_keeps_the_own_name_past_the_name_limit() {
         let mut map = map();
-        map.self_node.name = NodeName::parse("zz-self").expect("name");
-        let template = map.peers[0].clone();
+        Arc::make_mut(&mut map.self_node).name = NodeName::parse("zz-self").expect("name");
+        let template = (*map.peers[0]).clone();
         map.peers.clear();
         for index in 0..(MAX_HOSTS_NAMES + 10) {
             let mut peer: Peer = template.clone();
             peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
             peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
-            map.peers.push(peer);
+            map.peers.push(Arc::new(peer));
         }
         let names = names_for(&map);
         let entries = hosts_entries(&map, block(), &names.pinned(), false);
@@ -1335,11 +1335,14 @@ mod tests {
         lock_files(&files).write(&first).expect("first write");
         let sync = NameSync::start(Arc::clone(&files), first);
 
-        map.peers[0].endpoints = vec![Endpoint {
-            addr: EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 7), 4242),
-            kind: EndpointKind::Reflexive,
-        }];
-        map.peers[0].online = !map.peers[0].online;
+        {
+            let peer = Arc::make_mut(&mut map.peers[0]);
+            peer.endpoints = vec![Endpoint {
+                addr: EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 7), 4242),
+                kind: EndpointKind::Reflexive,
+            }];
+            peer.online = !peer.online;
+        }
         let (_, same) = names.apply(&map);
         sync.update(same);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1350,10 +1353,10 @@ mod tests {
         );
 
         let mut grown = map.clone();
-        let mut peer = grown.peers[0].clone();
+        let mut peer = (*grown.peers[0]).clone();
         peer.name = NodeName::parse("newcomer").expect("name");
         peer.key = NodeId::from_bytes([42; 32]);
-        grown.peers.push(peer);
+        grown.peers.push(Arc::new(peer));
         let (_, changed) = names.apply(&grown);
         sync.update(changed);
         for _ in 0..50 {
@@ -1777,13 +1780,13 @@ mod tests {
     #[test]
     fn over_the_limit_the_block_shrinks_to_this_node_only_when_the_resolver_answers() {
         let mut map = map();
-        let template = map.peers[0].clone();
+        let template = (*map.peers[0]).clone();
         map.peers.clear();
         for index in 0..(MAX_HOSTS_NAMES + 10) {
             let mut peer: Peer = template.clone();
             peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
             peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
-            map.peers.push(peer);
+            map.peers.push(Arc::new(peer));
         }
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
         let (_, set) = names.apply(&map);
@@ -1830,13 +1833,13 @@ mod tests {
 
     fn over_limit_set() -> NameSet {
         let mut map = map();
-        let template = map.peers[0].clone();
+        let template = (*map.peers[0]).clone();
         map.peers.clear();
         for index in 0..(MAX_HOSTS_NAMES + 10) {
             let mut peer: Peer = template.clone();
             peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
             peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
-            map.peers.push(peer);
+            map.peers.push(Arc::new(peer));
         }
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
         names.apply(&map).1
