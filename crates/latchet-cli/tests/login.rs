@@ -368,8 +368,18 @@ fn a_join_key_and_login_do_not_mix() {
         .expect("run");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(mock.authorizations.load(Ordering::SeqCst), 0);
-    assert!(!text(&output.stdout).contains("latchet1_whatever"));
-    assert!(!text(&output.stderr).contains("latchet1_whatever"));
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(!stdout.contains("latchet1_whatever"));
+    assert!(!stderr.contains("latchet1_whatever"));
+    let error: Value = serde_json::from_str(stdout.trim()).expect("error JSON");
+    assert_eq!(error["code"], "invalid_argument");
+    assert!(
+        error["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("LATCHET_JOIN")),
+        "expected LATCHET_JOIN unset hint: {error}"
+    );
 }
 
 #[test]
