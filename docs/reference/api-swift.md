@@ -134,23 +134,15 @@ for try await event in node.events() {
 }
 
 for try await event in node.nativeEvents() {
-    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
-    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
     if event.kind == "lagged" {
-        let snapshot = try await node.status()   // catch up after event.missed dropped events
+        let snapshot = try await node.status()   // events were dropped
     }
 }
 ```
 
-`events()` is backed by the bounded native event stream without periodic
-`status()` polling while idle, and ends on shutdown or task cancellation. Its
-optional `interval` parameter (default `1` second) sets the wall-clock jump
-threshold used to detect process freezes and emit `.resumed(pausedMs:)`.
-
-`nativeEvents()` pulls on demand from the same bounded native event stream,
-emitting `NativeEvent` values for every native event kind. A slow reader
-receives an event with `kind == "lagged"` and `missed` set to the dropped count;
-read `try await node.status()` to catch up.
+`events()` ends with the node; `interval` (default `1` second) sets the clock
+jump reported as `.resumed(pausedMs:)`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `try await node.status()`.
 
 ## Mobile
 

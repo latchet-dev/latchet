@@ -682,7 +682,6 @@ data, peer, err := listener.RecvFrom()   // blocks until a datagram arrives
 err = listener.SendTo(peer, data)        // reply to that member
 
 socket, err := node.DialUDP(ctx, "dns", 53)
-routedUDP, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 err = socket.Send(query)
 reply, err := socket.Recv()              // io.EOF once the association ended
 ```
@@ -725,18 +724,13 @@ commit := latchet.Commit()
 
 events, err := node.Events(ctx)
 for event := range events {
-	// NodeEvent: Kind ("netmap", "netmap_rejected", "control", "path",
-	// "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
 	if event.Kind == "lagged" {
-		status, _ = node.Status()   // catch up after event.Missed dropped events
+		status, _ = node.Status()   // events were dropped
 	}
 }
 ```
 
-`Events(ctx)` subscribes to the node's bounded event stream (`<-chan NodeEvent`)
-and closes the channel when `ctx` is cancelled or the node closes. A slow
-consumer receives a `NodeEvent` with `Kind == "lagged"` and `Missed > 0`; read
-`node.Status()` to catch up.
+The `Events` channel closes when `ctx` is cancelled or the node closes.
 
 Use `node.SetPowerMode(latchet.PowerForeground)`, `latchet.PowerBackground`,
 or `latchet.PowerSilent` to reduce idle probing or pause control and data
@@ -921,23 +915,15 @@ node.events().collect { event ->
 }
 
 node.nativeEvents().collect { event ->
-    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
-    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
     if (event.kind == "lagged") {
-        val snapshot = node.status()       // catch up after event.missed dropped events
+        val snapshot = node.status()       // events were dropped
     }
 }
 ```
 
-`events()` is a cold flow backed by the native event stream without periodic
-`status()` polling, and ends when the node closes or collection is cancelled.
-Its optional `interval` parameter (default `1.seconds`) sets the wall-clock jump
-threshold used to detect process freezes and emit `NodeEvent.Resumed`.
-
-`nativeEvents()` is a cold flow over the same bounded native event stream,
-emitting `NativeEvent` values for every native event kind. A slow collector
-receives an event with `kind == "lagged"` and `missed` set to the dropped count;
-read `node.status()` to catch up.
+`events()` ends when the node closes; `interval` (default `1.seconds`) sets the
+clock jump reported as `NodeEvent.Resumed`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `node.status()`.
 
 ## Mobile
 
@@ -1113,23 +1099,15 @@ for try await event in node.events() {
 }
 
 for try await event in node.nativeEvents() {
-    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
-    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
     if event.kind == "lagged" {
-        let snapshot = try await node.status()   // catch up after event.missed dropped events
+        let snapshot = try await node.status()   // events were dropped
     }
 }
 ```
 
-`events()` is backed by the bounded native event stream without periodic
-`status()` polling while idle, and ends on shutdown or task cancellation. Its
-optional `interval` parameter (default `1` second) sets the wall-clock jump
-threshold used to detect process freezes and emit `.resumed(pausedMs:)`.
-
-`nativeEvents()` pulls on demand from the same bounded native event stream,
-emitting `NativeEvent` values for every native event kind. A slow reader
-receives an event with `kind == "lagged"` and `missed` set to the dropped count;
-read `try await node.status()` to catch up.
+`events()` ends with the node; `interval` (default `1` second) sets the clock
+jump reported as `.resumed(pausedMs:)`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `try await node.status()`.
 
 ## Mobile
 

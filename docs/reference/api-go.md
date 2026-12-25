@@ -120,7 +120,6 @@ data, peer, err := listener.RecvFrom()   // blocks until a datagram arrives
 err = listener.SendTo(peer, data)        // reply to that member
 
 socket, err := node.DialUDP(ctx, "dns", 53)
-routedUDP, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 err = socket.Send(query)
 reply, err := socket.Recv()              // io.EOF once the association ended
 ```
@@ -163,18 +162,13 @@ commit := latchet.Commit()
 
 events, err := node.Events(ctx)
 for event := range events {
-	// NodeEvent: Kind ("netmap", "netmap_rejected", "control", "path",
-	// "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
 	if event.Kind == "lagged" {
-		status, _ = node.Status()   // catch up after event.Missed dropped events
+		status, _ = node.Status()   // events were dropped
 	}
 }
 ```
 
-`Events(ctx)` subscribes to the node's bounded event stream (`<-chan NodeEvent`)
-and closes the channel when `ctx` is cancelled or the node closes. A slow
-consumer receives a `NodeEvent` with `Kind == "lagged"` and `Missed > 0`; read
-`node.Status()` to catch up.
+The `Events` channel closes when `ctx` is cancelled or the node closes.
 
 Use `node.SetPowerMode(latchet.PowerForeground)`, `latchet.PowerBackground`,
 or `latchet.PowerSilent` to reduce idle probing or pause control and data

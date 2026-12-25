@@ -127,23 +127,15 @@ node.events().collect { event ->
 }
 
 node.nativeEvents().collect { event ->
-    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
-    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
     if (event.kind == "lagged") {
-        val snapshot = node.status()       // catch up after event.missed dropped events
+        val snapshot = node.status()       // events were dropped
     }
 }
 ```
 
-`events()` is a cold flow backed by the native event stream without periodic
-`status()` polling, and ends when the node closes or collection is cancelled.
-Its optional `interval` parameter (default `1.seconds`) sets the wall-clock jump
-threshold used to detect process freezes and emit `NodeEvent.Resumed`.
-
-`nativeEvents()` is a cold flow over the same bounded native event stream,
-emitting `NativeEvent` values for every native event kind. A slow collector
-receives an event with `kind == "lagged"` and `missed` set to the dropped count;
-read `node.status()` to catch up.
+`events()` ends when the node closes; `interval` (default `1.seconds`) sets the
+clock jump reported as `NodeEvent.Resumed`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `node.status()`.
 
 ## Mobile
 
