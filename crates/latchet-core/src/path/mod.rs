@@ -586,6 +586,22 @@ impl std::fmt::Debug for PathLayer {
     }
 }
 
+/// Resolved relayed destination for one peer, hoisted across burst segments.
+enum RelayedTarget {
+    /// Active UDP-ready multihop route via the node's entry relay.
+    Multihop {
+        actions: mpsc::Sender<relay_client::Action>,
+        exit_wire: latchet_proto::relay::RelayWireId,
+        counters: Arc<multihop::MultihopFlowCounters>,
+    },
+    /// Single-hop forwarding via the peer's home relay.
+    Home {
+        actions: mpsc::Sender<relay_client::Action>,
+    },
+    /// Peer is in the map without a home relay yet: hold in `EarlyDatagrams`.
+    Early,
+}
+
 impl PathLayer {
     fn direct_datagram_addr(&self, peer: PeerKey) -> Option<SocketAddr> {
         let node = NodeId::from_slice(&peer).ok()?;
@@ -620,17 +636,9 @@ impl PathLayer {
         Some((to_socket_addr(target)?, dual_until))
     }
 
-    /// Sends one datagram to a peer through its home relay.
-    fn send_relayed(&self, peer: PeerKey, datagram: &[u8]) {
-        // Quinn can still have a larger direct MTU during a handoff. Keep
-        // that traffic out of the relay and let its smaller loss probes pass.
-        if datagram.len() > relay_client::MAX_PAYLOAD {
-            debug!(
-                len = datagram.len(),
-                "dropped a datagram larger than a relay payload"
-            );
-            return;
-        }
+    /// Resolves a peer's relayed destination once without cloning the full
+    /// `RelayHandle` or holding any table lock across encoding or channel sends.
+    fn resolve_relayed_target(&self, peer: PeerKey) -> Option<RelayedTarget> {
         // A peer that is in the map but has not published a home relay yet is
         // in the short window between joining and its first endpoint update.
         // Hold a few of its datagrams instead of forcing QUIC to retransmit;
@@ -643,82 +651,123 @@ impl PathLayer {
             .map(|path| (path.home_relay.clone(), path.multihop.clone()));
         let Some((home_relay, active_multihop)) = known else {
             debug!("dropped a datagram: the peer is not in the network map");
-            return;
+            return None;
         };
         if let Some(route) = active_multihop {
-            let handle = self
+            let actions = self
                 .relays
                 .lock()
                 .expect("relay table")
                 .get(&route.entry_relay)
-                .cloned();
-            if let Some(handle) = handle {
-                if handle.is_ready() {
-                    let Some(message) =
-                        relay_client::encode_multihop_send(route.exit_wire, &peer, datagram)
-                    else {
-                        debug!(
-                            len = datagram.len(),
-                            "dropped a datagram the multihop relay cannot carry"
-                        );
-                        return;
-                    };
-                    let sent = handle
-                        .actions
-                        .try_send(relay_client::Action::Send { message });
-                    match sent {
-                        Ok(()) => {
-                            route.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
-                            self.multihop.note_packet_sent();
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            SendCounters::add(&self.sends.relay_queue_full, 1);
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {}
-                    }
-                    return;
-                }
+                .filter(|handle| handle.is_ready())
+                .map(|handle| handle.actions.clone());
+            if let Some(actions) = actions {
+                return Some(RelayedTarget::Multihop {
+                    actions,
+                    exit_wire: route.exit_wire,
+                    counters: route.counters,
+                });
             }
         }
         let Some(relay) = home_relay else {
-            if self
-                .early
-                .lock()
-                .expect("early datagrams")
-                .push(peer, datagram)
-            {
-                debug!(peer = %hex::encode(&peer[..5]), "holding a datagram until the peer's home relay is known");
-            } else {
-                debug!("dropped a datagram: the peer has no home relay");
-            }
-            return;
+            return Some(RelayedTarget::Early);
         };
-        // Encode here, where the payload is already borrowed: the relay client
-        // then hands the bytes to the kernel as they are, so a forwarded
-        // datagram is copied once instead of twice.
-        let Some(message) = relay_client::encode_send(&peer, datagram) else {
-            debug!(
-                len = datagram.len(),
-                "dropped a datagram the relay cannot carry"
-            );
-            return;
-        };
-        let handle = self
+        let actions = self
             .relays
             .lock()
             .expect("relay table")
             .get(&relay)
-            .cloned();
-        if let Some(handle) = handle {
-            let sent = handle
-                .actions
-                .try_send(relay_client::Action::Send { message });
-            if let Err(mpsc::error::TrySendError::Full(_)) = sent {
-                SendCounters::add(&self.sends.relay_queue_full, 1);
+            .map(|handle| handle.actions.clone());
+        match actions {
+            Some(actions) => Some(RelayedTarget::Home { actions }),
+            None => {
+                debug!(relay = %relay, "dropped a datagram: no relay client for the home relay");
+                None
             }
-        } else {
-            debug!(relay = %relay, "dropped a datagram: no relay client for the home relay");
         }
+    }
+
+    /// Encodes and forwards one datagram to a previously resolved relayed target.
+    fn send_to_relayed_target(&self, peer: PeerKey, datagram: &[u8], target: &RelayedTarget) {
+        // Quinn can still have a larger direct MTU during a handoff. Keep
+        // that traffic out of the relay and let its smaller loss probes pass.
+        if datagram.len() > relay_client::MAX_PAYLOAD {
+            debug!(
+                len = datagram.len(),
+                "dropped a datagram larger than a relay payload"
+            );
+            return;
+        }
+        match target {
+            RelayedTarget::Multihop {
+                actions,
+                exit_wire,
+                counters,
+            } => {
+                let Some(message) = relay_client::encode_multihop_send(*exit_wire, &peer, datagram)
+                else {
+                    debug!(
+                        len = datagram.len(),
+                        "dropped a datagram the multihop relay cannot carry"
+                    );
+                    return;
+                };
+                match actions.try_send(relay_client::Action::Send { message }) {
+                    Ok(()) => {
+                        counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+                        self.multihop.note_packet_sent();
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        SendCounters::add(&self.sends.relay_queue_full, 1);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            }
+            RelayedTarget::Home { actions } => {
+                // Encode here, where the payload is already borrowed: the relay client
+                // then hands the bytes to the kernel as they are, so a forwarded
+                // datagram is copied once instead of twice.
+                let Some(message) = relay_client::encode_send(&peer, datagram) else {
+                    debug!(
+                        len = datagram.len(),
+                        "dropped a datagram the relay cannot carry"
+                    );
+                    return;
+                };
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    actions.try_send(relay_client::Action::Send { message })
+                {
+                    SendCounters::add(&self.sends.relay_queue_full, 1);
+                }
+            }
+            RelayedTarget::Early => {
+                if self
+                    .early
+                    .lock()
+                    .expect("early datagrams")
+                    .push(peer, datagram)
+                {
+                    debug!(peer = %hex::encode(&peer[..5]), "holding a datagram until the peer's home relay is known");
+                } else {
+                    debug!("dropped a datagram: the peer has no home relay");
+                }
+            }
+        }
+    }
+
+    /// Sends one datagram to a peer through its home relay.
+    fn send_relayed(&self, peer: PeerKey, datagram: &[u8]) {
+        if datagram.len() > relay_client::MAX_PAYLOAD {
+            debug!(
+                len = datagram.len(),
+                "dropped a datagram larger than a relay payload"
+            );
+            return;
+        }
+        let Some(target) = self.resolve_relayed_target(peer) else {
+            return;
+        };
+        self.send_to_relayed_target(peer, datagram, &target);
     }
 }
 
@@ -829,8 +878,17 @@ impl Sender for PathLayer {
             }
             return;
         }
+        if datagram.is_empty() {
+            return;
+        }
+        if self.peer_relay_has_candidates.load(Ordering::Relaxed) {
+            self.note_peer_relay_dialing(peer);
+        }
+        let Some(target) = self.resolve_relayed_target(peer) else {
+            return;
+        };
         for chunk in datagram.chunks(segment_size.max(1)) {
-            Sender::send(self, peer, chunk);
+            self.send_to_relayed_target(peer, chunk, &target);
         }
     }
 
@@ -2097,15 +2155,13 @@ impl PathLayer {
                     let Some(relay) = relay else {
                         continue;
                     };
-                    let handle = {
+                    let actions = {
                         let relays = self.relays.lock().expect("relay table");
-                        relays.get(&relay).cloned()
+                        relays.get(&relay).map(|handle| handle.actions.clone())
                     };
-                    if let Some(handle) = handle {
+                    if let Some(actions) = actions {
                         if let Some(message) = relay_client::encode_send(to.as_bytes(), &datagram) {
-                            let _ = handle
-                                .actions
-                                .try_send(relay_client::Action::Send { message });
+                            let _ = actions.try_send(relay_client::Action::Send { message });
                         }
                     }
                 }
@@ -2836,19 +2892,18 @@ impl PathLayer {
         let Some(message) = relay_client::encode_send(dst.as_bytes(), bytes) else {
             return false;
         };
-        let handle = self
+        let actions = self
             .relays
             .lock()
             .expect("relay table")
             .get(platform_relay_id)
-            .cloned();
-        if let Some(handle) = handle {
+            .map(|handle| handle.actions.clone());
+        if let Some(actions) = actions {
             // Keep at least half of the channel available for local traffic.
-            if forwarding && handle.actions.capacity() <= handle.actions.max_capacity() / 2 {
+            if forwarding && actions.capacity() <= actions.max_capacity() / 2 {
                 return false;
             }
-            if handle
-                .actions
+            if actions
                 .try_send(relay_client::Action::Send { message })
                 .is_err()
             {
@@ -5306,5 +5361,164 @@ mod tests {
         assert_eq!(kept.len(), direct::MAX_CANDIDATES);
         assert_eq!(kept[0].addr, reflexive);
         assert_eq!(kept[1].addr.ip(), lan);
+    }
+
+    fn test_relay_handle(
+        entry: latchet_proto::netmap::Relay,
+        queue_cap: usize,
+        transport: super::relay_client::RelayTransport,
+    ) -> (
+        super::RelayHandle,
+        tokio::sync::mpsc::Receiver<super::relay_client::Action>,
+        tokio::sync::watch::Sender<super::relay_client::State>,
+    ) {
+        let wire_id = latchet_proto::relay::relay_wire_id(entry.key);
+        let (actions, actions_rx) = tokio::sync::mpsc::channel(queue_cap);
+        let (state_tx, state) = tokio::sync::watch::channel(super::relay_client::State::Ready {
+            observed: None,
+            rtt: Some(std::time::Duration::from_millis(10)),
+            transport,
+        });
+        let handle = super::RelayHandle {
+            entry: Arc::new(entry),
+            wire_id,
+            actions,
+            state,
+            inbound: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            udp_addr: None,
+        };
+        (handle, actions_rx, state_tx)
+    }
+
+    #[tokio::test]
+    async fn send_segmented_relayed_home_multihop_and_no_home_relay() {
+        let layer = layer_with_candidates();
+
+        // 1. No home relay: segments are held in EarlyDatagrams up to the per-peer cap.
+        let netmap_no_home = netmap_with_peer(None);
+        let peer_key = *netmap_no_home.peers[0].key.as_bytes();
+        layer.update_netmap(netmap_no_home);
+
+        let early_burst = vec![0x7au8; (EARLY_DATAGRAMS_PER_PEER + 2) * 32];
+        Sender::send_segmented(&*layer, peer_key, &early_burst, 32);
+        {
+            let early = layer.early.lock().expect("early datagrams");
+            assert_eq!(early.count, EARLY_DATAGRAMS_PER_PEER);
+            assert_eq!(
+                early.per_peer.get(&peer_key).map(VecDeque::len),
+                Some(EARLY_DATAGRAMS_PER_PEER)
+            );
+        }
+
+        // 2. Home relay: every chunk in a burst is sent via RelayMessage::Send.
+        let home_id = RelayId::parse("r1").unwrap();
+        let entry_id = RelayId::parse("r2").unwrap();
+        let mut netmap = netmap_with_peer(Some(home_id.clone()));
+        let mut entry_relay = netmap.relays[0].clone();
+        entry_relay.id = entry_id.clone();
+        entry_relay.key = NodeId::from_bytes([0x22; 32]);
+        entry_relay.udp = vec![EndpointAddr::new(Ipv4Addr::LOCALHOST, 7302)];
+        netmap.relays.push(entry_relay.clone());
+        let home_relay = netmap.relays[0].clone();
+        let exit_wire = latchet_proto::relay::relay_wire_id(home_relay.key);
+        layer.update_netmap(netmap);
+
+        let (home_handle, mut home_rx, _home_state_tx) =
+            test_relay_handle(home_relay, 32, super::relay_client::RelayTransport::Udp);
+        let (entry_handle, mut entry_rx, entry_state_tx) =
+            test_relay_handle(entry_relay, 32, super::relay_client::RelayTransport::Udp);
+        {
+            let mut relays = layer.relays.lock().expect("relay table");
+            relays.insert(home_id, home_handle);
+            relays.insert(entry_id.clone(), entry_handle);
+        }
+
+        let seg_size = 32usize;
+        let burst: Vec<u8> = (0..(seg_size * 4)).map(|i| i as u8).collect();
+        Sender::send_segmented(&*layer, peer_key, &burst, seg_size);
+        for chunk in burst.chunks(seg_size) {
+            let super::relay_client::Action::Send { message } =
+                home_rx.try_recv().expect("home relay frame")
+            else {
+                panic!("expected Action::Send");
+            };
+            let latchet_proto::relay::RelayMessage::Send(frame) =
+                latchet_proto::relay::RelayMessage::decode(&message).expect("valid SEND frame")
+            else {
+                panic!("expected RelayMessage::Send");
+            };
+            assert_eq!(*frame.dst.as_bytes(), peer_key);
+            assert_eq!(frame.payload, chunk);
+        }
+        assert!(home_rx.try_recv().is_err());
+
+        // 3. Multihop: UDP-ready entry relay receives MultihopMessage::Send frames and
+        //    accounts for them; when entry relay stops being UDP-ready, falls back to home.
+        let counters = Arc::new(super::multihop::MultihopFlowCounters::default());
+        layer
+            .peers
+            .lock()
+            .expect("peer table")
+            .get_mut(&peer_key)
+            .expect("peer")
+            .multihop = Some(super::multihop::ActivePeerRoute {
+            entry_relay: entry_id,
+            exit_wire,
+            counters: counters.clone(),
+        });
+
+        Sender::send_segmented(&*layer, peer_key, &burst, seg_size);
+        for chunk in burst.chunks(seg_size) {
+            let super::relay_client::Action::Send { message } =
+                entry_rx.try_recv().expect("multihop frame")
+            else {
+                panic!("expected Action::Send");
+            };
+            let latchet_proto::relay::MultihopMessage::Send {
+                destination,
+                dst,
+                payload,
+            } = latchet_proto::relay::MultihopMessage::decode(&message)
+                .expect("valid MULTIHOP_SEND frame")
+            else {
+                panic!("expected MultihopMessage::Send");
+            };
+            assert_eq!(destination, exit_wire);
+            assert_eq!(*dst.as_bytes(), peer_key);
+            assert_eq!(payload, chunk);
+        }
+        assert!(home_rx.try_recv().is_err());
+        assert_eq!(
+            counters
+                .tx_packets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        assert_eq!(layer.multihop_stats().packets_sent, 4);
+
+        entry_state_tx
+            .send(super::relay_client::State::Ready {
+                observed: None,
+                rtt: Some(std::time::Duration::from_millis(10)),
+                transport: super::relay_client::RelayTransport::Tcp,
+            })
+            .unwrap();
+        Sender::send_segmented(&*layer, peer_key, &burst, seg_size);
+        for chunk in burst.chunks(seg_size) {
+            let super::relay_client::Action::Send { message } =
+                home_rx.try_recv().expect("fallback home relay frame")
+            else {
+                panic!("expected Action::Send");
+            };
+            let latchet_proto::relay::RelayMessage::Send(frame) =
+                latchet_proto::relay::RelayMessage::decode(&message).expect("valid SEND frame")
+            else {
+                panic!("expected RelayMessage::Send");
+            };
+            assert_eq!(*frame.dst.as_bytes(), peer_key);
+            assert_eq!(frame.payload, chunk);
+        }
+        assert!(entry_rx.try_recv().is_err());
+        assert_eq!(layer.multihop_stats().packets_sent, 4);
     }
 }
