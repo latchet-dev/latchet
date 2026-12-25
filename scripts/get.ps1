@@ -187,7 +187,7 @@ function Invoke-LatchetElevated {
         $table = '@{' + (@($pairs) -join ';') + '}'
         # The window does not get this session's environment either. These are
         # the settings the installer reads from it besides the key.
-        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER') {
+        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER', 'LATCHET_UPDATE_PID', 'LATCHET_VERIFIED_LIST') {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { '    $env:' + $name + ' = ' + (ConvertTo-LatchetLiteral $value) }
         }
@@ -268,6 +268,7 @@ if (-not $User) {
             Write-Output 'The installer finished in the administrator window.'
         } else {
             $Host.UI.WriteErrorLine(('The installer failed in the administrator window (exit code {0}). Its messages were shown there.' -f $code))
+            $global:LatchetFailed = $true
         }
         $global:LASTEXITCODE = $code
         if ($runAsFile) { exit $code }
@@ -280,10 +281,12 @@ if (-not $User) {
 # state there; this run moves it when it installs a later one.
 $state = Join-Path $installDir 'state'
 $machineState = ''
+$stateNeedsName = $false
 if (-not $User) {
     $machineState = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Latchet\state'
-    if (Test-Path -LiteralPath $machineState) { $state = $machineState }
-    elseif ($Version -match '\Av?0\.(1\.|2\.[0-6](\D|\z))') { $machineState = '' }
+    $looksInProgramFiles = $Version -match '\Av?0\.(1\.|2\.[0-6](\D|\z))'
+    if (Test-Path -LiteralPath $machineState) { $state = $machineState; $stateNeedsName = $looksInProgramFiles }
+    elseif ($looksInProgramFiles) { $machineState = '' }
     elseif (-not (Test-Path -LiteralPath $state)) { $state = $machineState }
 }
 $exe = Join-Path $installDir 'latchet.exe'
@@ -463,7 +466,8 @@ function Get-LatchetCommandText {
     # The administrator window closes after the install; the window the person
     # returns to has the new PATH, although this one does not.
     $onPath = if ($found) { $found -ieq $exe } else { [bool]$global:LatchetElevated }
-    if ($onPath -and -not $other) { return "latchet $Arguments" }
+    # Releases before 0.2.7 do not look for the state in ProgramData.
+    if ($onPath -and -not $other -and -not $stateNeedsName) { return "latchet $Arguments" }
     return '& "{0}" {1} --state-dir "{2}"' -f $exe, $Arguments, $state
 }
 
@@ -1175,7 +1179,12 @@ try {
         $sshKeygen = if ($found) { $found.Source } else { $null }
     }
     $canVerify = $false
-    if ($sshKeygen) {
+    if ($env:LATCHET_VERIFIED_LIST) {
+        # latchet update checked the signature of the list with this checksum.
+        if ((Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash -ne $env:LATCHET_VERIFIED_LIST) {
+            throw 'The release changed during the update. Run latchet update again.'
+        }
+    } elseif ($sshKeygen) {
         $nullFile = Join-Path $download 'empty'
         [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
         $probeErr = Join-Path $download 'probe.err'
@@ -1192,7 +1201,7 @@ try {
             'unsupported' { $canVerify = $false }
         }
     }
-    if (-not $canVerify) {
+    if (-not $canVerify -and -not $env:LATCHET_VERIFIED_LIST) {
         Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
     }
     $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'
@@ -1343,6 +1352,8 @@ try {
         }
         $state = $machineState
         $stateFile = Join-Path $state 'state.json'
+        # If this run ends early, the task still finds the node at the next start.
+        [IO.File]::WriteAllText($launcher, $launcherSource.Replace('#STATE#', $state.Replace("'", "''")))
     }
     Install-LatchetProgram -Source $verifiedExe -Destination $exe
     # PowerShell needs to search the folder and run the CLI without granting access to state or join keys.
@@ -1366,11 +1377,12 @@ try {
     # PowerShell: the daemon lets it use its pipe, and nothing in the state
     # folder. Other accounts still need administrator rights. An install run
     # as SYSTEM, by a deployment tool, has no account to record and keeps the
-    # one recorded before.
+    # one recorded before. So does `latchet update`, whoever runs it.
     $operatorSid = if ($global:LatchetCallerSid) { [string]$global:LatchetCallerSid } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
-    if (Test-LatchetAccountSid $operatorSid) {
+    $operatorFile = Join-Path $state 'operator.sid'
+    if ((Test-LatchetAccountSid $operatorSid) -and -not ($env:LATCHET_UPDATE_PID -and (Test-Path -LiteralPath $operatorFile))) {
         [void][IO.Directory]::CreateDirectory($state)
-        [IO.File]::WriteAllText((Join-Path $state 'operator.sid'), $operatorSid)
+        [IO.File]::WriteAllText($operatorFile, $operatorSid)
     }
     [IO.File]::WriteAllText($launcher, $launcherSource.Replace('#STATE#', $state.Replace("'", "''")))
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher

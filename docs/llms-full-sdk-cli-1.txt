@@ -1895,8 +1895,9 @@ latchet update                                      # to the latest release
 latchet update --version 0.2.7                      # to a given release
 ```
 
-It runs the published installer, which checks the release and restarts the
-node. The node keeps its identity, settings and published ports. When the latest
+It checks the signature of the release against the release keys in the program,
+then runs the installer of that release, which restarts the node. If the
+signature does not verify, nothing changes. The node keeps its identity, settings and published ports. When the latest
 release is already installed, nothing changes and the node keeps running. A
 system install needs root, so `sudo` may ask for your password; in a script, run
 the command as root.
@@ -1907,6 +1908,8 @@ seconds.
 
 When the control plane knows a newer release, `latchet status` names it and
 prints the command (`update_available` in `--json`, absent when there is none).
+
+Releases before 0.2.7 cannot be installed this way; use the installer for them.
 
 Only an installation made by the installer can update itself. Anything else,
 such as a container, answers `unsupported`; pull the new image there.

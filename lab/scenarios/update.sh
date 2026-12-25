@@ -11,6 +11,10 @@
 #   needs-root    without a terminal an unprivileged user is told to use sudo,
 #                 and nothing changes
 #   not-installed a copy the installer did not make says it cannot update itself
+#   packaged      our container image is replaced as a whole, so it says the same
+#   signed-out    a machine without a node is told to sign in, and nothing changes
+#   changed-release  a changed installer, a changed list and this release under
+#                 another number are refused, and nothing changes
 #   own-session   the update is started in a terminal session that runs through
 #                 the node itself. Stopping the node ends the session, and the
 #                 update still finishes: new binary, node back, same identity
@@ -49,7 +53,7 @@ cleanup() {
     lab_stop_helpers node_wan
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$SCENARIO" true 'notice, root check, foreign copy, update and installer through their own session, up to date'
+        lab_result "$SCENARIO" true 'notice, root check, foreign copy, container image, signed out, changed release, update and installer through their own session, up to date'
     else
         lab_result "$SCENARIO" false "failed at $step"
     fi
@@ -91,15 +95,27 @@ install -m 0755 "$musl_binary" "$work/image/latchet-musl"
 docker run --rm --name "${LATCHET_LAB_PROJECT}-update-stage" \
     -v "$ROOT_DIR:/src:ro" -v "$work:/fixture" -w /src \
     -e INSTALLER_DIST=/fixture/http/real -e INSTALLER_VERSIONED=1 "$LATCHET_LAB_IMAGE" bash -ec '
-        scripts/build-release.sh --stage-installer x86_64-unknown-linux-gnu /fixture/image/latchet
-        scripts/build-release.sh --stage-installer x86_64-unknown-linux-musl /fixture/image/latchet-musl
         ssh-keygen -q -t ed25519 -N "" -f /fixture/lab.key
         printf "release@latchet.dev namespaces=\"latchet-release\" %s\n" "$(cut -d" " -f1,2 /fixture/lab.key.pub)" > /fixture/lab.signers
+        # The programs trust the lab key in place of the release keys.
+        python3 - <<"PY"
+from pathlib import Path
+release = Path("crates/latchet-cli/src/release-signers").read_bytes()
+lab = Path("/fixture/lab.signers").read_bytes().ljust(len(release), b"\n")
+for program in Path("/fixture/image").iterdir():
+    data = program.read_bytes()
+    assert data.count(release) == 1, program
+    program.write_bytes(data.replace(release, lab))
+PY
+        mkdir -p /fixture/http/real
+        echo "{}" > "/fixture/http/real/latchet-$1.cdx.json"
+        scripts/build-release.sh --stage-installer x86_64-unknown-linux-gnu /fixture/image/latchet
+        scripts/build-release.sh --stage-installer x86_64-unknown-linux-musl /fixture/image/latchet-musl
         SIGN_KEY=/fixture/lab.key SIGN_PUBLIC_KEY=/fixture/lab.signers \
             scripts/build-release.sh --finalize-installer
         chmod -R a+rX /fixture/http/real
-        printf "tag v%s\nversion %s\n" '"$new $new"' > /fixture/http/real/VERSION
-    ' >/dev/null
+        printf "tag v%s\nversion %s\n" "$1" "$1" > /fixture/http/real/VERSION
+    ' sh "$new" >/dev/null
 # shellcheck disable=SC2016
 lab_exec_detached node_wan sh -c '
     printf "%s\n" "$$" > "$1/http.pid"
@@ -143,6 +159,40 @@ sysx cp "$BIN" /tmp/latchet-copy
 refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd /tmp/latchet-copy --json update 2>&1) && exit 1
 [ "$(field '["code"]' <<<"$refused")" = unsupported ]
 [ "$(installed)" = "$old" ]
+
+step=packaged
+packaged=/usr/local/share/latchet/packaged
+sysx install -D /dev/null "$packaged"
+refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update 2>&1) && exit 1
+[ "$(field '["code"]' <<<"$refused")" = unsupported ]
+sysx rm "$packaged"
+[ "$(installed)" = "$old" ]
+
+step=signed-out
+sysx systemctl stop latchet.service
+sysx mv "$STATE/state.json" "$STATE/state.json.aside"
+refused=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update 2>&1) && exit 1
+[ "$(field '["code"]' <<<"$refused")" = not_running ]
+[ "$(installed)" = "$old" ]
+sysx mv "$STATE/state.json.aside" "$STATE/state.json"
+sysx systemctl start latchet.service
+wait_registered
+
+# The release keys in the program decide what it installs, whatever the site says.
+step=changed-release
+refuses() { # [OPTION...]: the update is refused and changes nothing
+    local answer
+    answer=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update "$@" 2>&1) && return 1
+    [ "$(field '["code"]' <<<"$answer")" = io_error ]
+    [ "$(installed)" = "$old" ]
+}
+on_site() { lab_compose exec -T node_wan sh -c "cd '$fixture/http/real' && $1"; }
+on_site "cp '$new/get.sh' get.sh.aside && echo '# changed' >> '$new/get.sh'"
+refuses
+on_site "mv get.sh.aside '$new/get.sh' && cp '$new/SHA256SUMS' sums.aside && echo '# changed' >> '$new/SHA256SUMS'"
+refuses
+on_site "mv sums.aside '$new/SHA256SUMS' && cp -r '$new' 9.9.9"
+refuses --version 9.9.9
 
 # A root shell on a terminal of its own, as an SSH login gives, reached through
 # the node. When the connection ends the terminal hangs up.

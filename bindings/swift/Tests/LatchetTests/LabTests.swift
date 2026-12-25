@@ -66,6 +66,21 @@ final class LabTests: XCTestCase {
         }
     }
 
+    func testNativeEventsReportTheShutdown() async throws {
+        let node = try await Latchet.up(name: "swiftstop", ephemeral: true, timeout: 90)
+        let states = Task { () -> [String] in
+            var seen: [String] = []
+            for try await event in node.nativeEvents() {
+                if let state = event.state { seen.append(state) }
+            }
+            return seen
+        }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        await node.shutdown()
+        let last = try await states.value.last
+        XCTAssertEqual(last, "stopped", "the last event of a node says that it stopped")
+    }
+
     // A node started moments ago reaches the other node's map asynchronously:
     // until then its name is unknown, then its port is unpublished.
     private let retryable: Set<String> = ["not_found", "port_not_published"]

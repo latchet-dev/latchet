@@ -436,8 +436,21 @@ verify_release_signature() {
     ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
         -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" >/dev/null 2>&1 || return 1
 }
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum "$1")
+    else
+        sum=$(shasum -a 256 "$1")
+    fi
+    printf '%s\n' "${sum%% *}"
+}
 signature_checked=false
-if can_verify_signature; then
+if [ -n "${LATCHET_VERIFIED_LIST:-}" ]; then
+    # latchet update checked the signature of the list with this checksum.
+    [ "$(sha256_of "$work/SHA256SUMS")" = "$LATCHET_VERIFIED_LIST" ] ||
+        fail 'The release changed during the update. Run latchet update again.'
+    signature_checked=true
+elif can_verify_signature; then
     sig_status=0
     verify_release_signature || sig_status=$?
     case $sig_status in
@@ -449,12 +462,7 @@ fi
 expected=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$work/SHA256SUMS")
 case "$expected" in *[!0-9a-fA-F]*) fail 'The release checksum is invalid.' ;; esac
 [ "${#expected}" -eq 64 ] || fail 'The release checksum is missing or invalid.'
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$work/$archive")
-else
-    actual=$(shasum -a 256 "$work/$archive")
-fi
-[ "${actual%% *}" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
+[ "$(sha256_of "$work/$archive")" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
 if [ "$signature_checked" = false ]; then
     para 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify release signatures.'
 fi

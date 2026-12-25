@@ -1416,7 +1416,8 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     {
                         break 'serve Served::Ended;
                     }
-                    for message in out.inbounds {
+                    let mut inbounds = out.inbounds.into_iter();
+                    while let Some(message) = inbounds.next() {
                         match probe.take() {
                             Some(current) if Instant::now() < current.deadline => match &current.request {
                                 &ProbeRequest::Hello(nonce) => {
@@ -1441,6 +1442,18 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                 ProbeRequest::Auth(nonce, grant) => match auth_reply(message, &credentials, *nonce) {
                                     Some(Ok(ok)) => {
                                         debug!(relay = %relay, "UDP answers again; moving the session off TCP");
+                                        // The relay forwards over UDP right after
+                                        // its answer, so datagrams can be waiting.
+                                        for message in inbounds {
+                                            handle_inbound(
+                                                &socket,
+                                                &mut replies,
+                                                message,
+                                                &config.id,
+                                                config.relay_key,
+                                                config.path_layer.as_ref(),
+                                            );
+                                        }
                                         break 'serve Served::Switched(Session {
                                             grant: grant.clone(),
                                             link: Link::udp(udp, current.addr),
@@ -2440,6 +2453,8 @@ mod tests {
             Arc::new(NullSender),
             SocketConfig::default(),
         );
+        socket.register_peer([0x71; 32]).expect("register peer");
+        let delivered = socket.clone();
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let tcp = TcpLink::connect(
@@ -2555,6 +2570,17 @@ mod tests {
         actions_tx
             .try_send(Action::Inbound(auth_ok))
             .expect("queue AUTH_OK");
+        // The relay forwards over UDP right after its answer.
+        for byte in 1..=3u8 {
+            actions_tx
+                .try_send(Action::Inbound(RelayMessage::Recv(
+                    latchet_proto::relay::Recv {
+                        src: NodeId::from_bytes([0x71; 32]),
+                        payload: vec![0x40, byte],
+                    },
+                )))
+                .expect("queue RECV");
+        }
         for message in &expected_sends {
             actions_tx
                 .try_send(Action::Send {
@@ -2570,6 +2596,11 @@ mod tests {
         assert!(
             matches!(served, Served::Switched(ref switched) if switched.link.transport() == RelayTransport::Udp),
             "serve_tcp must switch back to UDP on AUTH_OK"
+        );
+        assert_eq!(
+            delivered.stats().delivered,
+            3,
+            "datagrams queued behind the UDP-switch AUTH_OK must reach QUIC"
         );
 
         let tcp_bytes = tokio::time::timeout(Duration::from_secs(2), tcp_server)

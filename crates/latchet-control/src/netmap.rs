@@ -12,8 +12,8 @@ use latchet_proto::control::{encode_frame, PushEvent, LENGTH_PREFIX_LEN, MIN_FRA
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::limits::{
-    MAX_MULTIHOP_OFFERS, MAX_MULTIHOP_SHARE, MAX_NETMAP_PARTS, MAX_NETMAP_PART_PAYLOAD,
-    MAX_NETMAP_REASSEMBLY,
+    MAX_ALLOW_ENTRIES, MAX_MULTIHOP_OFFERS, MAX_MULTIHOP_SHARE, MAX_NETMAP_PARTS,
+    MAX_NETMAP_PART_PAYLOAD, MAX_NETMAP_REASSEMBLY,
 };
 use latchet_proto::lock::GRANT_ID_LEN;
 use latchet_proto::names::{
@@ -23,6 +23,7 @@ use latchet_proto::netmap::{
     Endpoint, IngressEndpoint, MultihopOffer, Netmap, NetmapDelta, NetmapPart, Network, Offers,
     Peer, PeerLock, Relay, RelayId, RelayTicket, SelfNode, ServerKeyNext, Service,
 };
+use latchet_proto::policy::AllowList;
 use latchet_proto::relay::relay_wire_id;
 
 use crate::{NetmapKind, NetmapPush, NetmapRequest};
@@ -192,6 +193,24 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
     }
 }
 
+/// Tells the operator which pair lost ports, at most once a minute: every map
+/// of every node in such a pair comes through here.
+fn warn_ports_left_out(node: &NodeName, peer: &NodeName) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|last| now.duration_since(last).as_secs() < 60) {
+        return;
+    }
+    *last = Some(now);
+    tracing::warn!(
+        node = node.as_str(),
+        peer = peer.as_str(),
+        limit = MAX_ALLOW_ENTRIES,
+        "the access policy has too many separate ports for these two nodes; the rest are not allowed. Use port ranges or fewer rules"
+    );
+}
+
 impl<N: NodeSource> NetmapContext<'_, N> {
     /// The record of one node, if this version has it.
     fn node(&self, node_id: NodeId) -> Option<NodeRecord<'_>> {
@@ -229,7 +248,16 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         if self.is_left_out(peer.id, self_node.id) {
             return None;
         }
-        let peer_allow = self.inputs.compiled.peer_allow(self_node.id, peer.id);
+        let mut peer_allow = self.inputs.compiled.peer_allow(self_node.id, peer.id);
+        // A stored policy can name more port ranges for one pair than a map may
+        // carry, for example after a node got another tag. The node would refuse
+        // the whole map and reconnect without end, so the rest is left out.
+        for list in [&mut peer_allow.allow_in, &mut peer_allow.allow_out] {
+            if list.len() > MAX_ALLOW_ENTRIES {
+                *list = AllowList::canonicalise(list.as_slice()[..MAX_ALLOW_ENTRIES].to_vec());
+                warn_ports_left_out(self_node.name, peer.name);
+            }
+        }
         // A route makes a source and its router visible to each other even
         // though neither grants the other a port: the source must be able to
         // open a session to the router, and the router must know who dialled.
