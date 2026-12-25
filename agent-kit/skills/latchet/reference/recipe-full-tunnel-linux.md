@@ -57,8 +57,9 @@ shows it as `exit-node`.
 ## On Linux
 
 While the exit node is on and the exit route is approved, the daemon adds these
-policy routing rules. It removes them when you turn the exit node off, the route
-goes away or the daemon stops:
+policy routing rules for IPv4, plus matching `ip -6` rules when IPv6 is enabled.
+It removes them when you turn the exit node off, the route goes away or the
+daemon stops:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -67,16 +68,19 @@ goes away or the daemon stops:
 ```
 
 The first rule uses the normal routing table but skips its default route, so
-every more specific route (the LAN, another VPN, a container network) wins. The
-second keeps traffic from this machine's own address on the normal default
-route; there is one for each address on the interface of that route. The
-last sends everything else into the TUN device (table `19540` holds one
-default route through `latchet0`). The daemon marks its own sockets with
-`0x4c54`, so its connections to the control server, the relays and its peers
-skip the last rule and leave through your normal default route. It starts to
-mark them when the exit node is turned on, which needs `CAP_NET_ADMIN`; without
-it, `latchet set exit-node on` fails and nothing changes. Start the daemon with
-`--bypass-mark MARK` to use a different mark.
+every more specific route (the LAN, another VPN, Latchet IPs in `fd00::/8`,
+a container network) wins. The second keeps traffic from this machine's own
+addresses on the normal default route; there is one for each address on the
+interface of that route. The last sends everything else without the daemon's
+mark to table `19540`, which holds the IPv4 and IPv6 default routes through
+`latchet0`. Non-Latchet IPv6 packets entering `latchet0` are rejected with
+ICMPv6 administratively prohibited, so dual-stack apps fall back to IPv4 instead
+of leaking or timing out. The daemon marks its own
+sockets with `0x4c54`, so its connections to the control server, the relays and
+its peers skip the last rule and leave through your normal default route. It
+starts to mark them when the exit node is turned on, which needs
+`CAP_NET_ADMIN`; without it, `latchet set exit-node on` fails and nothing
+changes. Start the daemon with `--bypass-mark MARK` to use a different mark.
 
 **Connections from outside.** Someone connected to this machine's own address,
 for example over SSH to a cloud server, stays connected when you turn the exit
@@ -96,9 +100,11 @@ A few cases differ:
 Check it:
 
 ```sh
-ip rule                               # the rules above
+ip rule                               # the IPv4 rules above
+ip -6 rule                            # the matching IPv6 rules
 ip route get 203.0.113.9              # dev latchet0
 ip route get 203.0.113.9 mark 0x4c54  # the original interface
+ip -6 route get 2606:4700:4700::1111  # dev latchet0
 curl https://example.com/             # the router's address, not yours
 ```
 
@@ -142,13 +148,14 @@ only that proxy can reach them. Sites opened by name then do not load through
 the exit node, and `latchet status` says so. Set this machine's DNS server to a
 public one, such as `1.1.1.1`.
 
-**IPv6.** The exit route covers IPv4 only. IPv6 traffic leaves through the
-normal network, outside the tunnel. Turn it off while the tunnel is up:
+If this machine's only DNS server has a public IPv6 address, queries are
+rejected on `latchet0` while the exit node is on; configure an IPv4 DNS server
+(with `udp:53` allowed) or a local-network resolver.
 
-```sh
-sysctl -w net.ipv6.conf.all.disable_ipv6=1
-sysctl -w net.ipv6.conf.default.disable_ipv6=1
-```
+**IPv6.** Exit routes cover IPv4 only; on Linux, default IPv6 egress is blocked
+automatically as above. Do not set `net.ipv6.conf.*.disable_ipv6=1`, as that
+disables Latchet IPs in `fd00::/8`. If another rule still sends public IPv6 out
+a physical interface, `latchet status` reports `partial` and names it.
 
 **When the tunnel is down.** When the daemon stops, the rules go away and
 traffic uses the normal default route again. If the daemon is killed, the rules

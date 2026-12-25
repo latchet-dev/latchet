@@ -3367,11 +3367,15 @@ impl DaemonState {
         let device = tun
             .map(|tun| tun.device)
             .filter(|_| wanted && outcome.installed);
-        let taken = match device {
+        let (taken, ipv6_leak) = match device {
             Some(device) => tokio::task::spawn_blocking(move || {
-                tun_bridge::exit::taken_elsewhere(&device, |address| {
+                let taken = tun_bridge::exit::taken_elsewhere(&device, |address| {
                     crate::sys::host_net::route_get(address).ok().flatten()
-                })
+                });
+                let ipv6_leak = crate::sys::host_net::public_ipv6_egress(&device)
+                    .ok()
+                    .flatten();
+                (taken, ipv6_leak)
             })
             .await
             .unwrap_or_default(),
@@ -3383,6 +3387,7 @@ impl DaemonState {
             &outcome,
             &taken,
             fake_ip,
+            ipv6_leak.as_deref(),
             &route_views(&self.inner.node),
         )
     }

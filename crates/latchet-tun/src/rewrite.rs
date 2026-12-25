@@ -66,6 +66,7 @@ const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 const IPPROTO_ICMPV6: u8 = 58;
 const ICMPV6_DEST_UNREACHABLE: u8 = 1;
+const ICMPV6_CODE_ADM_PROHIBITED: u8 = 1;
 const ICMPV6_CODE_PORT_UNREACHABLE: u8 = 4;
 const ICMPV6_TIME_EXCEEDED: u8 = 3;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
@@ -634,6 +635,29 @@ impl RewriteTerminator {
             return;
         }
         let payload = &packet[IPV6_HEADER_LEN..IPV6_HEADER_LEN + usize::from(header.payload_len)];
+        // Exit-node mode routes default IPv6 traffic into the TUN device so it
+        // cannot bypass the tunnel via the host's physical address. Reject any
+        // destination outside Latchet's fd00::/8 range immediately so IPv6-only
+        // connections do not wait for a timeout and dual-stack apps fall back
+        // to IPv4. Never reply to ICMPv6 error messages or ND/MLD (RFC 4443).
+        if !is_latchet_ipv6(header.destination) {
+            let replyable =
+                header.next_header != IPPROTO_ICMPV6 || Icmpv6Echo::parse(payload).is_some();
+            if replyable {
+                let source = self.config.nic_address_v6.unwrap_or(header.destination);
+                if let Some(error) = icmpv6_error(
+                    &header,
+                    packet,
+                    source,
+                    ICMPV6_DEST_UNREACHABLE,
+                    ICMPV6_CODE_ADM_PROHIBITED,
+                ) {
+                    self.queue(error);
+                }
+            }
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
         if header.hop_limit != 64 {
             if let Some(route) = self.host.peer_route(IpAddr::V6(header.destination)) {
                 let hops = if route.relay.is_some() { 2 } else { 1 };
@@ -1791,6 +1815,13 @@ impl IpHeader {
             Self::V6(_) => None,
         }
     }
+}
+
+/// True for Latchet's `fd00::/8` IPv6 ranges (node addresses, host mappings,
+/// flow identities, and relay hops). Anything outside is rejected quickly when
+/// exit-node mode routes default IPv6 into the TUN device.
+fn is_latchet_ipv6(address: Ipv6Addr) -> bool {
+    address.octets()[0] == 0xfd
 }
 
 /// The IPv6 fixed 40-byte header fields the engine needs.

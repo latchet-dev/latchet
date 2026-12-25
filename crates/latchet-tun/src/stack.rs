@@ -470,7 +470,7 @@ impl Stack {
     }
 
     fn ingest_v6(&mut self, packet: &[u8], now_ms: u64) {
-        if packet.len() < IPV6_HEADER_LEN || self.config.overlay_v6.is_none() {
+        if packet.len() < IPV6_HEADER_LEN {
             return;
         }
         let Ok(ip) = Ipv6Packet::new_checked(packet) else {
@@ -481,8 +481,30 @@ impl Stack {
         if !is_unicast_ipv6(src) || !is_unicast_ipv6(dst) {
             return;
         }
-        let hop_limit = ip.hop_limit();
         let protocol = ip.next_header();
+        // Reject public/non-Latchet IPv6 packets immediately (exit-node mode
+        // routes default IPv6 into the TUN device) so IPv6-only connections do
+        // not wait for a timeout. Never reply to ICMPv6 errors or ND/MLD.
+        if dst.octets()[0] != 0xfd {
+            let replyable = match protocol {
+                IpProtocol::Icmpv6 => {
+                    let payload = ip.payload();
+                    payload.len() >= 8 && payload[0] == 128 && payload[1] == 0
+                }
+                _ => true,
+            };
+            if replyable && self.icmp_out.len() < self.config.max_queued_packets {
+                let source = self.config.overlay_v6.map(|(addr, _)| addr).unwrap_or(dst);
+                if let Some(error) = icmpv6_error(packet, source, 1, 1) {
+                    self.icmp_out.push_back(error);
+                }
+            }
+            return;
+        }
+        if self.config.overlay_v6.is_none() {
+            return;
+        }
+        let hop_limit = ip.hop_limit();
         if self.defer_icmp
             && hop_limit != 64
             && hop_limit <= 2
@@ -2741,5 +2763,41 @@ mod tests {
         );
         assert!(!stack.connections_by_tuple.contains_key(&(local, remote)));
         drop(flow);
+    }
+
+    #[tokio::test]
+    async fn stack_rejects_public_ipv6_packets_immediately() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        let net6: Ipv6Addr = "fd88:833a:6602::".parse().unwrap();
+        let app_ip: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128".parse().unwrap();
+        let public_ip: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        config.overlay_v6 = Some((net6, 48));
+        let mut stack = Stack::new(config).expect("stack");
+
+        // Public IPv6 TCP SYN -> ICMPv6 Destination Unreachable (Administratively Prohibited).
+        let syn = ipv6_syn_packet(app_ip, public_ip, 50_000, 443);
+        stack.ingest(&syn, 10);
+        let mut out = Vec::new();
+        stack.poll(10, &mut |pkt| out.push(pkt.to_vec()));
+        assert_eq!(out.len(), 1);
+        let ip = Ipv6Packet::new_checked(&out[0]).expect("ipv6");
+        assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+        assert_eq!(ip.src_addr(), net6);
+        assert_eq!(ip.dst_addr(), app_ip);
+        assert_eq!(ip.payload()[0], 1, "destination unreachable");
+        assert_eq!(ip.payload()[1], 1, "administratively prohibited");
+        assert!(stack.take_tcp_flow().is_none());
+        assert!(stack.take_tcp_connect_event().is_none());
+
+        // Public IPv6 ICMPv6 Echo Request -> ICMPv6 Administratively Prohibited.
+        let echo = ipv6_echo_packet(app_ip, public_ip, 7, 1, b"ping");
+        stack.ingest(&echo, 11);
+        out.clear();
+        stack.poll(11, &mut |pkt| out.push(pkt.to_vec()));
+        assert_eq!(out.len(), 1);
+        let ip = Ipv6Packet::new_checked(&out[0]).expect("ipv6");
+        assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+        assert_eq!(ip.payload()[0], 1);
+        assert_eq!(ip.payload()[1], 1);
     }
 }
