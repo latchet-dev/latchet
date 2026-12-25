@@ -351,7 +351,7 @@ $placeStart = $text.IndexOf('$state = Join-Path $installDir')
 $placeEnd = $text.IndexOf('$exe = Join-Path $installDir')
 if ($placeStart -lt 0 -or $placeEnd -le $placeStart) { throw 'get.ps1 no longer has the state folder choice this test reads.' }
 $placeSource = $text.Substring($placeStart, $placeEnd - $placeStart).Replace("[Environment]::GetFolderPath('CommonApplicationData')", '$programData')
-$place = [scriptblock]::Create("param(`$installDir, `$programData, [bool]`$User, `$Version)`n$placeSource`n`$state; `$machineState")
+$place = [scriptblock]::Create("param(`$installDir, `$programData, [bool]`$User, `$Version)`n$placeSource`n`$state; `$machineState; `$stateNeedsName")
 $moveStart = $text.IndexOf('function Move-LatchetState')
 $moveEnd = $text.IndexOf('function Invoke-LatchetTaskCommand')
 . ([scriptblock]::Create($text.Substring($moveStart, $moveEnd - $moveStart)))
@@ -362,9 +362,9 @@ $placeOld = Join-Path $placeInstall 'state'
 $placeNew = Join-Path $placeData 'Latchet\state'
 [void][IO.Directory]::CreateDirectory($placeInstall)
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $placeNew))
-function Place($label, [bool]$user, $version, $expectedState, $expectedMachine) {
+function Place($label, [bool]$user, $version, $expectedState, $expectedMachine, [bool]$expectedName = $false) {
     $got = @(& $place $placeInstall $placeData $user $version)
-    if ($got[0] -eq $expectedState -and $got[1] -eq $expectedMachine) { Write-Output "PASS state folder: $label" } else { Write-Output "FAIL state folder: $label gave $($got -join ' | ')"; $script:failures++ }
+    if ($got[0] -eq $expectedState -and $got[1] -eq $expectedMachine -and $got[2] -eq $expectedName) { Write-Output "PASS state folder: $label" } else { Write-Output "FAIL state folder: $label gave $($got -join ' | ')"; $script:failures++ }
 }
 Place 'a new system install uses ProgramData' $false '' $placeNew $placeNew
 Place 'a pinned earlier release keeps the old folder' $false '0.2.6' $placeOld ''
@@ -375,7 +375,7 @@ Place 'an upgrade starts from the old folder' $false '0.2.7' $placeOld $placeNew
 Place '0.2.10 is not an earlier release' $false '0.2.10' $placeOld $placeNew
 Move-LatchetState $placeOld $placeNew
 if (-not (Test-Path -LiteralPath $placeOld) -and [IO.File]::ReadAllText((Join-Path $placeNew 'state.json')) -eq 'saved') { Write-Output 'PASS the state moves with its contents' } else { Write-Output 'FAIL the state did not move'; $failures++ }
-Place 'a pinned earlier release keeps state that already moved' $false '0.2.6' $placeNew $placeNew
+Place 'a pinned earlier release keeps state that already moved' $false '0.2.6' $placeNew $placeNew $true
 # The commands shown at the end are short when typing latchet runs this install,
 # and name it in full when another copy could answer.
 & {
@@ -388,7 +388,11 @@ Place 'a pinned earlier release keeps state that already moved' $false '0.2.6' $
         $got = Get-LatchetCommandText 'down'
         if ($got -eq $expected) { Write-Output "PASS command text: $label" } else { Write-Output "FAIL command text: $label gave $got"; $script:failures++ }
     }
+    $stateNeedsName = $false
     CommandText 'latchet on PATH is this install' 'latchet down'
+    $stateNeedsName = $true
+    CommandText 'an earlier release does not look in ProgramData' $full
+    $stateNeedsName = $false
     $otherCopy = $true
     CommandText 'a second install exists' $full
     $otherCopy = $false; $onPath = 'C:\tools\latchet.exe'
@@ -437,7 +441,7 @@ if ($wrongSids.Count -eq 0) { Write-Output 'PASS account SID check: accounts acc
 # A system install records the account that started the installer, as the
 # administrator copy was told, and keeps an earlier record when run as SYSTEM.
 $recordStart = $text.IndexOf('    # The account that started the installer controls the node from a normal')
-$recordEnd = $text.IndexOf('    [IO.File]::WriteAllText($launcher, $launcherSource.Replace')
+$recordEnd = $text.IndexOf('    [IO.File]::WriteAllText($launcher, $launcherSource.Replace', $recordStart)
 if ($recordStart -lt 0 -or $recordEnd -le $recordStart) { throw 'get.ps1 no longer has the operator record this test reads.' }
 $recordBlock = [scriptblock]::Create("param(`$state)`n" + $text.Substring($recordStart, $recordEnd - $recordStart))
 $recordState = Join-Path $root 'record-state'
@@ -454,12 +458,32 @@ $kept = [IO.File]::ReadAllText($recordFile)
 $global:LatchetCallerSid = 'S-1-5-21-1-2-3-1001;(A;;GA;;;WD)'
 & $recordBlock $recordState
 $injected = [IO.File]::ReadAllText($recordFile)
+$global:LatchetCallerSid = $goodSids[0]
+$env:LATCHET_UPDATE_PID = '1'
+& $recordBlock $recordState
+$updated = [IO.File]::ReadAllText($recordFile)
+Remove-Item Env:LATCHET_UPDATE_PID
 Remove-Variable LatchetCallerSid -Scope Global
-if ($first -ceq $goodSids[0] -and $second -ceq $goodSids[1] -and $kept -ceq $goodSids[1] -and $injected -ceq $goodSids[1]) {
-    Write-Output 'PASS operator record: the caller is recorded, a rerun replaces it, SYSTEM and malformed values keep it'
+if ($updated -ceq $goodSids[1] -and $first -ceq $goodSids[0] -and $second -ceq $goodSids[1] -and $kept -ceq $goodSids[1] -and $injected -ceq $goodSids[1]) {
+    Write-Output 'PASS operator record: the caller is recorded, a rerun replaces it, SYSTEM, malformed values and an update keep it'
 } else {
-    Write-Output "FAIL operator record: '$first' '$second' '$kept' '$injected'"; $failures++
+    Write-Output "FAIL operator record: '$first' '$second' '$kept' '$injected' '$updated'"; $failures++
 }
+
+# `latchet update` and scripts learn from this session that the administrator
+# window failed.
+$outcomeStart = $text.IndexOf('        $code = Invoke-LatchetElevated')
+$outcomeEnd = $text.IndexOf('        if ($runAsFile) { exit $code }')
+if ($outcomeStart -lt 0 -or $outcomeEnd -le $outcomeStart) { throw 'get.ps1 no longer has the administrator window outcome this test reads.' }
+$outcome = [scriptblock]::Create("param(`$result)`nfunction Invoke-LatchetElevated { `$result }`nfunction Update-LatchetPath {}`n" + $text.Substring($outcomeStart, $outcomeEnd - $outcomeStart))
+$failedBefore = $global:LatchetFailed
+$global:LatchetFailed = $false
+[void](& $outcome 0)
+$afterSuccess = $global:LatchetFailed
+[void](& $outcome 1)
+$afterFailure = $global:LatchetFailed
+$global:LatchetFailed = $failedBefore
+if (-not $afterSuccess -and $afterFailure) { Write-Output 'PASS a failed administrator window counts as a failed install' } else { Write-Output "FAIL administrator window outcome: '$afterSuccess' '$afterFailure'"; $failures++ }
 
 # Without administrator rights the installer starts an administrator copy of itself:
 # a private file, the options passed on, the key kept off the command line, and
