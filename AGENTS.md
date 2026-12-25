@@ -149,6 +149,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh`, `bindings/kotlin/build.sh --jvm` | build a language binding |
 | `bindings/python/build.sh --check`, `npm --prefix bindings/node ci && bindings/node/build.sh --check` | check Rust formatting and clippy (and TypeScript types for Node.js) before building the binding |
 | `bindings/kotlin/build.sh --jvm --debug && env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test` | build the Kotlin/JVM JNI library and run its offline unit and JNI tests |
+| `scripts/render-k8s-manifest.sh --check`, `helm lint --strict packaging/helm/latchet packaging/helm/latchet-operator`, `helm template ...` | verify `packaging/kubernetes/latchet.yaml` matches `packaging/helm/latchet`, lint both Helm charts strictly, and render default and conditional value branches (`scripts/render-k8s-manifest.sh` uses local `helm` or falls back to `alpine/helm:3.17.3` in Docker) |
 
 Run the checks that cover your change before you push, and say in the pull
 request which checks you could not run (for example Windows, a TUN device or

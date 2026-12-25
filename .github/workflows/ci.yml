@@ -58,6 +58,28 @@ jobs:
       - run: make check
       - name: Test the install script
         run: bash scripts/test-get-sh.sh
+      - name: Validate Helm charts and Kubernetes manifest
+        run: |
+          set -euo pipefail
+          HELM_IMAGE="${LATCHET_HELM_IMAGE:-alpine/helm:3.17.3}"
+          run_helm() {
+            if command -v helm >/dev/null 2>&1; then
+              helm "$@"
+            elif command -v docker >/dev/null 2>&1; then
+              docker run --rm -v "$PWD:/work:ro" -w /work "$HELM_IMAGE" "$@"
+            else
+              echo "error: neither helm nor docker is available to validate Helm charts" >&2
+              return 1
+            fi
+          }
+          run_helm lint --strict packaging/helm/latchet
+          run_helm lint --strict packaging/helm/latchet-operator
+          run_helm template latchet packaging/helm/latchet --namespace latchet >/dev/null
+          run_helm template latchet packaging/helm/latchet --namespace latchet --set state.mode=secret >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
+          bash scripts/render-k8s-manifest.sh --check
       - name: Guard against unapproved SDK budget increases
         env:
           EVENT_NAME: ${{ github.event_name }}
