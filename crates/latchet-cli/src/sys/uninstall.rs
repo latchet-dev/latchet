@@ -2148,7 +2148,6 @@ pub(crate) fn parse_daemon_pids(
 /// for this PID to exit before unlinking the verified binary.
 pub fn remove_binary(
     layout: &InstallLayout,
-    purge: bool,
     removed: &mut Vec<String>,
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
@@ -2167,7 +2166,6 @@ pub fn remove_binary(
 
     #[cfg(unix)]
     {
-        let _ = purge;
         match std::fs::remove_file(&layout.binary) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
@@ -2207,7 +2205,8 @@ pub fn remove_binary(
         }
         match schedule_windows_self_delete(
             &layout.binary,
-            purge.then_some(layout.install_dir.as_deref()).flatten(),
+            // Goes only when empty: a per-user install keeps its state in it.
+            layout.install_dir.as_deref(),
             std::process::id(),
         ) {
             Ok(()) => {
@@ -3241,8 +3240,7 @@ mod tests {
             let mut removed = Vec::new();
             let mut skipped = Vec::new();
             let mut warnings = Vec::new();
-            let (did_remove, _) =
-                remove_binary(&layout, false, &mut removed, &mut skipped, &mut warnings);
+            let (did_remove, _) = remove_binary(&layout, &mut removed, &mut skipped, &mut warnings);
             assert!(!did_remove);
             assert!(target.exists(), "symlink target must remain untouched");
             assert_eq!(skipped.len(), 1);
