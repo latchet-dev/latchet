@@ -58,6 +58,12 @@ jobs:
       - run: make check
       - name: Test the install script
         run: bash scripts/test-get-sh.sh
+      - name: Test release verification scripts
+        run: sh scripts/test-verify-release.sh
+      - name: Test hosted API examples
+        run: python3 scripts/test-api-examples.py
+      - name: Test install guide examples
+        run: python3 scripts/test-install-examples.py
       - name: Guard against unapproved SDK budget increases
         env:
           EVENT_NAME: ${{ github.event_name }}
