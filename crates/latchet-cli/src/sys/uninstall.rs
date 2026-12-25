@@ -3240,8 +3240,7 @@ mod tests {
             let mut removed = Vec::new();
             let mut skipped = Vec::new();
             let mut warnings = Vec::new();
-            let (did_remove, _) =
-                remove_binary(&layout, &mut removed, &mut skipped, &mut warnings);
+            let (did_remove, _) = remove_binary(&layout, &mut removed, &mut skipped, &mut warnings);
             assert!(!did_remove);
             assert!(target.exists(), "symlink target must remain untouched");
             assert_eq!(skipped.len(), 1);

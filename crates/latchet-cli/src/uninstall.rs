@@ -932,12 +932,8 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
 
     // 7. Remove the verified Latchet binary.
     let mut bin_skipped = Vec::new();
-    let (binary_removed, binary_deferred) = sys_uninstall::remove_binary(
-        &plan.layout,
-        &mut removed,
-        &mut bin_skipped,
-        &mut warnings,
-    );
+    let (binary_removed, binary_deferred) =
+        sys_uninstall::remove_binary(&plan.layout, &mut removed, &mut bin_skipped, &mut warnings);
     for item in bin_skipped {
         push_skipped_unique(&mut skipped, item);
     }
