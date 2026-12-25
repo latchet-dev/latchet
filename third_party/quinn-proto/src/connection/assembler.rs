@@ -34,10 +34,9 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
+        // The chunk heap is released, not kept: a slot reused by many streams would otherwise
+        // hold the largest heap any of them needed for the life of the connection
         *self = Self::default();
-        self.data = old_data;
-        self.data.clear();
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
