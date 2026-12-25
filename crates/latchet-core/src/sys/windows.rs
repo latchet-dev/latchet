@@ -31,15 +31,18 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
-    ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    InitializeSecurityDescriptor, IsWellKnownSid, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
@@ -336,6 +339,38 @@ fn set_private_acl(path: &Path, inherit: u32) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     Ok(())
+}
+
+/// Whether SYSTEM or the Administrators group owns `path`.
+///
+/// Any account can create folders in the shared application data folder, so a
+/// system folder there is only trusted when an administrator made it.
+pub fn owned_by_administrators(path: &Path) -> io::Result<bool> {
+    let path = wide_name(path.as_os_str())?;
+    let mut owner: PSID = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: The path is NUL-terminated by wide_name and both out parameters
+    // are writable. On success owner points into the returned descriptor, which
+    // is read before LocalFree releases it.
+    unsafe {
+        let result = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let trusted = IsWellKnownSid(owner, WinLocalSystemSid) != 0
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+        LocalFree(descriptor.cast());
+        Ok(trusted)
+    }
 }
 
 /// Creates a local-only daemon pipe with a protected DACL.
