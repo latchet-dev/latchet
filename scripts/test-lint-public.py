@@ -235,5 +235,55 @@ class PrebuiltLibraryTests(unittest.TestCase):
         self.assertTrue(any("lib/SOURCE" in e for e in errs), errs)
 
 
+class ApiParityTests(unittest.TestCase):
+    SAMPLE_TABLE = (
+        "# SDK and CLI features\n\n"
+        "## Names\n\n"
+        "| What it does | Rust | Python | Node.js | Go | Kotlin | Swift | C ABI |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Join a network | `Node::builder()...build()` | `up()` | `up()` | `Up()` | `Latchet.up()` | `Latchet.up()` | `latchet_up` |\n"
+        "| Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |\n"
+        "| Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe` |\n"
+    )
+
+    SAMPLE_REFS = {
+        "agent-kit/skills/latchet/reference/api-rust.md": "Node::builder().build(); node.set_power_mode(); node.events();\n",
+        "agent-kit/skills/latchet/reference/api-python.md": "latchet.up(); node.events()\n",
+        "agent-kit/skills/latchet/reference/api-node.md": "up(); node.events()\n",
+        "agent-kit/skills/latchet/reference/api-go.md": "latchet.Up(); node.SetPowerMode(); node.Events(ctx)\n",
+        "agent-kit/skills/latchet/reference/api-kotlin.md": "Latchet.up(); node.setPowerMode(); node.events(); node.nativeEvents()\n",
+        "agent-kit/skills/latchet/reference/api-swift.md": "Latchet.up(); node.setPowerMode(); node.events(); node.nativeEvents()\n",
+    }
+
+    def _run_parity(self, table=None, refs=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parity_path = root / "docs" / "api-parity.md"
+            parity_path.parent.mkdir(parents=True, exist_ok=True)
+            parity_path.write_text(self.SAMPLE_TABLE if table is None else table, encoding="utf-8")
+            for rel, body in (self.SAMPLE_REFS if refs is None else refs).items():
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+            return list(lint.api_parity_errors(root))
+
+    def test_passing_parity_table(self):
+        self.assertEqual(self._run_parity(), [])
+
+    def test_missing_sdk_symbol_is_reported(self):
+        refs = dict(self.SAMPLE_REFS)
+        refs["agent-kit/skills/latchet/reference/api-kotlin.md"] = "Latchet.up(); node.setPowerMode(); node.events()\n"
+        errs = self._run_parity(refs=refs)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("agent-kit/skills/latchet/reference/api-kotlin.md", errs[0])
+        self.assertIn("nativeEvents", errs[0])
+
+    def test_not_available_cell_is_skipped(self):
+        refs = dict(self.SAMPLE_REFS)
+        refs["agent-kit/skills/latchet/reference/api-python.md"] = "latchet.up(); node.events()\n"
+        refs["agent-kit/skills/latchet/reference/api-node.md"] = "up(); node.events()\n"
+        self.assertEqual(self._run_parity(refs=refs), [])
+
+
 if __name__ == "__main__":
     unittest.main()

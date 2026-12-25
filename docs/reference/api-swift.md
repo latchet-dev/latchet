@@ -96,6 +96,7 @@ let datagram = try await listener.recvFrom()            // suspends; datagram.da
 try listener.sendTo(datagram.peer, datagram.data)       // reply to that member
 
 let socket = try await node.dialUdp("dns", port: 53)
+let routedUdp = try await node.dialUdpVia(router: "connector1", target: "10.20.0.7", port: 9300)
 try socket.send(query)
 let reply = try await socket.recv(timeout: 5)           // nil once the association ended
 ```
@@ -117,6 +118,7 @@ Pass the minted token to the child through its environment; never log or commit 
 let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
+let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -130,10 +132,25 @@ for try await event in node.events() {
     case .peerChanged: ...
     }
 }
+
+for try await event in node.nativeEvents() {
+    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
+    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
+    if event.kind == "lagged" {
+        let snapshot = try await node.status()   // catch up after event.missed dropped events
+    }
+}
 ```
 
-`events()` polls the node (every second by default) and ends on shutdown or
-task cancellation.
+`events()` is backed by the bounded native event stream without periodic
+`status()` polling while idle, and ends on shutdown or task cancellation. Its
+optional `interval` parameter (default `1` second) sets the wall-clock jump
+threshold used to detect process freezes and emit `.resumed(pausedMs:)`.
+
+`nativeEvents()` pulls on demand from the same bounded native event stream,
+emitting `NativeEvent` values for every native event kind. A slow reader
+receives an event with `kind == "lagged"` and `missed` set to the dropped count;
+read `try await node.status()` to catch up.
 
 ## Mobile
 

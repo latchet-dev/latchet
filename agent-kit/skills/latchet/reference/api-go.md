@@ -101,7 +101,7 @@ if err := conn.WaitClosed(); err != nil { return err }
 reply, err := io.ReadAll(conn)
 ```
 
-`Node.Close()` stops accepting new streams and waits up to
+`Node.Close()` (alias `Node.Shutdown()`) stops accepting new streams and waits up to
 `Options.ShutdownTimeout` (default 2 s) for in-flight bytes to flush.
 
 `HTTPClient()` and `HTTPTransport()` dial through the node (ignoring host
@@ -119,6 +119,7 @@ data, peer, err := listener.RecvFrom()   // blocks until a datagram arrives
 err = listener.SendTo(peer, data)        // reply to that member
 
 socket, err := node.DialUDP(ctx, "dns", 53)
+routedUDP, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 err = socket.Send(query)
 reply, err := socket.Recv()              // io.EOF once the association ended
 ```
@@ -131,6 +132,8 @@ Payloads above `latchet.MaxUDPPayload` (65,507 bytes) fail with
 
 ```go
 db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
+dns, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
+routes, err := node.Routes()   // []RouteInfo { Name, Via, Targets, Ports, Standby }
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
@@ -156,7 +159,21 @@ name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 version := latchet.Version()
 commit := latchet.Commit()
+
+events, err := node.Events(ctx)
+for event := range events {
+	// NodeEvent: Kind ("netmap", "netmap_rejected", "control", "path",
+	// "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
+	if event.Kind == "lagged" {
+		status, _ = node.Status()   // catch up after event.Missed dropped events
+	}
+}
 ```
+
+`Events(ctx)` subscribes to the node's bounded event stream (`<-chan NodeEvent`)
+and closes the channel when `ctx` is cancelled or the node closes. A slow
+consumer receives a `NodeEvent` with `Kind == "lagged"` and `Missed > 0`; read
+`node.Status()` to catch up.
 
 Use `node.SetPowerMode(latchet.PowerForeground)`, `latchet.PowerBackground`,
 or `latchet.PowerSilent` to reduce idle probing or pause control and data

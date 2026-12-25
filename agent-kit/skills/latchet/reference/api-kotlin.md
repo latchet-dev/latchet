@@ -89,6 +89,7 @@ val datagram = listener.recvFrom()             // suspends; datagram.data, datag
 listener.sendTo(datagram.peer, datagram.data)  // reply to that member
 
 val socket = node.dialUdp("dns", 53)
+val routedUdp = node.dialUdpVia("connector1", "10.20.0.7", 9300)
 socket.send(query)
 val reply = socket.recv(5.seconds)             // null once the association ended
 ```
@@ -110,6 +111,7 @@ Pass the minted token to the child through its environment; never log or commit 
 val name = node.name()              // assigned node name (may carry a -2 suffix on collision)
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
+val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -123,10 +125,25 @@ node.events().collect { event ->
         is NodeEvent.PeerChanged -> ...
     }
 }
+
+node.nativeEvents().collect { event ->
+    // NativeEvent: kind ("netmap", "netmap_rejected", "control", "path",
+    // "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged")
+    if (event.kind == "lagged") {
+        val snapshot = node.status()       // catch up after event.missed dropped events
+    }
+}
 ```
 
-`events()` is a cold flow that polls the node (every second by default) and ends
-when the node closes.
+`events()` is a cold flow backed by the native event stream without periodic
+`status()` polling, and ends when the node closes or collection is cancelled.
+Its optional `interval` parameter (default `1.seconds`) sets the wall-clock jump
+threshold used to detect process freezes and emit `NodeEvent.Resumed`.
+
+`nativeEvents()` is a cold flow over the same bounded native event stream,
+emitting `NativeEvent` values for every native event kind. A slow collector
+receives an event with `kind == "lagged"` and `missed` set to the dropped count;
+read `node.status()` to catch up.
 
 ## Mobile
 
