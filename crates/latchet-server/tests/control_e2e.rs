@@ -659,6 +659,23 @@ async fn a_removed_node_has_to_join_again_with_a_secret() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_whose_first_join_the_server_dropped_joins_on_a_later_attempt() {
+    let mut harness = Harness::start("dropped-join").await;
+    // Without its writer the server gives up on the registration, as it does
+    // when a burst of joins keeps the writer busy.
+    harness.persistence.abort();
+    let token = JoinToken::parse(harness.token()).expect("token");
+    let config = latchet_core::node::NodeConfig::new(latchet_core::state::StateLocation::Memory)
+        .with_token(token);
+    let join = tokio::spawn(latchet_core::node::Node::start(config));
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    harness.persistence = harness.server.start_persistence();
+    let node = join.await.expect("task").expect("the node joins");
+    node.shutdown().await.expect("shutdown");
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_node_sending_a_join_secret_is_rejected() {
     // The specification forbids a join key on a reconnect, and the server
     // must say so instead of silently accepting it.
