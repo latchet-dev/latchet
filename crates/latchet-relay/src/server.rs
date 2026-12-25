@@ -97,6 +97,9 @@ fn forward_workers() -> usize {
 /// would let one peer grow the relay's memory.
 const TCP_QUEUE_FRAMES: usize = 16;
 
+/// Upper bound on bytes drained into one coalesced TCP write batch.
+const TCP_WRITE_BATCH_CAP: usize = TCP_QUEUE_FRAMES * (MAX_RELAY_TCP_MESSAGE + 2);
+
 /// What the transport loop must do after one inbound message.
 pub(crate) enum Next {
     /// Nothing: no reply is due, or the reply was queued already.
@@ -889,14 +892,15 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     queue: Arc<OutQueue>,
 ) {
     loop {
-        let frame = tokio::select! {
+        let mut batch = Vec::new();
+        let count = tokio::select! {
             _ = stopped(&mut shutdown) => break,
-            frame = queue.next() => match frame {
-                Some(frame) => frame,
-                None => break,
-            },
+            count = queue.drain_into(&mut batch, TCP_WRITE_BATCH_CAP) => count,
         };
-        let written = tokio::time::timeout(TCP_WRITE_TIMEOUT, writer.write_all(frame.as_slice()));
+        if count == 0 {
+            break;
+        }
+        let written = tokio::time::timeout(TCP_WRITE_TIMEOUT, writer.write_all(&batch));
         if !matches!(written.await, Ok(Ok(()))) {
             break;
         }
@@ -1638,6 +1642,75 @@ mod tests {
             .await
             .expect("the blocked write never timed out");
         assert!(queue.is_closed());
+    }
+
+    #[tokio::test]
+    async fn write_frames_coalesces_queued_frames_into_one_write_call() {
+        use latchet_proto::relay::TcpFrameDecoder;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+
+        #[derive(Clone, Default)]
+        struct SharedCountingWriter {
+            state: Arc<Mutex<(usize, Vec<u8>)>>,
+        }
+
+        impl AsyncWrite for SharedCountingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut guard = self.state.lock().expect("lock");
+                guard.0 += 1;
+                guard.1.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (_shutdown, stopping) = watch::channel(false);
+        let queue = Arc::new(OutQueue::new(TCP_QUEUE_FRAMES));
+        let mut expected = Vec::new();
+        for index in 0..TCP_QUEUE_FRAMES {
+            let payload = vec![index as u8; 64 + index];
+            assert!(queue.push(Frame::from_message(&payload).expect("frame")));
+            expected.push(payload);
+        }
+        // Close after enqueueing so write_frames drains the full batch and exits.
+        queue.close();
+
+        let writer = SharedCountingWriter::default();
+        let observer = writer.clone();
+        write_frames(stopping, writer, Arc::clone(&queue)).await;
+
+        let (write_calls, bytes) = {
+            let guard = observer.state.lock().expect("lock");
+            (guard.0, guard.1.clone())
+        };
+        assert_eq!(
+            write_calls, 1,
+            "a full batch of {TCP_QUEUE_FRAMES} queued frames must coalesce into a single write call"
+        );
+
+        let mut decoder = TcpFrameDecoder::new();
+        let mut decoded = Vec::new();
+        for chunk in bytes.chunks(MAX_RELAY_TCP_MESSAGE) {
+            decoder.push(chunk).expect("push chunk");
+            while let Some(message) = decoder.next_message().expect("decode frame") {
+                decoded.push(message);
+            }
+        }
+        assert_eq!(decoder.buffered(), 0);
+        assert_eq!(decoded, expected);
     }
 
     fn build_auth_bytes(

@@ -202,6 +202,49 @@ impl OutQueue {
         }
     }
 
+    /// Waits for at least one frame, then copies all remaining ready frames
+    /// into `out` under a single mutex lock up to `max_bytes`.
+    ///
+    /// Always pops at least one frame when available so a single frame cannot
+    /// stall the queue even if `max_bytes` is smaller than that frame. Returns
+    /// the number of frames drained, or `0` once the queue is closed and empty.
+    pub async fn drain_into(&self, out: &mut Vec<u8>, max_bytes: usize) -> usize {
+        out.clear();
+        loop {
+            let drained = self.try_drain_into(out, max_bytes);
+            if drained > 0 {
+                return drained;
+            }
+            if self.is_closed() {
+                return 0;
+            }
+            let mut closed = self.closed_rx.clone();
+            tokio::select! {
+                _ = self.signal.notified() => continue,
+                _ = closed.changed() => continue,
+            }
+        }
+    }
+
+    fn try_drain_into(&self, out: &mut Vec<u8>, max_bytes: usize) -> usize {
+        let mut frames = self.lock();
+        let Some(first) = frames.pop_front() else {
+            return 0;
+        };
+        out.extend_from_slice(first.as_slice());
+        let mut count = 1usize;
+        while let Some(next) = frames.front() {
+            if out.len().saturating_add(next.as_slice().len()) > max_bytes {
+                break;
+            }
+            if let Some(frame) = frames.pop_front() {
+                out.extend_from_slice(frame.as_slice());
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn pop(&self) -> Option<Frame> {
         self.lock().pop_front()
     }
@@ -371,6 +414,32 @@ mod tests {
         assert!(queue.is_closed());
         assert!(queue.next().await.is_none());
         queue.closed().await;
+    }
+
+    #[tokio::test]
+    async fn drain_into_coalesces_ready_frames_up_to_byte_limit() {
+        let queue = OutQueue::new(8);
+        let payloads: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 10]).collect();
+        for payload in &payloads {
+            assert!(queue.push(Frame::from_message(payload).expect("frame")));
+        }
+
+        // Each frame is 12 bytes (2-byte length + 10-byte payload).
+        // A 30-byte limit drains 2 frames (24 bytes) and leaves 3 queued.
+        let mut out = Vec::new();
+        let count = queue.drain_into(&mut out, 30).await;
+        assert_eq!(count, 2);
+        assert_eq!(out.len(), 24);
+
+        // Draining with a larger limit takes the remaining 3 frames together.
+        let count = queue.drain_into(&mut out, 1024).await;
+        assert_eq!(count, 3);
+        assert_eq!(out.len(), 36);
+
+        // Once closed and empty, drain_into returns 0.
+        queue.close();
+        assert_eq!(queue.drain_into(&mut out, 1024).await, 0);
+        assert!(out.is_empty());
     }
 
     #[test]

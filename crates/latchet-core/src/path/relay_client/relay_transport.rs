@@ -20,7 +20,7 @@ use std::time::Duration;
 use latchet_proto::limits::MAX_RELAY_TCP_MESSAGE;
 use latchet_proto::relay::{encode_tcp_frame, RelayMessage, TcpFrameDecoder};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -190,6 +190,34 @@ pub(crate) async fn send_frame(
         .encode()
         .map_err(|_| io::Error::other("the relay message does not encode"))?;
     send_encoded_frame(writer, &bytes).await
+}
+
+/// Appends one length-prefixed TCP relay frame into a caller-owned buffer.
+pub(crate) fn append_tcp_frame(out: &mut Vec<u8>, message: &[u8]) -> io::Result<()> {
+    if message.is_empty() || message.len() > MAX_RELAY_TCP_MESSAGE {
+        return Err(io::Error::other(
+            "the relay message does not fit one TCP frame",
+        ));
+    }
+    out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    out.extend_from_slice(message);
+    Ok(())
+}
+
+/// Writes a batch of already encoded relay messages as coalesced TCP frames.
+pub(crate) async fn send_encoded_frames<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    messages: &[Vec<u8>],
+) -> io::Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let total_bytes: usize = messages.iter().map(|message| 2 + message.len()).sum();
+    let mut buffer = Vec::with_capacity(total_bytes);
+    for message in messages {
+        append_tcp_frame(&mut buffer, message)?;
+    }
+    writer.write_all(&buffer).await
 }
 
 /// Writes one already encoded relay message inside the length prefix framing.
