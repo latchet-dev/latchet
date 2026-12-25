@@ -88,7 +88,7 @@ pub fn active_profile_name(root: &Path) -> Result<String, ErrorObject> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(DEFAULT_PROFILE.to_owned());
         }
-        Err(error) => return Err(io_error("read", &path, error)),
+        Err(error) => return Err(io_error(root, "read", &path, error)),
     };
     let name = raw.trim();
     if validate_name(name).is_err() {
@@ -108,11 +108,11 @@ pub fn active_profile_name(root: &Path) -> Result<String, ErrorObject> {
 pub fn set_active_profile(root: &Path, name: &str) -> Result<(), ErrorObject> {
     validate_name(name)?;
     sys::create_private_dir(root)
-        .map_err(|error| io_error("create the state directory", root, error))?;
+        .map_err(|error| io_error(root, "create the state directory", root, error))?;
     let path = root.join(ACTIVE_PROFILE_FILE);
     let content = format!("{name}\n");
     sys::write_atomic_private(&path, content.as_bytes())
-        .map_err(|error| io_error("write", &path, error))
+        .map_err(|error| io_error(root, "write", &path, error))
 }
 
 /// Returns the on-disk directory for `name` under `root`.
@@ -161,26 +161,41 @@ pub fn migrate_legacy_if_needed(root: &Path) -> Result<bool, ErrorObject> {
     let profiles_root = root.join(PROFILES_DIR);
     let default_dir = profiles_root.join(DEFAULT_PROFILE);
     sys::create_private_dir(root)
-        .map_err(|error| io_error("create the state directory", root, error))?;
+        .map_err(|error| io_error(root, "create the state directory", root, error))?;
     sys::create_private_dir(&profiles_root)
-        .map_err(|error| io_error("create the profiles directory", &profiles_root, error))?;
-    sys::create_private_dir(&default_dir)
-        .map_err(|error| io_error("create the default profile directory", &default_dir, error))?;
+        .map_err(|error| io_error(root, "create the profiles directory", &profiles_root, error))?;
+    sys::create_private_dir(&default_dir).map_err(|error| {
+        io_error(
+            root,
+            "create the default profile directory",
+            &default_dir,
+            error,
+        )
+    })?;
 
     for file in LEGACY_PROFILE_FILES {
         let src = root.join(file);
         if fs::symlink_metadata(&src).is_ok() {
             let dst = default_dir.join(file);
             fs::rename(&src, &dst).map_err(|error| {
+                let code = if error.kind() == io::ErrorKind::PermissionDenied {
+                    ErrorCode::PermissionDenied
+                } else {
+                    ErrorCode::IoError
+                };
+                let hint =
+                    crate::sys::tun::state_dir_permission_hint(root, &error).unwrap_or_else(|| {
+                        String::from("Check permissions on the state directory and try again.")
+                    });
                 ErrorObject::new(
-                    ErrorCode::IoError,
+                    code,
                     format!(
                         "Could not migrate {} into {}: {error}.",
                         src.display(),
                         dst.display()
                     ),
                 )
-                .with_hint("Check permissions on the state directory and try again.")
+                .with_hint(hint)
             })?;
         }
     }
@@ -198,11 +213,11 @@ pub fn ensure_profile_dir(root: &Path, name: &str) -> Result<PathBuf, ErrorObjec
     let profiles_root = root.join(PROFILES_DIR);
     let dir = profiles_root.join(name);
     sys::create_private_dir(root)
-        .map_err(|error| io_error("create the state directory", root, error))?;
+        .map_err(|error| io_error(root, "create the state directory", root, error))?;
     sys::create_private_dir(&profiles_root)
-        .map_err(|error| io_error("create the profiles directory", &profiles_root, error))?;
+        .map_err(|error| io_error(root, "create the profiles directory", &profiles_root, error))?;
     sys::create_private_dir(&dir)
-        .map_err(|error| io_error("create the profile directory", &dir, error))?;
+        .map_err(|error| io_error(root, "create the profile directory", &dir, error))?;
     Ok(dir)
 }
 
@@ -233,9 +248,9 @@ pub fn list_profiles(
     let profiles_root = root.join(PROFILES_DIR);
     if profiles_root.is_dir() {
         let read = fs::read_dir(&profiles_root)
-            .map_err(|error| io_error("read", &profiles_root, error))?;
+            .map_err(|error| io_error(root, "read", &profiles_root, error))?;
         for entry in read {
-            let entry = entry.map_err(|error| io_error("read", &profiles_root, error))?;
+            let entry = entry.map_err(|error| io_error(root, "read", &profiles_root, error))?;
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -301,14 +316,14 @@ pub fn remove_profile_files(root: &Path, name: &str) -> Result<Option<String>, E
     }
     if has_profiles_dir(root) {
         let dir = root.join(PROFILES_DIR).join(name);
-        fs::remove_dir_all(&dir).map_err(|error| io_error("remove", &dir, error))?;
+        fs::remove_dir_all(&dir).map_err(|error| io_error(root, "remove", &dir, error))?;
     } else if name == DEFAULT_PROFILE {
         for file in LEGACY_PROFILE_FILES {
             let path = root.join(file);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error("remove", &path, error)),
+                Err(error) => return Err(io_error(root, "remove", &path, error)),
             }
         }
     }
@@ -331,17 +346,30 @@ pub fn remove_profile_files(root: &Path, name: &str) -> Result<Option<String>, E
         .map(|p| p.name.clone()))
 }
 
-fn io_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
+fn io_error(root: &Path, action: &str, path: &Path, error: io::Error) -> ErrorObject {
+    let hint = crate::sys::tun::state_dir_permission_hint(root, &error);
+    io_error_with_hint(action, path, error, hint)
+}
+
+fn io_error_with_hint(
+    action: &str,
+    path: &Path,
+    error: io::Error,
+    permission_hint: Option<String>,
+) -> ErrorObject {
     let code = if error.kind() == io::ErrorKind::PermissionDenied {
         ErrorCode::PermissionDenied
     } else {
         ErrorCode::IoError
     };
+    let hint = permission_hint.unwrap_or_else(|| {
+        String::from("Check that the state directory is writable by this user.")
+    });
     ErrorObject::new(
         code,
         format!("Could not {action} {}: {error}.", path.display()),
     )
-    .with_hint("Check that the state directory is writable by this user.")
+    .with_hint(hint)
 }
 
 #[cfg(test)]
@@ -449,5 +477,29 @@ mod tests {
         assert_eq!(active_profile_name(&root).unwrap(), "home");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn io_error_uses_container_permission_hint_when_present() {
+        let path = Path::new("/var/lib/latchet/active-profile");
+        let err = io_error_with_hint(
+            "read",
+            path,
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            Some(String::from(
+                "Set -e LATCHET_STATE_DIR=/var/lib/latchet-tun",
+            )),
+        );
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(err.hint.contains("LATCHET_STATE_DIR=/var/lib/latchet-tun"));
+
+        let fallback = io_error_with_hint(
+            "read",
+            path,
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            None,
+        );
+        assert_eq!(fallback.code, ErrorCode::PermissionDenied);
+        assert!(fallback.hint.contains("writable by this user"));
     }
 }
