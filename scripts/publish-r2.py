@@ -62,9 +62,13 @@ IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 SHORT_CACHE = "public, max-age=60"
 
 
+# `latchet update` runs the one under /<version>/ after checking its checksum.
+INSTALLERS = ("get.sh", "get.ps1")
+
+
 def release_files(version: str) -> tuple[str, ...]:
     """Everything SHA256SUMS lists for one release."""
-    return (*REQUIRED_ARCHIVES, f"latchet-{version}.cdx.json")
+    return (*REQUIRED_ARCHIVES, f"latchet-{version}.cdx.json", *INSTALLERS)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -272,7 +276,7 @@ def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
         raise SystemExit(
             f"publish-r2: refusing to publish incomplete installer set; missing: {', '.join(missing)}"
         )
-    for req in ("SHA256SUMS", "SHA256SUMS.sig", "get.sh", "get.ps1", "k8s.yaml"):
+    for req in ("SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
         p = installer_dir / req
         if not p.is_file() or p.stat().st_size == 0:
             raise SystemExit(f"publish-r2: missing required finalized file {p}")
@@ -344,6 +348,8 @@ def build_installer_plan(
 
     # Phase 2: unversioned archives and metadata (before entrypoints flip).
     for name in (*release_files(version), "provenance.json", "VERSION"):
+        if name in INSTALLERS:
+            continue
         path = installer_dir / name
         if path.is_file():
             digest, size = sha256_file(path)
@@ -598,8 +604,6 @@ def run_self_test() -> int:
             for rel, content in [
                 ("SHA256SUMS", sums_txt),
                 ("SHA256SUMS.sig", "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n"),
-                ("get.sh", "#!/bin/sh\n"),
-                ("get.ps1", "# ps1\n"),
                 ("k8s.yaml", "apiVersion: v1\n"),
                 ("provenance.json", json.dumps({"version": ver})),
                 ("VERSION", f"version {ver}\n"),

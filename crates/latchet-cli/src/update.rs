@@ -1,5 +1,6 @@
 //! `latchet update`: replaces this program with the latest release by running
-//! the published installer, which checks the release and restarts the node.
+//! the installer of that release, which restarts the node. The release keys in
+//! this program decide which installer that can be.
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::naming;
 use serde_json::json;
 
+use crate::release::{sha256_hex, ReleaseList};
 use crate::sys::uninstall::{self as install, InstallScope};
 use crate::sys::update::{self as sys_update, Running};
 
@@ -113,8 +115,7 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             "Updating Latchet {CURRENT} to {target}. The node restarts, which ends connections through it."
         );
     }
-    let running = sys_update::start_installer(base, &target, scope == InstallScope::User, json)
-        .map_err(|reason| download_error(base, &reason))?;
+    let running = start_verified_installer(base, &target, scope == InstallScope::User, json)?;
     let finished = follow(running, json)
         .map_err(|error| ErrorObject::new(ErrorCode::IoError, error.to_string()))?;
     if !finished {
@@ -134,6 +135,56 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Starts the installer of release `version` after checking it against the list
+/// that the release keys signed. The installer gets the checksum of that list,
+/// so it installs from the same one on machines that cannot check signatures.
+fn start_verified_installer(
+    base: &str,
+    version: &str,
+    user: bool,
+    quiet: bool,
+) -> Result<Running, ErrorObject> {
+    let release = format!("{base}/{version}");
+    let fetch = |file: &str| {
+        sys_update::fetch(&format!("{release}/{file}"))
+            .map_err(|reason| download_error(base, &reason))
+    };
+    let list = fetch("SHA256SUMS")?;
+    if !list.contains(sys_update::INSTALLER) {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            format!("latchet update cannot install {version}, which is an older release."),
+        )
+        .with_hint(format!(
+            "Use the installer for it: {}/operator/install",
+            naming::docs_base()
+        )));
+    }
+    let signature = fetch("SHA256SUMS.sig")?;
+    let installer = ReleaseList::verified(&list, &signature, version)
+        .and_then(|release| release.sha256(sys_update::INSTALLER))
+        .ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "The signature of Latchet {version} did not verify, so nothing was changed."
+                ),
+            )
+            .with_hint(
+                "Try again later. If it keeps failing, do not install this release another way.",
+            )
+        })?;
+    sys_update::start_installer(&sys_update::Installer {
+        base,
+        version,
+        sha256: installer,
+        list_sha256: &sha256_hex(list.as_bytes()),
+        user,
+        quiet,
+    })
+    .map_err(|reason| download_error(base, &reason))
 }
 
 /// Refuses an update that the installer would turn into something else: a node

@@ -187,7 +187,7 @@ function Invoke-LatchetElevated {
         $table = '@{' + (@($pairs) -join ';') + '}'
         # The window does not get this session's environment either. These are
         # the settings the installer reads from it besides the key.
-        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER', 'LATCHET_UPDATE_PID') {
+        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER', 'LATCHET_UPDATE_PID', 'LATCHET_VERIFIED_LIST') {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { '    $env:' + $name + ' = ' + (ConvertTo-LatchetLiteral $value) }
         }
@@ -1179,7 +1179,12 @@ try {
         $sshKeygen = if ($found) { $found.Source } else { $null }
     }
     $canVerify = $false
-    if ($sshKeygen) {
+    if ($env:LATCHET_VERIFIED_LIST) {
+        # latchet update checked the signature of the list with this checksum.
+        if ((Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash -ne $env:LATCHET_VERIFIED_LIST) {
+            throw 'The release changed during the update. Run latchet update again.'
+        }
+    } elseif ($sshKeygen) {
         $nullFile = Join-Path $download 'empty'
         [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
         $probeErr = Join-Path $download 'probe.err'
@@ -1196,7 +1201,7 @@ try {
             'unsupported' { $canVerify = $false }
         }
     }
-    if (-not $canVerify) {
+    if (-not $canVerify -and -not $env:LATCHET_VERIFIED_LIST) {
         Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
     }
     $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'

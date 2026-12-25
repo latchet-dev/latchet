@@ -28,6 +28,9 @@
 # Use the toolchain for each installer target or pass its prebuilt binary.
 # Set SIGN_KEY (an unencrypted ssh private key) to sign and SIGN_PUBLIC_KEY to the
 # allowed_signers file that holds its public key.
+# LATCHET_RELEASE_SIGNERS holds the allowed_signers lines of a site that signs with
+# other keys, for the CLI and the installers alike (default: the lines in
+# crates/latchet-cli/src/release-signers).
 # DOWNLOAD_BASE is the site the installers download from (default https://get.latchet.dev).
 # RELEASE_IMAGE overrides the container image repository in generated k8s.yaml
 # (default: CONTAINER_IMAGE from NAMING.md).
@@ -350,7 +353,7 @@ stage_sbom() {
 }
 
 finalize_installer() (
-    local file public_key_file="${SIGN_PUBLIC_KEY:-}" signers_line version
+    local file public_key_file="${SIGN_PUBLIC_KEY:-}" signers signers_line version
     local -a expected=(
         latchet-linux-amd64.tar.gz
         latchet-linux-arm64.tar.gz
@@ -416,6 +419,23 @@ finalize_installer() (
             -e "s|@LATCHET_MIN_GLIBC_RISCV64@|$MIN_GLIBC_RISCV64|g" \
             "$ROOT/scripts/$file" > "$scratch/$file"
     done
+    # One line per signer, joined with "~"; the installers split it again.
+    if [ -n "$public_key_file" ]; then
+        signers="$(cat "$public_key_file")"
+    else
+        signers="${LATCHET_RELEASE_SIGNERS:-$(cat "$ROOT/crates/latchet-cli/src/release-signers")}"
+    fi
+    signers_line="$(awk 'NF && $1 !~ /^#/' <<<"$signers" | tr -d '\r' | paste -sd '~' -)"
+    if [ -z "$signers_line" ]; then
+        echo 'there is no release signer to put into the installers' >&2
+        return 1
+    fi
+    for file in get.sh get.ps1; do
+        # Keys use base64 and the fixed namespaces option: no sed delimiter or replacement metacharacters.
+        sed "s|@LATCHET_ALLOWED_SIGNERS@|$signers_line|g" "$scratch/$file" > "$INSTALLER_DIST/$file"
+    done
+    # The installers are listed too: latchet update runs only one that is.
+    archives+=(get.sh get.ps1)
     (
         cd "$INSTALLER_DIST"
         if command -v sha256sum >/dev/null 2>&1; then
@@ -425,21 +445,10 @@ finalize_installer() (
         fi
     ) > "$scratch/SHA256SUMS"
     if [ -n "${SIGN_KEY:-}" ]; then
-        if [ -z "$public_key_file" ] || [ ! -f "$public_key_file" ]; then
+        if [ -z "$public_key_file" ]; then
             echo 'SIGN_PUBLIC_KEY must name the allowed_signers file for SIGN_KEY' >&2
             return 1
         fi
-        # One line per signer, joined with "~"; the installers split it again.
-        signers_line="$(awk 'NF && $1 !~ /^#/' "$public_key_file" | tr -d '\r' | paste -sd '~' -)"
-        if [ -z "$signers_line" ]; then
-            echo 'SIGN_PUBLIC_KEY holds no signer' >&2
-            return 1
-        fi
-        for file in get.sh get.ps1; do
-            # Keys use base64 and the fixed namespaces option: no sed delimiter or replacement metacharacters.
-            sed "s|@LATCHET_ALLOWED_SIGNERS@|$signers_line|g" "$scratch/$file" > "$scratch/$file.signed"
-            mv -f -- "$scratch/$file.signed" "$scratch/$file"
-        done
         sign_sums "$SIGN_KEY" "$public_key_file" "$scratch/SHA256SUMS"
     fi
     rm -f "$INSTALLER_DIST/SHA256SUMS.sig"
@@ -468,7 +477,7 @@ finalize_installer() (
     sed -e "s|https://get\.latchet\.dev|$base|g" \
         -e "s|image: ${container_image}:${version}|image: ${target_image}:${target_tag}|g" \
         "$ROOT/packaging/kubernetes/latchet.yaml" > "$scratch/k8s.yaml"
-    mv -f -- "$scratch/get.sh" "$scratch/get.ps1" "$scratch/k8s.yaml" "$scratch/SHA256SUMS" "$INSTALLER_DIST/"
+    mv -f -- "$scratch/k8s.yaml" "$scratch/SHA256SUMS" "$INSTALLER_DIST/"
     if [ -n "${SIGN_KEY:-}" ]; then
         mv -f -- "$scratch/SHA256SUMS.sig" "$INSTALLER_DIST/"
     fi

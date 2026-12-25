@@ -73,6 +73,24 @@ pub fn run_with_sudo(_version: &str) -> Option<bool> {
     None
 }
 
+/// The installer to run, and what it installs.
+pub struct Installer<'a> {
+    pub base: &'a str,
+    pub version: &'a str,
+    /// The checksum the installer itself must have.
+    pub sha256: &'a str,
+    /// The checksum of the release list whose signature was checked.
+    pub list_sha256: &'a str,
+    pub user: bool,
+    pub quiet: bool,
+}
+
+/// The installer's file name in a release.
+#[cfg(unix)]
+pub const INSTALLER: &str = "get.sh";
+#[cfg(windows)]
+pub const INSTALLER: &str = "get.ps1";
+
 /// An installer that is running.
 pub struct Running {
     pub child: Child,
@@ -86,16 +104,15 @@ pub struct Running {
 /// terminal. Stopping the node ends an SSH session that runs through it, and
 /// an installer that died with the session would leave the node stopped.
 #[cfg(unix)]
-pub fn start_installer(
-    base: &str,
-    version: &str,
-    user: bool,
-    _quiet: bool,
-) -> Result<Running, String> {
+pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
 
-    let script = fetch(&format!("{base}/get.sh"))?;
+    let Installer { base, version, .. } = *installer;
+    let script = fetch(&format!("{base}/{version}/{INSTALLER}"))?;
+    if crate::release::sha256_hex(script.as_bytes()) != installer.sha256 {
+        return Err(String::from("the installer did not match its checksum"));
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())
@@ -108,7 +125,7 @@ pub fn start_installer(
         .create(&folder)
         .map_err(|error| format!("{}: {error}", folder.display()))?;
     let start = || -> io::Result<Running> {
-        let file = folder.join("get.sh");
+        let file = folder.join(INSTALLER);
         std::fs::write(&file, script)?;
         let log = folder.join("log");
         let output = std::fs::OpenOptions::new()
@@ -119,11 +136,12 @@ pub fn start_installer(
         let mut command = tool::command("nohup");
         command.arg(tool::resolve("sh")).arg(&file);
         command.args(["--version", version]);
-        if user {
+        if installer.user {
             command.arg("--user");
         }
         let child = command
             .env("LATCHET_DOWNLOAD_BASE", base)
+            .env("LATCHET_VERIFIED_LIST", installer.list_sha256)
             .env_remove("LATCHET_JOIN")
             .env_remove("LATCHET_VERSION")
             .stdin(Stdio::null())
@@ -146,15 +164,23 @@ pub fn start_installer(
 /// Starts the PowerShell installer in this console. For a system-wide install
 /// it asks for administrator rights itself.
 #[cfg(windows)]
-pub fn start_installer(
-    base: &str,
-    version: &str,
-    user: bool,
-    quiet: bool,
-) -> Result<Running, String> {
-    let scope = if user { " -User" } else { "" };
+pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
+    let Installer {
+        base,
+        version,
+        sha256,
+        ..
+    } = *installer;
+    let scope = if installer.user { " -User" } else { "" };
+    // PowerShell checks the bytes it is about to run. A file on the way there
+    // could be changed by a program without administrator rights.
     let script = format!(
-        "& ([scriptblock]::Create((irm '{base}/windows'))) -Version '{version}'{scope}; \
+        "$ErrorActionPreference = 'Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; \
+         $data = (New-Object Net.WebClient).DownloadData('{base}/{version}/{INSTALLER}'); \
+         $sum = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($data)) -replace '-'; \
+         if ($sum -ne '{sha256}') {{ [Console]::Error.WriteLine('The installer did not match its checksum, so nothing was changed.'); exit 1 }}; \
+         & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($data))) -Version '{version}'{scope}; \
          if ($global:LatchetFailed) {{ exit 1 }}"
     );
     let mut command = tool::command(&super::tun::powershell());
@@ -167,12 +193,13 @@ pub fn start_installer(
             &script,
         ])
         .env("LATCHET_DOWNLOAD_BASE", base)
+        .env("LATCHET_VERIFIED_LIST", installer.list_sha256)
         // The installer waits for the programs that run the old file to end,
         // and this one ends only after the installer.
         .env("LATCHET_UPDATE_PID", std::process::id().to_string())
         .env_remove("LATCHET_JOIN")
         .env_remove("LATCHET_VERSION");
-    if quiet {
+    if installer.quiet {
         command.stdout(Stdio::from(io::stderr()));
     }
     command
