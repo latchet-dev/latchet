@@ -717,7 +717,6 @@ pub fn has_registration(dir: &Path) -> bool {
 pub fn has_saved_state(dir: &Path) -> bool {
     if std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
         || std::fs::symlink_metadata(dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
-        || std::fs::symlink_metadata(dir.join("networks.json")).is_ok()
     {
         return true;
     }

@@ -400,7 +400,7 @@ mod tests {
                 network_id: "net-b".into(),
                 network_label: "home".into(),
                 route_name: "iot".into(),
-                cidr: cidr("192.168.10.0/24"),
+                cidr: cidr("198.51.100.0/24"),
             },
         ];
 
@@ -462,7 +462,7 @@ mod tests {
             network_id: "net-b".into(),
             network_label: "home".into(),
             route_name: "lan".into(),
-            cidr: cidr("192.168.50.0/24"),
+            cidr: cidr("203.0.113.0/24"),
         }];
 
         let peer_a = pinned.address_of_in("net-a", "db.work.internal").unwrap();
@@ -542,7 +542,7 @@ mod tests {
         );
         assert_eq!(
             resolve_destination(
-                IpAddr::V4(Ipv4Addr::new(192, 168, 50, 42)),
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
                 block,
                 &pinned,
                 &mapping,
@@ -552,7 +552,7 @@ mod tests {
             ),
             Some(PacketTarget::SubnetRoute {
                 network_id: "net-b".into(),
-                cidr: cidr("192.168.50.0/24"),
+                cidr: cidr("203.0.113.0/24"),
             })
         );
         // Self/DNS addresses in the local block never dispatch to a peer network.

@@ -483,15 +483,17 @@ async fn run_session(
         None
     } else {
         let dir = networks::slot_state_dir(&state_dir, &primary_slot_name);
-        latchet_core::sys::create_private_dir(&dir).map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!(
-                    "The network state directory {} could not be created: {error}.",
-                    dir.display()
-                ),
-            )
-        })?;
+        if dir != state_dir {
+            latchet_core::sys::create_private_dir(&dir).map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "The network state directory {} could not be created: {error}.",
+                        dir.display()
+                    ),
+                )
+            })?;
+        }
         Some(dir)
     };
 
@@ -2569,10 +2571,14 @@ impl DaemonState {
             slot.node.shutdown().await
         };
 
-        // Remove persisted slot directory and update manifest.
+        // Remove persisted slot files/directory and update manifest.
         if self.inner.persist {
             if let Some(dir) = &slot.state_dir {
-                let _ = std::fs::remove_dir_all(dir);
+                if dir == &self.inner.state_dir {
+                    networks::clear_root_slot_files(dir);
+                } else {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
             }
             self.persist_manifest();
         }

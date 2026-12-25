@@ -1,15 +1,15 @@
-//! Per-network state directory layout and legacy single-node migration.
+//! Per-network state directory layout and legacy single-node compatibility.
 //!
-//! A multi-node daemon keeps shared host files (the local control socket,
-//! `local-names.txt`, `networks.json`) in the root state directory and isolates
-//! every joined network in its own `<state_dir>/networks/<slot>/` subdirectory
-//! holding that network's `node.key`, `state.json`, `published.json`,
-//! `proxy.json`, `server-key-next.json`, and `removed.txt`.
+//! A multi-node daemon keeps the primary network's files (`node.key`,
+//! `state.json`, `node-config.json`, `published.json`, `proxy.json`,
+//! `server-key-next.json`, `removed.txt`) alongside shared host files (the
+//! local control socket, `local-names.txt`, `networks.json`) in the root
+//! state directory so single-node installations, upgrades, and tooling remain
+//! 100% compatible without moving files.
 //!
-//! On first start against a legacy single-node state directory, those per-node
-//! files are moved atomically into `networks/default/` and `networks.json` is
-//! written so keys, saved publications, and pinned local IPv4 assignments are
-//! preserved without re-registering.
+//! Additional joined networks are isolated in `<state_dir>/networks/<slot>/`
+//! subdirectories, each holding its own `node.key`, `state.json`,
+//! `published.json`, `proxy.json`, `server-key-next.json`, and `removed.txt`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -80,9 +80,33 @@ impl Default for NetworkManifest {
     }
 }
 
-/// Returns the per-network state subdirectory `<root>/networks/<dir>`.
+/// Returns the state directory for slot `dir`.
+///
+/// The primary `"default"` slot lives directly at `root` (unless a legacy
+/// `networks/default/` subdirectory already exists) so single-node files
+/// (`node.key`, `state.json`, `node-config.json`) stay in their standard
+/// locations. Additional networks live under `<root>/networks/<dir>`.
 pub fn slot_state_dir(root: &Path, dir: &str) -> PathBuf {
+    if dir.is_empty() || dir == "." {
+        return root.to_path_buf();
+    }
+    if dir == DEFAULT_SLOT_DIR {
+        let nested = root.join(NETWORKS_DIR).join(DEFAULT_SLOT_DIR);
+        if nested.is_dir() {
+            return nested;
+        }
+        return root.to_path_buf();
+    }
     root.join(NETWORKS_DIR).join(dir)
+}
+
+/// Removes only per-node files belonging to the root primary slot, leaving
+/// shared daemon files (`networks.json`, `networks/`, `local-names.txt`,
+/// `node-config.json`, control socket) untouched.
+pub fn clear_root_slot_files(root: &Path) {
+    for name in LEGACY_PER_NODE_FILES {
+        let _ = std::fs::remove_file(root.join(name));
+    }
 }
 
 /// Returns true if `root` contains any legacy single-node state file at top
@@ -115,14 +139,14 @@ pub fn save_manifest(root: &Path, manifest: &NetworkManifest) -> io::Result<()> 
     crate::sys::private_file::write_private(&root.join(NETWORKS_MANIFEST_FILE), &bytes)
 }
 
-/// Ensures `root` is migrated to the multi-network layout and returns the
-/// ordered [`NetworkManifest`].
+/// Ensures `root` has a [`NetworkManifest`] when single-node state already
+/// exists, keeping the primary network's files in place at `root`.
 ///
 /// - If `networks.json` already exists, it is loaded and returned unchanged.
-/// - If legacy single-node files exist in `root`, they are moved into
-///   `networks/default/`, preserving `local-names.txt` at `root` for shared
-///   pinned IPv4 assignments, and `networks.json` is written with the
-///   `default` slot.
+/// - If single-node files exist in `root`, they remain in place at `root`
+///   (preserving `node.key`, `state.json`, `node-config.json`, publications,
+///   and `local-names.txt`) and `networks.json` is written with the `default`
+///   slot pointing at `root`.
 /// - Otherwise (a fresh state directory), returns an empty manifest.
 pub fn migrate_legacy_state_dir(root: &Path) -> io::Result<NetworkManifest> {
     if let Some(manifest) = load_manifest(root)? {
@@ -131,20 +155,6 @@ pub fn migrate_legacy_state_dir(root: &Path) -> io::Result<NetworkManifest> {
 
     if !has_legacy_root_files(root) {
         return Ok(NetworkManifest::default());
-    }
-
-    let default_dir = slot_state_dir(root, DEFAULT_SLOT_DIR);
-    create_private_dir(&root.join(NETWORKS_DIR))?;
-    create_private_dir(&default_dir)?;
-
-    for name in LEGACY_PER_NODE_FILES {
-        let src = root.join(name);
-        if std::fs::symlink_metadata(&src).is_ok() {
-            let dst = default_dir.join(name);
-            if std::fs::symlink_metadata(&dst).is_err() {
-                std::fs::rename(&src, &dst)?;
-            }
-        }
     }
 
     let manifest = NetworkManifest {
@@ -183,7 +193,11 @@ pub fn allocate_slot_dir(manifest: &NetworkManifest, hint: Option<&str>) -> Stri
             .chars()
             .take(32)
             .collect();
-        if !sanitized.is_empty() && !in_use(&sanitized) {
+        if !sanitized.is_empty()
+            && sanitized != DEFAULT_SLOT_DIR
+            && sanitized != "."
+            && !in_use(&sanitized)
+        {
             return sanitized;
         }
     }
@@ -258,13 +272,17 @@ mod tests {
         std::fs::write(root.join("node.key"), b"fake-key").unwrap();
         std::fs::write(root.join("state.json"), b"{\"version\":1}").unwrap();
         std::fs::write(root.join("published.json"), b"{\"ports\":[]}").unwrap();
+        std::fs::write(root.join("node-config.json"), b"{\"router\":true}").unwrap();
         std::fs::write(root.join("local-names.txt"), b"latchet local-names 1\n").unwrap();
 
         let manifest = migrate_legacy_state_dir(root).expect("migrate");
         assert_eq!(manifest.networks.len(), 1);
         assert_eq!(manifest.networks[0].dir, DEFAULT_SLOT_DIR);
 
+        // Primary slot remains at root so existing single-node files and
+        // node-config.json stay in place.
         let default_dir = slot_state_dir(root, DEFAULT_SLOT_DIR);
+        assert_eq!(default_dir, root);
         assert_eq!(
             std::fs::read(default_dir.join("node.key")).unwrap(),
             b"fake-key"
@@ -277,10 +295,10 @@ mod tests {
             std::fs::read(default_dir.join("published.json")).unwrap(),
             b"{\"ports\":[]}"
         );
-        assert!(!root.join("node.key").exists());
-        assert!(!root.join("state.json").exists());
-        assert!(!root.join("published.json").exists());
-        // Shared pinned names stay at root.
+        assert_eq!(
+            std::fs::read(default_dir.join("node-config.json")).unwrap(),
+            b"{\"router\":true}"
+        );
         assert_eq!(
             std::fs::read(root.join("local-names.txt")).unwrap(),
             b"latchet local-names 1\n"
@@ -290,6 +308,21 @@ mod tests {
         // Second call is idempotent.
         let again = migrate_legacy_state_dir(root).expect("idempotent");
         assert_eq!(again, manifest);
+
+        // Secondary slots live under `<root>/networks/<slot>`.
+        assert_eq!(
+            slot_state_dir(root, "staging"),
+            root.join(NETWORKS_DIR).join("staging")
+        );
+
+        // Clearing the root slot removes only per-node files, not shared files.
+        clear_root_slot_files(root);
+        assert!(!root.join("node.key").exists());
+        assert!(!root.join("state.json").exists());
+        assert!(!root.join("published.json").exists());
+        assert!(root.join("node-config.json").exists());
+        assert!(root.join("local-names.txt").exists());
+        assert!(root.join(NETWORKS_MANIFEST_FILE).exists());
     }
 
     #[test]
