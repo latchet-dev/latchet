@@ -1541,3 +1541,72 @@ async fn unresolved_udp_emits_icmp_error_for_ipv4_and_drops_silently_for_ipv6() 
     assert_eq!(engine.counters().2, 2);
     assert_eq!(engine.active_flows(), 0);
 }
+
+#[tokio::test]
+async fn public_ipv6_packets_are_rejected_immediately_with_adm_prohibited() {
+    struct UnresolvingHost;
+    impl RewriteHost for UnresolvingHost {
+        fn resolve(&self, _address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            None
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    config.nic_address_v6 = Some(NIC6);
+    config.listen_address_v6 = Some(Ipv6Addr::LOCALHOST);
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(UnresolvingHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("dual-stack rewrite config");
+
+    let public_ip6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+    let public_dst = SocketAddr::from((public_ip6, 443));
+
+    // Public IPv6 TCP SYN -> ICMPv6 Destination Unreachable (Administratively Prohibited).
+    let syn = ipv6_tcp(app6(), public_dst, TCP_SYN, 42, 0, &[]);
+    engine.ingest(&syn, 1_000);
+    let packets = collect(&mut engine, 1_000);
+    assert_eq!(packets.len(), 1);
+    let (hdr, icmp) = parse_v6(&packets[0]);
+    assert_eq!(hdr.next_header, IPPROTO_ICMPV6);
+    assert_eq!(hdr.source, NIC6);
+    assert_eq!(hdr.destination, NIC6);
+    assert_eq!(icmp[0], ICMPV6_DEST_UNREACHABLE);
+    assert_eq!(icmp[1], ICMPV6_CODE_ADM_PROHIBITED);
+    assert_eq!(engine.active_flows(), 0);
+
+    // Public IPv6 UDP -> ICMPv6 Destination Unreachable (Administratively Prohibited).
+    let udp = build_udp_packet(app6(), SocketAddr::from((public_ip6, 53)), b"q").expect("udp6");
+    engine.ingest(&udp, 1_001);
+    let packets = collect(&mut engine, 1_001);
+    assert_eq!(packets.len(), 1);
+    let (hdr, icmp) = parse_v6(&packets[0]);
+    assert_eq!(hdr.next_header, IPPROTO_ICMPV6);
+    assert_eq!(icmp[0], ICMPV6_DEST_UNREACHABLE);
+    assert_eq!(icmp[1], ICMPV6_CODE_ADM_PROHIBITED);
+    assert_eq!(engine.active_flows(), 0);
+
+    // Public IPv6 ICMPv6 Echo Request -> ICMPv6 Administratively Prohibited.
+    let echo = ipv6_echo(NIC6, public_ip6, 64, 1, 1, b"ping");
+    engine.ingest(&echo, 1_002);
+    let packets = collect(&mut engine, 1_002);
+    assert_eq!(packets.len(), 1);
+    let (_, icmp) = parse_v6(&packets[0]);
+    assert_eq!(icmp[0], ICMPV6_DEST_UNREACHABLE);
+    assert_eq!(icmp[1], ICMPV6_CODE_ADM_PROHIBITED);
+
+    // Public IPv6 ICMPv6 error must never trigger an error reply (RFC 4443).
+    let mut outbound_err = ipv6_echo(NIC6, public_ip6, 64, 1, 1, b"err");
+    outbound_err[IPV6_HEADER_LEN] = ICMPV6_DEST_UNREACHABLE;
+    engine.ingest(&outbound_err, 1_003);
+    assert!(collect(&mut engine, 1_003).is_empty());
+}

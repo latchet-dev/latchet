@@ -15,9 +15,10 @@
 #   baseline-v6         before --exit-node, real IPv6 TCP, UDP, and incoming
 #                       connections all work
 #   rules-installed     the daemon added ip -6 rules 32700, 32705 (for own
-#                       global IPv6), 32710 and unreachable default in table 19540
-#   v6-egress-blocked   real IPv6 TCP and UDP to 2001:db8:9::9 fail and 0 new
-#                       packets reach the public host
+#                       global IPv6), 32710 and default dev latchet0 in table 19540
+#   v6-egress-blocked   real IPv6 TCP and connected UDP to 2001:db8:9::9 fail
+#                       quickly (rejected by TUN) and 0 new packets reach the
+#                       public host
 #   v4-exit-works       IPv4 HTTP to 203.0.113.9 still exits via node_d
 #   incoming-v6-reply   a WAN host connecting to node_a's own IPv6 address gets
 #                       its reply over the normal default route
@@ -142,11 +143,16 @@ import socket, sys
 sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 sock.settimeout(2)
 try:
-    sock.sendto(b"who6", (sys.argv[1], 9000))
+    sock.connect((sys.argv[1], 9000))
+    sock.send(b"who6")
     print(sock.recv(64).decode())
 except OSError:
     pass
 PY
+}
+
+now_ms() {
+    python3 -c 'import time; print(int(time.monotonic() * 1000))'
 }
 
 v6_hits() {
@@ -259,10 +265,10 @@ s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((sys.argv[1], 8081))
 s.listen(16)
 while True:
-    conn, _ = s.accept()
+    conn, peer = s.accept()
     try:
         conn.recv(4096)
-        body = b"incoming-ok"
+        body = ("incoming-ok:" + peer[0]).encode()
         conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
     finally:
         conn.close()
@@ -277,8 +283,8 @@ for _ in $(seq 1 15); do
     sleep 0.5
 done
 base_udp="$(v6_udp_source)"
-base_in="$(docker exec "$PUBLIC_HOST" curl -6 -sS -m 5 "http://[$CLIENT_IP6]:8081/" 2>/dev/null | tr -d '\r\n')"
-if [ "$base_tcp" = "$CLIENT_IP6" ] && [ "$base_udp" = "$CLIENT_IP6" ] && [ "$base_in" = "incoming-ok" ]; then
+base_in="$(docker exec "$PUBLIC_HOST" curl -6 --interface "$PUBLIC_IP6" -sS -m 5 "http://[$CLIENT_IP6]:8081/" 2>/dev/null | tr -d '\r\n')"
+if [ "$base_tcp" = "$CLIENT_IP6" ] && [ "$base_udp" = "$CLIENT_IP6" ] && [ "$base_in" = "incoming-ok:$PUBLIC_IP6" ]; then
     pass_step "baseline-v6"
 else
     fail_step "baseline-v6" "tcp=[$base_tcp] udp=[$base_udp] incoming=[$base_in]"
@@ -316,21 +322,26 @@ table6="$(client ip -6 route show table "$TABLE" 2>/dev/null | tr -d '\r')"
 if printf '%s' "$rules6" | grep -q '^32700:.*lookup main suppress_prefixlength 0' \
     && printf '%s' "$rules6" | grep -q "^32705:.*from $CLIENT_IP6 lookup main" \
     && printf '%s' "$rules6" | grep -q "^32710:.*not from all fwmark $MARK lookup $TABLE" \
-    && printf '%s' "$table6" | grep -q '^unreachable default'; then
+    && printf '%s' "$table6" | grep -q '^default dev latchet0'; then
     pass_step "rules-installed"
 else
     fail_step "rules-installed" "rules6=[$rules6] table6=[$table6]"
 fi
 
-# --- Real public IPv6 egress is blocked (0 new packets at public host) -------
+# --- Real public IPv6 egress is blocked quickly (0 new packets at public host)
 hits_before="$(v6_hits)"
+tcp_start="$(now_ms)"
 blocked_tcp="$(v6_http_source)"
+tcp_ms=$(( $(now_ms) - tcp_start ))
+udp_start="$(now_ms)"
 blocked_udp="$(v6_udp_source)"
+udp_ms=$(( $(now_ms) - udp_start ))
 hits_after="$(v6_hits)"
-if [ -z "$blocked_tcp" ] && [ -z "$blocked_udp" ] && [ "$hits_before" = "$hits_after" ]; then
+if [ -z "$blocked_tcp" ] && [ -z "$blocked_udp" ] && [ "$hits_before" = "$hits_after" ] \
+    && [ "$tcp_ms" -lt 2000 ] && [ "$udp_ms" -lt 2000 ]; then
     pass_step "v6-egress-blocked"
 else
-    fail_step "v6-egress-blocked" "tcp=[$blocked_tcp] udp=[$blocked_udp] hits=$hits_before->$hits_after"
+    fail_step "v6-egress-blocked" "tcp=[$blocked_tcp](${tcp_ms}ms) udp=[$blocked_udp](${udp_ms}ms) hits=$hits_before->$hits_after"
 fi
 
 # --- IPv4 exit traffic still goes through node_d -----------------------------
@@ -346,9 +357,9 @@ else
     fail_step "v4-exit-works" "saw [$source_v4], want $EXIT_WAN"
 fi
 
-# --- Replies to incoming IPv6 connections keep working -----------------------
-reply_in="$(docker exec "$PUBLIC_HOST" curl -6 -sS -m 5 "http://[$CLIENT_IP6]:8081/" 2>/dev/null | tr -d '\r\n')"
-if [ "$reply_in" = "incoming-ok" ]; then
+# --- Replies to incoming IPv6 connections from an off-link host keep working -
+reply_in="$(docker exec "$PUBLIC_HOST" curl -6 --interface "$PUBLIC_IP6" -sS -m 5 "http://[$CLIENT_IP6]:8081/" 2>/dev/null | tr -d '\r\n')"
+if [ "$reply_in" = "incoming-ok:$PUBLIC_IP6" ]; then
     pass_step "incoming-v6-reply"
 else
     fail_step "incoming-v6-reply" "got=[$reply_in]"

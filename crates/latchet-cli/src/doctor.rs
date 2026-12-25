@@ -2243,17 +2243,13 @@ fn exit_node_check(snapshot: &DoctorSnapshot) -> Option<Check> {
     Some(if exit.state == "active" {
         Check::ok("exit-node", format!("{line}."))
     } else {
-        let reason = exit.reason.as_deref().unwrap_or_default();
-        let hint = if exit.state == "partial" && reason.contains("IPv6") {
-            String::from(
-                "Latchet blocks default IPv6 egress automatically on Linux without disabling host IPv6; remove any conflicting IPv6 rule or route instead of setting disable_ipv6=1 (which breaks fd00::/8 overlay addresses).",
-            )
-        } else {
+        Check::warn(
+            "exit-node",
+            line,
             String::from(
                 "Fix the reason given, or run latchet set exit-node off to use this machine's own connection.",
-            )
-        };
-        Check::warn("exit-node", line, hint)
+            ),
+        )
     })
 }
 
@@ -2379,26 +2375,15 @@ fn tun_checks_with(
         Some(tun) => ipv6_now(Some(&tun.device)).or(found.ipv6_disabled),
         None => found.ipv6_disabled,
     };
-    let exit_enabled = snapshot
-        .status
-        .exit_node
-        .as_ref()
-        .is_some_and(|exit| exit.enabled);
     match ipv6_disabled {
         Some(true) => checks.push(Check::warn(
             "tun-ipv6",
             String::from(
                 "IPv6 is disabled on this host, so the IPv6 addresses of other nodes cannot be routed through the TUN device.",
             ),
-            if exit_enabled {
-                String::from(
-                    "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) and restart the daemon to restore fd00::/8 overlay IPv6 routing; exit-node mode blocks default IPv6 egress automatically on Linux.",
-                )
-            } else {
-                String::from(
-                    "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address, then restart the daemon: it takes its IPv6 address only when it starts. Names work without it.",
-                )
-            },
+            String::from(
+                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address, then restart the daemon: it takes its IPv6 address only when it starts. Names work without it.",
+            ),
         )),
         Some(false) if running.is_some_and(|tun| tun.ip6_prefix.is_none()) => {
             checks.push(Check::warn(
@@ -3400,7 +3385,6 @@ mod tests {
         let warn = exit_node_check(&snap).expect("exit-node check");
         assert_eq!(warn.verdict, Verdict::Warn);
         assert!(warn.message.contains("eth0"), "{}", warn.message);
-        assert!(warn.hint.contains("disable_ipv6=1"), "{}", warn.hint);
     }
 
     /// IPv6 switched off while the daemon runs, and on again after it started

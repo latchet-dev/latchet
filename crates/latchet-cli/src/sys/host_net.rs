@@ -8,7 +8,7 @@
 //! "unsupported" and the callers report the check as not made.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
@@ -288,27 +288,49 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
 /// is blocked while exit-node mode is active.
 pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
-/// Checks on Linux whether public IPv6 traffic would leave through a
-/// non-loopback interface instead of being blocked.
+/// Checks on Linux whether an unmarked socket connecting to [PUBLIC_IPV6_PROBE]
+/// would leave through an interface other than `device` (the TUN device).
 ///
-/// Returns `Ok(Some(iface))` when a packet to [PUBLIC_IPV6_PROBE] would leave
-/// through `iface`, `Ok(None)` when there is no route, IPv6 is disabled in the
-/// kernel, or the route is unreachable/blackhole/loopback, and
-/// `Err(Unsupported)` on non-Linux platforms.
-pub fn public_ipv6_egress() -> io::Result<Option<String>> {
+/// Connecting an unmarked IPv6 UDP socket triggers kernel source address
+/// selection without sending any packet, so the subsequent `ip -6 route get ...
+/// from <local>` reflects the actual second-pass route lookup (catching cases
+/// where a `from <own_v6>` rule sends traffic out a physical interface).
+///
+/// Returns `Ok(Some(iface))` when public IPv6 would leave through `iface`
+/// (`iface != device`), `Ok(None)` when routed into `device`, blocked,
+/// unreachable, or IPv6 is disabled, and `Err(Unsupported)` on non-Linux.
+pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
+    let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+        return Ok(None);
+    };
+    if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+        return Ok(None);
+    }
+    let local = match socket.local_addr() {
+        Ok(SocketAddr::V6(addr)) => *addr.ip(),
+        _ => return Ok(None),
+    };
     let output = crate::sys::tool::command("ip")
-        .args(["-6", "route", "get", &PUBLIC_IPV6_PROBE.to_string()])
+        .args([
+            "-6",
+            "route",
+            "get",
+            &PUBLIC_IPV6_PROBE.to_string(),
+            "from",
+            &local.to_string(),
+        ])
         .output()
         .map_err(unsupported_when_missing)?;
     if !output.status.success() {
         return Ok(None);
     }
-    Ok(parse_route_get_egress(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    Ok(
+        parse_route_get_egress(&String::from_utf8_lossy(&output.stdout))
+            .filter(|iface| iface != device),
+    )
 }
 
 /// Parses `ip route get` output for an active non-loopback egress interface,
@@ -1255,8 +1277,16 @@ Ständige Routen:
     #[test]
     fn route_get_egress_ignores_unreachable_blackhole_and_loopback() {
         assert_eq!(
-            parse_route_get_egress("2606:4700:4700::1111 via fe80::1 dev eth0 src 2001:db8::2\n"),
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from 2001:db8::2 via fe80::1 dev eth0 table main\n"
+            ),
             Some(String::from("eth0"))
+        );
+        assert_eq!(
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from fd88:833a:6602::1 dev latchet0 table 19540\n"
+            ),
+            Some(String::from("latchet0"))
         );
         assert_eq!(
             parse_route_get_egress("unreachable 2606:4700:4700::1111 dev lo table 19540\n"),

@@ -3372,7 +3372,9 @@ impl DaemonState {
                 let taken = tun_bridge::exit::taken_elsewhere(&device, |address| {
                     crate::sys::host_net::route_get(address).ok().flatten()
                 });
-                let ipv6_leak = crate::sys::host_net::public_ipv6_egress().ok().flatten();
+                let ipv6_leak = crate::sys::host_net::public_ipv6_egress(&device)
+                    .ok()
+                    .flatten();
                 (taken, ipv6_leak)
             })
             .await
