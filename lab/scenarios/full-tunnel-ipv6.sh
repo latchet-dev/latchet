@@ -27,6 +27,8 @@
 #   marked-v6-path      marked packets (0x4c54) keep their real IPv6 path
 #   status-active       latchet status reports exit_node active and doctor ok
 #   rules-return        deleted ip -6 rules are restored and re-block IPv6
+#   route-returns       flushed table 19540 IPv6 default route is restored and
+#                       re-blocks IPv6
 #   off-clean           after latchet down, ip -6 rules/routes are gone, the
 #                       VPN route is untouched, and IPv6 egress works again
 #
@@ -420,6 +422,22 @@ if [ "$deleted" = yes ] && [ "$(printf '%s\n' "$rules6" | grep -c .)" -ge 3 ] \
     pass_step "rules-return"
 else
     fail_step "rules-return" "deleted=[$deleted] noticed=[$noticed] rules6=[$rules6] tcp=[$blocked_again]"
+fi
+
+# --- Flushed table 19540 IPv6 route returns within seconds -------------------
+flushed="$(client sh -c "ip -6 route flush table $TABLE && echo yes" 2>&1 | tr -d '\r')"
+table6=""
+for _ in $(seq 1 50); do
+    table6="$(client ip -6 route show table "$TABLE" 2>/dev/null | tr -d '\r')"
+    printf '%s' "$table6" | grep -q '^default dev latchet0' && break
+    sleep 0.5
+done
+blocked_after_flush="$(v6_http_source)"
+if [ "$flushed" = yes ] && printf '%s' "$table6" | grep -q '^default dev latchet0' \
+    && [ -z "$blocked_after_flush" ]; then
+    pass_step "route-returns"
+else
+    fail_step "route-returns" "flushed=[$flushed] table6=[$table6] tcp=[$blocked_after_flush]"
 fi
 
 # --- Off: clean teardown and IPv6 egress works again -------------------------

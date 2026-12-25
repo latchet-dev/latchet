@@ -58,10 +58,9 @@ shows it as `exit-node`.
 ## On Linux
 
 While the exit node is on and the exit route is approved, the daemon adds these
-policy routing rules for IPv4, plus matching `ip -6` rules with a
-`default dev latchet0` route in table `19540` (skipped on kernels booted with
-`ipv6.disable=1`). It removes them when you turn the exit node off, the route
-goes away or the daemon stops:
+policy routing rules for IPv4, plus matching `ip -6` rules when IPv6 is enabled.
+It removes them when you turn the exit node off, the route goes away or the
+daemon stops:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -70,15 +69,14 @@ goes away or the daemon stops:
 ```
 
 The first rule uses the normal routing table but skips its default route, so
-every more specific route (the LAN, another VPN, Latchet's `fd00::/8` overlay,
+every more specific route (the LAN, another VPN, Latchet IPs in `fd00::/8`,
 a container network) wins. The second keeps traffic from this machine's own
 addresses on the normal default route; there is one for each address on the
 interface of that route. The last sends everything else without the daemon's
 mark to table `19540`, which holds the IPv4 and IPv6 default routes through
-`latchet0`. The TUN device rejects non-Latchet IPv6 packets immediately with
-ICMPv6 destination unreachable (administratively prohibited), so dual-stack
-applications fall back to IPv4 instead of leaking IPv6 or waiting for a
-timeout. The daemon marks its own
+`latchet0`. Non-Latchet IPv6 packets entering `latchet0` are rejected with
+ICMPv6 administratively prohibited, so dual-stack apps fall back to IPv4 instead
+of leaking or timing out. The daemon marks its own
 sockets with `0x4c54`, so its connections to the control server, the relays and
 its peers skip the last rule and leave through your normal default route. It
 starts to mark them when the exit node is turned on, which needs
@@ -151,21 +149,14 @@ only that proxy can reach them. Sites opened by name then do not load through
 the exit node, and `latchet status` says so. Set this machine's DNS server to a
 public one, such as `1.1.1.1`.
 
-If this machine's only DNS server has a public IPv6 address, DNS queries follow
-the IPv6 default route into `latchet0` and are rejected by the TUN device, so
-name resolution fails while the exit node is on. Configure an IPv4 DNS server
-(with `udp:53` allowed in the exit route) or a resolver on your local network.
+If this machine's only DNS server has a public IPv6 address, queries are
+rejected on `latchet0` while the exit node is on; configure an IPv4 DNS server
+(with `udp:53` allowed) or a local-network resolver.
 
-**IPv6.** The exit route covers IPv4 only. On Linux, the daemon automatically
-routes default IPv6 egress into `latchet0` via `ip -6` policy rules and rejects
-non-Latchet IPv6 packets immediately in the TUN device while the exit node is
-active. More specific IPv6 routes (LAN, `fd00::/8`, other VPNs), replies to
-incoming IPv6 connections, and the daemon's own marked sockets keep working,
-and if the daemon is killed the route disappears with `latchet0`. Do not set
-`net.ipv6.conf.*.disable_ipv6=1`, as that also disables Latchet IPs in
-`fd00::/8`. If another routing rule still sends public IPv6 traffic out a
-physical interface, `latchet status` and `latchet doctor` report `partial` and
-name that interface.
+**IPv6.** Exit routes cover IPv4 only; on Linux, default IPv6 egress is blocked
+automatically as above. Do not set `net.ipv6.conf.*.disable_ipv6=1`, as that
+disables Latchet IPs in `fd00::/8`. If another rule still sends public IPv6 out
+a physical interface, `latchet status` reports `partial` and names it.
 
 **When the tunnel is down.** When the daemon stops, the rules go away and
 traffic uses the normal default route again. If the daemon is killed, the rules
