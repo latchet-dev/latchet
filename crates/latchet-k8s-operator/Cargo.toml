@@ -19,6 +19,7 @@ name = "latchet-k8s-operator"
 path = "src/main.rs"
 
 [dependencies]
+latchet-http1 = { version = "0.2.6", path = "../latchet-http1" }
 latchet-proto = { version = "0.2.6", path = "../latchet-proto" }
 base64 = { workspace = true }
 clap = { workspace = true }

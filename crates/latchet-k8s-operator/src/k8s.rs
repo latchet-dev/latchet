@@ -388,36 +388,23 @@ impl K8sApi for K8sClient {
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Kubernetes API returned an incomplete HTTP response".to_owned())?;
-    let head = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| "Kubernetes API returned non-UTF-8 HTTP headers".to_owned())?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| "Kubernetes API returned an unreadable HTTP status line".to_owned())?;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+    let response =
+        latchet_http1::parse_response(raw, MAX_RESPONSE_BYTES).map_err(|err| match err {
+            latchet_http1::Error::IncompleteResponse => {
+                "Kubernetes API returned an incomplete HTTP response".to_owned()
             }
-        }
-    }
-    let body_slice = &raw[header_end + 4..];
-    let body = if chunked {
-        decode_chunked_bounded(body_slice, MAX_RESPONSE_BYTES)?
-    } else {
-        body_slice.to_vec()
-    };
-    Ok((status, body))
+            latchet_http1::Error::NonUtf8Headers => {
+                "Kubernetes API returned non-UTF-8 HTTP headers".to_owned()
+            }
+            latchet_http1::Error::InvalidStatusLine => {
+                "Kubernetes API returned an unreadable HTTP status line".to_owned()
+            }
+            latchet_http1::Error::MalformedHeader => {
+                "Kubernetes API returned a malformed HTTP header".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    Ok((response.status, response.body))
 }
 
 /// Reads one `\n`-terminated UTF-8 line from `reader` without exceeding `max_bytes`.
@@ -456,37 +443,6 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     String::from_utf8(out)
         .map(Some)
         .map_err(|_| "non-UTF-8 HTTP header or chunk size line".to_owned())
-}
-
-/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload bounded by `max_bytes`.
-pub(crate) fn decode_chunked_bounded(
-    mut input: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err("truncated chunked HTTP response".to_owned());
-        };
-        let size_line = std::str::from_utf8(&input[..crlf])
-            .map_err(|_| "invalid chunk size in HTTP response".to_owned())?;
-        let hex_size = size_line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(hex_size, 16)
-            .map_err(|_| "unreadable chunk size in HTTP response".to_owned())?;
-        input = &input[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if size > max_bytes - out.len() {
-            return Err(format!("HTTP response exceeded {max_bytes} bytes"));
-        }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
-            return Err("malformed chunk body in HTTP response".to_owned());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    Ok(out)
 }
 
 fn resolve_api_endpoint() -> Result<(String, String), String> {
@@ -582,15 +538,21 @@ mod tests {
     #[test]
     fn chunked_decoder_rejects_oversized_and_overflow_chunks() {
         for size in ["ffffffffffffffff", "fffffffffffffffe", "900000"] {
-            let body = format!("{size}\r\nab\r\n0\r\n\r\n");
-            assert!(
-                decode_chunked_bounded(body.as_bytes(), MAX_RESPONSE_BYTES).is_err(),
-                "{size}"
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nab\r\n0\r\n\r\n"
             );
+            assert!(parse_http_response(raw.as_bytes()).is_err(), "{size}");
         }
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{}\r\n\r\n0\r\n\r\n";
+        let (status, body) = parse_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{}\r\n");
+
+        let bad_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";
         assert_eq!(
-            decode_chunked_bounded(b"4\r\n{}\r\n\r\n0\r\n\r\n", MAX_RESPONSE_BYTES).unwrap(),
-            b"{}\r\n"
+            parse_http_response(bad_trailer).unwrap_err(),
+            "malformed chunk body in HTTP response"
         );
     }
 

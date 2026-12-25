@@ -501,37 +501,23 @@ fn format_host_header(host: &str, port: u16) -> String {
 }
 
 fn parse_simple_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "incomplete HTTP response from cloud API".to_owned())?;
-    let head = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| "non-UTF-8 HTTP headers from cloud API".to_owned())?;
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| "unreadable HTTP status from cloud API".to_owned())?;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+    let response =
+        latchet_http1::parse_response(raw, MAX_CLOUD_RESPONSE_BYTES).map_err(|err| match err {
+            latchet_http1::Error::IncompleteResponse => {
+                "incomplete HTTP response from cloud API".to_owned()
             }
-        }
-    }
-    let body_slice = &raw[header_end + 4..];
-    let body = if chunked {
-        crate::k8s::decode_chunked_bounded(body_slice, MAX_CLOUD_RESPONSE_BYTES)?
-    } else {
-        body_slice.to_vec()
-    };
-    Ok((status, body))
+            latchet_http1::Error::NonUtf8Headers => {
+                "non-UTF-8 HTTP headers from cloud API".to_owned()
+            }
+            latchet_http1::Error::InvalidStatusLine => {
+                "unreadable HTTP status from cloud API".to_owned()
+            }
+            latchet_http1::Error::MalformedHeader => {
+                "malformed HTTP header from cloud API".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    Ok((response.status, response.body))
 }
 
 #[cfg(test)]

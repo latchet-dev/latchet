@@ -533,102 +533,56 @@ impl K8sStatusPublisher {
     }
 }
 
+#[derive(Debug)]
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ErrorObject> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| {
-            ErrorObject::new(
+    let response =
+        latchet_http1::parse_response(raw, MAX_RESPONSE_BYTES).map_err(|err| match err {
+            latchet_http1::Error::IncompleteResponse => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned an incomplete HTTP response.",
-            )
-        })?;
-    let head = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::IoError,
-            "Kubernetes API returned non-UTF-8 HTTP headers.",
-        )
-    })?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
-            ErrorObject::new(
+            ),
+            latchet_http1::Error::NonUtf8Headers => ErrorObject::new(
+                ErrorCode::IoError,
+                "Kubernetes API returned non-UTF-8 HTTP headers.",
+            ),
+            latchet_http1::Error::InvalidStatusLine => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned an unreadable HTTP status line.",
-            )
-        })?;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-    let body_slice = &raw[header_end + 4..];
-    let body = if chunked {
-        decode_chunked(body_slice)?
-    } else {
-        body_slice.to_vec()
-    };
-    Ok(HttpResponse { status, body })
-}
-
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, ErrorObject> {
-    let mut out = Vec::new();
-    loop {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err(ErrorObject::new(
+            ),
+            latchet_http1::Error::MalformedHeader => ErrorObject::new(
+                ErrorCode::IoError,
+                "Kubernetes API returned a malformed HTTP header.",
+            ),
+            latchet_http1::Error::TruncatedChunkedBody => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned a truncated chunked response.",
-            ));
-        };
-        let size_line = std::str::from_utf8(&input[..crlf]).map_err(|_| {
-            ErrorObject::new(
+            ),
+            latchet_http1::Error::NonUtf8ChunkSize => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned an invalid chunk size.",
-            )
-        })?;
-        let hex_size = size_line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(hex_size, 16).map_err(|_| {
-            ErrorObject::new(
+            ),
+            latchet_http1::Error::InvalidChunkSize => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned an unreadable chunk size.",
-            )
-        })?;
-        input = &input[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        // The limit comes first: a chunk size near usize::MAX would wrap the
-        // `size + 2` below and pass the length check.
-        if size > MAX_RESPONSE_BYTES - out.len() {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("Kubernetes API response exceeded {MAX_RESPONSE_BYTES} bytes."),
-            ));
-        }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
-            return Err(ErrorObject::new(
+            ),
+            latchet_http1::Error::MalformedChunkBody => ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned a malformed chunk body.",
-            ));
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    Ok(out)
+            ),
+            latchet_http1::Error::ResponseTooLarge { max_bytes } => ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                format!("Kubernetes API response exceeded {max_bytes} bytes."),
+            ),
+        })?;
+    Ok(HttpResponse {
+        status: response.status,
+        body: response.body,
+    })
 }
 
 fn validate_k8s_name(
@@ -826,12 +780,19 @@ mod tests {
     #[test]
     fn a_chunk_size_near_the_address_limit_is_refused_without_a_panic() {
         for size in ["ffffffffffffffff", "fffffffffffffffe", "100001"] {
-            let body = format!("{size}\r\nab\r\n0\r\n\r\n");
-            let error = decode_chunked(body.as_bytes()).expect_err("oversized chunk");
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nab\r\n0\r\n\r\n"
+            );
+            let error = parse_http_response(raw.as_bytes()).expect_err("oversized chunk");
             assert_eq!(error.code, ErrorCode::ResourceLimit, "{size}");
         }
-        let body = b"2\r\nab\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(body).expect("decode"), b"ab");
+        let ok = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(ok).expect("decode").body, b"ab");
+
+        let bad_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n";
+        let error = parse_http_response(bad_trailer).expect_err("malformed trailer");
+        assert_eq!(error.code, ErrorCode::IoError);
     }
 
     fn test_tls_server() -> (String, TlsAcceptor) {

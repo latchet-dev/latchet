@@ -27,6 +27,7 @@ test-panic = []
 latchet = { version = "0.2.6", path = "../latchet" }
 latchet-audit = { version = "0.2.6", path = "../latchet-audit" }
 latchet-core = { version = "0.2.6", path = "../latchet-core", features = ["cross-org", "daemon"] }
+latchet-http1 = { version = "0.2.6", path = "../latchet-http1" }
 latchet-proto = { version = "0.2.6", path = "../latchet-proto", features = ["cross-org", "daemon"] }
 latchet-relay-core = { version = "0.2.6", path = "../latchet-relay-core" }
 clap = { workspace = true }

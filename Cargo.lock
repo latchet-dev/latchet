@@ -422,6 +422,7 @@ dependencies = [
  "latchet",
  "latchet-audit",
  "latchet-core",
+ "latchet-http1",
  "latchet-proto",
  "latchet-relay-core",
  "latchet-tun",
@@ -504,12 +505,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-http1"
+version = "0.2.6"
+
+[[package]]
 name = "latchet-k8s-operator"
 version = "0.2.6"
 dependencies = [
  "base64",
  "clap",
  "hex",
+ "latchet-http1",
  "latchet-proto",
  "rcgen",
  "ring",

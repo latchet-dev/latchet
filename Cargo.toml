@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/latchet-http1",
     "crates/latchet-proto",
     "crates/latchet-policy",
     "crates/latchet-audit",

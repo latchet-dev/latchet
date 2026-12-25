@@ -329,81 +329,37 @@ where
 
 /// Reads the status line, `Retry-After` and the body of one response.
 pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or(HttpError::Malformed)?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| HttpError::Malformed)?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(HttpError::Malformed)?;
-    let mut parts = status_line.split(' ');
-    if !parts
-        .next()
-        .is_some_and(|version| version.starts_with("HTTP/1."))
-    {
+    let head = latchet_http1::parse_response_head(raw).map_err(|_| HttpError::Malformed)?;
+    if !head.version.starts_with("HTTP/1.") || !(100..=599).contains(&head.status) {
         return Err(HttpError::Malformed);
     }
-    let status: u16 = parts
-        .next()
-        .and_then(|code| code.parse().ok())
-        .filter(|code| (100..=599).contains(code))
-        .ok_or(HttpError::Malformed)?;
     let mut retry_after = None;
     let mut chunked = false;
     let mut length = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(HttpError::Malformed);
-        };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
+    for (name, value) in head.headers {
+        match name.to_ascii_lowercase().as_str() {
             "retry-after" => retry_after = value.parse::<u64>().ok(),
             "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
             "content-length" => length = value.parse::<usize>().ok(),
             _ => {}
         }
     }
-    let payload = &raw[split + 4..];
     let body = if chunked {
-        decode_chunked(payload)?
+        latchet_http1::decode_chunked_bounded(head.body, MAX_RESPONSE_BYTES)
+            .map_err(|_| HttpError::Malformed)?
     } else if let Some(length) = length {
-        payload[..length.min(payload.len())].to_vec()
+        head.body[..length.min(head.body.len())].to_vec()
     } else {
-        payload.to_vec()
+        head.body.to_vec()
     };
     if body.len() > MAX_RESPONSE_BYTES {
         return Err(HttpError::Malformed);
     }
     Ok(Response {
-        status,
+        status: head.status,
         retry_after,
         body,
     })
-}
-
-fn decode_chunked(mut payload: &[u8]) -> Result<Vec<u8>, HttpError> {
-    let mut body = Vec::new();
-    loop {
-        let end = payload
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or(HttpError::Malformed)?;
-        let size_text = std::str::from_utf8(&payload[..end]).map_err(|_| HttpError::Malformed)?;
-        let size_text = size_text.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| HttpError::Malformed)?;
-        payload = &payload[end + 2..];
-        if size == 0 {
-            return Ok(body);
-        }
-        if size > MAX_RESPONSE_BYTES || payload.len() < size + 2 {
-            return Err(HttpError::Malformed);
-        }
-        body.extend_from_slice(&payload[..size]);
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err(HttpError::Malformed);
-        }
-        payload = &payload[size + 2..];
-    }
 }
 
 #[cfg(test)]
@@ -476,5 +432,40 @@ mod tests {
         assert!(
             parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").is_err()
         );
+    }
+
+    #[test]
+    fn chunked_responses_enforce_trailing_crlf_and_overflow_safe_bounds() {
+        assert!(matches!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n"
+            ),
+            Err(HttpError::Malformed)
+        ));
+        assert!(matches!(
+            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd"),
+            Err(HttpError::Malformed)
+        ));
+        let max_size = format!("{:x}", usize::MAX);
+        let max_minus_one = format!("{:x}", usize::MAX - 1);
+        for size in [max_size.as_str(), max_minus_one.as_str()] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nab\r\n0\r\n\r\n"
+            );
+            assert!(
+                matches!(parse_response(raw.as_bytes()), Err(HttpError::Malformed)),
+                "{size}"
+            );
+        }
+
+        let half_plus_one = MAX_RESPONSE_BYTES / 2 + 1;
+        let chunk = "x".repeat(half_plus_one);
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{half_plus_one:x}\r\n{chunk}\r\n{half_plus_one:x}\r\n{chunk}\r\n0\r\n\r\n"
+        );
+        assert!(matches!(
+            parse_response(oversized.as_bytes()),
+            Err(HttpError::Malformed)
+        ));
     }
 }
