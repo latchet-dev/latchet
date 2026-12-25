@@ -1423,6 +1423,9 @@ impl ControlClient {
                     return Ok(Attempt::Permanent(error));
                 }
                 if error.code == ErrorCode::RateLimited {
+                    // The key is not what was refused. Without it the next
+                    // attempt would be told that the node is unknown.
+                    self.config.join_secret = params.join_secret;
                     // Every retry inside the server's window is refused too, so
                     // a start can wait out its whole deadline here; without a
                     // line at the default level that wait is silent.

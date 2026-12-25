@@ -220,6 +220,10 @@ struct NetworkSnapshot {
     routes: Vec<(SocketAddr, Option<IpAddr>)>,
     /// Local addresses the host sends from by default, one per family.
     outgoing: Vec<IpAddr>,
+    /// Whether the default route of IPv4 and of IPv6 goes into a TUN adapter
+    /// of ours. On a host without socket marks an exit node looks like this,
+    /// and `outgoing` then says nothing about the network below.
+    tunnelled: [bool; 2],
 }
 
 impl NetworkSnapshot {
@@ -234,10 +238,24 @@ impl NetworkSnapshot {
     /// sessions stay up. Relays that appear or disappear with a map are also
     /// not a change.
     fn differs(&self, next: &NetworkSnapshot) -> bool {
-        if self.outgoing != next.outgoing {
-            return true;
+        for (index, v4) in [true, false].into_iter().enumerate() {
+            // Turning the exit node on or off is not a change of the network:
+            // the relays keep their own routes, which are compared below.
+            if self.tunnelled[index] || next.tunnelled[index] {
+                continue;
+            }
+            let of = |snapshot: &NetworkSnapshot| {
+                snapshot
+                    .outgoing
+                    .iter()
+                    .find(|ip| ip.is_ipv4() == v4)
+                    .copied()
+            };
+            if of(self) != of(next) {
+                return true;
+            }
         }
-        let mut routed = !self.outgoing.is_empty();
+        let mut routed = !self.outgoing.is_empty() || self.tunnelled.contains(&true);
         for (relay, source) in &self.routes {
             if let Some((_, next_source)) = next.routes.iter().find(|(other, _)| other == relay) {
                 if next_source != source {
@@ -3211,12 +3229,19 @@ impl PathLayer {
         if self.is_inactive() {
             return;
         }
+        let (tunnelled, outgoing): (Vec<IpAddr>, Vec<IpAddr>) =
+            host.outgoing.iter().partition(|source| {
+                host.interfaces
+                    .iter()
+                    .any(|(ip, prefix_len)| ip == *source && is_tun_adapter(*ip, *prefix_len))
+            });
         let (candidates, hosts, hints) =
             self.collect_candidates(host.interfaces, host.v6_flags, host.outgoing);
         let snapshot = NetworkSnapshot {
             hosts,
             routes: host.routes,
-            outgoing: hints.outgoing.clone(),
+            outgoing,
+            tunnelled: [true, false].map(|v4| tunnelled.iter().any(|ip| ip.is_ipv4() == v4)),
         };
         let previous = self
             .network
@@ -3346,10 +3371,7 @@ impl PathLayer {
             .map(|map| map.self_node.ip6);
         let host_ips: Vec<IpAddr> = interfaces
             .into_iter()
-            .filter(|(ip, prefix_len)| match ip {
-                IpAddr::V4(v4) => !is_overlay_v4_interface(*v4, *prefix_len),
-                IpAddr::V6(v6) => !is_overlay_v6_interface(*v6, *prefix_len),
-            })
+            .filter(|(ip, prefix_len)| !is_tun_adapter(*ip, *prefix_len))
             .map(|(ip, _)| ip)
             .filter(|ip| !is_own_overlay(*ip, overlay))
             .collect();
@@ -3810,6 +3832,14 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
     match ip {
         IpAddr::V4(_) => false,
         IpAddr::V6(v6) => own_ip6 == Some(v6) || in_reserved_ipv6(v6),
+    }
+}
+
+/// True for the address of a TUN adapter of ours, with its prefix length.
+fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_overlay_v4_interface(v4, prefix_len),
+        IpAddr::V6(v6) => is_overlay_v6_interface(v6, prefix_len),
     }
 }
 
@@ -4663,6 +4693,7 @@ mod tests {
                 .collect(),
             routes,
             outgoing,
+            tunnelled: [false; 2],
         };
         let before = snapshot(&["192.0.2.10:4000"], vec![(relay, Some(lan))], vec![lan]);
         assert!(!before.differs(&before.clone()));
@@ -4748,6 +4779,22 @@ mod tests {
             vec![lan]
         )));
         assert!(!before.differs(&snapshot(&["192.0.2.10:4000"], Vec::new(), vec![lan])));
+
+        // Without socket marks the default route goes into our TUN adapter
+        // while an exit node is in use. Turning it on or off changes nothing
+        // below; a relay reached from another address still does.
+        let tunnelled = |relay_source: IpAddr| NetworkSnapshot {
+            tunnelled: [true, false],
+            ..snapshot(
+                &["192.0.2.10:4000"],
+                vec![(relay, Some(relay_source))],
+                Vec::new(),
+            )
+        };
+        assert!(!before.differs(&tunnelled(lan)));
+        assert!(!tunnelled(lan).differs(&before));
+        assert!(tunnelled(lan).differs(&tunnelled(cell)));
+        assert!(before.differs(&tunnelled(cell)));
     }
 
     #[tokio::test]
