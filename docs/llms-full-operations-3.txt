@@ -452,11 +452,20 @@ Run `latchet doctor` (with `sudo` for a system install) or
 ### Stuck on relay instead of a direct connection
 
 Run `latchet doctor` and check **`path`** and **`relay`**, or run `latchet peers`
-and check the `path` column (`relay:...` instead of `direct`).
+and check the `path` column (`relay:...` or `relay-tcp:...` instead of `direct`).
+`path` emits a `warn` whenever an established peer remains on a managed relay
+past `initial_probing` (nodes using an outbound proxy stay `ok` as long as the
+relay answers).
 
-Relayed traffic is still end-to-end encrypted. Staying on a relay usually means
-a firewall or symmetric NAT blocks UDP hole punching. Allowing outbound UDP and
-avoiding double NAT lets Latchet upgrade to `direct`.
+To see why direct UDP failed, inspect `fallback_reasons` on the `path` check in
+`latchet doctor --json` or `paths[*].fallback_reason` in
+`latchet doctor --report`. Relayed traffic is still end-to-end encrypted.
+Staying on a relay usually means a firewall or symmetric NAT blocks UDP hole
+punching (`udp_blocked`, `hole_punch_timeout`, `direct_blackhole`, or
+`direct_send_error`); allowing outbound UDP and avoiding double NAT lets
+Latchet upgrade to `direct`. If the reason is `no_direct_candidates`, the peer
+has not published a direct address: run `latchet doctor` on that peer to check
+its network.
 
 ### A name does not resolve
 
@@ -1582,10 +1591,44 @@ tunnel, so its result may differ from what the daemon sees.
 many visible peers have an established path.
 
 **How to confirm.** Run `latchet doctor --json`; the message lists each peer with
-its path and round-trip time. `warn` means no connection has started yet.
+its path, round-trip time, and plain-language fallback reason when applicable.
+When any established peer has a fallback reason, the `path` check includes a
+structured `fallback_reasons` array (`[{"peer", "reason"}]`), and
+`latchet doctor --report` records per-peer `paths[*].fallback_reason`.
 
-**What to do.** Open a connection to the peer and run the doctor again. Fix the
-relay or control check when paths stay missing.
+`path` returns `warn` in these peer path cases (as well as when the node has no
+network map or no visible peers):
+
+* **All visible peers are offline.** No peer is online to establish a path to.
+* **No established connection yet.** Online peers are visible, but no traffic
+  has opened a connection to them yet.
+* **Relay failed while peers use a managed relay.** The `relay` check failed
+  while one or more established peers are routed over a managed relay
+  (`relay:...` or `relay-tcp:...`), so those paths may no longer work.
+* **Managed relay use past `initial_probing`.** One or more established peers
+  are using a managed relay and have moved past initial direct-path probing.
+
+A relayed peer with `fallback_reason` equal to `initial_probing` stays `ok`
+while Latchet is still trying a direct path. A node configured with an outbound
+proxy also stays `ok` on relayed paths as long as the relay answers.
+
+**What to do.**
+
+* If all visible peers are offline, start Latchet on another node and run
+  `latchet doctor` again.
+* If no connection is established yet, open a connection to a peer and run
+  `latchet doctor` again.
+* If the `relay` or `control` check failed, fix that check first.
+* If `path` warns about managed relay use past `initial_probing`, check
+  `fallback_reasons` in `latchet doctor --json` or `paths[*].fallback_reason` in
+  `latchet doctor --report`:
+  * `no_direct_candidates`: the peer has not published a direct address. Run
+    `latchet doctor` on that peer to check its network.
+  * `udp_blocked`, `hole_punch_timeout`, `direct_blackhole`, or
+    `direct_send_error`: outbound UDP is blocked, timed out, refused, or
+    stopped passing traffic. Allow outbound UDP (the relay UDP ports and
+    ephemeral UDP ports for direct peer-to-peer traffic) in your firewall or NAT,
+    then run `latchet doctor` again.
 
 ### policy
 
