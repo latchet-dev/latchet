@@ -290,9 +290,13 @@ pub fn published_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    #[cfg(unix)]
     use tokio::net::TcpListener;
 
     #[test]
@@ -303,6 +307,7 @@ mod tests {
         assert_eq!(published_version("version 0.2.7;reboot\n"), None);
     }
 
+    #[cfg(unix)]
     async fn serve_files(files: HashMap<String, Vec<u8>>) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();

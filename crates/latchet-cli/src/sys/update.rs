@@ -14,6 +14,7 @@ use super::uninstall::{self as install, InstallLayout, InstallScope};
 
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Returns the release archive filename for this compiled target platform.
@@ -99,6 +100,20 @@ pub fn run_with_sudo(_version: &str) -> Option<bool> {
     None
 }
 
+fn private_dir_builder() -> std::fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new()
+    }
+}
+
 /// Creates a new private staging directory (`0700` on Unix) that fails if the
 /// path already exists so no local user can pre-create or hijack it.
 pub fn create_staging_dir() -> io::Result<PathBuf> {
@@ -112,13 +127,7 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
             "latchet-update.{}.{stamp}.{attempt}",
             std::process::id()
         ));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&folder) {
+        match private_dir_builder().create(&folder) {
             Ok(()) => return Ok(folder),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -135,13 +144,7 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
 /// file that can execute `--version`.
 pub fn extract_binary(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let extract_dir = dest_dir.join("extracted");
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
+    private_dir_builder()
         .create(&extract_dir)
         .map_err(|error| format!("{}: {error}", extract_dir.display()))?;
 

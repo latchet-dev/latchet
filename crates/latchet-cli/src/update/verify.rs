@@ -684,56 +684,52 @@ mod tests {
         let err = verify_sshsig(sums, &sig_no_up, &parsed).expect_err("missing UP");
         assert!(err.contains("user presence"), "{err}");
 
-        // Cross-check our sk-ssh-ed25519@openssh.com format against real ssh-keygen if available.
-        if let Ok(status) = std::process::Command::new("ssh-keygen")
-            .arg("-Y")
-            .arg("verify")
-            .arg("-f")
-            .arg("/dev/null")
-            .arg("-I")
-            .arg("probe")
-            .arg("-n")
-            .arg("probe")
-            .arg("-s")
-            .arg("/dev/null")
+        // Cross-check our sk-ssh-ed25519@openssh.com format against real ssh-keygen if it
+        // supports FIDO2 sk-ssh-ed25519 keys (some builds, e.g. Windows OpenSSH, do not).
+        let dir = std::env::temp_dir().join(format!("latchet-sk-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pub_parts: Vec<&str> = allowed_signer.split_whitespace().collect();
+        let pub_path = dir.join("sk.pub");
+        std::fs::write(&pub_path, format!("{} {}\n", pub_parts[2], pub_parts[3])).expect("pub");
+        let supports_sk = std::process::Command::new("ssh-keygen")
+            .args(["-l", "-f"])
+            .arg(&pub_path)
             .output()
-        {
-            let stderr = String::from_utf8_lossy(&status.stderr);
-            if !stderr.contains("unknown option") && !stderr.contains("invalid option") {
-                let dir =
-                    std::env::temp_dir().join(format!("latchet-sk-verify-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir).expect("dir");
-                let signers_path = dir.join("allowed_signers");
-                let sig_path = dir.join("SHA256SUMS.sig");
-                let sums_path = dir.join("SHA256SUMS");
-                std::fs::write(&signers_path, format!("{allowed_signer}\n")).expect("signers");
-                std::fs::write(&sig_path, &sig_pem).expect("sig");
-                std::fs::write(&sums_path, sums).expect("sums");
-                let out = std::process::Command::new("ssh-keygen")
-                    .args([
-                        "-Y",
-                        "verify",
-                        "-f",
-                        signers_path.to_str().unwrap(),
-                        "-I",
-                        "release@latchet.dev",
-                        "-n",
-                        RELEASE_NAMESPACE,
-                        "-s",
-                        sig_path.to_str().unwrap(),
-                    ])
-                    .stdin(std::fs::File::open(&sums_path).expect("open sums"))
-                    .output()
-                    .expect("run ssh-keygen");
-                let _ = std::fs::remove_dir_all(&dir);
-                assert!(
-                    out.status.success(),
-                    "real ssh-keygen rejected our sk-ssh-ed25519 signature: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+            .is_ok_and(|out| out.status.success());
+        if supports_sk {
+            let signers_path = dir.join("allowed_signers");
+            let sig_path = dir.join("SHA256SUMS.sig");
+            let sums_path = dir.join("SHA256SUMS");
+            std::fs::write(&signers_path, format!("{allowed_signer}\n")).expect("signers");
+            std::fs::write(&sig_path, &sig_pem).expect("sig");
+            std::fs::write(&sums_path, sums).expect("sums");
+            if let Ok(out) = std::process::Command::new("ssh-keygen")
+                .args([
+                    "-Y",
+                    "verify",
+                    "-f",
+                    signers_path.to_str().unwrap(),
+                    "-I",
+                    "release@latchet.dev",
+                    "-n",
+                    RELEASE_NAMESPACE,
+                    "-s",
+                    sig_path.to_str().unwrap(),
+                ])
+                .stdin(std::fs::File::open(&sums_path).expect("open sums"))
+                .output()
+            {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.contains("unknown option") && !stderr.contains("invalid option") {
+                    assert!(
+                        out.status.success(),
+                        "real ssh-keygen rejected our sk-ssh-ed25519 signature: {stderr}"
+                    );
+                }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
