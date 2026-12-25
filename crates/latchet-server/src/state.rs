@@ -1310,6 +1310,22 @@ struct PeerRelayHub {
     index: RelayIndex,
     runtimes: HashMap<NodeId, RuntimeNodeState>,
     subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
+    /// Until when an expensive rebuild keeps the next one waiting.
+    rebuild_after: Option<Instant>,
+    /// A rebuild was put off; the reaper runs it.
+    rebuild_due: bool,
+}
+
+impl PeerRelayHub {
+    /// Whether the last rebuild was too expensive to follow with another one
+    /// yet. Every joining and leaving node asks for a rebuild, so without the
+    /// wait a burst holds this lock, and the control workers with it, for
+    /// longer than a start waits.
+    fn put_off_rebuild(&mut self) -> bool {
+        let wait = self.rebuild_after.is_some_and(|at| Instant::now() < at);
+        self.rebuild_due |= wait;
+        wait
+    }
 }
 
 impl Server {
@@ -1822,11 +1838,7 @@ impl Server {
         // one waits, or a registration burst would compile back to back and
         // starve everything else. The wait is remembered so the reaper can pull
         // the map again when the wait is over, even on an idle network.
-        #[cfg(not(test))]
-        let threshold = POLICY_COMPILE_THRESHOLD;
-        #[cfg(test)]
-        let threshold = Duration::from_nanos(self.compile_threshold_nanos.load(Ordering::Relaxed));
-        if entry.cost >= threshold {
+        if entry.cost >= self.expensive_build() {
             let spacing = POLICY_COMPILE_SPACING.max(entry.cost);
             let elapsed = entry.finished_at.elapsed();
             if elapsed < spacing {
@@ -1840,6 +1852,15 @@ impl Server {
             }
         }
         None
+    }
+
+    /// The cost from which a build over the whole network is spaced out.
+    fn expensive_build(&self) -> Duration {
+        #[cfg(not(test))]
+        let threshold = POLICY_COMPILE_THRESHOLD;
+        #[cfg(test)]
+        let threshold = Duration::from_nanos(self.compile_threshold_nanos.load(Ordering::Relaxed));
+        threshold
     }
 
     /// Stores a compile and raises the map generation when it is news.
@@ -1881,7 +1902,7 @@ impl Server {
         // A tag edit can change relay scopes even when the policy document
         // stays the same. Use the compile that reached the map, including a deferred one.
         if guard.policy_generation == key.policy_generation {
-            self.rebuild_peer_relays(guard, compiled, false);
+            self.rebuild_peer_relays(guard, compiled, false, true);
         }
     }
 
@@ -3006,7 +3027,7 @@ impl Server {
                 }
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -3123,7 +3144,7 @@ impl Server {
             self.mark_changed();
         }
         drop(guard);
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -3332,6 +3353,7 @@ impl Server {
         }
         drop(guard);
         self.retry_lagging_builds();
+        self.retry_peer_relays();
         Ok(changes)
     }
 
@@ -4541,7 +4563,7 @@ impl Server {
         let approval = Self::reconcile_approval(&guard, &mut audit);
         drop(audit);
         // The policy is already active even if publishing its approval failed.
-        self.rebuild_peer_relays(guard, Arc::new(compiled), false);
+        self.rebuild_peer_relays(guard, Arc::new(compiled), false, false);
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -5574,7 +5596,7 @@ impl Server {
                 return Ok(());
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -5620,7 +5642,7 @@ impl Server {
                 return Ok(());
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -5793,7 +5815,10 @@ impl Server {
             drop(live);
             // No planner may see a host without its runtime. Keep the current
             // policy and rebuild membership before releasing the relay lock.
-            self.replan_peer_relays(&mut hub, snapshot, false);
+            // While that has to wait, planners skip the missing runtime.
+            if !hub.put_off_rebuild() {
+                self.replan_peer_relays(&mut hub, snapshot, false);
+            }
         }
     }
 
@@ -5803,7 +5828,33 @@ impl Server {
         let Ok(compile) = self.compiled() else {
             return;
         };
-        self.rebuild_peer_relays(self.lock(), compile.policy, force_ticket_refresh);
+        self.rebuild_peer_relays(self.lock(), compile.policy, force_ticket_refresh, false);
+    }
+
+    /// [Server::reconcile_peer_relays] for a node that joined, paused or left:
+    /// a rebuild may be put off, and one then covers a whole burst of them.
+    fn reconcile_peer_relays_spaced(&self) {
+        let Ok(compile) = self.compiled() else {
+            return;
+        };
+        self.rebuild_peer_relays(self.lock(), compile.policy, false, true);
+    }
+
+    /// Runs a rebuild that was put off, once the wait is over.
+    fn retry_peer_relays(&self) {
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !hub.rebuild_due || hub.put_off_rebuild() {
+                return;
+            }
+            // Before the snapshot is taken: a node that changes after it asks
+            // for another rebuild.
+            hub.rebuild_due = false;
+        }
+        self.reconcile_peer_relays_spaced();
     }
 
     fn rebuild_peer_relays(
@@ -5811,12 +5862,16 @@ impl Server {
         guard: MutexGuard<'_, ServerState>,
         policy: Arc<CompiledPolicy>,
         force_ticket_refresh: bool,
+        spaced: bool,
     ) {
         let snapshot = Self::relay_snapshot(guard);
         let mut hub = self
             .peer_relay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if spaced && hub.put_off_rebuild() {
+            return;
+        }
         hub.index.set_policy(policy);
         self.replan_peer_relays(&mut hub, snapshot, force_ticket_refresh);
     }
@@ -5844,10 +5899,14 @@ impl Server {
         (net, enabled, nodes): (NetworkId, bool, Vec<NodeSnapshot>),
         force_ticket_refresh: bool,
     ) {
+        let started = Instant::now();
         let assignments = hub
             .index
-            .rebuild(net, enabled, nodes, &hub.runtimes, Instant::now());
+            .rebuild(net, enabled, nodes, &hub.runtimes, started);
         self.push_assignments(hub, net, assignments, force_ticket_refresh);
+        let cost = started.elapsed();
+        hub.rebuild_after = (cost >= self.expensive_build())
+            .then(|| Instant::now() + POLICY_COMPILE_SPACING.max(cost));
     }
 
     fn relay_settings(&self) -> (NetworkId, bool) {
@@ -12043,6 +12102,67 @@ mod tests {
         });
         assert!(server.is_peer_relay_hosting(id));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_burst_of_joins_does_not_plan_the_peer_relays_once_per_join() {
+        const NODES: u32 = 20;
+        let (directory, server) = loaded_server("relay-burst", NODES);
+        server.compile_threshold_nanos.store(1, Ordering::Relaxed);
+        let net = server.snapshot().network.id;
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let mut receivers: Vec<_> = (1..=NODES)
+            .map(|index| server.subscribe_peer_relay(&net, node_key(index)).unwrap())
+            .collect();
+        for index in 1..=NODES {
+            let endpoints = SetEndpointsParams {
+                candidates: vec![Endpoint {
+                    kind: latchet_proto::netmap::EndpointKind::Host,
+                    addr: EndpointAddr::parse(&format!("198.51.100.{index}:50000")).unwrap(),
+                }],
+                home_relay: None,
+            };
+            let relay = SetPeerRelayParams {
+                capable: true,
+                offer_host: true,
+            };
+            server.set_endpoints(node_key(index), &endpoints).unwrap();
+            server.set_peer_relay(node_key(index), relay, addr).unwrap();
+        }
+        let mut drain = || -> Vec<Vec<usize>> {
+            receivers
+                .iter_mut()
+                .map(|receiver| {
+                    std::iter::from_fn(|| receiver.try_recv().ok())
+                        .map(|event| match event {
+                            PushEvent::PeerRelays(event) => event.relays.len(),
+                            other => panic!("unexpected {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        // Every plan of the network tells the nodes that joined before about
+        // the newest one.
+        let pushed: usize = drain().iter().map(Vec::len).sum();
+        assert!(pushed <= 2, "{pushed} events for {NODES} joins");
+
+        std::thread::sleep(POLICY_COMPILE_SPACING + Duration::from_millis(100));
+        server.reap().expect("reap");
+        for (index, events) in drain().iter().enumerate() {
+            assert_eq!(events.last(), Some(&4), "node {} of the burst", index + 1);
+        }
+
+        // The nodes that leave together are planned for together too.
+        for index in 1..NODES {
+            server.connection_closed(node_key(index), true);
+            server.cleanup_peer_relay_connection(node_key(index), || {});
+        }
+        assert!(drain().iter().all(Vec::is_empty));
+        std::thread::sleep(POLICY_COMPILE_SPACING + Duration::from_millis(100));
+        server.reap().expect("reap");
+        assert_eq!(drain().last(), Some(&vec![0]), "every host has left");
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
