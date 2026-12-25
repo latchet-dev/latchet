@@ -309,6 +309,31 @@ async fn a_packet_without_a_flow_is_reset() {
 }
 
 #[tokio::test]
+async fn a_rewritten_syn_carries_only_the_applications_data() {
+    for data in [&b""[..], b"early"] {
+        let mut engine = default_engine(Arc::new(MockHost::default()));
+        engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, data), 1_000);
+        tokio::task::yield_now().await;
+        let packets = collect(&mut engine, 1_000);
+        let (_, segment) = parse(&packets[0]);
+        let tcp = TcpHeader::parse(&segment).expect("TCP");
+        assert_eq!(tcp.payload(&segment), data);
+        assert_valid_tcp(&packets[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_acknowledges_the_data_and_not_the_tcp_header() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    engine.ingest(&ipv4_tcp(app(), remote(), TCP_FIN, 2000, 0, b"abc"), 1_000);
+    let packets = collect(&mut engine, 1_000);
+    let (_, segment) = parse(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 2000 + 3 + 1);
+}
+
+#[tokio::test]
 async fn udp_is_handled_directly_and_replies_are_rebuilt() {
     let host = Arc::new(MockHost::default());
     let mut engine = default_engine(Arc::clone(&host));

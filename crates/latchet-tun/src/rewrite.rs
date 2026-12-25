@@ -905,7 +905,7 @@ impl RewriteTerminator {
 
         // No flow for a packet in the middle of a connection: answer with a
         // reset so the application does not wait for a timeout.
-        if let Some(reset) = header.mid_connection_tcp_reset(&tcp, payload) {
+        if let Some(reset) = header.tcp_reset(&tcp, tcp.payload(payload).len()) {
             self.queue(reset);
         }
     }
@@ -976,7 +976,8 @@ impl RewriteTerminator {
         let runtime = self.runtime.clone();
         let host = Arc::clone(&self.host);
         let port = dst.port();
-        let Some(syn) = header.rewrite_syn(tcp, kernel_peer, kernel_local, payload) else {
+        let Some(syn) = header.rewrite_tcp(tcp, kernel_peer, kernel_local, tcp.payload(payload))
+        else {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
@@ -1775,26 +1776,6 @@ impl IpHeader {
         }
     }
 
-    /// Rewrites the initial SYN for a new TCP flow.
-    ///
-    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
-    /// fix: IPv4 passes the full TCP segment (`payload`), while IPv6 strips
-    /// the TCP header via `tcp.payload(payload)`.
-    fn rewrite_syn(
-        &self,
-        tcp: &TcpHeader,
-        source: SocketAddr,
-        destination: SocketAddr,
-        payload: &[u8],
-    ) -> Option<Vec<u8>> {
-        match self {
-            Self::V4(header) => rewrite_tcp(header, tcp, source, destination, payload),
-            Self::V6(header) => {
-                rewrite_tcp_v6(header, tcp, source, destination, tcp.payload(payload))
-            }
-        }
-    }
-
     fn tcp_reset(&self, tcp: &TcpHeader, payload_len: usize) -> Option<Vec<u8>> {
         match self {
             Self::V4(header) => tcp_reset(header, tcp, payload_len),
@@ -1802,25 +1783,8 @@ impl IpHeader {
         }
     }
 
-    /// Builds a TCP reset for a mid-connection packet with no tracked flow.
-    ///
-    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
-    /// fix: IPv4 passes `payload.len()`, while IPv6 subtracts `tcp.header_len`.
-    fn mid_connection_tcp_reset(&self, tcp: &TcpHeader, payload: &[u8]) -> Option<Vec<u8>> {
-        match self {
-            Self::V4(header) => tcp_reset(header, tcp, payload.len()),
-            Self::V6(header) => {
-                tcp_reset_v6(header, tcp, payload.len().saturating_sub(tcp.header_len))
-            }
-        }
-    }
-
-    /// Builds an optional error reply for a UDP datagram whose target did not
-    /// resolve.
-    ///
-    /// Preserves an existing IPv4/IPv6 discrepancy for a separate follow-up
-    /// fix: IPv4 emits ICMP Port Unreachable (type 3, code 3), while IPv6
-    /// drops the packet silently.
+    /// The answer to a UDP datagram whose target did not resolve: ICMP Port
+    /// Unreachable over IPv4, nothing over IPv6.
     fn udp_unresolved_error(&self, payload: &[u8]) -> Option<Vec<u8>> {
         match self {
             Self::V4(header) => icmp_error(header, payload, header.destination, 3, 3),
