@@ -14,6 +14,9 @@ extern "C" {
     fn android_res_nresult(fd: i32, rcode: *mut i32, answer: *mut u8, len: usize) -> i32;
 }
 
+/// Maximum TCP DNS response accepted from the Android system resolver.
+const MAX_SYSTEM_ANSWER: usize = 4096;
+
 async fn system_answer(question: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: the NDK copies the question before returning. Network zero
     // selects the default network for our UID, excluded from the VPN.
@@ -25,7 +28,7 @@ async fn system_answer(question: &[u8]) -> Option<Vec<u8>> {
     // OwnedFd keeps it open and stable until into_inner removes registration.
     let fd = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fd)) }.ok()?;
     fd.readable().await.ok()?.retain_ready();
-    let mut answer = vec![0; u16::MAX as usize];
+    let mut answer = vec![0; MAX_SYSTEM_ANSWER];
     let mut code = 0;
     // SAFETY: nresult consumes the ready descriptor, and both output
     // buffers remain writable for the duration of the call.
@@ -37,7 +40,7 @@ async fn system_answer(question: &[u8]) -> Option<Vec<u8>> {
             answer.len(),
         )
     };
-    if !(12..=i32::from(u16::MAX)).contains(&len) {
+    if !(12..=answer.len() as i32).contains(&len) {
         return None;
     }
     answer.truncate(len as usize);

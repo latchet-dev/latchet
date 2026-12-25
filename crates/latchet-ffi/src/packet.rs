@@ -158,6 +158,9 @@ const PING_LIMIT: usize = 8;
 /// How long a routed echo request waits for its answer.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Per-direction TCP copy buffer size on memory-first targets.
+const MEMORY_FIRST_COPY_BUFFER: usize = 4096;
+
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
 
@@ -759,6 +762,36 @@ pub unsafe extern "C" fn latchet_packet_attach(
     })
 }
 
+/// Builds the packet stack configuration for the active memory profile.
+fn stack_config(block: LocalBlock) -> StackConfig {
+    stack_config_for(
+        block,
+        cfg!(feature = "packet-extension"),
+        latchet_core::sys::MEMORY_FIRST,
+    )
+}
+
+fn stack_config_for(block: LocalBlock, extension: bool, memory_first: bool) -> StackConfig {
+    let mut config = StackConfig::for_block(block);
+    config.mtu = MTU;
+    if extension {
+        // Keep room for QUIC, the network map and the system extension itself.
+        config.max_connections = 64;
+        config.max_pending_handshakes = 16;
+        config.max_udp_associations = 32;
+        config.flow_channel_len = 2;
+    } else if memory_first {
+        // Mobile apps share a tighter resident-memory budget than desktops;
+        // keep preallocated SocketStorage slots compact while leaving headroom
+        // for concurrent app flows.
+        config.max_connections = 256;
+        config.max_pending_handshakes = 32;
+        config.max_udp_associations = 64;
+        config.flow_channel_len = 2;
+    }
+    config
+}
+
 /// Builds the packet stack of a reserved interface and starts its tasks.
 fn start_interface(
     state: &PacketState,
@@ -769,16 +802,7 @@ fn start_interface(
 ) -> Result<(), FfiError> {
     let addresses = local_addresses(node)?;
     let LocalAddresses { block, seed } = addresses;
-    let mut config = StackConfig::for_block(block);
-    config.mtu = MTU;
-    // Keep room for QUIC, the network map and the system extension itself.
-    #[cfg(feature = "packet-extension")]
-    {
-        config.max_connections = 64;
-        config.max_pending_handshakes = 16;
-        config.max_udp_associations = 32;
-        config.flow_channel_len = 2;
-    }
+    let config = stack_config(block);
     let stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
@@ -1371,7 +1395,19 @@ async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
     };
     match dial(&node, &names, peer, remote.port()).await {
         Ok(mut stream) => {
-            let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
+            let _ = if latchet_core::sys::MEMORY_FIRST {
+                // Halves per-flow resident buffers on mobile targets, matching
+                // the socket bridge.
+                tokio::io::copy_bidirectional_with_sizes(
+                    &mut flow,
+                    &mut stream,
+                    MEMORY_FIRST_COPY_BUFFER,
+                    MEMORY_FIRST_COPY_BUFFER,
+                )
+                .await
+            } else {
+                tokio::io::copy_bidirectional(&mut flow, &mut stream).await
+            };
             let _ = stream.shutdown().await;
         }
         Err(_error) => {
@@ -1857,5 +1893,51 @@ mod tests {
         );
         routes.pop();
         assert_eq!(icmp_router(&routes, public, None), None);
+    }
+
+    #[test]
+    fn stack_config_honors_memory_profiles() {
+        let (block, _) = exit_map();
+
+        let desktop = stack_config_for(block, false, false);
+        assert_eq!(desktop.mtu, MTU);
+        assert_eq!(desktop.max_connections, 1024);
+        assert_eq!(desktop.max_pending_handshakes, 128);
+        assert_eq!(desktop.max_udp_associations, 128);
+        assert_eq!(desktop.flow_channel_len, 4);
+
+        let mobile = stack_config_for(block, false, true);
+        assert_eq!(mobile.mtu, MTU);
+        assert_eq!(mobile.max_connections, 256);
+        assert_eq!(mobile.max_pending_handshakes, 32);
+        assert_eq!(mobile.max_udp_associations, 64);
+        assert_eq!(mobile.flow_channel_len, 2);
+
+        for memory_first in [false, true] {
+            let extension = stack_config_for(block, true, memory_first);
+            assert_eq!(extension.mtu, MTU);
+            assert_eq!(extension.max_connections, 64);
+            assert_eq!(extension.max_pending_handshakes, 16);
+            assert_eq!(extension.max_udp_associations, 32);
+            assert_eq!(extension.flow_channel_len, 2);
+        }
+
+        let active = stack_config(block);
+        if cfg!(feature = "packet-extension") {
+            assert_eq!(active.max_connections, 64);
+            assert_eq!(active.max_pending_handshakes, 16);
+            assert_eq!(active.max_udp_associations, 32);
+            assert_eq!(active.flow_channel_len, 2);
+        } else if latchet_core::sys::MEMORY_FIRST {
+            assert_eq!(active.max_connections, 256);
+            assert_eq!(active.max_pending_handshakes, 32);
+            assert_eq!(active.max_udp_associations, 64);
+            assert_eq!(active.flow_channel_len, 2);
+        } else {
+            assert_eq!(active.max_connections, 1024);
+            assert_eq!(active.max_pending_handshakes, 128);
+            assert_eq!(active.max_udp_associations, 128);
+            assert_eq!(active.flow_channel_len, 4);
+        }
     }
 }
