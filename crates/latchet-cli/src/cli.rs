@@ -23,7 +23,7 @@ use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
     DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
-    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    PingView, ProfileListView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -107,6 +107,14 @@ pub struct UpArgs {
     /// Ask the network for this node name.
     #[arg(long, env = "LATCHET_NAME", help_heading = "Node options")]
     pub name: Option<String>,
+    /// Use or create a named profile inside the state directory.
+    #[arg(
+        long,
+        env = "LATCHET_PROFILE",
+        value_name = "NAME",
+        help_heading = "Node options"
+    )]
+    pub profile: Option<String>,
     /// Keep the node key in memory and leave nothing on disk.
     #[arg(long, help_heading = "Node options")]
     pub ephemeral: bool,
@@ -523,6 +531,17 @@ pub enum Command {
     /// Ephemeral nodes are removed from the server immediately; permanent nodes
     /// stay listed as offline in the network until an admin removes them.
     Logout,
+    /// Switch the running daemon (or saved active profile) to another named profile.
+    Switch {
+        /// Profile name to switch to.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Manage named profiles inside the state directory: list, add, or remove them.
+    Profile {
+        #[command(subcommand)]
+        action: Option<ProfileAction>,
+    },
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
     /// Update Latchet to the latest release.
@@ -752,6 +771,27 @@ pub enum PolicyCommand {
     },
 }
 
+/// What `latchet profile` does.
+#[derive(Debug, Subcommand)]
+pub enum ProfileAction {
+    /// List saved profiles and show which one is active (default).
+    #[command(visible_alias = "ls")]
+    List,
+    /// Create a new empty profile directory with private permissions.
+    Add {
+        /// Profile name (lowercase letters, digits, hyphens, underscores; max 32 bytes).
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Log out and delete one saved profile while leaving other profiles intact.
+    #[command(visible_aliases = ["rm", "del"])]
+    Remove {
+        /// Profile name to remove.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+}
+
 /// The local daemon administration subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
@@ -843,7 +883,9 @@ fn version_json() -> Value {
 const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Getting started",
-        &["login", "up", "status", "down", "logout"],
+        &[
+            "login", "up", "status", "switch", "profile", "down", "logout",
+        ],
     ),
     (
         "Network & traffic",
@@ -1225,6 +1267,8 @@ fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
 /// Refuses option combinations that cannot work, before anything starts.
 pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
     let UpArgs {
+        profile,
+        ephemeral,
         tun,
         dns,
         dns_listen,
@@ -1232,6 +1276,16 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         exit_node,
         ..
     } = args;
+    if let Some(name) = profile {
+        crate::profiles::validate_name(name)?;
+        if *ephemeral {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "--profile cannot be combined with --ephemeral.",
+            )
+            .with_hint("Drop --ephemeral to use a named profile, or drop --profile."));
+        }
+    }
     let (tun, tun_userspace) = (*tun, *tun_userspace);
     if *exit_node {
         crate::daemon::settings::exit_node_supported()?;
@@ -1410,6 +1464,7 @@ pub(crate) async fn start_up(
 ) -> Result<ExitCode, ErrorObject> {
     let UpArgs {
         name,
+        profile,
         tun,
         dns,
         dns_listen,
@@ -1451,6 +1506,7 @@ pub(crate) async fn start_up(
         tun_userspace,
         ephemeral,
         state_dir,
+        profile,
         json,
         gateway,
         router,
@@ -2061,6 +2117,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Switch { name } => switch_command(&state_dir, &name, json).await,
+        Command::Profile { action } => {
+            profile_command(&state_dir, action.unwrap_or(ProfileAction::List), json).await
+        }
         command @ (Command::Down | Command::Logout) => {
             let logout = matches!(command, Command::Logout);
             let params = if logout {
@@ -2094,10 +2154,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     })
                     .await;
                     // The daemon is gone; the saved identity can still log out.
-                    let outcome = latchet_core::control::logout_saved(&StateLocation::directory(
-                        state_dir.clone(),
-                    ))
-                    .await?;
+                    let (_, node_dir) = crate::profiles::active_profile_dir(&state_dir)?;
+                    let outcome =
+                        latchet_core::control::logout_saved(&StateLocation::directory(node_dir))
+                            .await?;
                     match outcome {
                         latchet_core::control::SavedLogout::Nothing => {
                             sys::state_dir::clear_removal(&state_dir);
@@ -2149,7 +2209,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 .with_hint("Run latchet down again in a moment."));
             }
             if logout {
-                sys::state_dir::clear_removal(&state_dir);
+                sys::state_dir::clear_removal(&crate::profiles::active_profile_dir_best_effort(
+                    &state_dir,
+                ));
             }
             let pending_restore = crate::sys::system_proxy::pending_manual_restore(&state_dir);
             if json {
@@ -2677,7 +2739,10 @@ async fn collect_doctor(
                     "connecting" | "reconnecting"
                 )
             {
-                if state_dir.join("state.json").exists() {
+                if crate::profiles::active_profile_dir_best_effort(state_dir)
+                    .join("state.json")
+                    .exists()
+                {
                     TokenState::NotNeeded
                 } else {
                     TokenState::Unverified
@@ -2736,7 +2801,8 @@ async fn standalone_doctor(
     join: Option<&str>,
     targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
-    let directory = StateLocation::directory(state_dir.to_path_buf());
+    let node_dir = crate::profiles::active_profile_dir_best_effort(state_dir);
+    let directory = StateLocation::directory(node_dir);
     let saved = match state::load(&directory) {
         Ok(saved) => saved,
         Err(error) => {
@@ -3155,6 +3221,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            profile: None,
         },
         self_node: None,
         relays: Vec::new(),
@@ -3783,6 +3850,249 @@ fn require_stopped_system_write(state_dir: &Path) -> Result<(), ErrorObject> {
     }
 }
 
+/// Switches the active profile, restarting the running daemon in-process when
+/// one is active or updating the `active-profile` marker when stopped.
+async fn switch_command(state_dir: &Path, name: &str, json: bool) -> Result<ExitCode, ErrorObject> {
+    crate::profiles::validate_name(name)?;
+    let reply = match protocol::call_once(state_dir, Method::ProfileSwitch, json!({ "name": name }))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) if error.code == ErrorCode::NotRunning => {
+            require_stopped_system_write(state_dir)?;
+            crate::profiles::migrate_legacy_if_needed(state_dir)?;
+            if !crate::profiles::profile_exists(state_dir, name)? {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("Profile {name:?} does not exist."),
+                )
+                .with_hint(
+                    "Run `latchet profile list` to see saved profiles, or `latchet login --profile <name>` to add one.",
+                ));
+            }
+            crate::profiles::set_active_profile(state_dir, name)?;
+            if json {
+                print_json(&json!({ "active": name, "restarted": false }));
+            } else {
+                println!("active profile set to {name} (daemon is not running)");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(error) => return Err(error),
+    };
+
+    if reply["restart"] == json!(true) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        loop {
+            match protocol::call_typed_once::<ProfileListView>(
+                state_dir,
+                Method::ProfileList,
+                json!({}),
+            )
+            .await
+            {
+                Ok(list) => {
+                    if let Some(error) = list.error {
+                        return Err(error);
+                    }
+                    if list.active != name {
+                        return Err(ErrorObject::new(
+                            ErrorCode::Internal,
+                            format!(
+                                "The daemon stayed on profile {:?} instead of switching to {name:?}.",
+                                list.active
+                            ),
+                        )
+                        .with_hint("Run `latchet events` to inspect why the switch did not complete."));
+                    }
+                    if json {
+                        print_json(&json!({ "active": name, "restarted": true }));
+                    } else {
+                        println!("switched to profile {name}");
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(error)
+                    if matches!(error.code, ErrorCode::NotRunning | ErrorCode::IoError)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    if json {
+        print_json(&json!({ "active": name, "restarted": false, "already_active": true }));
+    } else {
+        println!("already using profile {name}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Manages named profiles under `<state_dir>/profiles/<name>/`.
+async fn profile_command(
+    state_dir: &Path,
+    action: ProfileAction,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    match action {
+        ProfileAction::List => {
+            let list = match protocol::call_typed_once::<ProfileListView>(
+                state_dir,
+                Method::ProfileList,
+                json!({}),
+            )
+            .await
+            {
+                Ok(list) => list,
+                Err(error) if error.code == ErrorCode::NotRunning => {
+                    crate::profiles::list_profiles(state_dir, None, None)?
+                }
+                Err(error) => return Err(error),
+            };
+            print_profile_list(json, &list);
+            Ok(ExitCode::SUCCESS)
+        }
+        ProfileAction::Add { name } => {
+            crate::profiles::validate_name(&name)?;
+            require_stopped_system_write(state_dir)?;
+            if crate::profiles::profile_exists(state_dir, &name)? {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Profile {name:?} already exists."),
+                )
+                .with_hint("Run `latchet switch` to select it, or choose a different name."));
+            }
+            let dir = crate::profiles::ensure_profile_dir(state_dir, &name)?;
+            if json {
+                print_json(&json!({
+                    "name": name,
+                    "created": true,
+                    "directory": dir.display().to_string(),
+                }));
+            } else {
+                println!("created profile {name}");
+                println!("Run `latchet login --profile {name}` to join a network with it.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProfileAction::Remove { name } => {
+            crate::profiles::validate_name(&name)?;
+            if !crate::profiles::profile_exists(state_dir, &name)? {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("Profile {name:?} does not exist."),
+                )
+                .with_hint("Run `latchet profile list` to see saved profiles."));
+            }
+            let running_active =
+                match protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
+                    .await
+                {
+                    Ok(status) => {
+                        status
+                            .profile
+                            .as_deref()
+                            .unwrap_or(crate::profiles::DEFAULT_PROFILE)
+                            == name
+                    }
+                    Err(error) if error.code == ErrorCode::NotRunning => false,
+                    Err(error) => return Err(error),
+                };
+
+            if running_active {
+                match protocol::call_once(state_dir, Method::Down, json!({ "logout": true })).await
+                {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::NotFound
+                                | ErrorCode::NodeRemoved
+                                | ErrorCode::NodeExpired
+                                | ErrorCode::NotRunning
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+                if !wait_for_daemon_exit(state_dir).await {
+                    return Err(ErrorObject::new(
+                        ErrorCode::Timeout,
+                        "The daemon was told to stop and is still stopping.",
+                    )
+                    .with_hint("Run `latchet profile remove` again in a moment."));
+                }
+            } else {
+                require_stopped_system_write(state_dir)?;
+                let dir = crate::profiles::profile_dir(state_dir, &name)?;
+                if let Err(error) =
+                    latchet_core::control::logout_saved(&StateLocation::directory(dir)).await
+                {
+                    if !matches!(
+                        error.code,
+                        ErrorCode::NotFound | ErrorCode::NodeRemoved | ErrorCode::NodeExpired
+                    ) {
+                        return Err(error);
+                    }
+                }
+            }
+
+            let next_active = crate::profiles::remove_profile_files(state_dir, &name)?;
+            if json {
+                print_json(&json!({
+                    "removed": name,
+                    "active": next_active,
+                }));
+            } else {
+                println!("removed profile {name}");
+                if let Some(next) = next_active {
+                    println!("active profile is now {next}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_profile_list(json: bool, list: &ProfileListView) {
+    if json {
+        print_json(list);
+        return;
+    }
+    if list.profiles.is_empty() {
+        println!("no profiles saved");
+        return;
+    }
+    for profile in &list.profiles {
+        let marker = if profile.active { "*" } else { " " };
+        let detail = if !profile.registered {
+            String::from("(not logged in)")
+        } else {
+            let mut parts = Vec::new();
+            if let Some(network) = &profile.network {
+                if !network.suffix.is_empty() {
+                    parts.push(network.suffix.clone());
+                } else {
+                    parts.push(network.id.clone());
+                }
+            }
+            if let Some(node_name) = &profile.node_name {
+                parts.push(node_name.clone());
+            } else if let Some(node) = &profile.node {
+                parts.push(node.clone());
+            }
+            if parts.is_empty() {
+                String::from("(registered)")
+            } else {
+                parts.join("  ")
+            }
+        };
+        println!("{marker} {:<16} {detail}", profile.name);
+    }
+}
+
 /// Saves a setting while no daemon runs.
 fn set_saved(
     state_dir: &Path,
@@ -3798,7 +4108,8 @@ fn set_saved(
     if change == crate::daemon::settings::Change::ExitNode(true) {
         crate::daemon::settings::exit_node_supported()?;
     }
-    let location = StateLocation::directory(state_dir.to_path_buf());
+    let (_, node_dir) = crate::profiles::active_profile_dir(state_dir)?;
+    let location = StateLocation::directory(node_dir);
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
     let mut pending_restore: Option<String> = None;
@@ -3888,6 +4199,9 @@ fn print_forward_line(forward: &ForwardView) {
 
 fn status_lines(status: &StatusView) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(profile) = &status.profile {
+        lines.push(format!("profile  {profile}"));
+    }
     lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
         lines.push(format!("name     {name}"));
@@ -6286,7 +6600,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 24);
+        assert_eq!(registered.len(), 26);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -6463,5 +6777,141 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn profile_and_switch_commands_parse() {
+        let parse = |argv: &[&str]| {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            Cli::from_arg_matches(&matches).expect("from_arg_matches")
+        };
+
+        assert!(matches!(
+            parse(&["latchet", "switch", "work"]).command,
+            Command::Switch { name } if name == "work"
+        ));
+        assert!(matches!(
+            parse(&["latchet", "profile"]).command,
+            Command::Profile { action: None }
+        ));
+        assert!(matches!(
+            parse(&["latchet", "profile", "list"]).command,
+            Command::Profile {
+                action: Some(ProfileAction::List)
+            }
+        ));
+        assert!(matches!(
+            parse(&["latchet", "profile", "add", "staging"]).command,
+            Command::Profile {
+                action: Some(ProfileAction::Add { name })
+            } if name == "staging"
+        ));
+        assert!(matches!(
+            parse(&["latchet", "profile", "remove", "staging"]).command,
+            Command::Profile {
+                action: Some(ProfileAction::Remove { name })
+            } if name == "staging"
+        ));
+        assert!(matches!(
+            parse(&["latchet", "up", "--profile", "work"]).command,
+            Command::Up { args, .. } if args.profile.as_deref() == Some("work")
+        ));
+        assert!(matches!(
+            parse(&["latchet", "login", "--profile", "work"]).command,
+            Command::Login { args, .. } if args.profile.as_deref() == Some("work")
+        ));
+    }
+
+    #[test]
+    fn up_args_rejects_profile_with_ephemeral_or_bad_name() {
+        let matches = cli_command()
+            .try_get_matches_from(["latchet", "up", "--profile", "work", "--ephemeral"])
+            .expect("parses");
+        let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+        let Command::Up { args, .. } = cli.command else {
+            panic!("expected Up");
+        };
+        let err = check_up_args(&args).expect_err("must reject --profile + --ephemeral");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let matches = cli_command()
+            .try_get_matches_from(["latchet", "up", "--profile", "../escape"])
+            .expect("parses");
+        let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+        let Command::Up { args, .. } = cli.command else {
+            panic!("expected Up");
+        };
+        let err = check_up_args(&args).expect_err("must reject traversal name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn offline_profile_add_switch_and_remove_work_end_to_end() {
+        let root = std::env::temp_dir().join(format!(
+            "latchet-cli-profile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let root = root.as_path();
+
+        // Adding a profile creates profiles/<name>/ and succeeds.
+        let code = profile_command(
+            root,
+            ProfileAction::Add {
+                name: String::from("work"),
+            },
+            true,
+        )
+        .await
+        .expect("add work");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(root.join("profiles").join("work").is_dir());
+
+        // Adding a duplicate profile fails with InvalidArgument.
+        let dup = profile_command(
+            root,
+            ProfileAction::Add {
+                name: String::from("work"),
+            },
+            true,
+        )
+        .await
+        .expect_err("duplicate add");
+        assert_eq!(dup.code, ErrorCode::InvalidArgument);
+
+        // Switching to a nonexistent profile fails with NotFound.
+        let missing = switch_command(root, "missing", true)
+            .await
+            .expect_err("missing switch");
+        assert_eq!(missing.code, ErrorCode::NotFound);
+
+        // Switching offline updates active-profile marker.
+        let code = switch_command(root, "work", true)
+            .await
+            .expect("switch to work");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            crate::profiles::active_profile_name(root).expect("active"),
+            "work"
+        );
+
+        // Removing the profile deletes its directory.
+        let code = profile_command(
+            root,
+            ProfileAction::Remove {
+                name: String::from("work"),
+            },
+            true,
+        )
+        .await
+        .expect("remove work");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!root.join("profiles").join("work").exists());
     }
 }

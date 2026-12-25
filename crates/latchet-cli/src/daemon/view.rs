@@ -240,6 +240,41 @@ pub struct StatusView {
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<ExitNodeView>,
+    /// Active profile name, when running in profile-managed mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Summary of one saved profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileInfoView {
+    /// Profile name.
+    pub name: String,
+    /// True when this is the active profile.
+    pub active: bool,
+    /// True when this profile holds a saved node registration.
+    pub registered: bool,
+    /// NodeId hex when registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Assigned node name when registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    /// Network metadata when registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
+}
+
+/// Saved profiles and the active profile of a state directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileListView {
+    /// Name of the active profile.
+    pub active: String,
+    /// All saved profiles sorted by name.
+    pub profiles: Vec<ProfileInfoView>,
+    /// Error from the last failed profile switch (after rollback), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
 }
 
 /// Whether this machine's traffic goes through an exit node.
@@ -1046,6 +1081,7 @@ pub fn status_view(
         settings: None,
         peer_relay: None,
         exit_node: None,
+        profile: None,
     }
 }
 

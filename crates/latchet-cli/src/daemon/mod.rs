@@ -106,6 +106,8 @@ pub struct UpOptions {
     pub ephemeral: bool,
     /// Directory that holds the socket and, unless ephemeral, the node state.
     pub state_dir: PathBuf,
+    /// Optional profile name selected via `--profile`.
+    pub profile: Option<String>,
     /// Print one JSON object per event line instead of human output.
     pub json: bool,
     /// Run as a public ingress gateway for the entries of the network map.
@@ -247,45 +249,122 @@ enum SessionEnd {
     Restart(Restart),
 }
 
-/// What a restart for a changed setting must remember.
-struct Restart {
-    /// The preferences from before the change, to go back to if the new start
-    /// fails.
-    previous: latchet_core::state::NodePreferences,
-    /// The change asked for TUN mode, so a start without the device fails.
-    require_tun: bool,
+/// What an in-process restart must remember in case the new start fails.
+enum Restart {
+    /// `latchet set` saved a change that needs a new start.
+    Settings {
+        /// The preferences from before the change, to go back to if the new start
+        /// fails.
+        previous: latchet_core::state::NodePreferences,
+        /// The change asked for TUN mode, so a start without the device fails.
+        require_tun: bool,
+    },
+    /// `latchet switch` asked to switch to another saved profile.
+    Profile {
+        /// Profile that was running before the switch, restored on failure.
+        previous_profile: String,
+        /// Profile requested by the switch.
+        target_profile: String,
+    },
 }
 
 /// Runs the daemon until it is stopped.
 ///
-/// A saved setting that only takes effect at start (TUN, gateway, local proxy)
-/// starts the node again inside this process, so the privileges the service
-/// was given stay. When that start fails, the settings from before the change
-/// are saved again and the node starts with them; `latchet set` then reports
-/// why the change did not take.
+/// A saved setting that only takes effect at start (TUN, gateway, local proxy),
+/// or a profile switch (`latchet switch`), starts the node again inside this
+/// process, so the privileges the service was given stay. When that start
+/// fails, the settings or active profile from before the change are restored
+/// and the node starts with them; the CLI then reports why the change did not
+/// take.
 pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
-    let location = StateLocation::directory(options.state_dir.clone());
+    let mut active_profile = if options.ephemeral {
+        String::from(crate::profiles::DEFAULT_PROFILE)
+    } else if let Some(name) = &options.profile {
+        crate::profiles::ensure_profile_dir(&options.state_dir, name)?;
+        crate::profiles::set_active_profile(&options.state_dir, name)?;
+        name.clone()
+    } else {
+        crate::profiles::active_profile_name(&options.state_dir)?
+    };
     let mut secret_sync = None;
-    let mut fallback = None;
+    let mut fallback: Option<Restart> = None;
     let mut failed_change = None;
+    let mut failed_switch = None;
     let mut require_tun = false;
     loop {
+        let node_state_dir = if options.ephemeral {
+            options.state_dir.clone()
+        } else {
+            crate::profiles::profile_dir(&options.state_dir, &active_profile)?
+        };
         let required = std::mem::take(&mut require_tun);
-        match run_session(options, failed_change.take(), required, &mut secret_sync).await {
+        match run_session(
+            options,
+            &active_profile,
+            &node_state_dir,
+            failed_change.take(),
+            failed_switch.take(),
+            required,
+            &mut secret_sync,
+        )
+        .await
+        {
             Ok(SessionEnd::Stopped) => return Ok(()),
-            Ok(SessionEnd::Restart(restart)) => {
-                require_tun = restart.require_tun;
-                fallback = Some(restart.previous);
-            }
-            Err(error) => {
-                let Some(previous) = fallback.take() else {
-                    return Err(error);
-                };
-                tracing::warn!(error = %error.message, "the changed settings did not start; going back");
-                let tried = latchet_core::state::load_preferences(&location)?;
-                latchet_core::state::save_preferences(&location, &previous)?;
-                failed_change = Some(permission_hint(error, &previous, &tried));
-            }
+            Ok(SessionEnd::Restart(restart)) => match restart {
+                Restart::Settings {
+                    previous,
+                    require_tun: req,
+                } => {
+                    require_tun = req;
+                    fallback = Some(Restart::Settings {
+                        previous,
+                        require_tun: req,
+                    });
+                }
+                Restart::Profile {
+                    previous_profile,
+                    target_profile,
+                } => {
+                    active_profile = target_profile.clone();
+                    fallback = Some(Restart::Profile {
+                        previous_profile,
+                        target_profile,
+                    });
+                }
+            },
+            Err(error) => match fallback.take() {
+                None => return Err(error),
+                Some(Restart::Settings { previous, .. }) => {
+                    tracing::warn!(error = %error.message, "the changed settings did not start; going back");
+                    let location = StateLocation::directory(node_state_dir);
+                    let tried = latchet_core::state::load_preferences(&location)?;
+                    latchet_core::state::save_preferences(&location, &previous)?;
+                    failed_change = Some(permission_hint(error, &previous, &tried));
+                }
+                Some(Restart::Profile {
+                    previous_profile,
+                    target_profile,
+                }) => {
+                    tracing::warn!(
+                        target = %target_profile,
+                        previous = %previous_profile,
+                        error = %error.message,
+                        "profile switch failed; restoring previous profile"
+                    );
+                    crate::profiles::set_active_profile(&options.state_dir, &previous_profile)?;
+                    active_profile = previous_profile.clone();
+                    failed_switch = Some(
+                        ErrorObject::new(
+                            error.code,
+                            format!(
+                                "Could not switch to profile {target_profile}: {} Restored profile {previous_profile}.",
+                                error.message
+                            ),
+                        )
+                        .with_hint(error.hint),
+                    );
+                }
+            },
         }
     }
 }
@@ -360,7 +439,10 @@ type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
 
 async fn run_session(
     options: &UpOptions,
+    active_profile: &str,
+    node_state_dir: &Path,
     failed_change: Option<ErrorObject>,
+    failed_switch: Option<ErrorObject>,
     require_tun: bool,
     secret_sync: &mut Option<SecretSync>,
 ) -> Result<SessionEnd, ErrorObject> {
@@ -383,31 +465,47 @@ async fn run_session(
     };
     let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
     let declared = settings::startup_declarations(options, &initial_desired);
-    let state_dir = options.state_dir.clone();
-    if protocol::Client::connect(&state_dir).await.is_ok() {
+    let root_state_dir = options.state_dir.clone();
+    let state_dir = node_state_dir.to_path_buf();
+    if protocol::Client::connect(&root_state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
     }
     #[cfg(feature = "test-panic")]
-    tokio::spawn(test_panic::watch(state_dir.clone()));
+    tokio::spawn(test_panic::watch(root_state_dir.clone()));
     // Before any socket exists: a daemon that cannot mark must not start, or its
     // traffic would loop into the tunnel the operator is about to build.
     if let Some(mark) = options.bypass_mark {
         latchet_core::egress::set_bypass_mark(mark)
             .map_err(|error| bypass_mark_error(mark, &error))?;
     }
-    latchet_core::sys::create_private_dir(&state_dir).map_err(|error| {
+    latchet_core::sys::create_private_dir(&root_state_dir).map_err(|error| {
         let err = ErrorObject::new(
             ErrorCode::IoError,
             format!(
                 "The state directory {} could not be created: {error}.",
-                state_dir.display()
+                root_state_dir.display()
             ),
         );
-        match crate::sys::tun::state_dir_permission_hint(&state_dir, &error) {
+        match crate::sys::tun::state_dir_permission_hint(&root_state_dir, &error) {
             Some(hint) => err.with_hint(hint),
             None => err,
         }
     })?;
+    if !options.ephemeral && state_dir != root_state_dir {
+        latchet_core::sys::create_private_dir(&state_dir).map_err(|error| {
+            let err = ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "The profile directory {} could not be created: {error}.",
+                    state_dir.display()
+                ),
+            );
+            match crate::sys::tun::state_dir_permission_hint(&root_state_dir, &error) {
+                Some(hint) => err.with_hint(hint),
+                None => err,
+            }
+        })?;
+    }
 
     // Keep the SDK out from the first state read through logout. CLI probes
     // use shared locks too, so they still recognize only an SDK as exclusive.
@@ -419,7 +517,7 @@ async fn run_session(
             .write(true)
             .create(true)
             .truncate(false)
-            .open(state_dir.join(latchet_core::state::SDK_LOCK_FILE))
+            .open(root_state_dir.join(latchet_core::state::SDK_LOCK_FILE))
             .map_err(|error| {
                 ErrorObject::new(
                     ErrorCode::IoError,
@@ -453,7 +551,7 @@ async fn run_session(
     let mut saved = if options.ephemeral {
         latchet_core::state::NodePreferences::default()
     } else {
-        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
+        latchet_core::state::load_preferences(&StateLocation::directory(state_dir.clone()))
             .map_err(|error| {
                 let kind = if error.code == ErrorCode::PermissionDenied
                     || error.message.contains("Permission denied")
@@ -464,7 +562,7 @@ async fn run_session(
                     std::io::ErrorKind::Other
                 };
                 match crate::sys::tun::state_dir_permission_hint(
-                    &options.state_dir,
+                    &root_state_dir,
                     &std::io::Error::from(kind),
                 ) {
                     Some(hint) => error.with_hint(hint),
@@ -482,7 +580,7 @@ async fn run_session(
         if !options.ephemeral && !saved.exit_node {
             saved.exit_node = true;
             latchet_core::state::save_preferences(
-                &StateLocation::directory(options.state_dir.clone()),
+                &StateLocation::directory(state_dir.clone()),
                 &saved,
             )?;
         }
@@ -502,22 +600,23 @@ async fn run_session(
         None => None,
     };
 
-    if let Some(limit) = socket::path_over_limit(&state_dir) {
+    if let Some(limit) = socket::path_over_limit(&root_state_dir) {
         return Err(protocol::path_too_long_error(
             ErrorCode::InvalidArgument,
-            &state_dir,
+            &root_state_dir,
             limit,
         ));
     }
-    let listener = socket::Listener::bind(&state_dir).map_err(|error| bind_error(&error))?;
+    let listener = socket::Listener::bind(&root_state_dir).map_err(|error| bind_error(&error))?;
     if !options.ephemeral {
-        access::remove_leftovers(&state_dir).await;
+        access::remove_leftovers(&root_state_dir).await;
     }
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let waiting = WaitingStatus::new(
-        state_dir.clone(),
+        root_state_dir.clone(),
+        (!options.ephemeral).then(|| active_profile.to_owned()),
         socket_address.clone(),
         started_unix,
         shutdown_tx.clone(),
@@ -744,7 +843,7 @@ async fn run_session(
         &node,
         tun_settings,
         local_addr,
-        (!options.ephemeral).then(|| state_dir.clone()),
+        (!options.ephemeral).then(|| root_state_dir.clone()),
         Arc::clone(&bus),
         options.json,
     )
@@ -776,7 +875,9 @@ async fn run_session(
         inner: Arc::new(StateInner {
             node: node.clone(),
             peer_relay_host,
+            root_state_dir: root_state_dir.clone(),
             state_dir: state_dir.clone(),
+            profile: active_profile.to_owned(),
             socket_address,
             started_unix,
             publications: Mutex::new(Publications::default()),
@@ -791,6 +892,7 @@ async fn run_session(
             declared: Mutex::new(declared),
             restart: Mutex::new(None),
             setting_error: Mutex::new(failed_change),
+            switch_error: Mutex::new(failed_switch),
         }),
         shutdown: shutdown_tx.clone(),
     };
@@ -1378,6 +1480,7 @@ fn spawn_status_sync(
 #[derive(Clone)]
 struct WaitingStatus {
     state_dir: PathBuf,
+    profile: Option<String>,
     socket_address: String,
     started_unix: u64,
     shutdown: watch::Sender<bool>,
@@ -1389,12 +1492,14 @@ struct WaitingStatus {
 impl WaitingStatus {
     fn new(
         state_dir: PathBuf,
+        profile: Option<String>,
         socket_address: String,
         started_unix: u64,
         shutdown: watch::Sender<bool>,
     ) -> Self {
         Self {
             state_dir,
+            profile,
             socket_address,
             started_unix,
             shutdown,
@@ -1457,6 +1562,7 @@ impl WaitingStatus {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            profile: self.profile.clone(),
         }
     }
 
@@ -1935,7 +2041,12 @@ pub struct DaemonState {
 struct StateInner {
     node: Node,
     peer_relay_host: Arc<crate::peer_relay::DaemonPeerRelayHost>,
+    /// Root daemon state directory holding `daemon.sock`, `active-profile`, and `profiles/`.
+    root_state_dir: PathBuf,
+    /// Active profile's state directory holding `node.key`, `state.json`, `node-config.json`, etc.
     state_dir: PathBuf,
+    /// Name of the active profile.
+    profile: String,
     socket_address: String,
     started_unix: u64,
     publications: Mutex<Publications>,
@@ -1953,11 +2064,12 @@ struct StateInner {
     forward_bind: std::net::IpAddr,
     /// Settings the start command or the config file declares.
     declared: Mutex<Vec<String>>,
-    /// Set when `latchet set` saved a change that needs a new start: the
-    /// preferences from before it.
+    /// Set when `latchet set` or `latchet switch` triggers an in-process restart.
     restart: Mutex<Option<Restart>>,
-    /// Why the last change could not be applied.
+    /// Why the last setting change could not be applied.
     setting_error: Mutex<Option<ErrorObject>>,
+    /// Why the last profile switch could not be applied (after rollback).
+    switch_error: Mutex<Option<ErrorObject>>,
 }
 
 impl DaemonState {
@@ -1966,7 +2078,7 @@ impl DaemonState {
             let publications = self.inner.publications.lock().expect("publications");
             status_view(
                 &self.inner.node,
-                &self.inner.state_dir,
+                &self.inner.root_state_dir,
                 &self.inner.socket_address,
                 &publications,
                 self.inner.access.tun_view().as_ref(),
@@ -1978,6 +2090,7 @@ impl DaemonState {
         view.settings = self.settings_view().ok();
         view.peer_relay =
             view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
+        view.profile = self.inner.persist.then(|| self.inner.profile.clone());
         view
     }
 
@@ -2387,6 +2500,23 @@ impl DaemonState {
                 self.request_access(params).await
             }
             Method::ListAccessRequests => self.list_access_requests().await,
+            Method::ProfileList => {
+                let err = self
+                    .inner
+                    .switch_error
+                    .lock()
+                    .expect("switch error")
+                    .clone();
+                value(crate::profiles::list_profiles(
+                    &self.inner.root_state_dir,
+                    self.inner.persist.then_some(self.inner.profile.as_str()),
+                    err,
+                )?)
+            }
+            Method::ProfileSwitch => {
+                let params: ProfileSwitchParams = decode(params)?;
+                self.profile_switch(params)
+            }
         }
     }
 
@@ -3308,7 +3438,7 @@ impl DaemonState {
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
-        *self.inner.restart.lock().expect("restart") = Some(Restart {
+        *self.inner.restart.lock().expect("restart") = Some(Restart::Settings {
             previous: before,
             require_tun,
         });
@@ -3385,6 +3515,53 @@ impl DaemonState {
             fake_ip,
             &route_views(&self.inner.node),
         )
+    }
+
+    /// Switches the running daemon to another saved profile in-process.
+    fn profile_switch(&self, params: ProfileSwitchParams) -> Result<Value, ErrorObject> {
+        crate::profiles::validate_name(&params.name)?;
+        if !self.inner.persist {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "A temporary node cannot switch profiles.",
+            )
+            .with_hint("Start the daemon without --ephemeral to use named profiles."));
+        }
+        crate::profiles::migrate_legacy_if_needed(&self.inner.root_state_dir)?;
+        if !crate::profiles::profile_exists(&self.inner.root_state_dir, &params.name)? {
+            return Err(ErrorObject::new(
+                ErrorCode::NotFound,
+                format!("Profile {:?} does not exist.", params.name),
+            )
+            .with_hint(format!(
+                "Run latchet login --profile {} or latchet profile add {} first.",
+                params.name, params.name
+            )));
+        }
+        if params.name == self.inner.profile {
+            *self.inner.switch_error.lock().expect("switch error") = None;
+            return value(json!({
+                "profile": params.name,
+                "switched": false,
+                "restart": false,
+            }));
+        }
+        crate::profiles::set_active_profile(&self.inner.root_state_dir, &params.name)?;
+        *self.inner.restart.lock().expect("restart") = Some(Restart::Profile {
+            previous_profile: self.inner.profile.clone(),
+            target_profile: params.name.clone(),
+        });
+        *self.inner.switch_error.lock().expect("switch error") = None;
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+            let _ = shutdown.send(true);
+        });
+        value(json!({
+            "profile": params.name,
+            "switched": true,
+            "restart": true,
+        }))
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
@@ -3866,6 +4043,12 @@ struct DownParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProfileSwitchParams {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DialCheckParams {
     node: String,
     port: u16,
@@ -4202,6 +4385,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            profile: None,
         };
         let state_dir = Path::new("/tmp/state");
         let unjoined = started_lines(&status, state_dir);
@@ -4325,6 +4509,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let waiting = WaitingStatus::new(
             PathBuf::from("/tmp/latchet-test"),
+            Some(String::from("default")),
             String::from("/tmp/latchet-test/daemon.sock"),
             1,
             shutdown_tx,
@@ -4387,6 +4572,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let waiting = WaitingStatus::new(
             PathBuf::from("/tmp/latchet-test"),
+            Some(String::from("default")),
             String::from("/tmp/latchet-test/daemon.sock"),
             1,
             shutdown_tx,

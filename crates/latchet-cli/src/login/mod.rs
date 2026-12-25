@@ -570,18 +570,32 @@ pub async fn login_command(
             naming::login_base()
         ))
     })?;
-    refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
+    let target_profile = args.profile.clone();
+    if let Some(profile) = &target_profile {
+        crate::profiles::validate_name(profile)?;
+    }
+    let daemon_running_other_profile =
+        refuse_if_already_a_node(&state_dir, target_profile.as_deref(), args.ephemeral).await?;
     let installed_service = if env_file.is_none() && !args.ephemeral {
         sys::state_dir::installed_service_for(&state_dir)
     } else {
         None
+    };
+    let check_node_dir = if args.ephemeral {
+        state_dir.clone()
+    } else if let Some(profile) = &target_profile {
+        crate::profiles::profile_dir(&state_dir, profile)?
+    } else {
+        crate::profiles::active_profile_dir(&state_dir)
+            .map(|(_, dir)| dir)
+            .unwrap_or_else(|_| state_dir.clone())
     };
     if env_file.is_none()
         && installed_service.is_none()
         && !args.ephemeral
         && !args.tun
         && args.local_proxy.is_none()
-        && !state_dir.join(state::NODE_CONFIG_FILE).exists()
+        && !check_node_dir.join(state::NODE_CONFIG_FILE).exists()
         && sys::uninstall::is_elevated()
     {
         args.tun = true;
@@ -591,7 +605,7 @@ pub async fn login_command(
         let saved = if args.ephemeral {
             state::NodePreferences::default()
         } else {
-            state::load_preferences(&StateLocation::directory(state_dir.clone()))?
+            state::load_preferences(&StateLocation::directory(check_node_dir.clone()))?
         };
         if !saved.tun {
             return Err(crate::daemon::settings::exit_node_needs_tun());
@@ -697,9 +711,23 @@ pub async fn login_command(
         })?;
         return Ok(ExitCode::SUCCESS);
     }
+    if daemon_running_other_profile {
+        let profile = target_profile
+            .as_deref()
+            .unwrap_or(crate::profiles::DEFAULT_PROFILE);
+        return register_inactive_profile(args, state_dir, profile, grant, name, json_output).await;
+    }
     if let Some(scope) = installed_service {
-        return register_for_installed_service(scope, args, state_dir, grant, name, json_output)
-            .await;
+        return register_for_installed_service(
+            scope,
+            args,
+            state_dir,
+            target_profile.as_deref(),
+            grant,
+            name,
+            json_output,
+        )
+        .await;
     }
     args.name = Some(name);
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
@@ -740,6 +768,109 @@ fn ensure_state_dir_writable(state_dir: &Path) -> Result<(), ErrorObject> {
     }
 }
 
+/// Registers a named profile in `<state_dir>/profiles/<profile>/` while a
+/// daemon is already running another profile, without disturbing the running
+/// daemon.
+async fn register_inactive_profile(
+    args: UpArgs,
+    root_state_dir: PathBuf,
+    profile: &str,
+    grant: Grant,
+    name: String,
+    json_output: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let parsed_name = NodeName::parse(&name).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::InvalidName,
+            "The chosen node name is not a valid node name.",
+        )
+        .with_hint("Pass --name with lowercase letters, digits and hyphens.")
+    })?;
+    let credential = JoinCredential::parse(&grant.join_key).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidJoinToken,
+            format!("The sign-in server returned an unusable join key: {error}."),
+        )
+        .with_hint("Run latchet login again.")
+    })?;
+    let profile_dir = crate::profiles::ensure_profile_dir(&root_state_dir, profile)?;
+    let location = StateLocation::directory(profile_dir.clone());
+    save_login_preferences(&location, &args)?;
+    let config = NodeConfig::new(location)
+        .with_daemon(true)
+        .with_join(credential)
+        .with_name(parsed_name)
+        .with_router(args.router);
+    let node = Node::start(config).await?;
+    let assigned_name = node
+        .name()
+        .map(|value| value.as_str().to_owned())
+        .unwrap_or(name);
+    let _ = node.shutdown().await;
+    if !profile_dir.join(naming::STATE_FILE).exists() {
+        return Err(ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "Node registration succeeded, but state.json was not written to {}.",
+                profile_dir.display()
+            ),
+        )
+        .with_hint("Check permissions and free disk space, then run latchet login again."));
+    }
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "login": "saved",
+                "profile": profile,
+                "network": grant.network,
+                "node": assigned_name,
+                "state_dir": profile_dir.display().to_string(),
+                "active": false,
+            })
+        );
+    } else {
+        println!(
+            "Saved profile {profile} for {assigned_name} in {}.",
+            profile_dir.display()
+        );
+        println!("Switch to it with: latchet switch {profile}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn save_login_preferences(location: &StateLocation, args: &UpArgs) -> Result<(), ErrorObject> {
+    if args.router
+        || args.tun
+        || args.exit_node
+        || args.gateway
+        || args.local_proxy.is_some()
+        || args.relay.is_some()
+    {
+        let mut preferences = state::load_preferences(location)?;
+        if args.router {
+            preferences.router = true;
+        }
+        if args.tun {
+            preferences.tun = true;
+        }
+        if args.exit_node {
+            preferences.exit_node = true;
+        }
+        if args.gateway {
+            preferences.gateway = true;
+        }
+        if let Some(addr) = args.local_proxy {
+            preferences.local_proxy = Some(addr);
+        }
+        if let Some(relay) = args.relay {
+            preferences.relay = Some(matches!(relay, crate::cli::RelayMode::On));
+        }
+        state::save_preferences(location, &preferences)?;
+    }
+    Ok(())
+}
+
 /// Registers the node in `state_dir` for an installed system or per-user
 /// service, shuts down the temporary registration connection without logging
 /// out, and starts (or prompts to start) the service.
@@ -747,6 +878,7 @@ async fn register_for_installed_service(
     scope: InstalledScope,
     args: UpArgs,
     state_dir: PathBuf,
+    profile: Option<&str>,
     grant: Grant,
     name: String,
     json_output: bool,
@@ -778,35 +910,17 @@ async fn register_for_installed_service(
             )
         }
     })?;
-    let location = StateLocation::directory(state_dir.clone());
-    if args.router
-        || args.tun
-        || args.exit_node
-        || args.gateway
-        || args.local_proxy.is_some()
-        || args.relay.is_some()
-    {
-        let mut preferences = state::load_preferences(&location)?;
-        if args.router {
-            preferences.router = true;
-        }
-        if args.tun {
-            preferences.tun = true;
-        }
-        if args.exit_node {
-            preferences.exit_node = true;
-        }
-        if args.gateway {
-            preferences.gateway = true;
-        }
-        if let Some(addr) = args.local_proxy {
-            preferences.local_proxy = Some(addr);
-        }
-        if let Some(relay) = args.relay {
-            preferences.relay = Some(matches!(relay, crate::cli::RelayMode::On));
-        }
-        state::save_preferences(&location, &preferences)?;
-    }
+    let node_state_dir = if let Some(profile_name) = profile {
+        let dir = crate::profiles::ensure_profile_dir(&state_dir, profile_name)?;
+        crate::profiles::set_active_profile(&state_dir, profile_name)?;
+        dir
+    } else {
+        crate::profiles::active_profile_dir(&state_dir)
+            .map(|(_, dir)| dir)
+            .unwrap_or_else(|_| state_dir.clone())
+    };
+    let location = StateLocation::directory(node_state_dir.clone());
+    save_login_preferences(&location, &args)?;
 
     let config = NodeConfig::new(location)
         .with_daemon(true)
@@ -821,12 +935,12 @@ async fn register_for_installed_service(
         .unwrap_or(name);
     let _ = node.shutdown().await;
 
-    if !sys::state_dir::has_registration(&state_dir) {
+    if !node_state_dir.join(naming::STATE_FILE).exists() {
         return Err(ErrorObject::new(
             ErrorCode::IoError,
             format!(
                 "Node registration succeeded, but state.json was not written to {}.",
-                state_dir.display()
+                node_state_dir.display()
             ),
         )
         .with_hint("Check permissions and free disk space, then run latchet login again."));
@@ -912,44 +1026,68 @@ fn service_saved_json(
     value
 }
 
-/// Stops early when this machine is already a live node, so nobody signs in
-/// for nothing. A running daemon whose membership already ended (`node_removed`
-/// or `node_expired`) is stopped and its dead identity cleared so re-login can
-/// proceed without manual cleanup.
-async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(), ErrorObject> {
+/// Stops early when this machine (or the requested profile) is already a live
+/// node, so nobody signs in for nothing. Returns `Ok(true)` when a daemon is
+/// currently running a different profile so the caller can enroll the new
+/// profile in the background without stopping the active daemon.
+async fn refuse_if_already_a_node(
+    state_dir: &Path,
+    target_profile: Option<&str>,
+    ephemeral: bool,
+) -> Result<bool, ErrorObject> {
+    let mut running_other_profile = false;
     match protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({})).await {
         Ok(status) => {
-            let ended = status.control.state == "failed"
-                && matches!(
-                    status.control.code.as_deref(),
-                    Some("node_removed" | "node_expired")
-                );
-            if ended {
-                let _ = protocol::call_once(state_dir, Method::Down, json!({})).await;
-                for _ in 0..30 {
-                    if protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
+            let active_profile = status
+                .profile
+                .as_deref()
+                .unwrap_or(crate::profiles::DEFAULT_PROFILE);
+            if let Some(requested) = target_profile {
+                if requested != active_profile {
+                    running_other_profile = true;
+                }
+            }
+            if !running_other_profile {
+                let ended = status.control.state == "failed"
+                    && matches!(
+                        status.control.code.as_deref(),
+                        Some("node_removed" | "node_expired")
+                    );
+                if ended {
+                    let _ = protocol::call_once(state_dir, Method::Down, json!({})).await;
+                    for _ in 0..30 {
+                        if protocol::call_typed_once::<StatusView>(
+                            state_dir,
+                            Method::Status,
+                            json!({}),
+                        )
                         .await
                         .is_err()
-                    {
-                        break;
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if !ephemeral {
-                    if let Ok(node_id) = latchet_proto::identity::NodeId::from_hex(&status.node) {
-                        let _ = latchet_core::state::clear_identity_if_matches(
-                            &latchet_core::state::StateLocation::directory(state_dir.to_path_buf()),
-                            node_id,
-                        );
+                    if !ephemeral {
+                        let node_dir = crate::profiles::active_profile_dir_best_effort(state_dir);
+                        if let Ok(node_id) = latchet_proto::identity::NodeId::from_hex(&status.node)
+                        {
+                            let _ = latchet_core::state::clear_identity_if_matches(
+                                &latchet_core::state::StateLocation::directory(node_dir),
+                                node_id,
+                            );
+                        }
                     }
+                    return Ok(false);
                 }
-                return Ok(());
+                return Err(ErrorObject::new(
+                    ErrorCode::AlreadyRunning,
+                    "This machine is already a node.",
+                )
+                .with_hint(
+                    "To sign in as a new node, run latchet logout first, or pass --profile NAME to add a named profile.",
+                ));
             }
-            return Err(ErrorObject::new(
-                ErrorCode::AlreadyRunning,
-                "This machine is already a node.",
-            )
-            .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));
         }
         Err(error) if error.code == ErrorCode::PermissionDenied => {
             return Err(login_permission_error(state_dir));
@@ -957,28 +1095,43 @@ async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(
         Err(_) => {}
     }
     if !ephemeral {
-        if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
-            return Err(protocol::sdk_process_running_error(
-                state_dir,
-                &sdk,
-                protocol::SdkCliAction::Login,
-            ));
-        }
-        match sys::state_dir::registration_state(state_dir) {
-            Some(true) => {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "This machine is already a node.",
-                )
-                .with_hint(
-                    "To sign in as a new node, run latchet logout first, then latchet login.",
+        if !running_other_profile {
+            if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+                return Err(protocol::sdk_process_running_error(
+                    state_dir,
+                    &sdk,
+                    protocol::SdkCliAction::Login,
                 ));
             }
-            None => return Err(login_permission_error(state_dir)),
-            Some(false) => {}
+        }
+        if let Some(requested) = target_profile {
+            let dir = crate::profiles::profile_dir(state_dir, requested)?;
+            if dir.join(naming::STATE_FILE).exists() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Profile {requested:?} is already registered."),
+                )
+                .with_hint(format!(
+                    "Run latchet switch {requested} to use it, or latchet profile remove {requested} first."
+                )));
+            }
+        } else {
+            match sys::state_dir::registration_state(state_dir) {
+                Some(true) => {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        "This machine is already a node.",
+                    )
+                    .with_hint(
+                        "To sign in as a new node, run latchet logout first, or pass --profile NAME to add a named profile.",
+                    ));
+                }
+                None => return Err(login_permission_error(state_dir)),
+                Some(false) => {}
+            }
         }
     }
-    Ok(())
+    Ok(running_other_profile)
 }
 
 #[cfg(test)]
@@ -1315,6 +1468,7 @@ mod tests {
     #[tokio::test]
     async fn login_rejects_unknown_kind_with_hint() {
         let args = UpArgs {
+            profile: None,
             name: None,
             tun: false,
             dns: None,

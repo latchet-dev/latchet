@@ -341,7 +341,8 @@ pub struct InstalledDaemon {
 ///
 /// Returns `None` when the caller lacks permission to inspect `dir`.
 pub fn registration_state(dir: &Path) -> Option<bool> {
-    match std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)) {
+    let profile_dir = crate::profiles::active_profile_dir_best_effort(dir);
+    match std::fs::symlink_metadata(profile_dir.join(latchet_proto::naming::STATE_FILE)) {
         Ok(_) => Some(true),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
         Err(_) => Some(false),
@@ -688,13 +689,16 @@ pub fn has_daemon_socket(dir: &Path) -> bool {
 /// True when `dir` holds a node registration, which is what makes the machine a
 /// node. A node key alone is what a start that never joined leaves behind.
 pub fn has_registration(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    let profile_dir = crate::profiles::active_profile_dir_best_effort(dir);
+    std::fs::symlink_metadata(profile_dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
 }
 
 /// True when `dir` holds a saved node registration or identity key.
 pub fn has_saved_state(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
-        || std::fs::symlink_metadata(dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
+    let profile_dir = crate::profiles::active_profile_dir_best_effort(dir);
+    std::fs::symlink_metadata(profile_dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+        || std::fs::symlink_metadata(profile_dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
+        || crate::profiles::has_profiles_dir(dir)
 }
 
 /// Resolves the state directory for a client command.

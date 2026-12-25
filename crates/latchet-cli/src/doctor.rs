@@ -2719,6 +2719,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            profile: None,
         }
     }
 
