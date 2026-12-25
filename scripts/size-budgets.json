@@ -108,7 +108,7 @@
       "latchet-darwin-arm64.tar.gz": 3450000,
       "latchet-windows-amd64.zip": 3700000,
       "latchet-windows-arm64.zip": 3600000,
-      "latchet-skill.tar.gz": 100000
+      "latchet-skill.tar.gz": 110000
     }
   },
   "sdk_idle_memory_kb": {

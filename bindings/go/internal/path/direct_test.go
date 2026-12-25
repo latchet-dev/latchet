@@ -1,12 +1,16 @@
 package path
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
+	"latchet.dev/latchet/internal/identity"
 	"latchet.dev/latchet/internal/wire"
 )
 
@@ -260,5 +264,251 @@ func TestLANAddressIsPublishedNextToManyContainerNetworks(t *testing.T) {
 	kept := boundCandidates(all, addrHints{outgoing: []netip.Addr{lan}})
 	if len(kept) != maxCandidates || kept[0].Addr.Addr() != lan {
 		t.Fatalf("published %v", kept)
+	}
+}
+
+func TestHostDiffersIgnoresUnroutedAddressChurn(t *testing.T) {
+	relay := netip.MustParseAddrPort("203.0.113.250:7301")
+	other := netip.MustParseAddrPort("203.0.113.251:7301")
+	lan := netip.MustParseAddr("192.0.2.10")
+	bridge := netip.MustParseAddr("172.18.0.1")
+	cell := netip.MustParseAddr("198.51.100.7")
+	lanV6 := netip.MustParseAddr("2001:db8::10")
+
+	snap := func(addrs []netip.Addr, routes map[netip.AddrPort]netip.Addr, outgoing []netip.Addr) *host {
+		return &host{
+			addrs:  addrs,
+			hints:  addrHints{outgoing: outgoing},
+			routes: routes,
+		}
+	}
+
+	before := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan})
+	if before.differs(before) {
+		t.Fatal("identical host snapshot reported a network change")
+	}
+
+	// Creating or removing a container bridge does not change relay or default routes.
+	withBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan})
+	if before.differs(withBridge) {
+		t.Fatal("adding an unrouted bridge address counted as a network change")
+	}
+	if withBridge.differs(before) {
+		t.Fatal("removing an unrouted bridge address counted as a network change")
+	}
+
+	// TCP-only relays (no UDP routes) with a stable default route.
+	tcpOnly := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})
+	tcpOnlyBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})
+	if tcpOnly.differs(tcpOnlyBridge) || tcpOnlyBridge.differs(tcpOnly) {
+		t.Fatal("bridge churn with TCP-only relays counted as a network change")
+	}
+
+	// Air-gapped LAN with a UDP relay and no default route.
+	airgapped := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)
+	airgappedBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)
+	if airgapped.differs(airgappedBridge) || airgappedBridge.differs(airgapped) {
+		t.Fatal("bridge churn on an air-gapped LAN with a routed relay counted as a network change")
+	}
+
+	// Default outgoing changes count as a network change.
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{cell})) {
+		t.Fatal("changing default outgoing address was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)) {
+		t.Fatal("losing default outgoing route was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan, lanV6}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan, lanV6})) {
+		t.Fatal("gaining default IPv6 outgoing route was not detected")
+	}
+
+	// Relay route changes count as a network change.
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: cell}, []netip.Addr{lan})) {
+		t.Fatal("relay route switching source address was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: {}}, []netip.Addr{lan})) {
+		t.Fatal("losing route to relay was not detected")
+	}
+
+	// Without any default route or routed common relay, adding a bridge does not
+	// trigger a change, while losing an address or coming online does.
+	unrouted := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, nil)
+	if unrouted.differs(snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{}, nil)) {
+		t.Fatal("adding a bridge without routes counted as a network change")
+	}
+	if !unrouted.differs(snap([]netip.Addr{cell}, map[netip.AddrPort]netip.Addr{}, nil)) {
+		t.Fatal("losing the only host address without routes was not detected")
+	}
+	offline := snap(nil, map[netip.AddrPort]netip.Addr{}, nil)
+	if !offline.differs(unrouted) {
+		t.Fatal("coming online from no addresses was not detected")
+	}
+
+	// Relays that appear or disappear with a map are not a network change.
+	if before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan, other: cell}, []netip.Addr{lan})) {
+		t.Fatal("adding a relay to the map counted as a network change")
+	}
+	if before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})) {
+		t.Fatal("removing a relay from the map counted as a network change")
+	}
+}
+
+func TestDirectPathSurvivesBridgeChurn(t *testing.T) {
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	selfID, err := identity.New(newParty().key)
+	if err != nil {
+		t.Fatalf("new identity: %v", err)
+	}
+	remote := newParty()
+	relayAddr := netip.MustParseAddrPort("127.0.0.1:7301")
+	lan := netip.MustParseAddr("192.0.2.10")
+	bridge := netip.MustParseAddr("172.18.0.1")
+	cell := netip.MustParseAddr("198.51.100.7")
+
+	step := 0
+	ctx, stop := context.WithCancel(context.Background())
+	l := &Layer{
+		config:       Config{Identity: selfID},
+		udp:          udp,
+		port:         uint16(udp.LocalAddr().(*net.UDPAddr).Port),
+		ctx:          ctx,
+		stop:         stop,
+		wake:         make(chan struct{}, 1),
+		direct:       newDirect(selfID.ID, selfID.Sign),
+		peers:        map[wire.NodeID]*peer{},
+		byAddr:       map[netip.AddrPort]*peer{},
+		relays:       map[string]*relayClient{},
+		relaySources: map[netip.AddrPort]string{},
+		observed:     map[string]netip.AddrPort{},
+		readHost: func(relays []netip.AddrPort, _ netip.Addr) (*host, bool) {
+			cur := step
+			step++
+			routes := func(src netip.Addr) map[netip.AddrPort]netip.Addr {
+				m := make(map[netip.AddrPort]netip.Addr, len(relays))
+				for _, r := range relays {
+					m[r] = src
+				}
+				return m
+			}
+			switch cur {
+			case 0:
+				return &host{addrs: []netip.Addr{lan}, hints: addrHints{outgoing: []netip.Addr{lan}}, routes: routes(lan)}, true
+			case 1:
+				return &host{addrs: []netip.Addr{bridge, lan}, hints: addrHints{outgoing: []netip.Addr{lan}}, routes: routes(lan)}, true
+			case 2:
+				return &host{addrs: []netip.Addr{lan}, hints: addrHints{outgoing: []netip.Addr{lan}}, routes: routes(lan)}, true
+			default:
+				return &host{addrs: []netip.Addr{cell}, hints: addrHints{outgoing: []netip.Addr{cell}}, routes: routes(cell)}, true
+			}
+		},
+		routeSource: func(_ netip.AddrPort) netip.Addr {
+			if step <= 3 {
+				return lan
+			}
+			return cell
+		},
+	}
+	l.socket.init(udp)
+	defer l.Close()
+
+	l.Update(&wire.Netmap{
+		Self: selfID.ID,
+		Relays: []wire.Relay{{
+			ID:  "r1",
+			UDP: []netip.AddrPort{relayAddr},
+		}},
+		Peers: []wire.Peer{{
+			Key:       remote.id,
+			HomeRelay: "r1",
+			Endpoints: []wire.Candidate{{Addr: there, Kind: wire.KindHost}},
+		}},
+	})
+	closed := l.Opened(remote.id)
+	defer closed()
+
+	// Baseline host read establishes the initial local candidates and snapshot.
+	l.checkHost(false)
+
+	l.mu.Lock()
+	initialRelay := l.relays["r1"]
+	if initialRelay == nil {
+		l.mu.Unlock()
+		t.Fatal("relay was not started")
+	}
+	now := time.Now()
+	p := l.direct.peers[remote.id]
+	index := l.direct.ensure(p, there, now)
+	c := &p.candidates[index]
+	c.status, c.lastRx, c.verified = statusVerified, now, now
+	p.selected = there
+	l.direct.byAddr[there] = remote.id
+	l.mu.Unlock()
+
+	if kind, _ := l.Info(remote.id); kind != "direct" {
+		t.Fatalf("expected direct path before bridge churn, got %q", kind)
+	}
+
+	// Container bridge added: relay stays up, direct path survives, bridge is published.
+	l.checkHost(false)
+	l.mu.Lock()
+	if l.relays["r1"] != initialRelay {
+		l.mu.Unlock()
+		t.Fatal("adding a bridge restarted the relay session")
+	}
+	if !l.changedAt.IsZero() {
+		l.mu.Unlock()
+		t.Fatal("adding a bridge updated changedAt")
+	}
+	selected := l.direct.peers[remote.id].selected
+	l.mu.Unlock()
+	if selected != there {
+		t.Fatalf("selected direct path did not survive adding a bridge: got %v", selected)
+	}
+	if kind, _ := l.Info(remote.id); kind != "direct" {
+		t.Fatalf("expected direct path after adding bridge, got %q", kind)
+	}
+	published, _ := l.Published()
+	if !slices.ContainsFunc(published, func(c wire.Candidate) bool { return c.Addr.Addr() == bridge }) {
+		t.Fatalf("bridge address was not published: %v", published)
+	}
+
+	// Container bridge removed: relay stays up and direct path still survives.
+	l.checkHost(false)
+	l.mu.Lock()
+	if l.relays["r1"] != initialRelay {
+		l.mu.Unlock()
+		t.Fatal("removing a bridge restarted the relay session")
+	}
+	if !l.changedAt.IsZero() {
+		l.mu.Unlock()
+		t.Fatal("removing a bridge updated changedAt")
+	}
+	selected = l.direct.peers[remote.id].selected
+	l.mu.Unlock()
+	if selected != there {
+		t.Fatalf("selected direct path did not survive removing a bridge: got %v", selected)
+	}
+	if kind, _ := l.Info(remote.id); kind != "direct" {
+		t.Fatalf("expected direct path after removing bridge, got %q", kind)
+	}
+
+	// Real route change to cell: relay restarts and old direct path is cleared.
+	l.checkHost(false)
+	l.mu.Lock()
+	restarted := l.relays["r1"] != initialRelay
+	changedAtSet := !l.changedAt.IsZero()
+	selected = l.direct.peers[remote.id].selected
+	l.mu.Unlock()
+	if !restarted {
+		t.Fatal("a real route change did not restart the relay session")
+	}
+	if !changedAtSet {
+		t.Fatal("a real route change did not update changedAt")
+	}
+	if selected.IsValid() {
+		t.Fatalf("direct path routed from a new address was not cleared: got %v", selected)
 	}
 }

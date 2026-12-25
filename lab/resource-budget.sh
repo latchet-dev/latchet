@@ -96,11 +96,11 @@ start_probe() { # SERVICE ARGS...
     lab_exec_detached "$service" sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $PROBE $* >/tmp/budget/out 2>/tmp/budget/err & echo \$! >/tmp/budget/pid; wait"
 }
 
-wait_event() { # SERVICE EVENT TIMEOUT
-    local deadline=$((SECONDS + $3)) out
+wait_event() { # SERVICE EVENT TIMEOUT [NTH]: the NTH (1) event of that name
+    local deadline=$((SECONDS + $3)) nth="${4:-1}" out
     while [ "$SECONDS" -lt "$deadline" ]; do
         out="$(lab_compose exec -T "$1" cat /tmp/budget/out 2>/dev/null)"
-        if printf '%s' "$out" | grep -Eq "\"event\": ?\"$2\""; then
+        if [ "$(printf '%s\n' "$out" | grep -Ec "\"event\": ?\"$2\"")" -ge "$nth" ]; then
             printf '%s\n' "$out" | grep -E "\"event\": ?\"$2\"" | tail -1
             return 0
         fi
@@ -156,11 +156,13 @@ EVERYONE="{'src': ['*'], 'dst': ['*'], 'ports': [$OTHER_PORTS]}"
 apply_policy "[$EVERYONE, {'src': ['node:budget'], 'dst': ['node:zz-echo'], 'ports': ['tcp:$PORT']}]" || exit 1
 
 idle_json="{"
+sizes_done=0
 for size in $SIZES; do
+    sizes_done=$((sizes_done + 1))
     # The echo node is one of the peers.
     add_background $((size - 1))
     step node_a "peers-$size"
-    wait_event node_a peers $((size / 2 + 120)) >/dev/null || { note "the measured node never saw $size peers"; exit 1; }
+    wait_event node_a peers $((size / 2 + 120)) "$sizes_done" >/dev/null || { note "the measured node never saw $size peers"; exit 1; }
     sleep "$SETTLE"
     kb="$(rss node_a)"
     note "idle with $size peers: $kb kB"

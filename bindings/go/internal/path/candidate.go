@@ -154,12 +154,38 @@ type host struct {
 	routes map[netip.AddrPort]netip.Addr
 }
 
+// differs reports whether the host's default outgoing address changed, a relay
+// that both snapshots know is now routed from another local address (or not at
+// all), or — when neither snapshot has a default route or a routed common
+// relay — an existing address disappeared or the first address appeared.
+//
+// Adding or removing an address that does not affect any relay or default
+// route (such as a container bridge) is not a network change, so relay
+// sessions stay up. Relays that appear or disappear with a map are also not a
+// change.
 func (h *host) differs(next *host) bool {
-	if !slices.Equal(h.addrs, next.addrs) {
+	if !slices.Equal(h.hints.outgoing, next.hints.outgoing) {
 		return true
 	}
+	routed := len(h.hints.outgoing) > 0
 	for relay, source := range h.routes {
-		if other, ok := next.routes[relay]; ok && other != source {
+		if other, ok := next.routes[relay]; ok {
+			if other != source {
+				return true
+			}
+			if source.IsValid() {
+				routed = true
+			}
+		}
+	}
+	if routed {
+		return false
+	}
+	if len(h.addrs) == 0 && len(next.addrs) > 0 {
+		return true
+	}
+	for _, addr := range h.addrs {
+		if !slices.Contains(next.addrs, addr) {
 			return true
 		}
 	}

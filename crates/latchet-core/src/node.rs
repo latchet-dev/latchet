@@ -3732,7 +3732,10 @@ fn secret_flip(code: ErrorCode, send_secret: bool, flips: u32) -> Option<bool> {
         ErrorCode::InvalidParams => false,
         _ => return None,
     };
-    (wanted != send_secret).then_some(wanted)
+    // The control client sends its join key once, and a server that was too busy
+    // to admit the node then does not know the next attempt. So a node that
+    // needs its key is started with it again even if it already had it.
+    (wanted || send_secret).then_some(wanted)
 }
 
 /// Runs the control client and restarts it when the registration mode has to
