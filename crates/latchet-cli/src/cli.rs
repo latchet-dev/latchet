@@ -3674,80 +3674,97 @@ fn print_forward_line(forward: &ForwardView) {
     }
 }
 
-fn print_status(json: bool, status: &StatusView) {
-    if json {
-        print_json(status);
-        return;
-    }
-    println!("node     {}", status.node);
+fn status_lines(status: &StatusView) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
-        println!("name     {name}");
+        lines.push(format!("name     {name}"));
     }
     if let Some(network) = &status.network {
-        println!("network  {} ({})", network.suffix, network.id);
+        lines.push(format!("network  {} ({})", network.suffix, network.id));
     }
     if let Some(ip6) = &status.ip6 {
-        println!("ip6      {ip6}");
+        lines.push(format!("ip6      {ip6}"));
     }
-    println!("control  {}", control_text(&status.control));
+    lines.push(format!("control  {}", control_text(&status.control)));
+    if status.control.state == "failed" {
+        if let Some(error) = &status.control.error {
+            let hint = error.hint.trim();
+            if !hint.is_empty() {
+                lines.push(format!("control  {hint}"));
+            }
+            lines.push(format!(
+                "control  docs: {}",
+                crate::docs_link::url_for_code(error.code)
+            ));
+        }
+    }
     if let Some(notice) = &status.notice {
-        println!("notice   {notice}");
+        lines.push(format!("notice   {notice}"));
     }
     if let Some(version) = &status.update_available {
         match crate::update::installed_scope() {
-            Some(_) => println!("update   {version} is available, run: latchet update"),
-            None => println!("update   {version} is available"),
+            Some(_) => lines.push(format!(
+                "update   {version} is available, run: latchet update"
+            )),
+            None => lines.push(format!("update   {version} is available")),
         }
     }
-    println!("map      version {}", status.map_version);
+    lines.push(format!("map      version {}", status.map_version));
     match status.shared_peers {
-        0 => println!("peers    {}", status.peers),
-        shared => println!("peers    {} ({shared} from other networks)", status.peers),
+        0 => lines.push(format!("peers    {}", status.peers)),
+        shared => lines.push(format!(
+            "peers    {} ({shared} from other networks)",
+            status.peers
+        )),
     }
-    println!("ports    {} published", status.published);
+    lines.push(format!("ports    {} published", status.published));
     if status.all_tcp {
-        println!("ports    {ALL_TCP_LINE}");
+        lines.push(format!("ports    {ALL_TCP_LINE}"));
     }
     match &status.settings {
-        Some(settings) => println!("settings {}", settings_text(settings)),
-        None => println!("router   {}", if status.router { "on" } else { "off" }),
+        Some(settings) => lines.push(format!("settings {}", settings_text(settings))),
+        None => lines.push(format!(
+            "router   {}",
+            if status.router { "on" } else { "off" }
+        )),
     }
     if let Some(pr) = &status.peer_relay {
         let declared = status
             .settings
             .as_ref()
             .is_some_and(|settings| settings.declared.iter().any(|name| name == "relay"));
-        println!("{}", peer_relay_status_line(pr, declared));
+        lines.push(format!("relay    {}", peer_relay_status_line(pr, declared)));
     }
     for view in &status.saved.expose {
-        println!(
+        lines.push(format!(
             "saved    publishes {}:{} -> {}",
             view.proto, view.overlay_port, view.local
-        );
+        ));
     }
     for view in &status.saved.forward {
         match &view.target {
-            Some(target) => println!(
+            Some(target) => lines.push(format!(
                 "saved    forwards {} -> {} -> {}:{}",
                 view.local, view.node, target, view.port
-            ),
-            None => println!(
+            )),
+            None => lines.push(format!(
                 "saved    forwards {} -> {}:{}",
                 view.local, view.node, view.port
-            ),
+            )),
         }
     }
     for name in &status.routes_waiting {
-        println!("route    {name}: router not enabled on the node");
+        lines.push(format!("route    {name}: router not enabled on the node"));
     }
-    println!("state    {}", status.state_dir);
+    lines.push(format!("state    {}", status.state_dir));
     if !status.socket.is_empty() {
-        println!("socket   {}", status.socket);
+        lines.push(format!("socket   {}", status.socket));
     }
     if let Some(line) = status.access.fallback_line() {
-        println!("tun      {line}");
+        lines.push(format!("tun      {line}"));
         if let Some(hint) = &status.access.hint {
-            println!("tun      {hint}");
+            lines.push(format!("tun      {hint}"));
         }
     }
     if let Some(line) = status
@@ -3755,37 +3772,48 @@ fn print_status(json: bool, status: &StatusView) {
         .as_ref()
         .and_then(|exit| exit.status_line())
     {
-        println!("exit     {line}");
+        lines.push(format!("exit     {line}"));
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
-            println!(
+            lines.push(format!(
                 "tun      {} for {}, {ip6_prefix}",
                 tun.device, tun.local_block
-            );
+            ));
         } else {
-            println!("tun      {} for {}", tun.device, tun.local_block);
+            lines.push(format!("tun      {} for {}", tun.device, tun.local_block));
         }
         for moved in &tun.moves {
-            println!("tun      {moved}");
+            lines.push(format!("tun      {moved}"));
         }
         for note in &tun.checks.notes {
-            println!("tun      {}", note_text(note));
+            lines.push(format!("tun      {}", note_text(note)));
         }
         for conflict in &tun.checks.conflicts {
-            println!("tun      conflict: {}", conflict.text());
+            lines.push(format!("tun      conflict: {}", conflict.text()));
         }
         for skipped in &tun.checks.skipped_routes {
-            println!("tun      route skipped: {}", skipped.text());
+            lines.push(format!("tun      route skipped: {}", skipped.text()));
         }
         if tun.checks.egress.state == crate::tun_check::EgressState::Error {
             for leak in &tun.checks.egress.leaks {
-                println!(
+                lines.push(format!(
                     "tun      ERROR: traffic to {} leaves through {} instead of {}",
                     leak.address, leak.device, tun.device
-                );
+                ));
             }
         }
+    }
+    lines
+}
+
+fn print_status(json: bool, status: &StatusView) {
+    if json {
+        print_json(status);
+        return;
+    }
+    for line in status_lines(status) {
+        println!("{line}");
     }
 }
 
@@ -3839,24 +3867,24 @@ fn format_human_rate(bps: u64) -> String {
 fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView, declared: bool) -> String {
     match pr.state.as_str() {
         "forwarding" => format!(
-            "Peer relay: forwarding ({}/{} sessions, {}, {} relayed)",
+            "forwarding ({}/{} sessions, {}, {} relayed)",
             pr.active_sessions,
             pr.max_sessions,
             format_human_rate(pr.rate_bps),
             format_human_bytes(pr.forwarded_bytes_out),
         ),
         "standby" => format!(
-            "Peer relay: standby (on, {}/{} sessions)",
-            pr.active_sessions, pr.max_sessions,
+            "standby (on, {}/{} sessions)",
+            pr.active_sessions, pr.max_sessions
         ),
         "disabled_local" if declared => {
-            String::from("Peer relay: off (change the start command or config file to enable)")
+            String::from("off (change the start command or config file to enable)")
         }
         "disabled_local" => {
-            String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
+            String::from("off (disabled locally; run latchet set relay on to enable)")
         }
         // The server combines administrator policy and network eligibility in one flag.
-        _ => String::from("Peer relay: ineligible"),
+        _ => String::from("ineligible"),
     }
 }
 
@@ -4762,6 +4790,154 @@ mod tests {
             };
             assert!(control_text(&control).starts_with(state), "{state}");
         }
+    }
+
+    fn minimal_status_view(control: ControlView) -> StatusView {
+        let mut view: StatusView = serde_json::from_value(json!({
+            "version": "t", "node": "n", "control": {"state": "registered"},
+            "ready": false, "map_version": 1, "peers": 0, "published": 0,
+            "state_dir": "/s", "socket": "", "started_unix": 0, "router": false
+        }))
+        .expect("status");
+        view.control = control;
+        view
+    }
+
+    #[test]
+    fn failed_control_status_shows_recovery_hint_and_docs_link() {
+        let error = ErrorObject::new(ErrorCode::NodeRemoved, "node was removed");
+        let view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: Some(error.code.as_str().to_owned()),
+            error: Some(error.clone()),
+        });
+        let lines = status_lines(&view);
+        let control_lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("control  "))
+            .collect();
+        assert_eq!(
+            control_lines,
+            vec![
+                "control  failed: node was removed",
+                &format!("control  {}", error.hint),
+                &format!(
+                    "control  docs: {}",
+                    crate::docs_link::url_for_code(ErrorCode::NodeRemoved)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_control_status_skips_empty_or_whitespace_hint() {
+        for blank in ["", "   \t "] {
+            let error = ErrorObject::new(ErrorCode::JoinSecretRequired, "join secret required")
+                .with_hint(blank);
+            let view = minimal_status_view(ControlView {
+                state: String::from("failed"),
+                attempt: None,
+                delay_ms: None,
+                code: Some(error.code.as_str().to_owned()),
+                error: Some(error),
+            });
+            let lines = status_lines(&view);
+            let control_lines: Vec<&str> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| line.starts_with("control  "))
+                .collect();
+            assert_eq!(
+                control_lines,
+                vec![
+                    "control  failed: join secret required",
+                    &format!(
+                        "control  docs: {}",
+                        crate::docs_link::url_for_code(ErrorCode::JoinSecretRequired)
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_control_status_without_error_object_shows_failed_only() {
+        let view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        let lines = status_lines(&view);
+        let control_lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("control  "))
+            .collect();
+        assert_eq!(control_lines, vec!["control  failed"]);
+    }
+
+    #[test]
+    fn peer_relay_status_line_formats_all_states_without_prefix_and_aligns_in_status() {
+        let base = |state: &str| crate::daemon::view::PeerRelayView {
+            state: state.to_owned(),
+            local_enabled: state != "disabled_local",
+            admin_allowed: matches!(state, "forwarding" | "standby"),
+            active_sessions: if state == "forwarding" { 3 } else { 0 },
+            max_sessions: 64,
+            rate_bps: if state == "forwarding" { 403 * 1024 } else { 0 },
+            forwarded_bytes_in: 0,
+            forwarded_bytes_out: if state == "forwarding" {
+                20 * 1024 * 1024
+            } else {
+                0
+            },
+            forwarded_packets: 0,
+            dropped_congestion: 0,
+        };
+
+        assert_eq!(
+            peer_relay_status_line(&base("forwarding"), false),
+            "forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("standby"), false),
+            "standby (on, 0/64 sessions)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("disabled_local"), false),
+            "off (disabled locally; run latchet set relay on to enable)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("disabled_local"), true),
+            "off (change the start command or config file to enable)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("excluded_admin"), false),
+            "ineligible"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("ineligible"), false),
+            "ineligible"
+        );
+
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        view.peer_relay = Some(base("ineligible"));
+        let lines = status_lines(&view);
+        assert!(
+            lines.iter().any(|line| line == "relay    ineligible"),
+            "expected aligned relay line in {lines:?}"
+        );
     }
 
     #[test]

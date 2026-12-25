@@ -1543,11 +1543,11 @@ MUST NOT list relayed client `NodeId`s, IP addresses, or tickets.
 
 Human-readable `latchet status` shows a single summary line, for example:
 
-* `Peer relay: forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
-* `Peer relay: standby (on, 0/64 sessions)`
-* `Peer relay: off (disabled locally; run latchet set relay on to enable)`
-* `Peer relay: off (change the start command or config file to enable)`
-* `Peer relay: ineligible`
+* `relay    forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
+* `relay    standby (on, 0/64 sessions)`
+* `relay    off (disabled locally; run latchet set relay on to enable)`
+* `relay    off (change the start command or config file to enable)`
+* `relay    ineligible`
 
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
 peer relay reports `path` as `peer-relay:<id>` (direct peer relay) or

@@ -141,14 +141,19 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `make windows` | clippy and build for Windows x64 and ARM64 with `cargo-xwin` |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
+| `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
+| `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |
+| `python3 scripts/test-install-examples.py` | validate Compose YAML in install guides with `docker compose` and Node.js source installs with `npm` |
 | `lab/build-image.sh`, `lab/up.sh`, `lab/down.sh` | build, start and remove the container lab |
 | `lab/run-all.sh [filter]` | run on Linux with up to 8 slots, one group of CPU cores per slot. New scenarios start one at a time while host network queries are backed up. A filter matches a substring. Results go to `target/lab-work-1/lab.json` by default |
 | `LAB_SLOT=20 lab/run-all.sh -j 8 [filter]` | reserve slots 20–27 for a full run. Sibling threads stay together. Dedicated measurements run alongside other scenarios. SDK memory uses up to seven slots. The first slot holds `target/lab-work-20/lab.json` and failure logs |
 | `lab/affected.sh BASE [HEAD] \| xargs -r lab/run-all.sh --exact` | run the scenarios selected by the diff on Linux |
 | `python3 lab/lib/parallel.py --update target/lab-work-20/lab.json` | update the duration table from successful runs |
-| `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh`, `bindings/kotlin/build.sh --jvm` | build a language binding |
+| `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh`, `bindings/kotlin/build.sh --jvm`, `bindings/swift/build.sh` | build a language binding |
 | `bindings/python/build.sh --check`, `npm --prefix bindings/node ci && bindings/node/build.sh --check` | check Rust formatting and clippy (and TypeScript types for Node.js) before building the binding |
 | `bindings/kotlin/build.sh --jvm --debug && env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test` | build the Kotlin/JVM JNI library and run its offline unit and JNI tests |
+| `scripts/render-k8s-manifest.sh --check`, `helm lint --strict packaging/helm/latchet packaging/helm/latchet-operator`, `helm template ...` | verify `packaging/kubernetes/latchet.yaml` matches `packaging/helm/latchet`, lint both Helm charts strictly, and render default and conditional value branches (`scripts/render-k8s-manifest.sh` uses local `helm` or falls back to `alpine/helm:3.17.3` in Docker) |
+| `bindings/swift/build.sh --debug && (cd bindings/swift && swift test -Xlinker -L$PWD/lib/<os>-<arch>)` | build the Swift native library and run its offline unit and FFI tests |
 
 Run the checks that cover your change before you push, and say in the pull
 request which checks you could not run (for example Windows, a TUN device or
