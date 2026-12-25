@@ -262,3 +262,89 @@ func TestLANAddressIsPublishedNextToManyContainerNetworks(t *testing.T) {
 		t.Fatalf("published %v", kept)
 	}
 }
+
+func TestHostDiffersIgnoresUnroutedAddressChurn(t *testing.T) {
+	relay := netip.MustParseAddrPort("203.0.113.250:7301")
+	other := netip.MustParseAddrPort("203.0.113.251:7301")
+	lan := netip.MustParseAddr("192.0.2.10")
+	bridge := netip.MustParseAddr("172.18.0.1")
+	cell := netip.MustParseAddr("198.51.100.7")
+	lanV6 := netip.MustParseAddr("2001:db8::10")
+
+	snap := func(addrs []netip.Addr, routes map[netip.AddrPort]netip.Addr, outgoing []netip.Addr) *host {
+		return &host{
+			addrs:  addrs,
+			hints:  addrHints{outgoing: outgoing},
+			routes: routes,
+		}
+	}
+
+	before := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan})
+	if before.differs(before) {
+		t.Fatal("identical host snapshot reported a network change")
+	}
+
+	// Creating or removing a container bridge does not change relay or default routes.
+	withBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan})
+	if before.differs(withBridge) {
+		t.Fatal("adding an unrouted bridge address counted as a network change")
+	}
+	if withBridge.differs(before) {
+		t.Fatal("removing an unrouted bridge address counted as a network change")
+	}
+
+	// TCP-only relays (no UDP routes) with a stable default route.
+	tcpOnly := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})
+	tcpOnlyBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})
+	if tcpOnly.differs(tcpOnlyBridge) || tcpOnlyBridge.differs(tcpOnly) {
+		t.Fatal("bridge churn with TCP-only relays counted as a network change")
+	}
+
+	// Air-gapped LAN with a UDP relay and no default route.
+	airgapped := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)
+	airgappedBridge := snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)
+	if airgapped.differs(airgappedBridge) || airgappedBridge.differs(airgapped) {
+		t.Fatal("bridge churn on an air-gapped LAN with a routed relay counted as a network change")
+	}
+
+	// Default outgoing changes count as a network change.
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{cell})) {
+		t.Fatal("changing default outgoing address was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan}, nil)) {
+		t.Fatal("losing default outgoing route was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan, lanV6}, map[netip.AddrPort]netip.Addr{relay: lan}, []netip.Addr{lan, lanV6})) {
+		t.Fatal("gaining default IPv6 outgoing route was not detected")
+	}
+
+	// Relay route changes count as a network change.
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: cell}, []netip.Addr{lan})) {
+		t.Fatal("relay route switching source address was not detected")
+	}
+	if !before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: {}}, []netip.Addr{lan})) {
+		t.Fatal("losing route to relay was not detected")
+	}
+
+	// Without any default route or routed common relay, adding a bridge does not
+	// trigger a change, while losing an address or coming online does.
+	unrouted := snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, nil)
+	if unrouted.differs(snap([]netip.Addr{bridge, lan}, map[netip.AddrPort]netip.Addr{}, nil)) {
+		t.Fatal("adding a bridge without routes counted as a network change")
+	}
+	if !unrouted.differs(snap([]netip.Addr{cell}, map[netip.AddrPort]netip.Addr{}, nil)) {
+		t.Fatal("losing the only host address without routes was not detected")
+	}
+	offline := snap(nil, map[netip.AddrPort]netip.Addr{}, nil)
+	if !offline.differs(unrouted) {
+		t.Fatal("coming online from no addresses was not detected")
+	}
+
+	// Relays that appear or disappear with a map are not a network change.
+	if before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{relay: lan, other: cell}, []netip.Addr{lan})) {
+		t.Fatal("adding a relay to the map counted as a network change")
+	}
+	if before.differs(snap([]netip.Addr{lan}, map[netip.AddrPort]netip.Addr{}, []netip.Addr{lan})) {
+		t.Fatal("removing a relay from the map counted as a network change")
+	}
+}
