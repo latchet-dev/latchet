@@ -218,21 +218,41 @@ struct NetworkSnapshot {
     /// Local address the host routes each relay address from; `None` when it
     /// has no route there.
     routes: Vec<(SocketAddr, Option<IpAddr>)>,
+    /// Local addresses the host sends from by default, one per family.
+    outgoing: Vec<IpAddr>,
 }
 
 impl NetworkSnapshot {
-    /// True when the host's addresses changed, or a relay that both
-    /// snapshots know is now routed from another local address (or not at
-    /// all). Relays that appear or disappear with a map are not a change.
+    /// True when the host's default outgoing address changed, a relay that
+    /// both snapshots know is now routed from another local address (or not
+    /// at all), or — when neither snapshot has a default route or a routed
+    /// common relay — an existing host address disappeared or the first
+    /// address appeared.
+    ///
+    /// Adding or removing an address that does not affect any relay or default
+    /// route (such as a container bridge) is not a network change, so relay
+    /// sessions stay up. Relays that appear or disappear with a map are also
+    /// not a change.
     fn differs(&self, next: &NetworkSnapshot) -> bool {
-        if self.hosts != next.hosts {
+        if self.outgoing != next.outgoing {
             return true;
         }
-        self.routes.iter().any(|(relay, source)| {
-            next.routes
-                .iter()
-                .any(|(other, next_source)| other == relay && next_source != source)
-        })
+        let mut routed = !self.outgoing.is_empty();
+        for (relay, source) in &self.routes {
+            if let Some((_, next_source)) = next.routes.iter().find(|(other, _)| other == relay) {
+                if next_source != source {
+                    return true;
+                }
+                if source.is_some() {
+                    routed = true;
+                }
+            }
+        }
+        if routed {
+            return false;
+        }
+        (self.hosts.is_empty() && !next.hosts.is_empty())
+            || self.hosts.iter().any(|addr| !next.hosts.contains(addr))
     }
 }
 
@@ -467,6 +487,9 @@ pub struct PathLayer {
     host_read: tokio::sync::Mutex<()>,
     /// Reads the host; [read_host] unless a test installs a slow one.
     host_reader: OnceLock<HostReader>,
+    /// Resolves the local source address for a destination in tests.
+    #[cfg(test)]
+    route_source_override: OnceLock<fn(SocketAddr) -> Option<IpAddr>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: ProbeTransportMode,
 }
@@ -980,6 +1003,8 @@ impl PathLayer {
             this: OnceLock::new(),
             host_read: tokio::sync::Mutex::new(()),
             host_reader: OnceLock::new(),
+            #[cfg(test)]
+            route_source_override: OnceLock::new(),
             #[cfg(feature = "transport-probe")]
             probe_transport,
         });
@@ -3136,19 +3161,24 @@ impl PathLayer {
         let snapshot = NetworkSnapshot {
             hosts,
             routes: host.routes,
+            outgoing: hints.outgoing.clone(),
         };
         let previous = self
             .network
             .lock()
             .expect("network snapshot")
             .replace(snapshot.clone());
-        let visible = previous
+        let route_changed = previous
             .as_ref()
             .is_some_and(|previous| previous.differs(&snapshot));
-        if visible || reported {
+        let hosts_changed = previous
+            .as_ref()
+            .is_some_and(|previous| previous.hosts != snapshot.hosts);
+        if route_changed || reported {
             *self.changed_at.lock().expect("network change time") = Some(std::time::Instant::now());
         }
-        if !(visible || reported || settling) {
+        let network_changed = route_changed || reported || settling;
+        if !(network_changed || hosts_changed) {
             let published = {
                 let mut direct = self.direct.lock().expect("direct path");
                 direct.set_addr_hints(hints);
@@ -3159,23 +3189,43 @@ impl PathLayer {
             return;
         }
         let old_hosts = previous.map(|previous| previous.hosts).unwrap_or_default();
-        self.on_network_change(&old_hosts, &snapshot.hosts, candidates, hints);
+        self.on_network_change(
+            &old_hosts,
+            &snapshot.hosts,
+            candidates,
+            hints,
+            network_changed,
+        );
     }
 
-    /// Re-registers with the relays and probes every connected peer again
-    /// after the host's network changed.
+    fn route_source_for(&self, destination: SocketAddr) -> Option<IpAddr> {
+        #[cfg(test)]
+        if let Some(reader) = self.route_source_override.get() {
+            return reader(destination);
+        }
+        route_source(destination)
+    }
+
+    /// Updates direct paths after a host address or route change, and when
+    /// `reset_network` is true also re-registers with relays, resets
+    /// peer-relay state, and restarts NAT lifetime measurement.
     fn on_network_change(
         &self,
         old_hosts: &[EndpointAddr],
         new_hosts: &[EndpointAddr],
         candidates: Vec<Endpoint>,
         hints: direct::AddrHints,
+        reset_network: bool,
     ) {
-        debug!("the network changed; re-registering with the relays and probing peers again");
-        // The relay sessions are bound to the old source address and must be
-        // re-established at once instead of waiting for the keepalive to
-        // notice.
-        self.restart_relays();
+        if reset_network {
+            debug!("the network changed; re-registering with the relays and probing peers again");
+            // The relay sessions are bound to the old source address and must be
+            // re-established at once instead of waiting for the keepalive to
+            // notice.
+            self.restart_relays();
+        } else {
+            debug!("local host addresses changed without a route change; updating direct paths");
+        }
         // A direct path keeps working only if the host still routes it from
         // an address it had before the change.
         let selected = self.direct.lock().expect("direct path").selected_paths();
@@ -3185,7 +3235,7 @@ impl PathLayer {
             .take(MAX_ROUTE_CHECKS)
             .filter(|path| {
                 to_socket_addr(*path)
-                    .and_then(route_source)
+                    .and_then(|addr| self.route_source_for(addr))
                     .is_some_and(|ip| has(old_hosts, ip) && has(new_hosts, ip))
             })
             .collect();
@@ -3199,6 +3249,9 @@ impl PathLayer {
         self.announce_pending.store(true, Ordering::Release);
         self.relay_notify.notify_one();
         self.dispatch_path_messages(out);
+        if !reset_network {
+            return;
+        }
         {
             let mut pr = self.lock_peer_relay();
             pr.on_network_change();
@@ -4540,36 +4593,376 @@ mod tests {
     }
 
     #[test]
-    fn a_network_change_is_an_address_change_or_a_relay_routed_differently() {
+    fn a_network_change_is_a_route_or_outgoing_change_not_an_unrouted_address() {
         let relay: SocketAddr = "203.0.113.250:7301".parse().expect("relay");
         let other: SocketAddr = "203.0.113.251:7301".parse().expect("relay");
         let lan: IpAddr = "192.0.2.10".parse().expect("ip");
         let cell: IpAddr = "198.51.100.7".parse().expect("ip");
-        let snapshot =
-            |hosts: &[&str], routes: Vec<(SocketAddr, Option<IpAddr>)>| NetworkSnapshot {
-                hosts: hosts
-                    .iter()
-                    .map(|text| EndpointAddr::parse(text).expect("host"))
-                    .collect(),
-                routes,
-            };
-        let before = snapshot(&["192.0.2.10:4000"], vec![(relay, Some(lan))]);
+        let lan_v6: IpAddr = "2001:db8::10".parse().expect("ip");
+        let snapshot = |hosts: &[&str],
+                        routes: Vec<(SocketAddr, Option<IpAddr>)>,
+                        outgoing: Vec<IpAddr>| NetworkSnapshot {
+            hosts: hosts
+                .iter()
+                .map(|text| EndpointAddr::parse(text).expect("host"))
+                .collect(),
+            routes,
+            outgoing,
+        };
+        let before = snapshot(&["192.0.2.10:4000"], vec![(relay, Some(lan))], vec![lan]);
         assert!(!before.differs(&before.clone()));
-        // An address appears or goes away.
+
+        // Creating or removing a container network adds/removes a host address
+        // without changing relay or default routes; that is not a network change.
+        let with_bridge = snapshot(
+            &["172.18.0.1:4000", "192.0.2.10:4000"],
+            vec![(relay, Some(lan))],
+            vec![lan],
+        );
+        assert!(!before.differs(&with_bridge));
+        assert!(!with_bridge.differs(&before));
+
+        // Same when relays are TCP-only (no UDP routes) but a default route exists.
+        let tcp_only = snapshot(&["192.0.2.10:4000"], Vec::new(), vec![lan]);
+        let tcp_only_with_bridge = snapshot(
+            &["172.18.0.1:4000", "192.0.2.10:4000"],
+            Vec::new(),
+            vec![lan],
+        );
+        assert!(!tcp_only.differs(&tcp_only_with_bridge));
+        assert!(!tcp_only_with_bridge.differs(&tcp_only));
+
+        // Same on an air-gapped LAN with a UDP relay and no default route.
+        let airgapped = snapshot(&["192.0.2.10:4000"], vec![(relay, Some(lan))], Vec::new());
+        let airgapped_with_bridge = snapshot(
+            &["172.18.0.1:4000", "192.0.2.10:4000"],
+            vec![(relay, Some(lan))],
+            Vec::new(),
+        );
+        assert!(!airgapped.differs(&airgapped_with_bridge));
+        assert!(!airgapped_with_bridge.differs(&airgapped));
+
+        // Default outgoing route changes (switching interface, losing default
+        // route, or gaining IPv6) count as a network change.
         assert!(before.differs(&snapshot(
-            &["192.0.2.10:4000", "198.51.100.7:4000"],
-            vec![(relay, Some(lan))]
+            &["192.0.2.10:4000"],
+            vec![(relay, Some(lan))],
+            vec![cell]
         )));
+        assert!(before.differs(&snapshot(
+            &["192.0.2.10:4000"],
+            vec![(relay, Some(lan))],
+            Vec::new()
+        )));
+        assert!(before.differs(&snapshot(
+            &["192.0.2.10:4000", "[2001:db8::10]:4000"],
+            vec![(relay, Some(lan))],
+            vec![lan, lan_v6]
+        )));
+
         // Same addresses, but the relay is now reached from another one, or
         // not at all (the link went down and took its routes along).
-        assert!(before.differs(&snapshot(&["192.0.2.10:4000"], vec![(relay, Some(cell))])));
-        assert!(before.differs(&snapshot(&["192.0.2.10:4000"], vec![(relay, None)])));
+        assert!(before.differs(&snapshot(
+            &["192.0.2.10:4000"],
+            vec![(relay, Some(cell))],
+            vec![lan]
+        )));
+        assert!(before.differs(&snapshot(
+            &["192.0.2.10:4000"],
+            vec![(relay, None)],
+            vec![lan]
+        )));
+
+        // Without any default route or routed common relay, adding a bridge
+        // still does not trigger a change, while losing an existing address or
+        // coming online from no addresses does.
+        let unrouted = snapshot(&["192.0.2.10:4000"], Vec::new(), Vec::new());
+        assert!(!unrouted.differs(&snapshot(
+            &["172.18.0.1:4000", "192.0.2.10:4000"],
+            Vec::new(),
+            Vec::new()
+        )));
+        assert!(unrouted.differs(&snapshot(&["198.51.100.7:4000"], Vec::new(), Vec::new())));
+        let offline = snapshot(&[], Vec::new(), Vec::new());
+        assert!(offline.differs(&unrouted));
+
         // A relay that only one map has is not a change of the network.
         assert!(!before.differs(&snapshot(
             &["192.0.2.10:4000"],
-            vec![(relay, Some(lan)), (other, Some(cell))]
+            vec![(relay, Some(lan)), (other, Some(cell))],
+            vec![lan]
         )));
-        assert!(!before.differs(&snapshot(&["192.0.2.10:4000"], Vec::new())));
+        assert!(!before.differs(&snapshot(&["192.0.2.10:4000"], Vec::new(), vec![lan])));
+    }
+
+    #[tokio::test]
+    async fn container_network_churn_does_not_restart_relays() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn scripted_host_read(relays: Vec<SocketAddr>) -> super::HostRead {
+            let lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+            let bridge = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 1));
+            let cell = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+            match STEP.fetch_add(1, Ordering::SeqCst) {
+                0 => super::HostRead {
+                    interfaces: vec![(lan, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                1 => super::HostRead {
+                    interfaces: vec![(lan, 24), (bridge, 16)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                2 => super::HostRead {
+                    interfaces: vec![(lan, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                _ => super::HostRead {
+                    interfaces: vec![(cell, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(cell))).collect(),
+                    outgoing: vec![cell],
+                },
+            }
+        }
+
+        STEP.store(0, Ordering::SeqCst);
+        let layer = layer_with_candidates();
+        let _ = layer.runtime.set(tokio::runtime::Handle::current());
+        assert!(layer.host_reader.set(scripted_host_read).is_ok());
+        layer.update_netmap(netmap_with_one_relay());
+        let r1 = RelayId::parse("r1").unwrap();
+        let initial_relay = layer.relay_handle(&r1).expect("relay started");
+
+        // Initial host read establishes the baseline snapshot.
+        layer.check_network(false, false).await;
+        let after_baseline = layer.relay_handle(&r1).expect("relay after baseline");
+        assert!(Arc::ptr_eq(&initial_relay.inbound, &after_baseline.inbound));
+
+        // Container bridge appears: relay stays up, bridge address is still published.
+        layer.check_network(false, false).await;
+        let after_create = layer.relay_handle(&r1).expect("relay after create");
+        assert!(
+            Arc::ptr_eq(&initial_relay.inbound, &after_create.inbound),
+            "creating a container network must not restart relay sessions"
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_none());
+        let candidates = layer.candidates.read().expect("candidates").clone();
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.addr.ip() == IpAddr::V4(Ipv4Addr::new(172, 18, 0, 1))),
+            "container bridge address remains publishable without name filtering"
+        );
+
+        // Container bridge disappears: relay still stays up.
+        layer.check_network(false, false).await;
+        let after_remove = layer.relay_handle(&r1).expect("relay after remove");
+        assert!(
+            Arc::ptr_eq(&initial_relay.inbound, &after_remove.inbound),
+            "removing a container network must not restart relay sessions"
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_none());
+
+        // Real network change (outgoing + relay route switches to cell): relay restarts.
+        layer.check_network(false, false).await;
+        let after_roam = layer.relay_handle(&r1).expect("relay after roam");
+        assert!(
+            !Arc::ptr_eq(&initial_relay.inbound, &after_roam.inbound),
+            "a real route change must restart relay sessions"
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_some());
+    }
+
+    #[tokio::test]
+    async fn direct_path_survives_container_bridge_churn() {
+        use super::PathKind;
+        use latchet_proto::path::{Ping, Pong};
+        use ring::signature::Ed25519KeyPair;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn scripted_host_read(relays: Vec<SocketAddr>) -> super::HostRead {
+            let lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+            let bridge = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 1));
+            let cell = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+            match STEP.fetch_add(1, Ordering::SeqCst) {
+                0 => super::HostRead {
+                    interfaces: vec![(lan, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                1 => super::HostRead {
+                    interfaces: vec![(lan, 24), (bridge, 16)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                2 => super::HostRead {
+                    interfaces: vec![(lan, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(lan))).collect(),
+                    outgoing: vec![lan],
+                },
+                _ => super::HostRead {
+                    interfaces: vec![(cell, 24)],
+                    v6_flags: Default::default(),
+                    routes: relays.into_iter().map(|r| (r, Some(cell))).collect(),
+                    outgoing: vec![cell],
+                },
+            }
+        }
+        fn scripted_route_source(_dest: SocketAddr) -> Option<IpAddr> {
+            let lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+            let cell = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+            if STEP.load(Ordering::SeqCst) <= 3 {
+                Some(lan)
+            } else {
+                Some(cell)
+            }
+        }
+
+        STEP.store(0, Ordering::SeqCst);
+        let layer = layer_with_candidates();
+        let _ = layer.runtime.set(tokio::runtime::Handle::current());
+        assert!(layer.host_reader.set(scripted_host_read).is_ok());
+        assert!(layer
+            .route_source_override
+            .set(scripted_route_source)
+            .is_ok());
+
+        let r1 = RelayId::parse("r1").unwrap();
+        let peer_identity = Identity::from_seed(&[3; 32]).expect("peer identity");
+        let peer_key = NodeId::from_bytes(peer_identity.node_key());
+        let peer_addr = EndpointAddr::new(Ipv4Addr::new(192, 0, 2, 20), 4000);
+        let mut netmap = netmap_with_one_relay();
+        netmap.peers.push(Peer {
+            ip6: latchet_proto::names::node_ip6(&netmap.network.id, &peer_key),
+            key: peer_key,
+            name: NodeName::parse("api").expect("name"),
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            endpoints: vec![Endpoint {
+                addr: peer_addr,
+                kind: EndpointKind::Host,
+            }],
+            home_relay: Some(r1.clone()),
+            services: Vec::new(),
+            allow_in: AllowList::default(),
+            allow_out: AllowList::default(),
+            lock: None,
+            offers: Default::default(),
+            shared: false,
+        });
+        layer.update_netmap(netmap);
+        let initial_relay = layer.relay_handle(&r1).expect("relay started");
+
+        // Baseline host read establishes the initial local candidates and snapshot.
+        layer.check_network(false, false).await;
+
+        // Establish a verified, selected direct path to the peer.
+        let now = std::time::Instant::now();
+        let local_key = layer.direct.lock().expect("direct path").node_key();
+        let outbound = layer
+            .direct
+            .lock()
+            .expect("direct path")
+            .on_peer_active(now, peer_key);
+        let ping = outbound
+            .iter()
+            .find_map(|msg| match msg {
+                direct::Outbound::Direct { to, datagram } if *to == peer_addr => {
+                    Ping::decode(datagram).ok()
+                }
+                _ => None,
+            })
+            .expect("direct ping to peer");
+        let mut pong = Pong::new(
+            ping.tx_id,
+            peer_key,
+            local_key,
+            EndpointAddr::new(Ipv4Addr::new(192, 0, 2, 10), 4000),
+        );
+        let peer_signer = Ed25519KeyPair::from_seed_unchecked(&[3; 32]).expect("peer signer");
+        let sig = peer_signer.sign(&pong.signing_bytes());
+        pong.sig.copy_from_slice(sig.as_ref());
+        layer
+            .direct
+            .lock()
+            .expect("direct path")
+            .on_path_datagram(now, peer_addr, &pong.encode());
+        assert_eq!(
+            layer.direct.lock().expect("direct path").path_to(peer_key),
+            Some(PathKind::Direct)
+        );
+        assert_eq!(
+            layer.direct.lock().expect("direct path").selected_paths(),
+            vec![peer_addr]
+        );
+
+        // Container bridge added: direct path and relay session both survive.
+        layer.check_network(false, false).await;
+        assert!(
+            Arc::ptr_eq(
+                &initial_relay.inbound,
+                &layer.relay_handle(&r1).expect("relay").inbound
+            ),
+            "adding a bridge must not restart relay sessions"
+        );
+        assert_eq!(
+            layer.direct.lock().expect("direct path").path_to(peer_key),
+            Some(PathKind::Direct),
+            "selected direct path must survive adding an unrouted bridge"
+        );
+        assert_eq!(
+            layer.direct.lock().expect("direct path").selected_paths(),
+            vec![peer_addr]
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_none());
+
+        // Container bridge removed: direct path and relay session still survive.
+        layer.check_network(false, false).await;
+        assert!(
+            Arc::ptr_eq(
+                &initial_relay.inbound,
+                &layer.relay_handle(&r1).expect("relay").inbound
+            ),
+            "removing a bridge must not restart relay sessions"
+        );
+        assert_eq!(
+            layer.direct.lock().expect("direct path").path_to(peer_key),
+            Some(PathKind::Direct),
+            "selected direct path must survive removing an unrouted bridge"
+        );
+        assert_eq!(
+            layer.direct.lock().expect("direct path").selected_paths(),
+            vec![peer_addr]
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_none());
+
+        // Real route change to cell: relay restarts and old direct path is cleared.
+        layer.check_network(false, false).await;
+        assert!(
+            !Arc::ptr_eq(
+                &initial_relay.inbound,
+                &layer.relay_handle(&r1).expect("relay").inbound
+            ),
+            "a real route change must restart relay sessions"
+        );
+        assert_ne!(
+            layer.direct.lock().expect("direct path").path_to(peer_key),
+            Some(PathKind::Direct),
+            "direct path routed from a new address must be cleared"
+        );
+        assert!(layer.changed_at.lock().expect("changed_at").is_some());
     }
 
     #[test]
