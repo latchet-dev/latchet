@@ -27,6 +27,82 @@ pub struct NetworkView {
     pub suffix: String,
 }
 
+/// One network slot managed by the daemon, in first-joined precedence order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSlotView {
+    /// State subdirectory name under `<state_dir>/networks/`.
+    pub slot: String,
+    /// Network identifier, once known from the control plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Domain suffix of node names in this network, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    /// This slot's NodeId.
+    pub node: String,
+    /// Registered node name in this network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Control connection state for this network.
+    pub control: ControlView,
+    /// Visible peers in this network.
+    pub peers: usize,
+    /// Published ports on this network.
+    pub published: usize,
+    /// UNIX seconds when this network was joined.
+    pub joined_at: u64,
+    /// True when the single host-wide exit node switch is bound to this network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit_node: bool,
+}
+
+/// A subnet route skipped because an earlier-joined network already owns an overlapping CIDR.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteConflictView {
+    /// The skipped CIDR.
+    pub cidr: String,
+    /// Network that advertised the skipped route.
+    pub network_id: String,
+    /// Policy route name that was skipped.
+    pub route_name: String,
+    /// Earlier-joined network that kept precedence.
+    pub owner_network_id: String,
+    /// Overlapping CIDR owned by the earlier-joined network.
+    pub owner_cidr: String,
+    /// Policy route name in the earlier-joined network.
+    pub owner_route_name: String,
+    /// Plain-English explanation of why the route was skipped.
+    pub reason: String,
+}
+
+/// A short name or custom domain shadowed by an earlier-joined network.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameConflictView {
+    /// The colliding short name or custom domain.
+    pub name: String,
+    /// `"short_name"` or `"custom_domain"`.
+    pub kind: String,
+    /// Network that owns bare resolution of `name`.
+    pub owner_network_id: String,
+    /// Later-joined network whose bare name was shadowed.
+    pub shadowed_network_id: String,
+    /// Unambiguous network-qualified name that still reaches the shadowed target.
+    pub shadowed_fqdn: String,
+}
+
+/// The answer of `latchet networks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworksView {
+    /// Joined networks in first-joined precedence order.
+    pub networks: Vec<NetworkSlotView>,
+    /// Cross-network subnet route conflicts skipped by first-joined precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_conflicts: Vec<RouteConflictView>,
+    /// Cross-network DNS name collisions disambiguated by first-joined precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_conflicts: Vec<NameConflictView>,
+}
+
 /// State of the control connection, as the CLI shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlView {
@@ -240,6 +316,15 @@ pub struct StatusView {
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<ExitNodeView>,
+    /// All joined networks in first-joined precedence order (populated when 2+ networks are joined).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkSlotView>,
+    /// Cross-network subnet route conflicts skipped by first-joined precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_conflicts: Vec<RouteConflictView>,
+    /// Cross-network DNS name collisions disambiguated by first-joined precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_conflicts: Vec<NameConflictView>,
 }
 
 /// Whether this machine's traffic goes through an exit node.
@@ -1046,6 +1131,9 @@ pub fn status_view(
         settings: None,
         peer_relay: None,
         exit_node: None,
+        networks: Vec::new(),
+        route_conflicts: Vec::new(),
+        name_conflicts: Vec::new(),
     }
 }
 
@@ -1085,7 +1173,10 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
                         .name
                         .with_suffix(map.network.suffix.as_str())
                         .to_ascii_lowercase();
-                    names.address_of(&full).map(|address| address.to_string())
+                    names
+                        .address_of_in(&map.network.id.to_string(), &full)
+                        .or_else(|| names.address_of(&full))
+                        .map(|address| address.to_string())
                 }),
                 tags: peer
                     .tags

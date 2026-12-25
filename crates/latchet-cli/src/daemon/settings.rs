@@ -35,6 +35,9 @@ pub struct SetParams {
     pub name: String,
     /// `on`, `off`, or for the local proxy also a loopback `ADDRESS:PORT`.
     pub value: String,
+    /// Optional target network when the daemon is joined to multiple networks.
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 fn default_relay() -> bool {
@@ -235,6 +238,7 @@ mod tests {
         SetParams {
             name: name.into(),
             value: value.into(),
+            network: None,
         }
     }
 

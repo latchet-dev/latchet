@@ -8,7 +8,7 @@
 //! the connection attempt.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,22 @@ pub const VIA_TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Process wide, like the bypass mark: it describes the host's routing.
 static OWN_BLOCK: RwLock<Option<Ipv4Cidr>> = RwLock::new(None);
 
+/// Reserved IPv6 `/48` prefix (`fd6c:6174:6368::/48`) used for local host
+/// mappings and flow identities on a TUN device.
+const LOCAL_RESERVED_IPV6_PREFIX_BYTES: [u8; 6] = [0xfd, 0x6c, 0x61, 0x74, 0x63, 0x68];
+
+/// Per-network active TUN routes and IPv6 overlay prefixes registered by the
+/// daemon so no inbound stream or exposed service on network A can ever bridge
+/// into network B or back into the shared TUN block.
+#[derive(Default)]
+struct IsolationState {
+    network_routes: HashMap<String, Vec<Ipv4Cidr>>,
+    network_v6_prefixes: HashMap<String, [u8; 6]>,
+}
+
+static ISOLATION: LazyLock<RwLock<IsolationState>> =
+    LazyLock::new(|| RwLock::new(IsolationState::default()));
+
 /// Names the range this host's own TUN device answers for.
 ///
 /// A connection the router opens to an address in it enters the network again
@@ -44,11 +60,80 @@ pub fn set_own_block(block: Option<Ipv4Cidr>) {
     *OWN_BLOCK.write().unwrap_or_else(|error| error.into_inner()) = block;
 }
 
+/// Registers the active IPv4 subnet routes owned by `network_id`.
+///
+/// Inbound VIA requests or exposed targets originating from any other network
+/// are refused if they target an address covered by these routes.
+pub fn set_network_routes(network_id: &str, routes: Vec<Ipv4Cidr>) {
+    let mut state = ISOLATION.write().unwrap_or_else(|error| error.into_inner());
+    if routes.is_empty() {
+        state.network_routes.remove(network_id);
+    } else {
+        state.network_routes.insert(network_id.to_owned(), routes);
+    }
+}
+
+/// Registers the IPv6 `/48` overlay prefix owned by `network_id`.
+pub fn set_network_v6_prefix(network_id: &str, prefix: [u8; 6]) {
+    let mut state = ISOLATION.write().unwrap_or_else(|error| error.into_inner());
+    state
+        .network_v6_prefixes
+        .insert(network_id.to_owned(), prefix);
+}
+
+/// Removes all isolation entries registered for `network_id`.
+pub fn remove_network_isolation(network_id: &str) {
+    let mut state = ISOLATION.write().unwrap_or_else(|error| error.into_inner());
+    state.network_routes.remove(network_id);
+    state.network_v6_prefixes.remove(network_id);
+}
+
+/// Clears all per-network isolation entries.
+pub fn clear_network_isolation() {
+    let mut state = ISOLATION.write().unwrap_or_else(|error| error.into_inner());
+    state.network_routes.clear();
+    state.network_v6_prefixes.clear();
+}
+
 fn in_own_block(ip: Ipv4Addr) -> bool {
     OWN_BLOCK
         .read()
         .unwrap_or_else(|error| error.into_inner())
         .is_some_and(|block| block.contains(ip))
+}
+
+fn in_other_network_routes(source_network_id: Option<&str>, ip: Ipv4Addr) -> bool {
+    let state = ISOLATION.read().unwrap_or_else(|error| error.into_inner());
+    state.network_routes.iter().any(|(net_id, cidrs)| {
+        source_network_id.is_none_or(|src| src != net_id.as_str())
+            && cidrs.iter().any(|cidr| cidr.contains(ip))
+    })
+}
+
+/// True when an inbound routed IPv4 target is forbidden because it falls inside
+/// the host's own TUN block or another joined network's active subnet routes.
+pub fn is_forbidden_inbound_v4(source_network_id: Option<&str>, ip: Ipv4Addr) -> bool {
+    in_own_block(ip) || in_other_network_routes(source_network_id, ip)
+}
+
+/// True when an exposed local target IP is forbidden because dialing it would
+/// re-enter the shared TUN block, reach a mapped address, or cross into another
+/// joined network's subnet routes or IPv6 overlay.
+pub fn is_forbidden_expose_ip(source_network_id: Option<&str>, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_inbound_v4(source_network_id, v4),
+        IpAddr::V6(v6) => {
+            let prefix = &v6.octets()[..6];
+            if prefix == LOCAL_RESERVED_IPV6_PREFIX_BYTES {
+                return true;
+            }
+            let state = ISOLATION.read().unwrap_or_else(|error| error.into_inner());
+            state
+                .network_v6_prefixes
+                .values()
+                .any(|net_prefix| prefix == net_prefix)
+        }
+    }
 }
 
 /// What a router resolved one VIA request into.
@@ -77,8 +162,23 @@ pub fn decide(
     port: u16,
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
+    decide_for_network(None, routes, src, proto, port, target)
+}
+
+/// Network-scoped variant of [`decide`] that also refuses addresses covered by
+/// any other joined network's active subnet routes.
+pub fn decide_for_network(
+    source_network_id: Option<&str>,
+    routes: &[RouteIn],
+    src: NodeId,
+    proto: Proto,
+    port: u16,
+    target: &ViaTarget,
+) -> Result<RoutePlan, RouteRefusal> {
     match target {
-        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
+        ViaTarget::Ip(ip) if is_forbidden_inbound_v4(source_network_id, *ip) => {
+            Err(RouteRefusal::SpecialAddress)
+        }
         ViaTarget::Ip(ip) => {
             routes::check_ip_target(routes, src, *ip, proto, port)?;
             Ok(RoutePlan::Ip(*ip))
@@ -100,8 +200,21 @@ pub fn decide_icmp(
     src: NodeId,
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
+    decide_icmp_for_network(None, routes, src, target)
+}
+
+/// Network-scoped variant of [`decide_icmp`].
+#[cfg(feature = "daemon")]
+pub fn decide_icmp_for_network(
+    source_network_id: Option<&str>,
+    routes: &[RouteIn],
+    src: NodeId,
+    target: &ViaTarget,
+) -> Result<RoutePlan, RouteRefusal> {
     match target {
-        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
+        ViaTarget::Ip(ip) if is_forbidden_inbound_v4(source_network_id, *ip) => {
+            Err(RouteRefusal::SpecialAddress)
+        }
         ViaTarget::Ip(ip) => {
             routes::check_ip_icmp_target(routes, src, *ip)?;
             Ok(RoutePlan::Ip(*ip))
@@ -124,11 +237,23 @@ pub fn filter_icmp_addresses(
     matched: HostMatch,
     addresses: &[Ipv4Addr],
 ) -> Vec<Ipv4Addr> {
+    filter_icmp_addresses_for_network(None, routes, src, matched, addresses)
+}
+
+/// Network-scoped variant of [`filter_icmp_addresses`].
+#[cfg(feature = "daemon")]
+pub fn filter_icmp_addresses_for_network(
+    source_network_id: Option<&str>,
+    routes: &[RouteIn],
+    src: NodeId,
+    matched: HostMatch,
+    addresses: &[Ipv4Addr],
+) -> Vec<Ipv4Addr> {
     addresses
         .iter()
         .copied()
         .filter(|ip| {
-            if in_own_block(*ip) {
+            if is_forbidden_inbound_v4(source_network_id, *ip) {
                 return false;
             }
             if matched == HostMatch::Resolution && !routes::resolved_icmp_in_range(routes, src, *ip)
@@ -247,10 +372,23 @@ pub fn filter_addresses(
     matched: HostMatch,
     addresses: &[Ipv4Addr],
 ) -> Vec<SocketAddr> {
+    filter_addresses_for_network(None, routes, src, proto, port, matched, addresses)
+}
+
+/// Network-scoped variant of [`filter_addresses`].
+pub fn filter_addresses_for_network(
+    source_network_id: Option<&str>,
+    routes: &[RouteIn],
+    src: NodeId,
+    proto: Proto,
+    port: u16,
+    matched: HostMatch,
+    addresses: &[Ipv4Addr],
+) -> Vec<SocketAddr> {
     addresses
         .iter()
         .filter(|ip| {
-            if in_own_block(**ip) {
+            if is_forbidden_inbound_v4(source_network_id, **ip) {
                 return false;
             }
             if matched == HostMatch::Resolution
@@ -675,5 +813,71 @@ mod tests {
             icmp_limiter.try_acquire(key(2)).is_some(),
             "other sources keep their own 20/s budget"
         );
+    }
+
+    #[test]
+    fn zero_bridge_isolation_blocks_other_networks_and_tun_block() {
+        static ISOLATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ISOLATION_TEST_LOCK.lock().unwrap();
+        let block = Ipv4Cidr::parse("100.64.0.0/16").unwrap();
+        let net_b_subnet = Ipv4Cidr::parse("10.77.0.0/16").unwrap();
+        set_own_block(Some(block));
+        set_network_routes("net-b", vec![net_b_subnet]);
+        set_network_v6_prefix("net-b", [0xfd, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+        let source = key(1);
+        let allow_b = vec![route(&[source], &["10.77.0.0/16"], &["tcp:80"])];
+        // Network A cannot VIA-route into Network B's subnet.
+        assert_eq!(
+            decide_for_network(
+                Some("net-a"),
+                &allow_b,
+                source,
+                Proto::Tcp,
+                80,
+                &ViaTarget::parse_text("10.77.1.2").unwrap(),
+            ),
+            Err(RouteRefusal::SpecialAddress)
+        );
+        // Network B can still VIA-route its own advertised LAN subnet if it is the router.
+        assert!(decide_for_network(
+            Some("net-b"),
+            &allow_b,
+            source,
+            Proto::Tcp,
+            80,
+            &ViaTarget::parse_text("10.77.1.2").unwrap(),
+        )
+        .is_ok());
+
+        // Exposed targets reject TUN block, mapped IPv6, overlay IPv6, and other network subnets,
+        // while allowing loopback.
+        assert!(is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 64, 5))
+        ));
+        assert!(is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 128, 5))
+        ));
+        assert!(is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V4(Ipv4Addr::new(10, 77, 1, 2))
+        ));
+        assert!(is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V6("fd6c:6174:6368:1::5".parse().unwrap())
+        ));
+        assert!(is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V6("fd11:2233:4455::1".parse().unwrap())
+        ));
+        assert!(!is_forbidden_expose_ip(
+            Some("net-a"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ));
+
+        clear_network_isolation();
+        set_own_block(None);
     }
 }

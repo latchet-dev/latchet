@@ -143,46 +143,88 @@ pub struct HostsPlan {
 
 /// The hosts block of a map, see [hosts_entries].
 pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bool) -> HostsPlan {
-    let suffix = map.network.suffix.as_str();
-    // (full name, short name, IPv4, IPv6)
+    hosts_plan_multi(&[map], block, pinned, ip6)
+}
+
+/// The merged hosts block across all joined networks in first-joined order.
+///
+/// Full network-qualified names (`<node>.<suffix>`) are always written for
+/// every network, while bare short names and colliding exact custom domains
+/// follow deterministic first-joined precedence.
+pub fn hosts_plan_multi(
+    maps: &[&Netmap],
+    block: LocalBlock,
+    pinned: &PinnedNames,
+    ip6: bool,
+) -> HostsPlan {
+    use std::collections::HashSet;
+    let total_peers: usize = maps.iter().map(|m| m.peers.len() + 1).sum();
+    // (full name, optional short name, IPv4, IPv6)
     let mut names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)> =
-        Vec::with_capacity(map.peers.len() + 1);
-    names.push((
-        map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
-        Some(map.self_node.name.as_str().to_ascii_lowercase()),
-        block.self_addr(),
-        Some(map.self_node.ip6),
-    ));
-    for peer in map.named_peers() {
-        let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
-        if let Some(address) = pinned.address_of(&full) {
-            names.push((
-                full,
-                Some(peer.name.as_str().to_ascii_lowercase()),
-                address,
-                Some(peer.ip6),
-            ));
-        }
-    }
-    for entry in map.names.iter().flatten() {
-        if entry.name.starts_with("*.") {
+        Vec::with_capacity(total_peers);
+    let mut claimed_short: HashSet<String> = HashSet::new();
+    let mut claimed_full: HashSet<String> = HashSet::new();
+    let mut own_fulls: Vec<String> = Vec::with_capacity(maps.len());
+
+    for map in maps {
+        let suffix = map.network.suffix.as_str();
+        if suffix.is_empty() {
             continue;
         }
-        let chosen = entry
-            .targets
-            .iter()
-            .filter_map(|target| {
-                let key = target.node();
-                if key == map.self_node.key {
-                    return Some((true, block.self_addr(), Some(map.self_node.ip6)));
+        let net_id = map.network.id.to_string();
+        let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
+        let own_short = map.self_node.name.as_str().to_ascii_lowercase();
+        if claimed_full.insert(own_full.clone()) {
+            let short = claimed_short.insert(own_short.clone()).then_some(own_short);
+            names.push((
+                own_full.clone(),
+                short,
+                block.self_addr(),
+                Some(map.self_node.ip6),
+            ));
+            own_fulls.push(own_full);
+        }
+        for peer in map.named_peers() {
+            let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
+            let address = pinned
+                .address_of_in(&net_id, &full)
+                .or_else(|| pinned.address_of(&full));
+            if let Some(address) = address {
+                if claimed_full.insert(full.clone()) {
+                    let short_raw = peer.name.as_str().to_ascii_lowercase();
+                    let short = claimed_short.insert(short_raw.clone()).then_some(short_raw);
+                    names.push((full, short, address, Some(peer.ip6)));
                 }
-                let peer = map.peers.iter().find(|peer| peer.key == key)?;
-                let address = pinned.address_of(&peer.name.with_suffix(suffix))?;
-                Some((peer.online, address, Some(peer.ip6)))
-            })
-            .min_by_key(|(online, _, _)| !*online);
-        if let Some((_, address, address6)) = chosen {
-            names.push((entry.name.to_ascii_lowercase(), None, address, address6));
+            }
+        }
+        for entry in map.names.iter().flatten() {
+            if entry.name.starts_with("*.") {
+                continue;
+            }
+            let lower = entry.name.to_ascii_lowercase();
+            if claimed_full.contains(&lower) {
+                continue;
+            }
+            let chosen = entry
+                .targets
+                .iter()
+                .filter_map(|target| {
+                    let key = target.node();
+                    if key == map.self_node.key {
+                        return Some((true, block.self_addr(), Some(map.self_node.ip6)));
+                    }
+                    let peer = map.peers.iter().find(|peer| peer.key == key)?;
+                    let fqdn = peer.name.with_suffix(suffix).to_ascii_lowercase();
+                    let address = pinned
+                        .address_of_in(&net_id, &fqdn)
+                        .or_else(|| pinned.address_of(&fqdn))?;
+                    Some((peer.online, address, Some(peer.ip6)))
+                })
+                .min_by_key(|(online, _, _)| !*online);
+            if let Some((_, address, address6)) = chosen {
+                claimed_full.insert(lower.clone());
+                names.push((lower, None, address, address6));
+            }
         }
     }
     // Windows looks these labels up by itself; a hosts line for one would
@@ -196,12 +238,13 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     });
     names.dedup_by(|left, right| left.0 == right.0);
     let over_limit = names.len() > MAX_HOSTS_NAMES;
-    let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
-    let own = names.iter().find(|name| name.0 == own_full).cloned();
+    let first_own = own_fulls
+        .first()
+        .and_then(|own_full| names.iter().find(|name| &name.0 == own_full).cloned());
     names.truncate(MAX_HOSTS_NAMES);
     // The self-check looks this node's own name up; a cut that dropped it
     // would report a fault that is not there.
-    if let Some(own) = &own {
+    if let Some(own) = &first_own {
         if !names.iter().any(|name| name.0 == own.0) {
             names.pop();
             names.push(own.clone());
@@ -231,7 +274,7 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     };
     HostsPlan {
         entries: lines(names),
-        local: lines(own.into_iter().collect()),
+        local: lines(first_own.into_iter().collect()),
         over_limit,
     }
 }
@@ -294,23 +337,49 @@ impl LocalNames {
     /// Takes the names of a map: pins new peer names, keeps the old ones and
     /// returns the answerer records and what the name task should write.
     pub fn apply(&self, map: &Netmap) -> (Records, NameSet) {
+        self.apply_multi(&[map])
+    }
+
+    /// Takes the names of all joined networks in first-joined order: pins new
+    /// peer names scoped by `(network_id, fqdn)`, preserves migrated legacy
+    /// assignments, and returns the combined DNS records and hosts/resolver
+    /// plan.
+    pub fn apply_multi(&self, maps: &[&Netmap]) -> (Records, NameSet) {
         let mut pinned = self.pinned();
-        let names = peer_names(map);
-        pinned.sync(names.iter().map(String::as_str));
+        if let Some(first) = maps.first() {
+            // Preserve legacy v1 pinned addresses when migrating to multi-network.
+            pinned.assign_empty_network(&first.network.id.to_string());
+        }
+        let mut scoped: Vec<(String, String)> = Vec::new();
+        for map in maps {
+            let net_id = map.network.id.to_string();
+            for fqdn in peer_names(map) {
+                scoped.push((net_id.clone(), fqdn));
+            }
+        }
+        pinned.sync_scoped(
+            scoped
+                .iter()
+                .map(|(net, name)| (net.as_str(), name.as_str())),
+        );
         if let Some(writer) = &self.writer {
             if let Some(bytes) = pinned.take_unsaved() {
                 writer.save(bytes);
             }
         }
         let ip6 = self.ip6.load(std::sync::atomic::Ordering::Acquire);
-        let records = Records::from_block(map, self.block, &pinned);
+        let records = Records::from_blocks(maps, self.block, &pinned);
         let records = if ip6 { records } else { records.without_v6() };
-        let plan = hosts_plan(map, self.block, &pinned, ip6);
+        let plan = hosts_plan_multi(maps, self.block, &pinned, ip6);
         let domains = records.domains();
-        let own_name = match domains.search.first() {
-            Some(suffix) => map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
-            None => String::new(),
-        };
+        let own_name = maps
+            .first()
+            .and_then(|map| {
+                let suffix = map.network.suffix.as_str();
+                (!suffix.is_empty())
+                    .then(|| map.self_node.name.with_suffix(suffix).to_ascii_lowercase())
+            })
+            .unwrap_or_default();
         let set = NameSet {
             block: Some(self.block),
             hosts: plan.entries,
@@ -327,9 +396,39 @@ impl LocalNames {
         self.pinned().name_of(address).map(str::to_owned)
     }
 
-    /// The pinned address of a live peer name.
+    /// The live `(network_id, fqdn)` behind a pinned address.
+    pub fn entry_of(&self, address: Ipv4Addr) -> Option<(String, String)> {
+        self.pinned()
+            .entry_of(address)
+            .map(|(net, name)| (net.to_owned(), name.to_owned()))
+    }
+
+    /// The pinned address of a live peer name in any network (or legacy scope).
     pub fn address_of(&self, name: &str) -> Option<Ipv4Addr> {
-        self.pinned().address_of(name)
+        let pinned = self.pinned();
+        pinned.address_of(name).or_else(|| {
+            let lower = name.to_ascii_lowercase();
+            pinned
+                .iter_scoped()
+                .find(|(_, fqdn, _)| *fqdn == lower)
+                .map(|(_, _, addr)| addr)
+        })
+    }
+
+    /// The pinned address of a live peer name in `network_id`.
+    pub fn address_of_in(&self, network_id: &str, name: &str) -> Option<Ipv4Addr> {
+        self.pinned().address_of_in(network_id, name)
+    }
+
+    /// Removes all pinned addresses owned by `network_id` when leaving it.
+    pub fn remove_network(&self, network_id: &str) {
+        let mut pinned = self.pinned();
+        pinned.remove_network(network_id);
+        if let Some(writer) = &self.writer {
+            if let Some(bytes) = pinned.take_unsaved() {
+                writer.save(bytes);
+            }
+        }
     }
 
     /// Every pinned address in use.

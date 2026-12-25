@@ -27,7 +27,7 @@ use latchet_tun::Blocked;
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
 use crate::sys::local_dns::LocalDns;
-use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
+use crate::sys::tun_bridge::{self, Bridge, Fallback, NodeRegistry, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
 use crate::tun_guard::BlockMove;
 use crate::tun_names::LocalNames;
@@ -154,6 +154,7 @@ impl AccessTask {
 /// Owns the bridge and the proxy.
 struct Runner {
     node: Node,
+    registry: NodeRegistry,
     tun: Option<TunSettings>,
     shared: Arc<Access>,
     bus: Arc<EventBus>,
@@ -168,13 +169,11 @@ struct Runner {
     state_dir: Option<std::path::PathBuf>,
 }
 
-/// Starts TUN mode when it is asked for and the local proxy when it is
-/// configured or TUN mode cannot run, then keeps both current.
-///
-/// Fails only when the configured local proxy cannot start; TUN mode that
-/// cannot start falls back to the local proxy instead.
-pub async fn start(
+/// Starts the shared TUN bridge for a live [`NodeRegistry`] of joined networks
+/// and the local proxy when configured or TUN mode cannot run.
+pub async fn start_registry(
     node: &Node,
+    registry: NodeRegistry,
     tun: Option<TunSettings>,
     proxy_address: Option<SocketAddr>,
     state_dir: Option<std::path::PathBuf>,
@@ -194,6 +193,7 @@ pub async fn start(
     }
     let mut runner = Runner {
         node: node.clone(),
+        registry: registry.clone(),
         tun,
         shared: Arc::clone(&shared),
         bus,
@@ -207,7 +207,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
-        match tun_bridge::start(node.clone(), &settings, &[]).await {
+        match tun_bridge::start_registry(registry, &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
                 runner.attach(bridge, moved);
@@ -378,7 +378,7 @@ impl Runner {
         let Some(settings) = self.tun.clone() else {
             return;
         };
-        match tun_bridge::start(self.node.clone(), &settings, &self.given_up).await {
+        match tun_bridge::start_registry(self.registry.clone(), &settings, &self.given_up).await {
             Ok(bridge) => {
                 // Built here, not read from the new bridge: what it knows of
                 // the old block comes from the saved preferences, which are

@@ -17,17 +17,400 @@ mod userspace;
 pub use system::SystemBridge;
 pub use userspace::Bridge as UserspaceBridge;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::daemon::view::TunView;
+use crate::tun_check::Conflict;
 use crate::tun_guard::{BlockMove, TunGuard};
-use crate::tun_names::LocalNames;
-use latchet_core::node::Node;
+use crate::tun_names::{LocalNames, Note, NoteLevel};
+use latchet_core::node::{Node, NodeEvent};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_tun::{Blocked, LocalBlock, Responder};
+use latchet_proto::identity::NodeId;
+use latchet_proto::ip::Ipv4Cidr;
+use latchet_proto::names::network_prefix;
+use latchet_proto::netmap::Netmap;
+use latchet_proto::routes::RouteTarget;
+use latchet_tun::{Blocked, LocalBlock, Responder, RouteClaim, RouteConflict, RouteSelection};
+
+/// Ordered set of joined `Node` instances sharing one TUN bridge.
+///
+/// Order is deterministic first-joined order so DNS short names, colliding
+/// custom domains, and overlapping subnet routes always resolve in favor of
+/// the earliest-joined network.
+#[derive(Clone)]
+pub struct NodeRegistry {
+    nodes: Arc<RwLock<Vec<Node>>>,
+    generation: Arc<watch::Sender<u64>>,
+}
+
+impl NodeRegistry {
+    /// Creates a registry holding `initial` nodes in first-joined order.
+    pub fn new(initial: Vec<Node>) -> Self {
+        let (generation, _) = watch::channel(0u64);
+        Self {
+            nodes: Arc::new(RwLock::new(initial)),
+            generation: Arc::new(generation),
+        }
+    }
+
+    /// Creates a registry holding one node.
+    pub fn single(node: Node) -> Self {
+        Self::new(vec![node])
+    }
+
+    /// Snapshot of all joined nodes in first-joined order.
+    pub fn snapshot(&self) -> Vec<Node> {
+        self.nodes.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The first-joined node, if any.
+    pub fn primary(&self) -> Option<Node> {
+        self.nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .cloned()
+    }
+
+    /// Appends a newly joined node and notifies the shared TUN bridge.
+    pub fn push(&self, node: Node) {
+        {
+            let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
+            nodes.push(node);
+        }
+        self.bump();
+    }
+
+    /// Removes the node matching `network_id` and notifies the shared TUN
+    /// bridge.
+    pub fn remove_by_network_id(&self, network_id: &str) -> Option<Node> {
+        let removed = {
+            let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
+            let idx = nodes.iter().position(|n| {
+                n.netmap()
+                    .is_some_and(|m| m.network.id.to_string() == network_id)
+            })?;
+            Some(nodes.remove(idx))
+        };
+        if removed.is_some() {
+            latchet_core::routes::remove_network_isolation(network_id);
+            self.bump();
+        }
+        removed
+    }
+
+    /// Replaces the full node list in first-joined order and notifies the
+    /// shared TUN bridge.
+    pub fn replace(&self, next: Vec<Node>) {
+        {
+            let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
+            *nodes = next;
+        }
+        self.bump();
+    }
+
+    /// Subscribes to membership changes (join/leave).
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    fn bump(&self) {
+        self.generation.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Current netmaps of all joined nodes in first-joined order.
+    pub fn netmaps(&self) -> Vec<Arc<Netmap>> {
+        self.snapshot()
+            .into_iter()
+            .filter_map(|node| node.netmap())
+            .collect()
+    }
+
+    /// Removes the node whose `NodeId` matches `node_id`.
+    pub fn remove_by_node_id(&self, node_id: NodeId) -> Option<Node> {
+        let removed = {
+            let mut guard = self.nodes.write().unwrap_or_else(|e| e.into_inner());
+            let idx = guard.iter().position(|n| n.node_id() == node_id)?;
+            guard.remove(idx)
+        };
+        self.bump();
+        Some(removed)
+    }
+
+    /// Detects cross-network DNS name collisions across all active networks
+    /// in first-joined precedence order.
+    pub fn name_conflicts(&self) -> Vec<latchet_tun::NameConflict> {
+        let maps = self.netmaps();
+        let refs: Vec<&Netmap> = maps.iter().map(Arc::as_ref).collect();
+        latchet_tun::detect_name_conflicts(&refs)
+    }
+
+    /// Finds the node owning `network_id`, falling back to the primary node
+    /// when `network_id` is empty (legacy single-network scope).
+    pub fn node_for_network(&self, network_id: &str) -> Option<Node> {
+        let nodes = self.snapshot();
+        if network_id.is_empty() {
+            return nodes.into_iter().next();
+        }
+        nodes.into_iter().find(|node| {
+            node.netmap()
+                .is_some_and(|m| m.network.id.to_string() == network_id)
+        })
+    }
+
+    /// Finds the node whose netmap owns `fqdn` (under its network suffix or
+    /// custom names, in first-joined order).
+    pub fn node_for_name(&self, name: &str) -> Option<Node> {
+        let lower = name.to_ascii_lowercase();
+        let nodes = self.snapshot();
+        for node in &nodes {
+            let Some(map) = node.netmap() else { continue };
+            let suffix = map.network.suffix.to_ascii_lowercase();
+            if !suffix.is_empty()
+                && lower.len() > suffix.len()
+                && lower.ends_with(&suffix)
+                && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.'
+            {
+                return Some(node.clone());
+            }
+        }
+        for node in &nodes {
+            let Some(map) = node.netmap() else { continue };
+            if map
+                .names
+                .as_deref()
+                .is_some_and(|names| latchet_proto::names::lookup_name(names, &lower).is_some())
+            {
+                return Some(node.clone());
+            }
+        }
+        nodes.into_iter().next()
+    }
+
+    /// Finds the node that has `router` in its peers/routes.
+    pub fn node_for_router(&self, router: NodeId) -> Option<Node> {
+        let nodes = self.snapshot();
+        for node in &nodes {
+            if node.routes().iter().any(|route| route.via == router) {
+                return Some(node.clone());
+            }
+        }
+        nodes.into_iter().next()
+    }
+
+    /// Finds the node owning `address` (pinned IPv4, IPv6 `/48` prefix,
+    /// accepted IPv4 subnet route, or exit-bound node).
+    pub fn node_for_ip(
+        &self,
+        address: IpAddr,
+        block: LocalBlock,
+        names: Option<&LocalNames>,
+        exit_network: Option<&str>,
+    ) -> Option<Node> {
+        match address {
+            IpAddr::V4(v4) => {
+                if block.pinned().contains(v4) {
+                    if let Some((net_id, _)) = names.and_then(|n| n.entry_of(v4)) {
+                        return self.node_for_network(&net_id);
+                    }
+                    return None;
+                }
+                if block.contains(v4) {
+                    return None;
+                }
+                let selection = self.select_routes();
+                if let Some(claim) = selection
+                    .accepted
+                    .iter()
+                    .filter(|claim| claim.cidr.contains(v4))
+                    .max_by_key(|claim| claim.cidr.prefix())
+                {
+                    return self.node_for_network(&claim.network_id);
+                }
+                if let Some(net_id) = exit_network {
+                    if let Some(node) = self.node_for_network(net_id) {
+                        return Some(node);
+                    }
+                }
+                self.primary()
+            }
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                let prefix = &octets[..6];
+                for node in self.snapshot() {
+                    if let Some(map) = node.netmap() {
+                        if network_prefix(&map.network.id) == prefix {
+                            return Some(node);
+                        }
+                    }
+                }
+                self.primary()
+            }
+        }
+    }
+
+    /// Computes first-joined subnet route selection across all joined nodes.
+    pub fn select_routes(&self) -> RouteSelection {
+        let mut claims = Vec::new();
+        for map in self.netmaps() {
+            let net_id = map.network.id.to_string();
+            let net_label = map.network.suffix.to_ascii_lowercase();
+            let Some(routes) = map.self_node.routes_out.as_deref() else {
+                continue;
+            };
+            for route in routes {
+                for target in &route.targets {
+                    if let RouteTarget::Cidr(cidr) = target {
+                        if cidr.prefix() == 0 {
+                            continue;
+                        }
+                        claims.push(RouteClaim {
+                            network_id: net_id.clone(),
+                            network_label: net_label.clone(),
+                            route_name: route.name.clone(),
+                            cidr: *cidr,
+                        });
+                    }
+                }
+            }
+        }
+        latchet_tun::select_routes(&claims)
+    }
+
+    /// Collects all transport IPv4 addresses across all joined nodes so exit
+    /// node host routes keep every network's control/relay/peer sockets out of
+    /// the TUN device.
+    pub fn transport_addresses(&self, guard: &TunGuard) -> Vec<Ipv4Addr> {
+        let mut out = Vec::new();
+        for map in self.netmaps() {
+            for addr in guard.transport_addresses(&map) {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronizes `latchet_core::routes` zero-bridge isolation state,
+    /// returns accepted host-routable IPv4 CIDRs, and records cross-network
+    /// route and DNS name conflicts into `guard.checks()`.
+    pub fn sync_isolation_and_routes(
+        &self,
+        guard: &TunGuard,
+    ) -> (Vec<(Ipv4Addr, u8)>, Vec<RouteConflict>) {
+        let maps = self.netmaps();
+        let selection = self.select_routes();
+
+        latchet_core::routes::clear_network_isolation();
+        let mut by_net: std::collections::HashMap<String, Vec<Ipv4Cidr>> =
+            std::collections::HashMap::new();
+        for claim in &selection.accepted {
+            by_net
+                .entry(claim.network_id.clone())
+                .or_default()
+                .push(claim.cidr);
+        }
+        for (net_id, cidrs) in by_net {
+            latchet_core::routes::set_network_routes(&net_id, cidrs);
+        }
+        for map in &maps {
+            let net_id = map.network.id.to_string();
+            latchet_core::routes::set_network_v6_prefix(&net_id, network_prefix(&map.network.id));
+        }
+
+        let mut accepted_pairs: Vec<(Ipv4Addr, u8)> = selection
+            .accepted
+            .iter()
+            .map(|c| (c.cidr.network(), c.cidr.prefix()))
+            .collect();
+        accepted_pairs.sort_unstable();
+        accepted_pairs.dedup();
+
+        let allowed = match self.primary() {
+            Some(primary) => guard.allow_routes(&accepted_pairs, &primary),
+            None => Vec::new(),
+        };
+
+        // Surface cross-network route conflicts and DNS name collisions in
+        // status/doctor checks.
+        let map_refs: Vec<&Netmap> = maps.iter().map(Arc::as_ref).collect();
+        let name_conflicts = latchet_tun::detect_name_conflicts(&map_refs);
+        if let Ok(mut checks) = guard.checks().lock() {
+            for conflict in &selection.conflicts {
+                let entry = Conflict {
+                    range: format!(
+                        "route {} ({}) from network '{}'",
+                        conflict.cidr, conflict.route_name, conflict.network_label
+                    ),
+                    with: conflict.reason(),
+                };
+                if !checks.skipped_routes.contains(&entry) {
+                    checks.skipped_routes.push(entry);
+                }
+            }
+            for nc in name_conflicts {
+                let note = Note {
+                    place: format!("shared DNS ({})", nc.name),
+                    did: format!(
+                        "resolved '{}' to first-joined network '{}' instead of '{}'",
+                        nc.name, nc.winner_network_label, nc.loser_network_label
+                    ),
+                    todo: format!(
+                        "Use the full name '{}.{}' to reach the other network unambiguously.",
+                        nc.name, nc.loser_network_label
+                    ),
+                    level: NoteLevel::Hint,
+                };
+                if !checks.notes.contains(&note) {
+                    checks.notes.push(note);
+                }
+            }
+        }
+
+        (allowed, selection.conflicts)
+    }
+}
+
+/// Spawns a lightweight fan-in task that emits a tick whenever any node in
+/// `registry` applies a new netmap OR when networks join/leave `registry`.
+pub(super) fn spawn_netmap_watcher(
+    registry: NodeRegistry,
+) -> (mpsc::Receiver<()>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(16);
+    let handle = tokio::spawn(async move {
+        let mut gen_rx = registry.subscribe();
+        let mut children: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        loop {
+            for child in children.drain(..) {
+                child.abort();
+            }
+            for node in registry.snapshot() {
+                let tx_inner = tx.clone();
+                children.push(tokio::spawn(async move {
+                    let mut events = node.events();
+                    while let Some(event) = events.recv().await {
+                        if matches!(event, NodeEvent::NetmapApplied { .. }) {
+                            let _ = tx_inner.try_send(());
+                        }
+                    }
+                }));
+            }
+            if gen_rx.changed().await.is_err() {
+                break;
+            }
+            let _ = tx.try_send(());
+        }
+        for child in children {
+            child.abort();
+        }
+    });
+    (rx, handle)
+}
 
 /// A running TUN bridge of either termination mode.
 pub enum Bridge {
@@ -280,16 +663,25 @@ pub async fn start(
     settings: &TunSettings,
     given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
+    start_registry(NodeRegistry::single(node), settings, given_up).await
+}
+
+/// Starts a shared TUN bridge serving all nodes in `registry`.
+pub async fn start_registry(
+    registry: NodeRegistry,
+    settings: &TunSettings,
+    given_up: &[Blocked],
+) -> Result<Bridge, StartError> {
     first_block_that_starts(given_up, |given_up| {
-        let node = node.clone();
+        let registry = registry.clone();
         let settings = settings.clone();
         async move {
             if settings.system_stack && system_stack_available() {
-                system::start_system(node, settings, &given_up)
+                system::start_system(registry, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::System(Box::new(bridge)))
             } else {
-                userspace::start(node, settings, &given_up)
+                userspace::start(registry, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::Userspace(Box::new(bridge)))
             }

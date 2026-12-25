@@ -539,8 +539,29 @@ impl LocalTarget {
     /// tried with Happy Eyeballs v2 (RFC 8305). The caller bounds the whole
     /// attempt.
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
+        self.connect_for_network(None).await
+    }
+
+    /// Opens a TCP connection to the target on behalf of `source_network_id`,
+    /// refusing any address inside the local TUN block, mapped ranges, or
+    /// another joined network's routes.
+    pub async fn connect_for_network(
+        &self,
+        source_network_id: Option<&str>,
+    ) -> std::io::Result<tokio::net::TcpStream> {
         let (host, port) = match self {
-            Self::Addr(addr) => return crate::egress::connect_tcp(addr).await,
+            Self::Addr(addr) => {
+                #[cfg(feature = "router")]
+                if crate::routes::is_forbidden_expose_ip(source_network_id, addr.ip()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "target address belongs to a tunnel or another network and cannot be bridged",
+                    ));
+                }
+                #[cfg(not(feature = "router"))]
+                let _ = source_network_id;
+                return crate::egress::connect_tcp(addr).await;
+            }
             Self::Name(host, port) => (host.as_str(), *port),
         };
         let addresses: Vec<std::net::SocketAddr> =
@@ -554,6 +575,19 @@ impl LocalTarget {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "the name has no address",
+            ));
+        }
+        #[cfg(feature = "router")]
+        let addresses: Vec<std::net::SocketAddr> = addresses
+            .into_iter()
+            .filter(|addr| !crate::routes::is_forbidden_expose_ip(source_network_id, addr.ip()))
+            .collect();
+        #[cfg(not(feature = "router"))]
+        let _ = source_network_id;
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "target address belongs to a tunnel or another network and cannot be bridged",
             ));
         }
         crate::egress::connect_tcp_addrs(addresses).await

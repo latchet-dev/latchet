@@ -183,14 +183,17 @@ pub struct MappingTable {
 struct Inner {
     /// One entry per allocated address.
     entries: HashMap<Ipv4Addr, Entry>,
-    /// The same entries keyed by name, so a repeated query reuses the address.
-    by_name: HashMap<String, Ipv4Addr>,
+    /// The same entries keyed by `(network_id, name)`, so a repeated query
+    /// within the same network reuses the address while distinct networks get
+    /// distinct addresses.
+    by_key: HashMap<(String, String), Ipv4Addr>,
     /// Next address to try; the allocator walks the range from here.
     cursor: u32,
 }
 
 #[derive(Debug)]
 struct Entry {
+    network_id: String,
     name: String,
     expires_ms: u64,
 }
@@ -211,7 +214,7 @@ impl MappingTable {
             ttl_ms: ttl_ms.max(1_000),
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
-                by_name: HashMap::new(),
+                by_key: HashMap::new(),
                 cursor: u32::from(range.network()).saturating_add(1),
             }),
         }
@@ -242,17 +245,25 @@ impl MappingTable {
         self.len() == 0
     }
 
-    /// The address for a name, allocating one when the name has none yet.
+    /// The address for a name in the default scope, allocating one when the
+    /// name has none yet.
+    pub fn bind(&self, name: &str, now_ms: u64) -> Option<Ipv4Addr> {
+        self.bind_in("", name, now_ms)
+    }
+
+    /// The address for `(network_id, name)`, allocating one when none exists.
     ///
     /// Returns `None` when the name is outside the range of what the table
     /// accepts, or when every address of the range is taken. When the table is
     /// full the entry closest to expiry is dropped first, so a new name is served
     /// instead of failing while old entries sit at their last seconds.
-    pub fn bind(&self, name: &str, now_ms: u64) -> Option<Ipv4Addr> {
+    pub fn bind_in(&self, network_id: &str, name: &str, now_ms: u64) -> Option<Ipv4Addr> {
         let name = normalize(name)?;
+        let net = network_id.trim().to_owned();
+        let key = (net.clone(), name.clone());
         let mut inner = self.lock();
         inner.expire(now_ms);
-        if let Some(address) = inner.by_name.get(&name) {
+        if let Some(address) = inner.by_key.get(&key) {
             return Some(*address);
         }
         if inner.entries.len() >= self.capacity {
@@ -260,56 +271,93 @@ impl MappingTable {
         }
         let address = inner.allocate(self.range, u32::from(self.range.network()))?;
         let entry = Entry {
-            name: name.clone(),
+            network_id: net,
+            name,
             expires_ms: now_ms.saturating_add(self.ttl_ms),
         };
-        inner.by_name.insert(name, address);
+        inner.by_key.insert(key, address);
         inner.entries.insert(address, entry);
         Some(address)
     }
 
-    /// The IPv6 address paired with a mapped name, allocating one when the name
-    /// has none yet.
-    ///
-    /// A name shares one table slot across its IPv4 and IPv6 addresses so dual-stack
-    /// lookups never consume two slots and expire together.
+    /// The IPv6 address paired with a mapped name in the default scope.
     pub fn bind_v6(&self, name: &str, now_ms: u64) -> Option<Ipv6Addr> {
-        let ipv4 = self.bind(name, now_ms)?;
+        self.bind_v6_in("", name, now_ms)
+    }
+
+    /// The IPv6 address paired with `(network_id, name)`, allocating one when
+    /// none exists yet.
+    ///
+    /// A `(network_id, name)` pair shares one table slot across its IPv4 and
+    /// IPv6 addresses so dual-stack lookups never consume two slots and expire
+    /// together.
+    pub fn bind_v6_in(&self, network_id: &str, name: &str, now_ms: u64) -> Option<Ipv6Addr> {
+        let ipv4 = self.bind_in(network_id, name, now_ms)?;
         let offset = u32::from(ipv4).checked_sub(u32::from(self.range.network()))?;
         (offset != 0).then(|| paired_v6_for_offset(offset))
     }
 
     /// The name behind an address, or `None` when the address is not mapped or
     /// its mapping has expired.
-    ///
-    /// Looking an address up keeps its mapping alive for another lifetime: an
-    /// application that keeps connecting to the address it resolved once keeps
-    /// its name, and only an address nobody uses lapses.
     pub fn lookup(&self, address: Ipv4Addr, now_ms: u64) -> Option<String> {
+        self.lookup_scoped(address, now_ms).map(|(_, name)| name)
+    }
+
+    /// The `(network_id, name)` behind an IPv4 mapped address, refreshing its
+    /// expiry on hit.
+    pub fn lookup_scoped(&self, address: Ipv4Addr, now_ms: u64) -> Option<(String, String)> {
         let ttl_ms = self.ttl_ms;
         let mut inner = self.lock();
         inner.expire(now_ms);
         let entry = inner.entries.get_mut(&address)?;
         entry.expires_ms = now_ms.saturating_add(ttl_ms);
-        Some(entry.name.clone())
+        Some((entry.network_id.clone(), entry.name.clone()))
     }
 
     /// The name behind an IPv6 mapped address, refreshing its expiry on hit.
     pub fn lookup_v6(&self, address: Ipv6Addr, now_ms: u64) -> Option<String> {
+        self.lookup_v6_scoped(address, now_ms).map(|(_, name)| name)
+    }
+
+    /// The `(network_id, name)` behind an IPv6 mapped address, refreshing its
+    /// expiry on hit.
+    pub fn lookup_v6_scoped(&self, address: Ipv6Addr, now_ms: u64) -> Option<(String, String)> {
         let offset = offset_from_v6(address)?;
         let raw = u32::from(self.range.network()).checked_add(offset)?;
         let ipv4 = Ipv4Addr::from(raw);
         if !self.range.contains(ipv4) {
             return None;
         }
-        self.lookup(ipv4, now_ms)
+        self.lookup_scoped(ipv4, now_ms)
     }
 
     /// The name behind either an IPv4 or an IPv6 mapped address.
     pub fn lookup_ip(&self, address: IpAddr, now_ms: u64) -> Option<String> {
+        self.lookup_ip_scoped(address, now_ms).map(|(_, name)| name)
+    }
+
+    /// The `(network_id, name)` behind either an IPv4 or an IPv6 mapped address.
+    pub fn lookup_ip_scoped(&self, address: IpAddr, now_ms: u64) -> Option<(String, String)> {
         match address {
-            IpAddr::V4(v4) => self.lookup(v4, now_ms),
-            IpAddr::V6(v6) => self.lookup_v6(v6, now_ms),
+            IpAddr::V4(v4) => self.lookup_scoped(v4, now_ms),
+            IpAddr::V6(v6) => self.lookup_v6_scoped(v6, now_ms),
+        }
+    }
+
+    /// Removes every mapping owned by `network_id`.
+    pub fn remove_network(&self, network_id: &str) {
+        let net = network_id.trim();
+        let mut inner = self.lock();
+        let doomed: Vec<Ipv4Addr> = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.network_id == net)
+            .map(|(address, _)| *address)
+            .collect();
+        for address in doomed {
+            if let Some(entry) = inner.entries.remove(&address) {
+                inner.by_key.remove(&(entry.network_id, entry.name));
+            }
         }
     }
 
@@ -337,7 +385,7 @@ impl Inner {
             .collect();
         for address in expired {
             if let Some(entry) = self.entries.remove(&address) {
-                self.by_name.remove(&entry.name);
+                self.by_key.remove(&(entry.network_id, entry.name));
             }
         }
     }
@@ -350,7 +398,7 @@ impl Inner {
             .map(|(address, _)| *address);
         if let Some(address) = victim {
             if let Some(entry) = self.entries.remove(&address) {
-                self.by_name.remove(&entry.name);
+                self.by_key.remove(&(entry.network_id, entry.name));
             }
         }
     }
@@ -652,5 +700,32 @@ mod tests {
         assert_ne!(a, c);
         assert_eq!(&a.octets()[..6], &LOCAL_RESERVED_IPV6_PREFIX_BYTES);
         assert_eq!(&a.octets()[6..8], &[0x00, 0x03]);
+    }
+
+    #[test]
+    fn scoped_bindings_separate_networks_and_remove_cleanly() {
+        let table = table(8);
+        let a = table.bind_in("net-a", "app.internal", 0).expect("a");
+        let b = table.bind_in("net-b", "app.internal", 0).expect("b");
+        assert_ne!(a, b);
+        assert_eq!(
+            table.lookup_scoped(a, 10),
+            Some(("net-a".into(), "app.internal".into()))
+        );
+        assert_eq!(
+            table.lookup_scoped(b, 10),
+            Some(("net-b".into(), "app.internal".into()))
+        );
+        let v6_a = table.bind_v6_in("net-a", "app.internal", 20).expect("v6a");
+        assert_eq!(
+            table.lookup_ip_scoped(IpAddr::V6(v6_a), 30),
+            Some(("net-a".into(), "app.internal".into()))
+        );
+        table.remove_network("net-a");
+        assert_eq!(table.lookup_scoped(a, 40), None);
+        assert_eq!(
+            table.lookup_scoped(b, 40),
+            Some(("net-b".into(), "app.internal".into()))
+        );
     }
 }

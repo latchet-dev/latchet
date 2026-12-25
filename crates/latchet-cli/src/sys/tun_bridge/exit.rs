@@ -84,11 +84,21 @@ const SAMPLES: [Ipv4Addr; 8] = [
     Ipv4Addr::new(200, 255, 0, 1),
 ];
 
+/// Desired host-wide exit node setting, bound to at most one joined network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitWant {
+    /// Whether host traffic should use an exit node.
+    pub enabled: bool,
+    /// Specific network bound to the exit switch (`None` means the sole/first
+    /// network offering an exit route when enabled).
+    pub network_id: Option<String>,
+}
+
 /// Whether this machine wants its traffic to go through an exit node, shared
 /// by `latchet set`, `latchet status` and the bridge, which does the routing.
 #[derive(Debug)]
 pub struct ExitSwitch {
-    wanted: watch::Sender<bool>,
+    wanted: watch::Sender<ExitWant>,
     outcome: watch::Sender<ExitOutcome>,
 }
 
@@ -97,6 +107,8 @@ pub struct ExitSwitch {
 pub struct ExitOutcome {
     /// The setting the bridge acted on.
     pub wanted: bool,
+    /// The network bound to the exit switch, if any.
+    pub network_id: Option<String>,
     /// The routing is in place.
     pub installed: bool,
     /// Why it is not, when an exit route is offered.
@@ -106,24 +118,69 @@ pub struct ExitOutcome {
 impl ExitSwitch {
     /// A switch in the position the node starts with.
     pub fn new(wanted: bool) -> Self {
+        Self::new_for_network(wanted, None)
+    }
+
+    /// A switch bound to a specific network identifier.
+    pub fn new_for_network(enabled: bool, network_id: Option<String>) -> Self {
         Self {
-            wanted: watch::Sender::new(wanted),
+            wanted: watch::Sender::new(ExitWant {
+                enabled,
+                network_id: if enabled { network_id } else { None },
+            }),
             outcome: watch::Sender::default(),
         }
     }
 
     /// The position of the switch.
     pub fn wanted(&self) -> bool {
-        *self.wanted.borrow()
+        self.wanted.borrow().enabled
+    }
+
+    /// The network bound to the exit switch, if any.
+    pub fn wanted_network(&self) -> Option<String> {
+        let want = self.wanted.borrow();
+        if want.enabled {
+            want.network_id.clone()
+        } else {
+            None
+        }
     }
 
     /// Moves the switch and, with a running bridge, waits until it acted.
     pub async fn set(&self, wanted: bool, bridge_runs: bool) {
-        self.wanted.send_replace(wanted);
+        self.set_for_network(wanted, None, bridge_runs).await;
+    }
+
+    /// Moves the host-wide exit switch for a specific network, ensuring at
+    /// most one network holds exit routing at a time.
+    pub async fn set_for_network(
+        &self,
+        enabled: bool,
+        network_id: Option<String>,
+        bridge_runs: bool,
+    ) {
+        let target_net = if enabled { network_id } else { None };
+        self.wanted.send_replace(ExitWant {
+            enabled,
+            network_id: target_net.clone(),
+        });
         if bridge_runs {
             let mut outcome = self.outcome.subscribe();
-            let acted = outcome.wait_for(|outcome| outcome.wanted == wanted);
+            let acted = outcome
+                .wait_for(|outcome| outcome.wanted == enabled && outcome.network_id == target_net);
             let _ = tokio::time::timeout(SWITCH_WAIT, acted).await;
+        }
+    }
+
+    /// Clears the exit switch if it was bound to `network_id` (e.g. on leave).
+    pub async fn clear_if_network(&self, network_id: &str, bridge_runs: bool) {
+        let matches = {
+            let want = self.wanted.borrow();
+            want.enabled && want.network_id.as_deref() == Some(network_id)
+        };
+        if matches {
+            self.set_for_network(false, None, bridge_runs).await;
         }
     }
 
@@ -135,7 +192,7 @@ impl ExitSwitch {
 
 /// Wakes a bridge when the switch moved or the exit routing is due for a look.
 pub struct ExitClock {
-    wanted: watch::Receiver<bool>,
+    wanted: watch::Receiver<ExitWant>,
     every: tokio::time::Interval,
 }
 
@@ -187,16 +244,30 @@ impl ExitNode {
         transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
-        let settled = wanted == self.switch.outcome().wanted;
-        let due = wanted
+        self.check_multi(&[map], transport, runner);
+    }
+
+    /// Multi-network variant of [Self::check]. Evaluates exit eligibility only
+    /// against the network bound to the host-wide switch while keeping bypass
+    /// routes for the transport endpoints of every joined network.
+    pub fn check_multi(
+        &mut self,
+        maps: &[&Netmap],
+        transport: impl Fn() -> Vec<Ipv4Addr>,
+        runner: &dyn CommandRunner,
+    ) {
+        let want = self.switch.wanted.borrow().clone();
+        let outcome = self.switch.outcome();
+        let settled = want.enabled == outcome.wanted && want.network_id == outcome.network_id;
+        let has_offer = exit_map(maps, want.network_id.as_deref()).is_some_and(offered);
+        let due = want.enabled
             && if self.rules.installed() {
                 self.rules.moved(runner) || self.rules.stale(&transport(), runner)
             } else {
-                offered(map)
+                has_offer
             };
         if !settled || due {
-            self.apply(map, transport, runner);
+            self.apply_multi(maps, transport, runner);
         } else {
             self.rules.follow_addresses(runner);
         }
@@ -210,12 +281,27 @@ impl ExitNode {
         transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
-        let active = wanted && offered(map);
+        self.apply_multi(&[map], transport, runner);
+    }
+
+    /// Multi-network variant of [Self::apply].
+    pub fn apply_multi(
+        &mut self,
+        maps: &[&Netmap],
+        transport: impl Fn() -> Vec<Ipv4Addr>,
+        runner: &dyn CommandRunner,
+    ) {
+        let want = self.switch.wanted.borrow().clone();
+        let active =
+            want.enabled && exit_map(maps, want.network_id.as_deref()).is_some_and(offered);
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
-            self.report(wanted, Some(String::from(MARK_REFUSED)));
+            self.report(
+                want.enabled,
+                want.network_id,
+                Some(String::from(MARK_REFUSED)),
+            );
             return;
         }
         let mut outside = Vec::new();
@@ -228,21 +314,33 @@ impl ExitNode {
             outside.extend(transport());
         }
         self.rules.set(active, &outside, runner);
-        self.report(wanted, self.rules.problem.clone());
+        self.report(want.enabled, want.network_id, self.rules.problem.clone());
     }
 
     /// Restores the machine's own routing when the bridge stops.
     pub fn stop(&mut self, runner: &dyn CommandRunner) {
+        let want = self.switch.wanted.borrow().clone();
         self.rules.set(false, &[], runner);
-        self.report(self.switch.wanted(), None);
+        self.report(want.enabled, want.network_id, None);
     }
 
-    fn report(&self, wanted: bool, problem: Option<String>) {
+    fn report(&self, wanted: bool, network_id: Option<String>, problem: Option<String>) {
         self.switch.outcome.send_replace(ExitOutcome {
             wanted,
+            network_id,
             installed: self.rules.installed(),
             problem,
         });
+    }
+}
+
+fn exit_map<'a>(maps: &[&'a Netmap], bound_network: Option<&str>) -> Option<&'a Netmap> {
+    match bound_network {
+        Some(net_id) => maps
+            .iter()
+            .copied()
+            .find(|m| m.network.id.to_string() == net_id),
+        None => maps.first().copied(),
     }
 }
 
@@ -1635,7 +1733,10 @@ mod tests {
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
-        switch.wanted.send_replace(true);
+        switch.wanted.send_replace(ExitWant {
+            enabled: true,
+            network_id: None,
+        });
         exit.check(&map, Vec::new, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
         assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
@@ -1647,7 +1748,10 @@ mod tests {
         exit.apply(&map, Vec::new, &recorder);
         assert!(switch.outcome().installed);
 
-        switch.wanted.send_replace(false);
+        switch.wanted.send_replace(ExitWant {
+            enabled: false,
+            network_id: None,
+        });
         exit.check(&map, Vec::new, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());

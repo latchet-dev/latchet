@@ -15,15 +15,15 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use latchet_core::node::{Node, NodeEvent};
+use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::names::network_prefix;
 use latchet_tun::{lock_responder, LocalBlock};
 
-use super::exit::ExitNode;
+use super::exit::{ExitNode, ExitSwitch};
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
-use super::{Attachment, StartFailure, TunSettings};
+use super::{spawn_netmap_watcher, Attachment, NodeRegistry, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::tun::{
     self, BridgeStartError, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge,
@@ -81,12 +81,19 @@ impl Drop for Bridge {
     }
 }
 
-/// Starts the bridge for a node that is already registered.
+/// Starts the bridge for all joined nodes in `registry`.
 pub async fn start(
-    node: Node,
+    registry: NodeRegistry,
     settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
 ) -> Result<Bridge, StartFailure> {
+    let Some(primary) = registry.primary() else {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Cannot start TUN mode without a joined network.",
+        )
+        .into());
+    };
     let TunSettings {
         dns,
         control_host,
@@ -98,7 +105,7 @@ pub async fn start(
         crate::sys::resolver::note_settings(state_dir);
     }
     let guard = TunGuard::preflight(
-        &node,
+        &primary,
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
@@ -116,7 +123,7 @@ pub async fn start(
     options.dns_resolv_conf = dns.resolv_conf;
     options.state_dir = state_dir;
     let mut overlay6_cidr = None;
-    if let Some(map) = node.netmap() {
+    if let Some(map) = primary.netmap() {
         {
             let v6 = map.self_node.ip6;
             let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
@@ -127,7 +134,8 @@ pub async fn start(
     }
     let hosts_file = options.hosts_path.display().to_string();
     let network = Arc::new(NodePeerNetwork {
-        node: node.clone(),
+        registry: registry.clone(),
+        exit_switch: Arc::clone(&exit),
         block,
         names: OnceLock::new(),
     });
@@ -156,13 +164,16 @@ pub async fn start(
     network.set_names(Arc::clone(&names));
     let responder = bridge.responder();
     let files = bridge.name_files();
-    let initial = match node.netmap() {
-        Some(map) => {
-            let (records, set) = names.apply(&map);
+    let initial = {
+        let maps = registry.netmaps();
+        if maps.is_empty() {
+            Default::default()
+        } else {
+            let map_refs: Vec<_> = maps.iter().map(Arc::as_ref).collect();
+            let (records, set) = names.apply_multi(&map_refs);
             lock_responder(&responder).set_records(records);
             set
         }
-        None => Default::default(),
     };
     // A resolver that refuses the write does not stop the device: the hosts
     // file still names the peers, and the failure is published as a note.
@@ -208,7 +219,7 @@ pub async fn start(
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let attached = Attached {
-        node: node.clone(),
+        registry,
         bridge,
         guard,
         names,
@@ -234,9 +245,9 @@ pub async fn start(
     })
 }
 
-/// A started bridge and everything that keeps it in step with the node.
+/// A started bridge and everything that keeps it in step with the nodes.
 struct Attached {
-    node: Node,
+    registry: NodeRegistry,
     bridge: TunBridge,
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
@@ -247,16 +258,17 @@ struct Attached {
 }
 
 impl Attached {
-    /// Applies the current network map: the pinned table and the answerer
-    /// records, the name files through the name task, the routed target routes
-    /// and the exit rules.
+    /// Applies the current network maps across all joined networks: the pinned
+    /// table and the answerer records, the name files through the name task,
+    /// the routed target routes, zero-bridge isolation, and the exit rules.
     fn apply_map(&self) {
-        if let Some(map) = self.node.netmap() {
-            let (records, set) = self.names.apply(&map);
+        let maps = self.registry.netmaps();
+        if !maps.is_empty() {
+            let map_refs: Vec<_> = maps.iter().map(Arc::as_ref).collect();
+            let (records, set) = self.names.apply_multi(&map_refs);
             lock_responder(&self.responder).set_records(records);
             self.name_sync.update(set);
-            let targets = crate::tun_guard::route_targets(&map);
-            let allowed = self.guard.allow_routes(&targets, &self.node);
+            let (allowed, _) = self.registry.sync_isolation_and_routes(&self.guard);
             if let Err(error) = self.bridge.update_routes(&allowed) {
                 warn!(%error, "the routed target routes could not be updated");
             }
@@ -269,7 +281,11 @@ impl Attached {
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
     fn withdraw_ipv6(&self, reason: &str) {
-        let address = self.node.netmap().map(|map| map.self_node.ip6);
+        let address = self
+            .registry
+            .primary()
+            .and_then(|n| n.netmap())
+            .map(|map| map.self_node.ip6);
         self.bridge.withdraw_ipv6(address);
         self.names.withdraw_ipv6();
         lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);
@@ -277,19 +293,28 @@ impl Attached {
     }
 
     fn apply_exit(&mut self) {
-        if let Some(map) = self.node.netmap() {
+        let maps = self.registry.netmaps();
+        if !maps.is_empty() {
+            let map_refs: Vec<_> = maps.iter().map(Arc::as_ref).collect();
+            let registry = &self.registry;
             let guard = &self.guard;
-            self.exit
-                .apply(&map, || guard.transport_addresses(&map), &SystemRunner);
+            self.exit.apply_multi(
+                &map_refs,
+                || registry.transport_addresses(guard),
+                &SystemRunner,
+            );
         }
     }
 }
 
-/// Keeps the bridge in step with the network map and stops it on request.
+/// Keeps the bridge in step with the network maps and stops it on request.
 async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) {
-    let monitor = attached.guard.spawn_monitor(attached.node.clone());
+    let monitor = attached
+        .registry
+        .primary()
+        .map(|node| attached.guard.spawn_monitor(node));
     attached.apply_exit();
-    let mut events = attached.node.events();
+    let (mut netmap_rx, watcher) = spawn_netmap_watcher(attached.registry.clone());
     let mut lost6 = attached.guard.lost6();
     let mut exit_clock = attached.exit.clock();
     let removed = super::device_removed(attached.bridge.device_name().to_owned());
@@ -299,11 +324,16 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
             _ = attached.bridge.closed() => break,
             () = &mut removed => break,
             () = exit_clock.due() => {
-                if let Some(map) = attached.node.netmap() {
+                let maps = attached.registry.netmaps();
+                if !maps.is_empty() {
+                    let map_refs: Vec<_> = maps.iter().map(Arc::as_ref).collect();
+                    let registry = &attached.registry;
                     let guard = &attached.guard;
-                    attached
-                        .exit
-                        .check(&map, || guard.transport_addresses(&map), &SystemRunner);
+                    attached.exit.check_multi(
+                        &map_refs,
+                        || registry.transport_addresses(guard),
+                        &SystemRunner,
+                    );
                 }
             }
             changed = lost6.changed() => {
@@ -319,17 +349,20 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                     break;
                 }
             }
-            event = events.recv() => match event {
-                Some(NodeEvent::NetmapApplied { .. }) => {
+            tick = netmap_rx.recv() => match tick {
+                Some(()) => {
                     attached.apply_map();
                     attached.apply_exit();
                 }
-                Some(_) => {}
                 None => break,
             },
         }
     }
-    monitor.abort();
+    watcher.abort();
+    if let Some(monitor) = monitor {
+        monitor.abort();
+    }
+    latchet_core::routes::clear_network_isolation();
     attached.name_sync.stop();
     for listener in &attached.listeners {
         listener.abort();
@@ -345,9 +378,10 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     }
 }
 
-/// Answers flows with ordinary peer sessions.
+/// Answers flows with ordinary peer sessions across all joined networks.
 struct NodePeerNetwork {
-    node: Node,
+    registry: NodeRegistry,
+    exit_switch: Arc<ExitSwitch>,
     /// The block is known before the device exists, so the addresses in it
     /// are refused from the first packet, also before the names are set.
     block: LocalBlock,
@@ -363,6 +397,16 @@ impl NodePeerNetwork {
 
     fn names(&self) -> Option<&Arc<LocalNames>> {
         self.names.get()
+    }
+
+    fn node_for_ip(&self, address: IpAddr) -> Option<Node> {
+        let exit_net = self.exit_switch.wanted_network();
+        self.registry.node_for_ip(
+            address,
+            self.block,
+            self.names().map(Arc::as_ref),
+            exit_net.as_deref(),
+        )
     }
 
     /// The peer name a destination address stands for, `Ok(None)` for an
@@ -383,20 +427,31 @@ impl NodePeerNetwork {
         }
     }
 
-    /// The dial target for a name the map's custom names cover.
-    fn custom_name(&self, name: &str) -> Option<latchet_core::node::Target> {
-        let map = self.node.netmap()?;
-        let names = map.names.as_deref()?;
-        latchet_proto::names::lookup_name(names, name)
-            .map(|_| latchet_core::node::Target::Name(name.to_owned()))
+    /// The owning node and dial target for a custom name in first-joined order.
+    fn custom_name(&self, name: &str) -> Option<(Node, latchet_core::node::Target)> {
+        for node in self.registry.snapshot() {
+            let Some(map) = node.netmap() else { continue };
+            if let Some(names) = map.names.as_deref() {
+                if latchet_proto::names::lookup_name(names, name).is_some() {
+                    return Some((node, latchet_core::node::Target::Name(name.to_owned())));
+                }
+            }
+        }
+        None
     }
 }
 
 impl PeerNetwork for NodePeerNetwork {
     fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
-        let node = self.node.clone();
         let name = self.block_name(peer);
+        let node = self.node_for_ip(peer);
         Box::pin(async move {
+            let Some(node) = node else {
+                return Err(io_failure(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("No joined network owns {peer}."),
+                )));
+            };
             let stream = match name? {
                 Some(name) => {
                     node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
@@ -410,9 +465,15 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
-        let node = self.node.clone();
         let name = self.block_name(peer);
+        let node = self.node_for_ip(peer);
         Box::pin(async move {
+            let Some(node) = node else {
+                return Err(io_failure(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("No joined network owns {peer}."),
+                )));
+            };
             let socket = match name? {
                 Some(name) => {
                     node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
@@ -426,11 +487,13 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn peer_route(&self, address: IpAddr) -> Option<latchet_tun::PeerRoute> {
-        peer_route_for(&self.node, self.names()?, address)
+        let node = self.node_for_ip(address)?;
+        peer_route_for(&node, self.names()?, address)
     }
 
     fn ping(&self, peer: IpAddr) -> Option<PeerFuture<()>> {
-        ping_for(&self.node, self.names()?, peer)
+        let node = self.node_for_ip(peer)?;
+        ping_for(&node, self.names()?, peer)
     }
 
     fn ping_routed(
@@ -441,9 +504,9 @@ impl PeerNetwork for NodePeerNetwork {
         seq: u16,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
+        let node = self.node_for_ip(IpAddr::V4(destination))?;
         let (router, target_text) =
-            super::system::pick_icmp_router(&self.node, self.block, destination, host)?;
-        let node = self.node.clone();
+            super::system::pick_icmp_router(&node, self.block, destination, host)?;
         Some(Box::pin(async move {
             let outcome = node
                 .icmp_echo_via(router, &target_text, id, seq, payload)
@@ -458,11 +521,13 @@ impl PeerNetwork for NodePeerNetwork {
         destination: Ipv4Addr,
         host: Option<&str>,
     ) -> Option<latchet_tun::RoutedIcmpPath> {
-        super::system::routed_icmp_path_for(&self.node, self.names()?, destination, host)
+        let node = self.node_for_ip(IpAddr::V4(destination))?;
+        super::system::routed_icmp_path_for(&node, self.names()?, destination, host)
     }
 
     fn ping_exit(&self, destination: Ipv4Addr, host: Option<&str>) -> Option<PeerFuture<()>> {
-        super::system::ping_exit_for(&self.node, self.block, destination, host)
+        let node = self.node_for_ip(IpAddr::V4(destination))?;
+        super::system::ping_exit_for(&node, self.block, destination, host)
     }
 
     fn probe_routed(
@@ -474,8 +539,9 @@ impl PeerNetwork for NodePeerNetwork {
         ttl: u8,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
+        let node = self.node_for_ip(IpAddr::V4(destination))?;
         super::system::probe_routed_for(
-            &self.node,
+            &node,
             self.block,
             destination,
             host,
@@ -486,12 +552,15 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn routes(&self) -> Vec<latchet_proto::routes::RouteOut> {
-        self.node.routes()
+        self.registry
+            .snapshot()
+            .into_iter()
+            .flat_map(|node| node.routes())
+            .collect()
     }
 
     fn dial_tcp_name(&self, name: &str, port: u16) -> Option<PeerFuture<Box<dyn PeerStream>>> {
-        let target = self.custom_name(name)?;
-        let node = self.node.clone();
+        let (node, target) = self.custom_name(name)?;
         Some(Box::pin(async move {
             let stream = node
                 .dial_tcp_target(&target, port)
@@ -502,8 +571,7 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp_name(&self, name: &str, port: u16) -> Option<PeerFuture<UdpPipes>> {
-        let target = self.custom_name(name)?;
-        let node = self.node.clone();
+        let (node, target) = self.custom_name(name)?;
         Some(Box::pin(async move {
             let socket = node
                 .dial_udp_target(&target, port)
@@ -519,9 +587,15 @@ impl PeerNetwork for NodePeerNetwork {
         host: &str,
         port: u16,
     ) -> PeerFuture<Box<dyn PeerStream>> {
-        let node = self.node.clone();
+        let node = self.registry.node_for_router(router);
         let host = host.to_owned();
         Box::pin(async move {
+            let Some(node) = node else {
+                return Err(io_failure(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "No joined network owns this route.",
+                )));
+            };
             let stream = node
                 .dial_tcp_via(latchet_core::node::Target::Key(router), &host, port)
                 .await
@@ -531,9 +605,15 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp_host(&self, router: NodeId, host: &str, port: u16) -> PeerFuture<UdpPipes> {
-        let node = self.node.clone();
+        let node = self.registry.node_for_router(router);
         let host = host.to_owned();
         Box::pin(async move {
+            let Some(node) = node else {
+                return Err(io_failure(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "No joined network owns this route.",
+                )));
+            };
             let socket = node
                 .dial_udp_via(latchet_core::node::Target::Key(router), &host, port)
                 .await

@@ -37,15 +37,18 @@ pub const MAX_PROBE: u16 = 64;
 /// Domain separation for the slot hash.
 const SLOT_DOMAIN: &[u8] = b"latchet local-addr v1";
 
-/// First line of a saved table; another version is not read.
-const SAVED_HEADER: &str = "latchet local-names 1";
+/// First line of a saved v1 (single-network) table.
+const SAVED_HEADER_V1: &str = "latchet local-names 1";
+
+/// First line of a saved v2 (multi-network) table.
+const SAVED_HEADER_V2: &str = "latchet local-names 2";
 
 /// Domain separation for the seed fingerprint in a saved table.
 const SEED_DOMAIN: &[u8] = b"latchet local-names seed";
 
 /// Largest saved table [PinnedNames::decode] reads: the header lines plus
-/// [MAX_REMEMBERED] entries of the longest name.
-pub const MAX_SAVED_BYTES: usize = 128 + MAX_REMEMBERED * (8 + mapping::MAX_MAPPED_NAME);
+/// [MAX_REMEMBERED] entries of the longest name and a network id.
+pub const MAX_SAVED_BYTES: usize = 128 + MAX_REMEMBERED * (48 + mapping::MAX_MAPPED_NAME);
 
 /// Why a saved table was not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,21 +71,22 @@ impl std::fmt::Display for RestoreError {
 
 #[derive(Debug, Clone)]
 struct Slot {
+    network_id: String,
     name: String,
     /// Set while the name is absent from the network map: the order the
     /// tombstone was made in, oldest first.
     tombstone: Option<u64>,
 }
 
-/// The name to address table of one node.
+/// The name to address table shared across one or more networks on one block.
 #[derive(Debug, Clone)]
 pub struct PinnedNames {
     block: LocalBlock,
     seed: [u8; 16],
     /// Occupied slots, live or tombstone, by slot index.
     slots: BTreeMap<u16, Slot>,
-    /// Every name with a slot, live or tombstone.
-    by_name: HashMap<String, u16>,
+    /// Every `(network_id, name)` with a slot, live or tombstone.
+    by_key: HashMap<(String, String), u16>,
     /// Tombstones by age.
     tombstones: BTreeMap<u64, u16>,
     next_tombstone: u64,
@@ -99,7 +103,7 @@ impl PinnedNames {
             block,
             seed,
             slots: BTreeMap::new(),
-            by_name: HashMap::new(),
+            by_key: HashMap::new(),
             tombstones: BTreeMap::new(),
             next_tombstone: 0,
             revision: 0,
@@ -155,26 +159,77 @@ impl PinnedNames {
         self.revision
     }
 
+    /// Reassigns legacy entries with an empty `network_id` to `network_id`,
+    /// preserving every slot index and local IPv4 address.
+    pub fn assign_empty_network(&mut self, network_id: &str) {
+        let Some(net) = normalize_network_id(network_id) else {
+            return;
+        };
+        let to_move: Vec<(u16, String)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.network_id.is_empty())
+            .map(|(index, slot)| (*index, slot.name.clone()))
+            .collect();
+        if to_move.is_empty() {
+            return;
+        }
+        for (index, name) in to_move {
+            if self.by_key.contains_key(&(net.clone(), name.clone())) {
+                continue;
+            }
+            self.by_key.remove(&(String::new(), name.clone()));
+            if let Some(slot) = self.slots.get_mut(&index) {
+                slot.network_id = net.clone();
+            }
+            self.by_key.insert((net.clone(), name), index);
+            self.revision += 1;
+        }
+    }
+
     /// The table as text for the state directory.
     ///
-    /// One header line, the block, a fingerprint of the seed (the seed itself
-    /// stays in the node preferences), then one line per slot: `L <slot>
-    /// <name>` for a live name and `T <slot> <name>` for a tombstone, the
-    /// tombstones oldest first.
+    /// Uses v1 format when all entries belong to the default empty network id
+    /// and v2 format (`L <slot> <network_id> <name>` / `T <slot> <network_id>
+    /// <name>`) when any entry carries a network id.
     pub fn encode(&self) -> Vec<u8> {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(96 + self.slots.len() * 48);
-        let _ = writeln!(out, "{SAVED_HEADER}");
+        let scoped = self.slots.values().any(|slot| !slot.network_id.is_empty());
+        let header = if scoped {
+            SAVED_HEADER_V2
+        } else {
+            SAVED_HEADER_V1
+        };
+        let mut out = String::with_capacity(96 + self.slots.len() * 64);
+        let _ = writeln!(out, "{header}");
         let _ = writeln!(out, "block {}", self.block.network());
         let _ = writeln!(out, "seed {}", seed_fingerprint(&self.seed));
         for (index, slot) in &self.slots {
             if slot.tombstone.is_none() {
-                let _ = writeln!(out, "L {index} {}", slot.name);
+                if scoped {
+                    let net = if slot.network_id.is_empty() {
+                        "-"
+                    } else {
+                        slot.network_id.as_str()
+                    };
+                    let _ = writeln!(out, "L {index} {net} {}", slot.name);
+                } else {
+                    let _ = writeln!(out, "L {index} {}", slot.name);
+                }
             }
         }
         for index in self.tombstones.values() {
             if let Some(slot) = self.slots.get(index) {
-                let _ = writeln!(out, "T {index} {}", slot.name);
+                if scoped {
+                    let net = if slot.network_id.is_empty() {
+                        "-"
+                    } else {
+                        slot.network_id.as_str()
+                    };
+                    let _ = writeln!(out, "T {index} {net} {}", slot.name);
+                } else {
+                    let _ = writeln!(out, "T {index} {}", slot.name);
+                }
             }
         }
         out.into_bytes()
@@ -182,6 +237,7 @@ impl PinnedNames {
 
     /// Reads a table [encode](Self::encode) wrote for the same block and seed.
     ///
+    /// Accepts both v1 (single-network) and v2 (network-scoped) formats.
     /// Every name keeps the slot it had, live names stay live and tombstones
     /// keep their order, so the next [sync](Self::sync) treats the names as if
     /// the table had never gone away. Anything that is not exactly such a
@@ -193,9 +249,11 @@ impl PinnedNames {
         let text =
             std::str::from_utf8(bytes).map_err(|_| RestoreError::Damaged("not UTF-8 text"))?;
         let mut lines = text.lines();
-        if lines.next() != Some(SAVED_HEADER) {
-            return Err(RestoreError::Damaged("unknown header"));
-        }
+        let scoped = match lines.next() {
+            Some(SAVED_HEADER_V1) => false,
+            Some(SAVED_HEADER_V2) => true,
+            _ => return Err(RestoreError::Damaged("unknown header")),
+        };
         let saved_block = lines
             .next()
             .and_then(|line| line.strip_prefix("block "))
@@ -224,11 +282,22 @@ impl PinnedNames {
                 .and_then(|value| value.parse::<u16>().ok())
                 .filter(|index| *index < PINNED_SLOTS)
                 .ok_or(RestoreError::Damaged("bad slot"))?;
+            let network_id = if scoped {
+                let raw = parts.next().ok_or(RestoreError::Damaged("no network"))?;
+                if raw == "-" {
+                    String::new()
+                } else {
+                    normalize_network_id(raw).ok_or(RestoreError::Damaged("bad network"))?
+                }
+            } else {
+                String::new()
+            };
             let name = parts.next().ok_or(RestoreError::Damaged("no name"))?;
             if parts.next().is_some() || mapping::normalize(name).as_deref() != Some(name) {
                 return Err(RestoreError::Damaged("bad name"));
             }
-            if table.slots.contains_key(&index) || table.by_name.contains_key(name) {
+            let key = (network_id.clone(), name.to_owned());
+            if table.slots.contains_key(&index) || table.by_key.contains_key(&key) {
                 return Err(RestoreError::Damaged("a slot or name twice"));
             }
             let tombstone = if live {
@@ -242,11 +311,12 @@ impl PinnedNames {
             table.slots.insert(
                 index,
                 Slot {
+                    network_id,
                     name: name.to_owned(),
                     tombstone,
                 },
             );
-            table.by_name.insert(name.to_owned(), index);
+            table.by_key.insert(key, index);
         }
         Ok(table)
     }
@@ -266,45 +336,131 @@ impl PinnedNames {
         self.len() == 0
     }
 
-    /// Makes the table hold exactly `names` as live names.
-    ///
-    /// Names are full names (`db.<suffix>`); case and a trailing dot do not
-    /// matter, and a name that is not a valid host name is left out. The first
-    /// call places every name in the order of its first slot and then its name,
-    /// so the result does not depend on the order the caller passes. Later calls
-    /// never move a live name: a name that is gone becomes a tombstone, a name
-    /// that comes back takes its old slot, and a new name takes a free slot.
+    /// Makes the table hold exactly `names` as live names for the default
+    /// single-network scope.
     pub fn sync<'a, I>(&mut self, names: I)
     where
         I: IntoIterator<Item = &'a str>,
     {
+        self.sync_network("", names);
+    }
+
+    /// Makes the table hold exactly `names` as live names for `network_id`,
+    /// leaving entries belonging to all other networks untouched.
+    pub fn sync_network<'a, I>(&mut self, network_id: &str, names: I)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let net = if network_id.is_empty() {
+            String::new()
+        } else {
+            let Some(normalized) = normalize_network_id(network_id) else {
+                return;
+            };
+            normalized
+        };
         let wanted: HashSet<String> = names.into_iter().filter_map(mapping::normalize).collect();
         let gone: Vec<String> = self
             .slots
             .values()
-            .filter(|slot| slot.tombstone.is_none() && !wanted.contains(&slot.name))
+            .filter(|slot| {
+                slot.network_id == net && slot.tombstone.is_none() && !wanted.contains(&slot.name)
+            })
             .map(|slot| slot.name.clone())
             .collect();
         for name in gone {
-            self.bury(&name);
+            self.bury(&net, &name);
         }
         let mut new = Vec::new();
         for name in wanted {
-            match self.by_name.get(&name).copied() {
+            let key = (net.clone(), name.clone());
+            match self.by_key.get(&key).copied() {
                 Some(index) => self.revive(index),
-                None => new.push((self.first_slot(&name), name)),
+                None => new.push((self.first_slot(&net, &name), name)),
             }
         }
         new.sort_unstable();
         for (first, name) in new {
-            self.insert(first, name);
+            self.insert(first, net.clone(), name);
         }
     }
 
-    /// The address of a live name.
+    /// Makes the table hold exactly `entries` (`(network_id, name)`) across
+    /// all networks.
+    pub fn sync_scoped<'a, I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut wanted: HashSet<(String, String)> = HashSet::new();
+        for (network_id, name) in entries {
+            let net = if network_id.is_empty() {
+                String::new()
+            } else {
+                let Some(normalized) = normalize_network_id(network_id) else {
+                    continue;
+                };
+                normalized
+            };
+            if let Some(name) = mapping::normalize(name) {
+                wanted.insert((net, name));
+            }
+        }
+        let gone: Vec<(String, String)> = self
+            .slots
+            .values()
+            .filter(|slot| {
+                slot.tombstone.is_none()
+                    && !wanted.contains(&(slot.network_id.clone(), slot.name.clone()))
+            })
+            .map(|slot| (slot.network_id.clone(), slot.name.clone()))
+            .collect();
+        for (net, name) in gone {
+            self.bury(&net, &name);
+        }
+        let mut new = Vec::new();
+        for (net, name) in wanted {
+            match self.by_key.get(&(net.clone(), name.clone())).copied() {
+                Some(index) => self.revive(index),
+                None => new.push((self.first_slot(&net, &name), net, name)),
+            }
+        }
+        new.sort_unstable();
+        for (first, net, name) in new {
+            self.insert(first, net, name);
+        }
+    }
+
+    /// Buries every live entry belonging to `network_id`.
+    pub fn remove_network(&mut self, network_id: &str) {
+        self.sync_network(network_id, std::iter::empty());
+    }
+
+    /// The address of a live name in the default scope, or the first matching
+    /// live name across scopes when the table holds scoped entries.
     pub fn address_of(&self, name: &str) -> Option<Ipv4Addr> {
         let name = mapping::normalize(name)?;
-        let index = *self.by_name.get(&name)?;
+        if let Some(&index) = self.by_key.get(&(String::new(), name.clone())) {
+            return self
+                .slots
+                .get(&index)
+                .filter(|slot| slot.tombstone.is_none())
+                .map(|_| self.address(index));
+        }
+        self.slots
+            .iter()
+            .find(|(_, slot)| slot.tombstone.is_none() && slot.name == name)
+            .map(|(index, _)| self.address(*index))
+    }
+
+    /// The address of a live name scoped to `network_id`.
+    pub fn address_of_in(&self, network_id: &str, name: &str) -> Option<Ipv4Addr> {
+        let net = if network_id.is_empty() {
+            String::new()
+        } else {
+            normalize_network_id(network_id)?
+        };
+        let name = mapping::normalize(name)?;
+        let index = *self.by_key.get(&(net, name))?;
         self.slots
             .get(&index)
             .filter(|slot| slot.tombstone.is_none())
@@ -314,11 +470,16 @@ impl PinnedNames {
     /// The live name behind an address, or `None` for any other address,
     /// including a tombstone's.
     pub fn name_of(&self, address: Ipv4Addr) -> Option<&str> {
+        self.entry_of(address).map(|(_, name)| name)
+    }
+
+    /// The `(network_id, name)` behind a live pinned address.
+    pub fn entry_of(&self, address: Ipv4Addr) -> Option<(&str, &str)> {
         let index = self.index(address)?;
         self.slots
             .get(&index)
             .filter(|slot| slot.tombstone.is_none())
-            .map(|slot| slot.name.as_str())
+            .map(|slot| (slot.network_id.as_str(), slot.name.as_str()))
     }
 
     /// Every live name and its address, in address order.
@@ -327,6 +488,20 @@ impl PinnedNames {
             .iter()
             .filter(|(_, slot)| slot.tombstone.is_none())
             .map(|(index, slot)| (slot.name.as_str(), self.address(*index)))
+    }
+
+    /// Every live `(network_id, name, address)` triple, in address order.
+    pub fn iter_scoped(&self) -> impl Iterator<Item = (&str, &str, Ipv4Addr)> + '_ {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| slot.tombstone.is_none())
+            .map(|(index, slot)| {
+                (
+                    slot.network_id.as_str(),
+                    slot.name.as_str(),
+                    self.address(*index),
+                )
+            })
     }
 
     /// Moves the table to another block. Every name keeps its offset, so the
@@ -354,10 +529,14 @@ impl PinnedNames {
             .filter(|index| *index < PINNED_SLOTS)
     }
 
-    fn first_slot(&self, name: &str) -> u16 {
+    fn first_slot(&self, network_id: &str, name: &str) -> u16 {
         let mut context = ring::digest::Context::new(&ring::digest::SHA256);
         context.update(SLOT_DOMAIN);
         context.update(&self.seed);
+        if !network_id.is_empty() {
+            context.update(network_id.as_bytes());
+            context.update(&[0]);
+        }
         context.update(name.as_bytes());
         let digest = context.finish();
         let bytes = digest.as_ref();
@@ -365,8 +544,8 @@ impl PinnedNames {
         (value % u32::from(PINNED_SLOTS)) as u16
     }
 
-    fn bury(&mut self, name: &str) {
-        let Some(&index) = self.by_name.get(name) else {
+    fn bury(&mut self, network_id: &str, name: &str) {
+        let Some(&index) = self.by_key.get(&(network_id.to_owned(), name.to_owned())) else {
             return;
         };
         let Some(slot) = self.slots.get_mut(&index) else {
@@ -397,13 +576,13 @@ impl PinnedNames {
             return false;
         };
         if let Some(slot) = self.slots.remove(&index) {
-            self.by_name.remove(&slot.name);
+            self.by_key.remove(&(slot.network_id, slot.name));
         }
         self.revision += 1;
         true
     }
 
-    fn insert(&mut self, first: u16, name: String) {
+    fn insert(&mut self, first: u16, network_id: String, name: String) {
         while self.slots.len() >= MAX_REMEMBERED && self.reclaim_oldest() {}
         if self.slots.len() >= MAX_REMEMBERED {
             // Every remembered name is live. A saved table with more than the
@@ -417,10 +596,11 @@ impl PinnedNames {
         loop {
             if let Entry::Vacant(vacant) = self.slots.entry(index) {
                 vacant.insert(Slot {
+                    network_id: network_id.clone(),
                     name: name.clone(),
                     tombstone: None,
                 });
-                self.by_name.insert(name, index);
+                self.by_key.insert((network_id, name), index);
                 self.revision += 1;
                 return;
             }
@@ -452,6 +632,20 @@ impl PinnedNames {
     fn tombstone_count(&self) -> usize {
         self.tombstones.len()
     }
+}
+
+fn normalize_network_id(network_id: &str) -> Option<String> {
+    let lowered = network_id.trim().to_ascii_lowercase();
+    if lowered.is_empty() || lowered.len() > 64 {
+        return None;
+    }
+    if !lowered
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return None;
+    }
+    Some(lowered)
 }
 
 /// A short value that tells whether a saved table belongs to a seed, without
@@ -594,11 +788,15 @@ mod tests {
         assert_eq!(table.len(), 1);
         assert_eq!(table.slots.len(), MAX_REMEMBERED);
         // Only the oldest tombstone was forgotten.
-        assert!(!table.by_name.contains_key(first[0].as_str()));
-        assert!(table.by_name.contains_key(first[1].as_str()));
+        assert!(!table
+            .by_key
+            .contains_key(&(String::new(), first[0].clone())));
         assert!(table
-            .by_name
-            .contains_key(first[MAX_REMEMBERED - 1].as_str()));
+            .by_key
+            .contains_key(&(String::new(), first[1].clone())));
+        assert!(table
+            .by_key
+            .contains_key(&(String::new(), first[MAX_REMEMBERED - 1].clone())));
     }
 
     #[test]
@@ -690,7 +888,7 @@ mod tests {
         let mut seen: HashMap<u16, String> = HashMap::new();
         for index in 0..5_000 {
             let name = format!("p{index}.latchet.internal");
-            let first = table.first_slot(&name);
+            let first = table.first_slot("", &name);
             if first + 2 >= PINNED_SLOTS || skip.iter().any(|taken| first.abs_diff(*taken) < 3) {
                 continue;
             }
@@ -912,5 +1110,90 @@ mod tests {
         assert!(PinnedNames::restore(block(0), SEED, Err("unreadable".into())).is_empty());
         assert!(PinnedNames::restore(block(1), SEED, Ok(Some(saved))).is_empty());
         assert!(PinnedNames::restore(block(0), SEED, Ok(Some(b"junk".to_vec()))).is_empty());
+    }
+
+    #[test]
+    fn multi_network_names_get_distinct_addresses_and_roundtrip_v2() {
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync_scoped([
+            ("net-a", "db.a.latchet.internal"),
+            ("net-b", "db.a.latchet.internal"),
+            ("net-b", "api.b.latchet.internal"),
+        ]);
+        let a = table
+            .address_of_in("net-a", "db.a.latchet.internal")
+            .expect("net-a address");
+        let b = table
+            .address_of_in("net-b", "db.a.latchet.internal")
+            .expect("net-b address");
+        let api = table
+            .address_of_in("net-b", "api.b.latchet.internal")
+            .expect("api address");
+        assert_ne!(a, b);
+        assert_ne!(a, api);
+        assert_ne!(b, api);
+        assert_eq!(table.entry_of(a), Some(("net-a", "db.a.latchet.internal")));
+        assert_eq!(table.entry_of(b), Some(("net-b", "db.a.latchet.internal")));
+        assert_eq!(
+            table.entry_of(api),
+            Some(("net-b", "api.b.latchet.internal"))
+        );
+
+        let bytes = table.encode();
+        let text = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(text.starts_with("latchet local-names 2\n"));
+        let restored = PinnedNames::decode(block(0), SEED, &bytes).expect("decode v2");
+        assert_eq!(
+            restored.address_of_in("net-a", "db.a.latchet.internal"),
+            Some(a)
+        );
+        assert_eq!(
+            restored.address_of_in("net-b", "db.a.latchet.internal"),
+            Some(b)
+        );
+        assert_eq!(
+            restored.address_of_in("net-b", "api.b.latchet.internal"),
+            Some(api)
+        );
+    }
+
+    #[test]
+    fn legacy_v1_table_adopts_network_without_moving_addresses() {
+        let legacy = table(&["db.latchet.internal".into(), "web.latchet.internal".into()]);
+        let db_addr = legacy.address_of("db.latchet.internal").expect("db");
+        let web_addr = legacy.address_of("web.latchet.internal").expect("web");
+        let bytes = legacy.encode();
+        let text = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(text.starts_with("latchet local-names 1\n"));
+
+        let mut restored = PinnedNames::decode(block(0), SEED, &bytes).expect("decode v1");
+        restored.assign_empty_network("net-default");
+        assert_eq!(
+            restored.address_of_in("net-default", "db.latchet.internal"),
+            Some(db_addr)
+        );
+        assert_eq!(
+            restored.address_of_in("net-default", "web.latchet.internal"),
+            Some(web_addr)
+        );
+        assert_eq!(
+            restored.entry_of(db_addr),
+            Some(("net-default", "db.latchet.internal"))
+        );
+
+        // Removing a network leaves other networks untouched.
+        restored.sync_scoped([
+            ("net-default", "db.latchet.internal"),
+            ("net-other", "api.other.internal"),
+        ]);
+        restored.remove_network("net-other");
+        assert_eq!(
+            restored.address_of_in("net-default", "db.latchet.internal"),
+            Some(db_addr)
+        );
+        assert_eq!(
+            restored.address_of_in("net-other", "api.other.internal"),
+            None
+        );
     }
 }

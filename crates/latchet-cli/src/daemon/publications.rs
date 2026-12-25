@@ -940,6 +940,10 @@ async fn run_udp_expose_association(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    if latchet_core::routes::is_forbidden_expose_ip(None, local.ip()) {
+        reply.record_drop(UdpDropReason::ReceiveDropped);
+        return;
+    }
     let bind = if local.is_ipv4() {
         "0.0.0.0:0"
     } else {

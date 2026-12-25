@@ -342,7 +342,25 @@ pub struct InstalledDaemon {
 /// Returns `None` when the caller lacks permission to inspect `dir`.
 pub fn registration_state(dir: &Path) -> Option<bool> {
     match std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)) {
-        Ok(_) => Some(true),
+        Ok(_) => return Some(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return None,
+        Err(_) => {}
+    }
+    match std::fs::read_dir(dir.join("networks")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                match std::fs::symlink_metadata(
+                    entry.path().join(latchet_proto::naming::STATE_FILE),
+                ) {
+                    Ok(_) => return Some(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return None
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some(false)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
         Err(_) => Some(false),
     }
@@ -685,16 +703,38 @@ pub fn has_daemon_socket(dir: &Path) -> bool {
     }
 }
 
-/// True when `dir` holds a node registration, which is what makes the machine a
-/// node. A node key alone is what a start that never joined leaves behind.
+/// True when `dir` holds a node registration, either at the legacy top level
+/// or inside any `networks/<slot>/` subdirectory.
 pub fn has_registration(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    if std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok() {
+        return true;
+    }
+    has_any_network_slot_file(dir, latchet_proto::naming::STATE_FILE)
 }
 
-/// True when `dir` holds a saved node registration or identity key.
+/// True when `dir` holds a saved node registration or identity key, either at
+/// the legacy top level or inside any `networks/<slot>/` subdirectory.
 pub fn has_saved_state(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    if std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
         || std::fs::symlink_metadata(dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
+        || std::fs::symlink_metadata(dir.join("networks.json")).is_ok()
+    {
+        return true;
+    }
+    has_any_network_slot_file(dir, latchet_proto::naming::STATE_FILE)
+        || has_any_network_slot_file(dir, latchet_proto::naming::NODE_KEY_FILE)
+}
+
+fn has_any_network_slot_file(dir: &Path, filename: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir.join("networks")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if std::fs::symlink_metadata(entry.path().join(filename)).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolves the state directory for a client command.

@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 3;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -148,6 +148,12 @@ pub enum Method {
     RequestAccess,
     /// List this node's submitted access requests and their current status.
     ListAccessRequests,
+    /// Join an additional network in the running daemon.
+    Join,
+    /// Leave a joined network in the running daemon.
+    Leave,
+    /// List all joined networks managed by the running daemon.
+    Networks,
 }
 
 impl Method {
@@ -180,6 +186,9 @@ impl Method {
             Method::PolicyDraftCheck => "policy_draft_check",
             Method::RequestAccess => "request_access",
             Method::ListAccessRequests => "list_access_requests",
+            Method::Join => "join",
+            Method::Leave => "leave",
+            Method::Networks => "networks",
         }
     }
 
@@ -212,6 +221,9 @@ impl Method {
             "policy_draft_check" => Method::PolicyDraftCheck,
             "request_access" => Method::RequestAccess,
             "list_access_requests" => Method::ListAccessRequests,
+            "join" => Method::Join,
+            "leave" => Method::Leave,
+            "networks" => Method::Networks,
             _ => return None,
         })
     }
@@ -762,10 +774,15 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
-        let error = decode_response(body).expect_err("another version must be refused");
+        let newer = LOCAL_PROTOCOL_VERSION + 1;
+        let body = format!(r#"{{"v":{newer},"id":1,"result":{{"new_shape":true}},"extra":1}}"#);
+        let error = decode_response(body.as_bytes()).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 3"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("version {newer}")),
+            "{}",
+            error.message
+        );
         assert!(
             error
                 .message

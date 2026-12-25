@@ -22,8 +22,9 @@ use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
-    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView,
+    NetworkSlotView, NetworksView, PeerView, PingView, ProxyView, RouteView, ServiceView,
+    ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -387,8 +388,37 @@ pub enum Command {
         #[command(flatten)]
         args: UpArgs,
     },
+    /// Join an additional network in the running daemon.
+    Join {
+        /// Join key for the network to join (or set LATCHET_JOIN).
+        #[arg(value_name = "JOIN_KEY")]
+        join_key: Option<String>,
+        /// Ask the network for this node name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Informational hostname reported during registration instead of the OS hostname.
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Forward routed requests to external targets on this network.
+        #[arg(long)]
+        router: bool,
+    },
+    /// Leave a joined network in the running daemon.
+    Leave {
+        /// Network ID, DNS suffix, or slot name to leave (optional when only one network is joined).
+        #[arg(value_name = "NETWORK")]
+        network: Option<String>,
+        /// Also log out and remove the saved identity for this network.
+        #[arg(long)]
+        logout: bool,
+    },
+    /// List all networks joined by the running daemon in precedence order.
+    Networks,
     /// Show this node: identity, network, control connection and map version.
     Status {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// Exit 0 if the daemon is alive and not failed or stopped (for liveness probes).
         #[arg(long, conflicts_with = "ready")]
         live: bool,
@@ -399,15 +429,26 @@ pub enum Command {
     /// Print the Latchet version and build commit.
     Version,
     /// List the peers this node can see.
-    Peers,
+    Peers {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
+    },
     /// Show published ports of this node and of its peers.
-    Services,
+    Services {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
+    },
     /// Publish ports of this node to the network: add, del, or list them.
     ///
     /// What add publishes is saved in the state directory and comes back at the
     /// next start; del stops it and removes it from the saved set. Without add
     /// or del, lists the ports this node publishes.
     Expose {
+        /// Target a specific joined network (ID, suffix, or slot name); required when multiple are active.
+        #[arg(long, global = true, value_name = "NETWORK")]
+        network: Option<String>,
         #[command(subcommand)]
         action: Option<ExposeAction>,
     },
@@ -417,13 +458,23 @@ pub enum Command {
     /// next start; del stops it and removes it from the saved set. Without add
     /// or del, lists the forwards of this node.
     Forward {
+        /// Target a specific joined network (ID, suffix, or slot name); required when multiple are active.
+        #[arg(long, global = true, value_name = "NETWORK")]
+        network: Option<String>,
         #[command(subcommand)]
         action: Option<ForwardAction>,
     },
     /// Show the routes this node may use, and the router of each.
-    Routes,
+    Routes {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
+    },
     /// Read-only policy diagnostics from this node's network map.
     Policy {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, global = true, value_name = "NETWORK")]
+        network: Option<String>,
         #[command(subcommand)]
         action: PolicyCommand,
     },
@@ -443,6 +494,9 @@ pub enum Command {
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
+        /// Target a specific joined network (ID, suffix, or slot name); required for per-network settings when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
@@ -459,6 +513,9 @@ pub enum Command {
     /// node; --local-proxy is the one without a password that only takes
     /// private DNS names and network addresses.
     Proxy {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// Give the proxy a new token on the same port; the old URL stops
         /// working at once.
         #[arg(long)]
@@ -494,6 +551,9 @@ pub enum Command {
     },
     /// Measure the round trip to a peer over an encrypted session.
     Ping {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// Peer node name.
         node: String,
     },
@@ -502,6 +562,9 @@ pub enum Command {
     /// Pass TARGET:PORT and --reason to submit a request; omit TARGET:PORT (or
     /// pass --list) to list this node's requests and their status.
     Request {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// Destination as NODE:PORT, CUSTOM_NAME:PORT, or NODE_ID:PORT.
         #[arg(value_name = "TARGET:PORT")]
         target: Option<String>,
@@ -576,6 +639,9 @@ pub enum Command {
     },
     /// Check this node and the network it joins.
     Doctor {
+        /// Target a specific joined network (ID, suffix, or slot name) when multiple are active.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
         /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
@@ -843,7 +909,9 @@ fn version_json() -> Value {
 const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Getting started",
-        &["login", "up", "status", "down", "logout"],
+        &[
+            "login", "up", "join", "leave", "networks", "status", "down", "logout",
+        ],
     ),
     (
         "Network & traffic",
@@ -1562,9 +1630,75 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             };
             login_command(&server, options, args, state_dir, join, json).await
         }
-        Command::Status { live, ready } => {
-            let status: StatusView =
-                protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+        Command::Join {
+            join_key,
+            name,
+            hostname,
+            router,
+        } => {
+            let key = join_key.or(join).ok_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::JoinSecretRequired,
+                    "A join key is required to join a network.",
+                )
+                .with_hint(
+                    "Pass the join key as an argument (`latchet join <KEY>`) or set LATCHET_JOIN.",
+                )
+            })?;
+            let slot: NetworkSlotView = protocol::call_typed_once(
+                &state_dir,
+                Method::Join,
+                json!({
+                    "join_key": key,
+                    "name": name,
+                    "hostname": hostname,
+                    "router": router,
+                }),
+            )
+            .await?;
+            print_joined_network(json, &slot);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Leave { network, logout } => {
+            let reply: Value = protocol::call_typed_once(
+                &state_dir,
+                Method::Leave,
+                with_network(json!({ "logout": logout }), network.as_deref()),
+            )
+            .await?;
+            if json {
+                print_json(&reply);
+            } else {
+                let target = reply["network_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| reply["slot"].as_str())
+                    .unwrap_or("network");
+                if logout {
+                    println!("left     {target} (logged out and removed saved identity)");
+                } else {
+                    println!("left     {target}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Networks => {
+            let view: NetworksView =
+                protocol::call_typed_once(&state_dir, Method::Networks, json!({})).await?;
+            print_networks(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status {
+            network,
+            live,
+            ready,
+        } => {
+            let status: StatusView = protocol::call_typed_once(
+                &state_dir,
+                Method::Status,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             if live {
                 let ok = status.control.state != "failed" && status.control.state != "stopped";
                 if json {
@@ -1604,35 +1738,54 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Peers => {
-            let peers: Vec<PeerView> =
-                protocol::call_typed_once(&state_dir, Method::Peers, json!({})).await?;
+        Command::Peers { network } => {
+            let peers: Vec<PeerView> = protocol::call_typed_once(
+                &state_dir,
+                Method::Peers,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             print_peers(json, &peers);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Services => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+        Command::Services { network } => {
+            let services: ServicesView = protocol::call_typed_once(
+                &state_dir,
+                Method::Services,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             print_services(json, &services);
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
+            network,
             action: None | Some(ExposeAction::List),
         } => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+            let services: ServicesView = protocol::call_typed_once(
+                &state_dir,
+                Method::Services,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             print_expose_list(json, &services);
             Ok(ExitCode::SUCCESS)
         }
         Command::Forward {
+            network,
             action: None | Some(ForwardAction::List),
         } => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+            let services: ServicesView = protocol::call_typed_once(
+                &state_dir,
+                Method::Services,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             print_forward_list(json, &services);
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
+            network,
             action:
                 Some(ExposeAction::Add {
                     ports,
@@ -1652,9 +1805,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     udp,
                     as_port.is_some() || target.is_some() || target_arg.is_some() || proxy_protocol,
                 )?;
-                let answer: Value =
-                    protocol::call_typed_once(&state_dir, Method::ExposeAll, json!({ "on": true }))
-                        .await?;
+                let answer: Value = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExposeAll,
+                    with_network(json!({ "on": true }), network.as_deref()),
+                )
+                .await?;
                 print_expose_all(json, &answer);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1668,20 +1824,25 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             if is_port_list(&ports) {
                 let ports = parse_port_list(&ports)?;
-                let params =
-                    expose_many_params(&ports, as_port, target.as_deref(), udp, proxy_protocol)?;
+                let params = with_network(
+                    expose_many_params(&ports, as_port, target.as_deref(), udp, proxy_protocol)?,
+                    network.as_deref(),
+                );
                 let views: Vec<Added<ExposeView>> =
                     protocol::call_typed_once(&state_dir, Method::ExposePorts, params).await?;
                 print_expose_many(json, &views);
                 return Ok(ExitCode::SUCCESS);
             }
             let port = parse_port_list(&ports)?[0];
-            let mut params = json!({
-                "port": port,
-                "as_port": as_port,
-                "target": target,
-                "proto": if udp { "udp" } else { "tcp" },
-            });
+            let mut params = with_network(
+                json!({
+                    "port": port,
+                    "as_port": as_port,
+                    "target": target,
+                    "proto": if udp { "udp" } else { "tcp" },
+                }),
+                network.as_deref(),
+            );
             // Only sent when asked for, so a daemon without the option never has
             // to understand the member.
             if proxy_protocol {
@@ -1693,6 +1854,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Forward {
+            network,
             action:
                 Some(ForwardAction::Add {
                     local_port,
@@ -1717,7 +1879,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
                     &state_dir,
                     Method::ForwardPorts,
-                    json!({ "node": node, "ports": ports, "udp": udp }),
+                    with_network(
+                        json!({ "node": node, "ports": ports, "udp": udp }),
+                        network.as_deref(),
+                    ),
                 )
                 .await?;
                 print_forward_many(json, &views);
@@ -1733,7 +1898,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        json!({ "local_port": local_port, "node": node, "port": port }),
+                        with_network(
+                            json!({ "local_port": local_port, "node": node, "port": port }),
+                            network.as_deref(),
+                        ),
                     )
                     .await?
                 }
@@ -1744,7 +1912,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 } => protocol::call_typed_once(
                     &state_dir,
                     Method::Forward,
-                    json!({ "local_port": local_port, "node": node, "port": port, "udp": true }),
+                    with_network(
+                        json!({ "local_port": local_port, "node": node, "port": port, "udp": true }),
+                        network.as_deref(),
+                    ),
                 )
                 .await?,
                 ForwardPlan::Via {
@@ -1756,12 +1927,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::ForwardVia,
-                        json!({
-                            "local_port": local_port,
-                            "node": node,
-                            "host": host,
-                            "port": port,
-                        }),
+                        with_network(
+                            json!({
+                                "local_port": local_port,
+                                "node": node,
+                                "host": host,
+                                "port": port,
+                            }),
+                            network.as_deref(),
+                        ),
                     )
                     .await?
                 }
@@ -1770,7 +1944,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        json!({ "unix": path, "node": node, "port": port }),
+                        with_network(
+                            json!({ "unix": path, "node": node, "port": port }),
+                            network.as_deref(),
+                        ),
                     )
                     .await?
                 }
@@ -1779,6 +1956,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
+            network,
             action: Some(ExposeAction::Del { ports, udp, extra }),
         } => {
             refuse_file_names(&ports, &extra)?;
@@ -1787,7 +1965,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let answer: Value = protocol::call_typed_once(
                     &state_dir,
                     Method::ExposeAll,
-                    json!({ "on": false }),
+                    with_network(json!({ "on": false }), network.as_deref()),
                 )
                 .await?;
                 if json {
@@ -1805,7 +1983,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             let views: Vec<ExposeView> = protocol::call_typed_once(
                 &state_dir,
                 Method::Unexpose,
-                json!({ "ports": ports, "udp": udp }),
+                with_network(json!({ "ports": ports, "udp": udp }), network.as_deref()),
             )
             .await?;
             if json {
@@ -1823,6 +2001,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Forward {
+            network,
             action:
                 Some(ForwardAction::Del {
                     local_port,
@@ -1830,13 +2009,16 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     udp,
                 }),
         } => {
-            let params = match (&local_port, &unix) {
-                (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
-                (Some(ports), None) => {
-                    json!({ "ports": parse_port_list(ports)?, "udp": udp })
-                }
-                (None, None) => unreachable!("clap requires a port or --unix"),
-            };
+            let params = with_network(
+                match (&local_port, &unix) {
+                    (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
+                    (Some(ports), None) => {
+                        json!({ "ports": parse_port_list(ports)?, "udp": udp })
+                    }
+                    (None, None) => unreachable!("clap requires a port or --unix"),
+                },
+                network.as_deref(),
+            );
             let views: Vec<ForwardView> =
                 protocol::call_typed_once(&state_dir, Method::Unforward, params).await?;
             if json {
@@ -1850,13 +2032,21 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Routes => {
-            let routes: Vec<RouteView> =
-                protocol::call_typed_once(&state_dir, Method::Routes, json!({})).await?;
+        Command::Routes { network } => {
+            let routes: Vec<RouteView> = protocol::call_typed_once(
+                &state_dir,
+                Method::Routes,
+                with_network(json!({}), network.as_deref()),
+            )
+            .await?;
             print_routes(json, &routes);
             if !json {
-                let status: StatusView =
-                    protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+                let status: StatusView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::Status,
+                    with_network(json!({}), network.as_deref()),
+                )
+                .await?;
                 let tun_on = status.access.wanted == "tun";
                 if let Some(offer) = status.exit_node.and_then(|exit| exit.offer(tun_on)) {
                     println!();
@@ -1865,7 +2055,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
+        Command::Set {
+            network,
+            name,
+            value,
+        } => set_command(&state_dir, network.as_deref(), &name, &value, json).await,
         Command::LocalProxy {
             restore_system_proxy: true,
             ..
@@ -1944,7 +2138,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         Command::LocalProxy {
             action: Some(value),
             ..
-        } => set_command(&state_dir, "local-proxy", &value, json).await,
+        } => set_command(&state_dir, None, "local-proxy", &value, json).await,
         Command::LocalProxy { env: true, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
@@ -1992,20 +2186,28 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Proxy { new } => {
-            let view: ProxyView =
-                protocol::call_typed_once(&state_dir, Method::Proxy, json!({ "new": new })).await?;
+        Command::Proxy { network, new } => {
+            let view: ProxyView = protocol::call_typed_once(
+                &state_dir,
+                Method::Proxy,
+                with_network(json!({ "new": new }), network.as_deref()),
+            )
+            .await?;
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping { node } => {
-            let view: PingView =
-                protocol::call_typed_once(&state_dir, Method::Ping, json!({ "node": node }))
-                    .await?;
+        Command::Ping { network, node } => {
+            let view: PingView = protocol::call_typed_once(
+                &state_dir,
+                Method::Ping,
+                with_network(json!({ "node": node }), network.as_deref()),
+            )
+            .await?;
             print_ping(json, &view);
             Ok(ExitCode::SUCCESS)
         }
         Command::Request {
+            network,
             target,
             reason,
             udp,
@@ -2029,18 +2231,21 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     let view: AccessRequestSubmitView = protocol::call_typed_once(
                         &state_dir,
                         Method::RequestAccess,
-                        json!({
-                            "target": target,
-                            "proto": proto,
-                            "port": port,
-                            "reason": reason,
-                        }),
+                        with_network(
+                            json!({
+                                "target": target,
+                                "proto": proto,
+                                "port": port,
+                                "reason": reason,
+                            }),
+                            network.as_deref(),
+                        ),
                     )
                     .await?;
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let view = list_access_requests(&state_dir).await?;
+                    let view = list_access_requests(&state_dir, network.as_deref()).await?;
                     if let Some(wanted_id) = id {
                         let item = view
                             .requests
@@ -2206,10 +2411,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             events(&state_dir, follow, count, json).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { connect, report } => {
+        Command::Doctor {
+            network,
+            connect,
+            report,
+        } => {
             let targets = parse_connects(&connect)?;
             let ok = doctor(
                 &state_dir,
+                network.as_deref(),
                 join.as_deref(),
                 json,
                 targets,
@@ -2222,12 +2432,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
-        Command::Policy { action } => match action {
+        Command::Policy { network, action } => match action {
             PolicyCommand::Explain { src, dst, port } => {
                 let view: crate::policy::ExplainView = protocol::call_typed_once(
                     &state_dir,
                     Method::PolicyExplain,
-                    json!({ "src": src, "dst": dst, "port": port }),
+                    with_network(
+                        json!({ "src": src, "dst": dst, "port": port }),
+                        network.as_deref(),
+                    ),
                 )
                 .await?;
                 print_policy_explain(json, &view);
@@ -2238,7 +2451,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let view: crate::policy::DraftCheckView = protocol::call_typed_once(
                     &state_dir,
                     Method::PolicyDraftCheck,
-                    json!({ "policy": policy }),
+                    with_network(json!({ "policy": policy }), network.as_deref()),
                 )
                 .await?;
                 print_policy_draft_check(json, &view);
@@ -2529,14 +2742,25 @@ fn resolve_client_state_dir(
     )
 }
 
+/// Attaches an optional `--network` selector to a JSON-RPC parameter object.
+fn with_network(mut params: Value, network: Option<&str>) -> Value {
+    if let Some(net) = network {
+        params["network"] = json!(net);
+    }
+    params
+}
+
 /// The control server takes one listing a second from a node, so a command
 /// run right after another waits that long and asks once more.
-async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, ErrorObject> {
+async fn list_access_requests(
+    state_dir: &Path,
+    network: Option<&str>,
+) -> Result<AccessRequestsView, ErrorObject> {
     let ask = || {
         protocol::call_typed_once::<AccessRequestsView>(
             state_dir,
             Method::ListAccessRequests,
-            json!({}),
+            with_network(json!({}), network),
         )
     };
     match ask().await {
@@ -2600,12 +2824,13 @@ struct DoctorOutcome {
 
 async fn doctor(
     state_dir: &Path,
+    network: Option<&str>,
     join: Option<&str>,
     json: bool,
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let mut outcome = collect_doctor(state_dir, join, targets).await?;
+    let mut outcome = collect_doctor(state_dir, network, join, targets).await?;
     append_proxy_checks(state_dir, &mut outcome).await;
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
@@ -2654,13 +2879,18 @@ async fn append_proxy_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
 
 async fn collect_doctor(
     state_dir: &Path,
+    network: Option<&str>,
     join: Option<&str>,
     targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
     match protocol::Client::connect(state_dir).await {
         Ok(_) => {
-            let snapshot: DoctorSnapshot =
-                protocol::call_typed_once(state_dir, Method::Doctor, json!({})).await?;
+            let snapshot: DoctorSnapshot = protocol::call_typed_once(
+                state_dir,
+                Method::Doctor,
+                with_network(json!({}), network),
+            )
+            .await?;
             let events = protocol::call_typed_once::<EventsView>(
                 state_dir,
                 Method::Events,
@@ -3155,6 +3385,9 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            networks: Vec::new(),
+            route_conflicts: Vec::new(),
+            name_conflicts: Vec::new(),
         },
         self_node: None,
         relays: Vec::new(),
@@ -3638,6 +3871,7 @@ fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
 /// again for it, waits until it runs and says whether the change took.
 async fn set_command(
     state_dir: &Path,
+    network: Option<&str>,
     name: &str,
     value: &str,
     json: bool,
@@ -3645,7 +3879,7 @@ async fn set_command(
     let reply: Value = match protocol::call_typed_once(
         state_dir,
         Method::Set,
-        json!({ "name": name, "value": value }),
+        with_network(json!({ "name": name, "value": value }), network),
     )
     .await
     {
@@ -3794,6 +4028,7 @@ fn set_saved(
     let change = crate::daemon::settings::Change::parse(&crate::daemon::settings::SetParams {
         name: name.to_owned(),
         value: value.to_owned(),
+        network: None,
     })?;
     if change == crate::daemon::settings::Change::ExitNode(true) {
         crate::daemon::settings::exit_node_supported()?;
@@ -4016,7 +4251,115 @@ fn status_lines(status: &StatusView) -> Vec<String> {
             }
         }
     }
+    if status.networks.len() > 1 {
+        lines.push(format!(
+            "networks {} joined (first-joined precedence; pass --network to target one):",
+            status.networks.len()
+        ));
+        for (idx, slot) in status.networks.iter().enumerate() {
+            let id = slot.id.as_deref().unwrap_or("-");
+            let suffix = slot.suffix.as_deref().unwrap_or("-");
+            let name = slot.name.as_deref().unwrap_or(&slot.node);
+            let exit = if slot.exit_node { " [exit]" } else { "" };
+            lines.push(format!(
+                "         {}. {}  network={}  suffix={}  node={}  ({}){}",
+                idx + 1,
+                slot.slot,
+                id,
+                suffix,
+                name,
+                slot.control.state,
+                exit,
+            ));
+        }
+    }
+    for conflict in &status.route_conflicts {
+        lines.push(format!(
+            "route    skipped {} from network {}: {}",
+            conflict.cidr, conflict.network_id, conflict.reason
+        ));
+    }
+    for conflict in &status.name_conflicts {
+        lines.push(format!(
+            "dns      collision for {} ({}): {} wins over {} (use full network-qualified name)",
+            conflict.name, conflict.kind, conflict.owner_network_id, conflict.shadowed_network_id
+        ));
+    }
     lines
+}
+
+fn print_joined_network(json: bool, slot: &NetworkSlotView) {
+    if json {
+        print_json(slot);
+        return;
+    }
+    let id = slot.id.as_deref().unwrap_or("-");
+    let who = slot.name.as_deref().unwrap_or(&slot.node);
+    match &slot.suffix {
+        Some(suffix) => println!(
+            "joined   network {id} ({suffix}) as {who} [slot {}]",
+            slot.slot
+        ),
+        None => println!("joined   network {id} as {who} [slot {}]", slot.slot),
+    }
+}
+
+fn print_networks(json: bool, view: &NetworksView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    if view.networks.is_empty() {
+        println!("no networks joined");
+        return;
+    }
+    let slot_w = view
+        .networks
+        .iter()
+        .map(|s| s.slot.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let net_w = view
+        .networks
+        .iter()
+        .map(|s| s.id.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+    let suf_w = view
+        .networks
+        .iter()
+        .map(|s| s.suffix.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    println!(
+        "{:<slot_w$}  {:<net_w$}  {:<suf_w$}  {:<12}  NODE",
+        "SLOT", "NETWORK", "SUFFIX", "STATE"
+    );
+    for slot in &view.networks {
+        let id = slot.id.as_deref().unwrap_or("-");
+        let suffix = slot.suffix.as_deref().unwrap_or("-");
+        let node = slot.name.as_deref().unwrap_or(&slot.node);
+        let exit = if slot.exit_node { " [exit]" } else { "" };
+        println!(
+            "{:<slot_w$}  {:<net_w$}  {:<suf_w$}  {:<12}  {}{}",
+            slot.slot, id, suffix, slot.control.state, node, exit
+        );
+    }
+    for conflict in &view.route_conflicts {
+        println!(
+            "route conflict: {} from network {} skipped ({})",
+            conflict.cidr, conflict.network_id, conflict.reason
+        );
+    }
+    for conflict in &view.name_conflicts {
+        println!(
+            "name conflict: {} ({}) -> {} wins over {}",
+            conflict.name, conflict.kind, conflict.owner_network_id, conflict.shadowed_network_id
+        );
+    }
 }
 
 fn print_status(json: bool, status: &StatusView) {
@@ -5200,6 +5543,7 @@ mod tests {
             match Cli::try_parse_from(all).expect("parses").command {
                 Command::Expose {
                     action: Some(ExposeAction::Add { ports, extra, .. }),
+                    ..
                 } => refuse_file_names(&ports, &extra),
                 other => panic!("unexpected command {other:?}"),
             }
@@ -5356,6 +5700,7 @@ mod tests {
             let Command::Set {
                 name: parsed,
                 value,
+                ..
             } = command
             else {
                 panic!("expected set command");
@@ -5400,6 +5745,7 @@ mod tests {
             .expect("expose command");
         let Command::Expose {
             action: Some(ExposeAction::Add { ports, as_port, .. }),
+            ..
         } = command.command
         else {
             panic!("expected expose command");
@@ -5417,6 +5763,7 @@ mod tests {
             action: Some(ExposeAction::Add {
                 target_arg, target, ..
             }),
+            ..
         } = command.command
         else {
             panic!("expected expose add");
@@ -5533,6 +5880,7 @@ mod tests {
                     via,
                     udp,
                 }),
+            ..
         } = command
         else {
             panic!("expected forward command");
@@ -5673,7 +6021,9 @@ mod tests {
     fn doctor_report_flag_accepts_default_or_explicit_path() {
         let default_cli = Cli::try_parse_from(["latchet", "doctor", "--report"]).expect("default");
         match default_cli.command {
-            Command::Doctor { connect, report } => {
+            Command::Doctor {
+                connect, report, ..
+            } => {
                 assert!(connect.is_empty());
                 assert_eq!(
                     report.as_deref(),
@@ -5693,7 +6043,9 @@ mod tests {
         ])
         .expect("explicit");
         match explicit_cli.command {
-            Command::Doctor { connect, report } => {
+            Command::Doctor {
+                connect, report, ..
+            } => {
                 assert_eq!(connect, vec![String::from("api:8000")]);
                 assert_eq!(report.as_deref(), Some(Path::new("/tmp/diag.json")));
             }
@@ -5704,7 +6056,9 @@ mod tests {
             Cli::try_parse_from(["latchet", "doctor", "--report", "--connect", "db:5432"])
                 .expect("default before connect");
         match flag_before_connect.command {
-            Command::Doctor { connect, report } => {
+            Command::Doctor {
+                connect, report, ..
+            } => {
                 assert_eq!(connect, vec![String::from("db:5432")]);
                 assert_eq!(
                     report.as_deref(),
@@ -6052,6 +6406,7 @@ mod tests {
         match explain.command {
             Command::Policy {
                 action: PolicyCommand::Explain { src, dst, port },
+                ..
             } => {
                 assert_eq!(src, "api");
                 assert_eq!(dst, "db");
@@ -6072,6 +6427,7 @@ mod tests {
         match draft_file.command {
             Command::Policy {
                 action: PolicyCommand::DraftCheck { file },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
             }
@@ -6083,6 +6439,7 @@ mod tests {
         match draft_dash.command {
             Command::Policy {
                 action: PolicyCommand::DraftCheck { file },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
             }
@@ -6094,6 +6451,7 @@ mod tests {
         match draft_stdin.command {
             Command::Policy {
                 action: PolicyCommand::DraftCheck { file },
+                ..
             } => {
                 assert!(file.is_none());
             }
@@ -6286,7 +6644,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 24);
+        assert_eq!(registered.len(), 27);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -6460,6 +6818,105 @@ mod tests {
             Command::Login { args, .. } => {
                 assert_eq!(args.expose, vec![String::from("8080")]);
                 assert_eq!(args.hostname.as_deref(), Some("devbox"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_network_commands_and_network_flag_parse() {
+        let join = Cli::try_parse_from([
+            "latchet",
+            "join",
+            "ltj_secret",
+            "--name",
+            "laptop",
+            "--router",
+            "--json",
+        ])
+        .expect("join parses");
+        assert!(join.json);
+        match join.command {
+            Command::Join {
+                join_key,
+                name,
+                router,
+                ..
+            } => {
+                assert_eq!(join_key.as_deref(), Some("ltj_secret"));
+                assert_eq!(name.as_deref(), Some("laptop"));
+                assert!(router);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let leave =
+            Cli::try_parse_from(["latchet", "leave", "net-work", "--logout"]).expect("leave");
+        match leave.command {
+            Command::Leave { network, logout } => {
+                assert_eq!(network.as_deref(), Some("net-work"));
+                assert!(logout);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let networks = Cli::try_parse_from(["latchet", "networks", "--json"]).expect("networks");
+        assert!(networks.json);
+        assert!(matches!(networks.command, Command::Networks));
+
+        let expose_after = Cli::try_parse_from([
+            "latchet",
+            "expose",
+            "add",
+            "8080",
+            "--network",
+            "corp.latchet.net",
+        ])
+        .expect("expose add --network");
+        match expose_after.command {
+            Command::Expose {
+                network,
+                action: Some(ExposeAction::Add { ports, .. }),
+            } => {
+                assert_eq!(network.as_deref(), Some("corp.latchet.net"));
+                assert_eq!(ports, "8080");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let forward_before = Cli::try_parse_from([
+            "latchet",
+            "forward",
+            "--network",
+            "default",
+            "add",
+            "5432",
+            "db:5432",
+        ])
+        .expect("forward --network add");
+        match forward_before.command {
+            Command::Forward {
+                network,
+                action: Some(ForwardAction::Add { local_port, .. }),
+            } => {
+                assert_eq!(network.as_deref(), Some("default"));
+                assert_eq!(local_port, "5432");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let set_net =
+            Cli::try_parse_from(["latchet", "set", "exit-node", "on", "--network", "net-a"])
+                .expect("set --network");
+        match set_net.command {
+            Command::Set {
+                network,
+                name,
+                value,
+            } => {
+                assert_eq!(network.as_deref(), Some("net-a"));
+                assert_eq!(name, "exit-node");
+                assert_eq!(value, "on");
             }
             other => panic!("unexpected command: {other:?}"),
         }

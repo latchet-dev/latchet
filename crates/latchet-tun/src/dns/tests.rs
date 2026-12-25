@@ -964,3 +964,128 @@ fn the_block_fixture_answers_within_the_message_limit() {
         assert!(reply.len() <= MAX_MESSAGE);
     }
 }
+
+#[test]
+fn multi_network_dns_uses_first_joined_precedence_and_unambiguous_fqdns() {
+    use latchet_proto::identity::{NetworkId, NodeId, NodeName};
+    use latchet_proto::names::{node_ip6, NameTarget};
+    use latchet_proto::netmap::{Network, Peer, RelayTicket, SelfNode};
+
+    let build_map = |net_byte: u8, suffix: &str, custom: &str| {
+        let net_id = NetworkId::from_bytes([net_byte; 16]);
+        let self_key = NodeId::from_bytes([net_byte * 10 + 1; 32]);
+        let db_key = NodeId::from_bytes([net_byte * 10 + 2; 32]);
+        Netmap {
+            version: 1,
+            network: Network {
+                id: net_id,
+                suffix: suffix.to_owned(),
+            },
+            self_node: SelfNode {
+                key: self_key,
+                name: NodeName::parse("laptop").unwrap(),
+                ip6: node_ip6(&net_id, &self_key),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: db_key,
+                name: NodeName::parse("db").unwrap(),
+                ip6: node_ip6(&net_id, &db_key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                endpoints: Vec::new(),
+                home_relay: None,
+                services: Vec::new(),
+                allow_in: latchet_proto::policy::AllowList::empty(),
+                allow_out: latchet_proto::policy::AllowList::empty(),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }],
+            relays: Vec::new(),
+            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
+            endpoints: Vec::new(),
+            server_time: 0,
+            server_key_next: None,
+            lock_policy: None,
+            names: Some(vec![NameEntry {
+                name: custom.to_owned(),
+                targets: vec![NameTarget::Node { key: db_key }],
+            }]),
+            multihop_offers: None,
+        }
+    };
+
+    let work = build_map(1, "work.latchet.internal", "app.example.com");
+    let home = build_map(2, "home.latchet.internal", "app.example.com");
+    let work_id = work.network.id.to_string();
+    let home_id = home.network.id.to_string();
+
+    let block = LocalBlock::candidates()[0];
+    let mut pinned = PinnedNames::new(block, [5; 16]);
+    pinned.sync_scoped([
+        (work_id.as_str(), "db.work.latchet.internal"),
+        (home_id.as_str(), "db.home.latchet.internal"),
+    ]);
+    let work_db_ip = pinned
+        .address_of_in(&work_id, "db.work.latchet.internal")
+        .unwrap();
+    let home_db_ip = pinned
+        .address_of_in(&home_id, "db.home.latchet.internal")
+        .unwrap();
+    assert_ne!(work_db_ip, home_db_ip);
+
+    let records = Records::from_blocks(&[&work, &home], block, &pinned);
+    let domains = records.domains();
+    assert_eq!(
+        domains.search,
+        vec![
+            "work.latchet.internal".to_owned(),
+            "home.latchet.internal".to_owned()
+        ]
+    );
+    assert!(domains.route.contains(&"work.latchet.internal".to_owned()));
+    assert!(domains.route.contains(&"home.latchet.internal".to_owned()));
+    assert!(domains.route.contains(&"app.example.com".to_owned()));
+
+    let mut responder = Responder::for_block(block, 16, 60_000);
+    responder.set_records(records);
+
+    // Full FQDNs always resolve unambiguously.
+    let q_work = responder
+        .answer(&query(1, "db.work.latchet.internal", TYPE_A), 0)
+        .unwrap();
+    assert_eq!(answer_address(&q_work), Some(work_db_ip));
+    let q_home = responder
+        .answer(&query(2, "db.home.latchet.internal", TYPE_A), 0)
+        .unwrap();
+    assert_eq!(answer_address(&q_home), Some(home_db_ip));
+
+    // Bare short name resolves to first-joined network (work).
+    let q_short = responder.answer(&query(3, "db", TYPE_A), 0).unwrap();
+    assert_eq!(answer_address(&q_short), Some(work_db_ip));
+
+    // Colliding custom domain resolves and binds to first-joined network (work).
+    let q_custom = responder
+        .answer(&query(4, "app.example.com", TYPE_A), 0)
+        .unwrap();
+    let mapped_ip = answer_address(&q_custom).expect("mapped ip");
+    assert_eq!(
+        responder.mapping().lookup_scoped(mapped_ip, 10),
+        Some((work_id, "app.example.com".to_owned()))
+    );
+
+    // Unknown name under either suffix is NXDOMAIN, outside both is REFUSED.
+    let q_missing = responder
+        .answer(&query(5, "ghost.home.latchet.internal", TYPE_A), 0)
+        .unwrap();
+    assert_eq!(rcode(&q_missing), RCODE_NXDOMAIN);
+    let q_public = responder
+        .answer(&query(6, "example.org", TYPE_A), 0)
+        .unwrap();
+    assert_eq!(rcode(&q_public), RCODE_REFUSED);
+}

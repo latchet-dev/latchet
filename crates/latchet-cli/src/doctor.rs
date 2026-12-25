@@ -921,6 +921,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
     }
     checks.extend(route_checks(&inputs.snapshot, mapped));
+    checks.extend(multi_network_checks(&inputs.snapshot));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
     checks.extend(exit_node_check(&inputs.snapshot));
@@ -2193,6 +2194,61 @@ fn route_checks(snapshot: &DoctorSnapshot, registered: bool) -> Vec<Check> {
     checks
 }
 
+/// Surfaces cross-network subnet route overlaps and DNS short-name collisions
+/// when the daemon is joined to multiple networks on the shared TUN interface.
+fn multi_network_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if !snapshot.status.route_conflicts.is_empty() {
+        let details: Vec<String> = snapshot
+            .status
+            .route_conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} (network {}) skipped: {}",
+                    c.cidr, c.network_id, c.reason
+                )
+            })
+            .collect();
+        checks.push(Check::warn(
+            "multi-network-routes",
+            format!(
+                "{} overlapping subnet route(s) skipped due to first-joined precedence: {}",
+                snapshot.status.route_conflicts.len(),
+                details.join("; ")
+            ),
+            String::from(
+                "Earlier-joined networks take precedence for overlapping subnet routes. Leave a network with `latchet leave <network>` or adjust overlapping route CIDRs to resolve.",
+            ),
+        ));
+    }
+    if !snapshot.status.name_conflicts.is_empty() {
+        let details: Vec<String> = snapshot
+            .status
+            .name_conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} ({}; winner {}, shadowed {})",
+                    c.name, c.kind, c.owner_network_id, c.shadowed_network_id
+                )
+            })
+            .collect();
+        checks.push(Check::warn(
+            "multi-network-names",
+            format!(
+                "{} DNS name collision(s) across joined networks: {}",
+                snapshot.status.name_conflicts.len(),
+                details.join("; ")
+            ),
+            String::from(
+                "First-joined precedence applies to bare short names and colliding custom domains. Use full network-qualified names (for example <node>.<network-suffix>) to reach shadowed peers unambiguously.",
+            ),
+        ));
+    }
+    checks
+}
+
 /// Whether TUN mode runs as asked, the block moves of this run and the name
 /// resolution notes.
 fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
@@ -2719,6 +2775,9 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            networks: Vec::new(),
+            route_conflicts: Vec::new(),
+            name_conflicts: Vec::new(),
         }
     }
 
@@ -4392,5 +4451,41 @@ mod tests {
         let json = serde_json::to_value(&diag).expect("diag json");
         assert_eq!(json["paths"][0]["fallback_reason"], "udp_blocked");
         assert!(json["paths"][1].get("fallback_reason").is_none());
+    }
+
+    #[test]
+    fn multi_network_conflicts_surface_as_doctor_warnings() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status
+            .route_conflicts
+            .push(crate::daemon::view::RouteConflictView {
+                network_id: String::from("net-b"),
+                route_name: String::from("office"),
+                cidr: String::from("10.0.0.0/24"),
+                owner_network_id: String::from("net-a"),
+                owner_route_name: String::from("corp"),
+                owner_cidr: String::from("10.0.0.0/16"),
+                reason: String::from("overlaps 10.0.0.0/16 owned by earlier-joined network net-a"),
+            });
+        snap.status
+            .name_conflicts
+            .push(crate::daemon::view::NameConflictView {
+                name: String::from("db"),
+                kind: String::from("short_name"),
+                owner_network_id: String::from("net-a"),
+                shadowed_network_id: String::from("net-b"),
+                shadowed_fqdn: String::from("db.net-b.latchet.net"),
+            });
+
+        let checks = multi_network_checks(&snap);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "multi-network-routes");
+        assert_eq!(checks[0].verdict, Verdict::Warn);
+        assert!(checks[0].message.contains("10.0.0.0/24"));
+        assert!(checks[0].message.contains("net-b"));
+        assert_eq!(checks[1].name, "multi-network-names");
+        assert_eq!(checks[1].verdict, Verdict::Warn);
+        assert!(checks[1].message.contains("db"));
+        assert!(checks[1].message.contains("net-a"));
     }
 }

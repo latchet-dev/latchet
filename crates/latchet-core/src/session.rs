@@ -3691,13 +3691,28 @@ impl Inner {
         Ok(())
     }
 
+    /// The current network identifier as a string, if a netmap has been applied.
+    #[cfg(feature = "router")]
+    fn current_network_id(&self) -> Option<String> {
+        self.netmap.current().map(|map| map.network.id.to_string())
+    }
+
     /// True while the map in force lets the peer route to the target.
     #[cfg(feature = "router")]
     fn still_routed(&self, peer: NodeId, proto: Proto, port: u16, target: &ViaTarget) -> bool {
+        let net_id = self.current_network_id();
         self.netmap
             .peer(peer.as_bytes())
             .is_some_and(|entry| !entry.paused)
-            && router::decide(&self.routes_in(), peer, proto, port, target).is_ok()
+            && router::decide_for_network(
+                net_id.as_deref(),
+                &self.routes_in(),
+                peer,
+                proto,
+                port,
+                target,
+            )
+            .is_ok()
     }
 
     /// The addresses the router may contact for one request, after the route
@@ -3711,6 +3726,7 @@ impl Inner {
         proto: Proto,
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, StreamStatus> {
+        let net_id = self.current_network_id();
         match plan {
             RoutePlan::Ip(ip) => Ok(vec![std::net::SocketAddr::from((*ip, port))]),
             RoutePlan::Host { host, matched } => {
@@ -3725,8 +3741,14 @@ impl Inner {
                         _ => StreamStatus::PolicyDenied,
                     }
                 })?;
-                Ok(router::filter_addresses(
-                    routes, src, proto, port, *matched, &addresses,
+                Ok(router::filter_addresses_for_network(
+                    net_id.as_deref(),
+                    routes,
+                    src,
+                    proto,
+                    port,
+                    *matched,
+                    &addresses,
                 ))
             }
         }
@@ -4616,7 +4638,15 @@ impl Inner {
         }
         let _permit = permit;
         let routes = self.routes_in();
-        let plan = match router::decide(&routes, peer_id, Proto::Tcp, port, &target) {
+        let net_id = self.current_network_id();
+        let plan = match router::decide_for_network(
+            net_id.as_deref(),
+            &routes,
+            peer_id,
+            Proto::Tcp,
+            port,
+            &target,
+        ) {
             Ok(plan) => plan,
             Err(reason) => {
                 self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
@@ -4744,19 +4774,21 @@ impl Inner {
             return;
         };
         let routes = self.routes_in();
-        let plan = match router::decide_icmp(&routes, peer_id, &target) {
-            Ok(plan) => plan,
-            Err(reason) => {
-                debug!(
-                    peer = %ShortPeer(&peer),
-                    target = %target,
-                    route = reason.as_str(),
-                    "routed ICMP echo refused by policy"
-                );
-                answer_status(&mut send, StreamStatus::PolicyDenied).await;
-                return;
-            }
-        };
+        let net_id = self.current_network_id();
+        let plan =
+            match router::decide_icmp_for_network(net_id.as_deref(), &routes, peer_id, &target) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    debug!(
+                        peer = %ShortPeer(&peer),
+                        target = %target,
+                        route = reason.as_str(),
+                        "routed ICMP echo refused by policy"
+                    );
+                    answer_status(&mut send, StreamStatus::PolicyDenied).await;
+                    return;
+                }
+            };
         let ip = match plan {
             router::RoutePlan::Ip(ip) => {
                 if !router::address_is_plausible(ip) {
@@ -4770,7 +4802,13 @@ impl Inner {
                     answer_status(&mut send, StreamStatus::TargetUnreachable).await;
                     return;
                 };
-                let filtered = router::filter_icmp_addresses(&routes, peer_id, matched, &resolved);
+                let filtered = router::filter_icmp_addresses_for_network(
+                    net_id.as_deref(),
+                    &routes,
+                    peer_id,
+                    matched,
+                    &resolved,
+                );
                 let Some(first) = filtered
                     .into_iter()
                     .find(|ip| router::address_is_plausible(*ip))
@@ -4833,7 +4871,15 @@ impl Inner {
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
         let routes = self.routes_in();
-        let plan = match router::decide(&routes, peer_id, Proto::Udp, port, &target) {
+        let net_id = self.current_network_id();
+        let plan = match router::decide_for_network(
+            net_id.as_deref(),
+            &routes,
+            peer_id,
+            Proto::Udp,
+            port,
+            &target,
+        ) {
             Ok(plan) => plan,
             Err(reason) => {
                 self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);

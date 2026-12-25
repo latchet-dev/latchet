@@ -29,6 +29,7 @@ pub mod block;
 pub mod dns;
 mod flow;
 pub mod mapping;
+pub mod multi;
 mod packet;
 pub mod pinned;
 pub mod rewrite;
@@ -43,6 +44,10 @@ pub use mapping::{
     HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, LOCAL_RESERVED_IPV6_NET,
     LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES, MAPPED_RANGES_CIDR,
     RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
+};
+pub use multi::{
+    cidrs_overlap, detect_name_conflicts, resolve_destination, select_routes, NameConflict,
+    NameConflictKind, PacketTarget, RouteClaim, RouteConflict, RouteSelection,
 };
 pub use packet::IpPacketIo;
 pub use pinned::PinnedNames;
