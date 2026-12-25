@@ -135,21 +135,6 @@ pub struct UpOptions {
     pub status_configmap: Option<String>,
     /// Optional Kubernetes namespace override for `status_configmap`.
     pub status_configmap_namespace: Option<String>,
-    /// Host interface name patterns to include as candidates even if excluded by default.
-    pub include_interfaces: Vec<String>,
-    /// Additional host interface name patterns to exclude from candidates.
-    pub exclude_interfaces: Vec<String>,
-}
-
-/// Applies host interface include/exclude overrides from `UpOptions` to `NodeConfig`.
-pub(crate) fn apply_interface_overrides(mut config: NodeConfig, options: &UpOptions) -> NodeConfig {
-    if !options.include_interfaces.is_empty() {
-        config = config.with_include_interfaces(options.include_interfaces.iter().cloned());
-    }
-    if !options.exclude_interfaces.is_empty() {
-        config = config.with_exclude_interfaces(options.exclude_interfaces.iter().cloned());
-    }
-    config
 }
 
 /// Starts the local proxy and, where it can, the DNS on the same address.
@@ -662,7 +647,6 @@ async fn run_session(
     if let Some(dir) = &options.cross_org_dir {
         config = config.with_cross_org_dir(dir);
     }
-    config = apply_interface_overrides(config, options);
     config.data_plane_thread =
         std::env::var("LATCHET_DATA_PLANE_THREAD").ok().as_deref() == Some("1");
 

@@ -607,8 +607,6 @@ pub async fn login_command(
             || !args.forward.is_empty()
             || args.forward_bind.is_some()
             || args.cross_org_dir.is_some()
-            || !args.exclude_interface.is_empty()
-            || !args.include_interface.is_empty()
             || args.state_secret.is_some()
             || args.status_configmap.is_some()
             || args.hostname.is_some()
@@ -1329,8 +1327,6 @@ mod tests {
             relay: None,
             router_cidrs: None,
             cross_org_dir: None,
-            exclude_interface: Vec::new(),
-            include_interface: Vec::new(),
             bypass_mark: None,
             exit_node: false,
             join_file: None,
