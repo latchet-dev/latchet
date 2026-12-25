@@ -346,6 +346,34 @@ Layout 'upgrade says nothing about the name' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+# The commands shown at the end are short when typing latchet runs this install,
+# and name it in full when another copy could answer.
+& {
+    $full = '& "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"'
+    $User = $false; $otherCopy = $false; $onPath = $exe
+    function Get-Command { if ($onPath) { [pscustomobject]@{ Source = $onPath } } }
+    function Test-Path { $otherCopy }
+    function Join-Path { param($Path, $ChildPath) "$Path\$ChildPath" }
+    function CommandText($label, $expected) {
+        $got = Get-LatchetCommandText 'down'
+        if ($got -eq $expected) { Write-Output "PASS command text: $label" } else { Write-Output "FAIL command text: $label gave $got"; $script:failures++ }
+    }
+    CommandText 'latchet on PATH is this install' 'latchet down'
+    $otherCopy = $true
+    CommandText 'a second install exists' $full
+    $otherCopy = $false; $onPath = 'C:\tools\latchet.exe'
+    CommandText 'PATH finds another copy' $full
+    $onPath = ''
+    CommandText 'latchet is not on PATH' $full
+    $elevatedBefore = $global:LatchetElevated
+    $global:LatchetElevated = $true
+    CommandText 'administrator window' 'latchet down'
+    $global:LatchetElevated = $elevatedBefore
+}
+# A finished install reports success, whatever its last check returned.
+if ($text.TrimEnd().EndsWith('$global:LASTEXITCODE = 0') -and $text -match "Get-LatchetCommandText 'down'\)\s+\`$global:LASTEXITCODE = 0\s+return") {
+    Write-Output 'PASS a finished install sets exit code 0'
+} else { Write-Output 'FAIL a finished install leaves the last exit code behind'; $failures++ }
 $pathStart = $text.IndexOf('function Update-LatchetPath')
 $pathEnd = $text.IndexOf('# Starts the administrator copy', $pathStart)
 . ([scriptblock]::Create($text.Substring($pathStart, $pathEnd - $pathStart)))
