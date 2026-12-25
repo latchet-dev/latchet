@@ -1649,8 +1649,47 @@ directory.
 
 # Operating a relay
 
-For self-hosted deployments. Networks on <https://app.latchet.dev> use managed
-relays automatically.
+Standalone `latchet-relay` servers work with both self-hosted control servers
+and organizations on hosted Latchet Cloud (<https://app.latchet.dev>). Networks
+on hosted Latchet Cloud use managed relays automatically, and organization
+admins can also attach their own regional relays while keeping managed relays
+as automatic fallback.
+
+## Attaching a relay to hosted Latchet Cloud
+
+An organization admin or owner on <https://app.latchet.dev> can attach a
+standalone `latchet-relay` without modifying the relay binary:
+
+1. Fetch the active region public key from **Settings → Relays** in the
+   Console, or query the public read-only endpoint:
+
+   ```sh
+   curl -fsSL https://app.latchet.dev/api/v1/region-key
+   ```
+
+2. Open inbound UDP and TCP port `7301` on the relay host's public IP address,
+   then start `latchet-relay` with that region key and your public `ip:port`:
+
+   ```sh
+   latchet-relay run \
+     --server-key '<region-public-key>' \
+     --advertise '<public-ip>:7301'
+   ```
+
+   Copy the 64-character lowercase hex value from the `relay-key` line printed
+   at startup.
+
+3. Register the relay in **Settings → Relays** (or via
+   `POST /api/v1/orgs/{org}/relays`) with a name, the globally routable IPv4 or
+   IPv6 `ip:port` literal (hostnames and private/loopback addresses are
+   rejected), and the 64-character lowercase hex `public_key`.
+
+The control plane probes the relay's public TCP address immediately and on its
+regular health schedule. Healthy organization relays are distributed to every
+network in that organization ahead of managed relays; if all organization
+relays fail health checks, nodes automatically fall back to healthy managed
+relays. Relays only forward WireGuard-encrypted payloads authenticated by
+region-signed tickets and never see plaintext traffic.
 
 ## Running a relay behind cloud NAT
 
