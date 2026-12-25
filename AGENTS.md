@@ -141,6 +141,9 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `make windows` | clippy and build for Windows x64 and ARM64 with `cargo-xwin` |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
+| `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
+| `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |
+| `python3 scripts/test-install-examples.py` | validate Compose YAML in install guides with `docker compose` and Node.js source installs with `npm` |
 | `lab/build-image.sh`, `lab/up.sh`, `lab/down.sh` | build, start and remove the container lab |
 | `lab/run-all.sh [filter]` | run on Linux with up to 8 slots, one group of CPU cores per slot. New scenarios start one at a time while host network queries are backed up. A filter matches a substring. Results go to `target/lab-work-1/lab.json` by default |
 | `LAB_SLOT=20 lab/run-all.sh -j 8 [filter]` | reserve slots 20–27 for a full run. Sibling threads stay together. Dedicated measurements run alongside other scenarios. SDK memory uses up to seven slots. The first slot holds `target/lab-work-20/lab.json` and failure logs |
