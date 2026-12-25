@@ -182,7 +182,9 @@ public final class Node: @unchecked Sendable {
         return {
             // UDP receives and accepts that are already waiting wake up when
             // their handle is released, so release those before the node.
-            for item in owned { item.close() }
+            // Event streams stay open: the node reports how it stopped, and
+            // each stream ends by itself once its last event was read.
+            for item in owned where !(item is EventSubscription) { item.close() }
             for service in held {
                 var error: UnsafeMutablePointer<CChar>?
                 checkClose(latchet_service_close(service, &error), error, "service")
@@ -572,7 +574,8 @@ public final class Node: @unchecked Sendable {
     ///
     /// Events are pulled on demand as the caller iterates, so memory stays
     /// bounded and a slow reader receives `NativeEvent(kind: "lagged", missed: ...)`
-    /// from the native stream.
+    /// from the native stream. When the node shuts down, the stream delivers the
+    /// events of that shutdown and then ends.
     public func nativeEvents() -> AsyncThrowingStream<NativeEvent, Error> {
         Node.makeNativeEventStream(
             subscribe: { try await self.subscribeEventStream() },

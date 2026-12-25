@@ -118,7 +118,9 @@ class Node internal constructor(
         }
         // UDP receives and accepts that are already waiting wake up when their
         // handle is released, so release those before the node.
-        val owned = listeners.toList()
+        // Event streams stay open: the node reports how it stopped, and each
+        // stream ends by itself once its last event was read.
+        val owned = listeners.filter { it !is EventSubscription }
         listeners.clear()
         for (item in owned) {
             try {
@@ -381,8 +383,8 @@ class Node internal constructor(
      * The flow is cold and backed by the native event stream without periodic
      * [status] polling. A resume is detected as a wall-clock gap exceeding a
      * multiple of [interval] (at least 5 seconds), so an app frozen in the
-     * background still receives [NodeEvent.Resumed]. Cancelling collection or
-     * closing the node closes the native event stream handle immediately.
+     * background still receives [NodeEvent.Resumed]. Cancelling collection closes
+     * the native event stream; closing the node ends the flow.
      */
     fun events(interval: Duration = 1.seconds): Flow<NodeEvent> = eventFlow(
         intervalMs = interval.inWholeMilliseconds,
@@ -402,7 +404,8 @@ class Node internal constructor(
      *
      * The flow is cold and pull-driven against a bounded native queue; a slow
      * collector receives a [NativeEvent] with `kind == "lagged"`. Cancelling
-     * collection or closing the node closes the stream handle immediately.
+     * collection closes the stream. When the node closes, the flow delivers the
+     * events of its shutdown and then ends.
      */
     fun nativeEvents(): Flow<NativeEvent> = nativeEventFlow(
         subscribe = { subscribeEvents() },
