@@ -215,39 +215,6 @@ impl Method {
             _ => return None,
         })
     }
-
-    /// Whether this method is strictly read-only and permitted on the
-    /// non-root read-only daemon socket.
-    pub const fn is_read_only(self) -> bool {
-        match self {
-            Method::Status
-            | Method::Peers
-            | Method::Services
-            | Method::Stats
-            | Method::Events
-            | Method::Routes
-            | Method::Settings
-            | Method::LocalProxy
-            | Method::Doctor
-            | Method::PolicyExplain
-            | Method::PolicyDraftCheck
-            | Method::ListAccessRequests => true,
-            Method::Expose
-            | Method::ExposePorts
-            | Method::ExposeAll
-            | Method::Unexpose
-            | Method::Forward
-            | Method::Unforward
-            | Method::ForwardPorts
-            | Method::ForwardVia
-            | Method::Set
-            | Method::Proxy
-            | Method::Ping
-            | Method::DialCheck
-            | Method::Down
-            | Method::RequestAccess => false,
-        }
-    }
 }
 
 /// The part of any frame that is read before the rest: the sender's version.
@@ -362,13 +329,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<
 pub struct Client {
     stream: socket::Stream,
     next_id: u64,
-    /// Set when connected through the read-only socket fallback so an immediate
-    /// peer-credential close is reported as `PermissionDenied`.
-    read_only_state_dir: Option<std::path::PathBuf>,
 }
 
 impl Client {
-    /// Connects to the primary daemon socket of a state directory.
+    /// Connects to the daemon of a state directory.
     pub async fn connect(state_dir: &Path) -> Result<Self, ErrorObject> {
         // A daemon that is starting has bound the socket before it serves it,
         // so connect can succeed while the first answer is still pending; the
@@ -376,39 +340,7 @@ impl Client {
         let stream = socket::connect(state_dir)
             .await
             .map_err(|error| connect_error(state_dir, error))?;
-        Ok(Self {
-            stream,
-            next_id: 1,
-            read_only_state_dir: None,
-        })
-    }
-
-    /// Connects to the daemon for `method`.
-    ///
-    /// Mutating and active-probe methods connect strictly to `daemon.sock`.
-    /// Read-only methods fall back to the read-only socket when `daemon.sock`
-    /// returns `PermissionDenied`.
-    pub async fn connect_for_method(state_dir: &Path, method: Method) -> Result<Self, ErrorObject> {
-        match socket::connect(state_dir).await {
-            Ok(stream) => Ok(Self {
-                stream,
-                next_id: 1,
-                read_only_state_dir: None,
-            }),
-            Err(error)
-                if error.kind() == io::ErrorKind::PermissionDenied && method.is_read_only() =>
-            {
-                match socket::connect_readonly(state_dir).await {
-                    Ok(stream) => Ok(Self {
-                        stream,
-                        next_id: 1,
-                        read_only_state_dir: Some(state_dir.to_path_buf()),
-                    }),
-                    Err(_) => Err(connect_error(state_dir, error)),
-                }
-            }
-            Err(error) => Err(connect_error(state_dir, error)),
-        }
+        Ok(Self { stream, next_id: 1 })
     }
 
     /// Sends one request and waits for its answer.
@@ -434,20 +366,7 @@ impl Client {
         let response =
             match tokio::time::timeout(CALL_TIMEOUT, call).await {
                 Ok(Ok(body)) => decode_response(&body)?,
-                Ok(Err(error)) => {
-                    if let Some(ref state_dir) = self.read_only_state_dir {
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::BrokenPipe
-                        ) {
-                            let system_dir = crate::sys::state_dir::system_state_dir();
-                            return Err(permission_denied_error(state_dir, system_dir.as_deref()));
-                        }
-                    }
-                    return Err(io_error(error));
-                }
+                Ok(Err(error)) => return Err(io_error(error)),
                 Err(_) => return Err(ErrorObject::new(
                     ErrorCode::Timeout,
                     "The daemon did not answer in time.",
@@ -504,7 +423,7 @@ pub async fn call_once(
     method: Method,
     params: Value,
 ) -> Result<Value, ErrorObject> {
-    let mut client = Client::connect_for_method(state_dir, method).await?;
+    let mut client = Client::connect(state_dir).await?;
     client.call(method, params).await
 }
 
@@ -514,7 +433,7 @@ pub async fn call_typed_once<T: serde::de::DeserializeOwned>(
     method: Method,
     params: Value,
 ) -> Result<T, ErrorObject> {
-    let mut client = Client::connect_for_method(state_dir, method).await?;
+    let mut client = Client::connect(state_dir).await?;
     client.call_typed(method, params).await
 }
 
@@ -1099,56 +1018,5 @@ mod tests {
         );
         assert!(!joined.message.contains(reason), "{}", joined.message);
         assert_eq!(joined.hint, crate::sys::state_dir::system_stopped_hint());
-    }
-
-    #[test]
-    fn method_is_read_only_matches_exact_twelve_inspection_methods() {
-        let read_only = [
-            Method::Status,
-            Method::Peers,
-            Method::Services,
-            Method::Stats,
-            Method::Events,
-            Method::Routes,
-            Method::Settings,
-            Method::LocalProxy,
-            Method::Doctor,
-            Method::PolicyExplain,
-            Method::PolicyDraftCheck,
-            Method::ListAccessRequests,
-        ];
-        assert_eq!(read_only.len(), 12);
-        for method in read_only {
-            assert!(
-                method.is_read_only(),
-                "{} should be read-only",
-                method.as_str()
-            );
-        }
-
-        let mutating = [
-            Method::Expose,
-            Method::ExposePorts,
-            Method::ExposeAll,
-            Method::Unexpose,
-            Method::Forward,
-            Method::Unforward,
-            Method::ForwardPorts,
-            Method::ForwardVia,
-            Method::Set,
-            Method::Proxy,
-            Method::Ping,
-            Method::DialCheck,
-            Method::Down,
-            Method::RequestAccess,
-        ];
-        assert_eq!(mutating.len(), 14);
-        for method in mutating {
-            assert!(
-                !method.is_read_only(),
-                "{} must not be read-only",
-                method.as_str()
-            );
-        }
     }
 }

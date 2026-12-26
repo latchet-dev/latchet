@@ -534,19 +534,7 @@ async fn run_session(
     };
     let (phase_tx, phase_rx) = watch::channel(initial_phase);
     let handler: Arc<dyn Handler> = Arc::new(SwitchableHandler { phase: phase_rx });
-    let readonly_serve = socket::ReadOnlyListener::bind(&state_dir).map(|ro_listener| {
-        let ro_handler: Arc<dyn Handler> =
-            Arc::new(server::ReadOnlyHandler::new(Arc::clone(&handler)));
-        tokio::spawn(server::serve_readonly(
-            ro_listener,
-            ro_handler,
-            shutdown_rx.clone(),
-        ))
-    });
-    let serve = ServerTasks {
-        primary: tokio::spawn(server::serve(listener, handler, shutdown_rx.clone())),
-        readonly: readonly_serve,
-    };
+    let serve = tokio::spawn(server::serve(listener, handler, shutdown_rx.clone()));
 
     let join_token = match immediate_token {
         Some(token) => token,
@@ -922,11 +910,6 @@ async fn run_session(
     })
 }
 
-struct ServerTasks {
-    primary: JoinHandle<()>,
-    readonly: Option<JoinHandle<()>>,
-}
-
 /// Waits for a stop request or for the control socket task to end, then stops
 /// the socket task and waits for it.
 ///
@@ -935,34 +918,28 @@ struct ServerTasks {
 /// removes the TUN device's routes and resolver settings.
 async fn until_stopped(
     stop: impl Future<Output = ()>,
-    mut serve: ServerTasks,
+    mut serve: JoinHandle<()>,
     shutdown_tx: &watch::Sender<bool>,
 ) {
     tokio::pin!(stop);
     let finished = tokio::select! {
         _ = &mut stop => false,
-        _ = &mut serve.primary => true,
+        _ = &mut serve => true,
     };
     let _ = shutdown_tx.send(true);
     if !finished {
-        let _ = serve.primary.await;
-    }
-    if let Some(readonly) = serve.readonly {
-        let _ = readonly.await;
+        let _ = serve.await;
     }
 }
 
 async fn stop_before_ready(
     phase_tx: &watch::Sender<HandlerPhase<DaemonState>>,
     shutdown_tx: &watch::Sender<bool>,
-    serve: ServerTasks,
+    serve: JoinHandle<()>,
 ) {
     let _ = phase_tx.send(HandlerPhase::Stopped);
     let _ = shutdown_tx.send(true);
-    let _ = serve.primary.await;
-    if let Some(readonly) = serve.readonly {
-        let _ = readonly.await;
-    }
+    let _ = serve.await;
 }
 
 /// Points a first start with no key at `latchet login` or a join key, and
@@ -3996,15 +3973,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            until_stopped(
-                std::future::ready(()),
-                ServerTasks {
-                    primary: serve,
-                    readonly: None,
-                },
-                &shutdown_tx,
-            )
-            .await;
+            until_stopped(std::future::ready(()), serve, &shutdown_tx).await;
             assert!(*shutdown_rx.borrow());
         }
     }

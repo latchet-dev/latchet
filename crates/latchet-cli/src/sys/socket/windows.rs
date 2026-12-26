@@ -239,41 +239,6 @@ pub fn probe(state_dir: &Path) -> DaemonProbe {
     }
 }
 
-/// Windows uses a single named pipe with an operator SID ACL rather than a
-/// separate read-only socket.
-pub struct ReadOnlyListener;
-
-impl ReadOnlyListener {
-    /// No separate read-only socket is bound on Windows.
-    pub fn bind(_state_dir: &Path) -> Option<Self> {
-        None
-    }
-
-    /// Unreachable because [`ReadOnlyListener::bind`] always returns `None`.
-    pub async fn accept(&mut self) -> io::Result<Stream> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "read-only socket is not used on Windows",
-        ))
-    }
-
-    /// No cleanup needed on Windows.
-    pub fn close(&mut self) {}
-}
-
-/// Windows has no separate read-only socket fallback.
-pub async fn connect_readonly(_state_dir: &Path) -> io::Result<Stream> {
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "read-only socket is not used on Windows",
-    ))
-}
-
-/// Windows has no separate read-only socket to probe.
-pub fn probe_readonly(_state_dir: &Path) -> DaemonProbe {
-    DaemonProbe::NotRunning
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

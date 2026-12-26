@@ -2736,7 +2736,7 @@ async fn collect_doctor(
     join: Option<&str>,
     targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
-    match protocol::Client::connect_for_method(state_dir, Method::Doctor).await {
+    match protocol::Client::connect(state_dir).await {
         Ok(_) => {
             let snapshot: DoctorSnapshot =
                 protocol::call_typed_once(state_dir, Method::Doctor, json!({})).await?;

@@ -33,40 +33,6 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, method: Method, params: Value) -> HandlerFuture;
 }
 
-/// Wraps a daemon handler so only strictly read-only methods may execute.
-///
-/// Any mutating or active-probe method sent over the read-only socket is
-/// rejected with `ErrorCode::PermissionDenied` before reaching the inner
-/// handler.
-pub struct ReadOnlyHandler {
-    inner: Arc<dyn Handler>,
-}
-
-impl ReadOnlyHandler {
-    /// Creates a read-only wrapper around `inner`.
-    pub fn new(inner: Arc<dyn Handler>) -> Self {
-        Self { inner }
-    }
-}
-
-impl Handler for ReadOnlyHandler {
-    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
-        if !method.is_read_only() {
-            return Box::pin(async move {
-                Err(ErrorObject::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "Method {} is not permitted on the read-only daemon socket.",
-                        method.as_str()
-                    ),
-                )
-                .with_hint(crate::sys::state_dir::system_permission_hint()))
-            });
-        }
-        self.inner.handle(method, params)
-    }
-}
-
 /// Serves requests until the shutdown flag is set.
 ///
 /// On a clean return the socket file is removed, so the next start of the
@@ -103,51 +69,6 @@ pub async fn serve(
             }
             Err(error) => {
                 debug!(%error, "daemon accept failed");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        }
-    }
-    listener.close();
-}
-
-/// Serves read-only requests on the dedicated read-only socket until shutdown.
-///
-/// Uses its own `MAX_CONNECTIONS` semaphore completely isolated from the
-/// primary `daemon.sock` listener so saturating read-only slots cannot block
-/// administrative calls on `daemon.sock`. Removes `readonly.sock` on clean
-/// shutdown.
-pub async fn serve_readonly(
-    mut listener: socket::ReadOnlyListener,
-    handler: Arc<dyn Handler>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let accepted = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-                continue;
-            }
-            accepted = listener.accept() => accepted,
-        };
-        match accepted {
-            Ok(stream) => {
-                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                    debug!("refusing a read-only daemon connection over the limit");
-                    continue;
-                };
-                let handler = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    if let Err(error) = handle_connection(handler, stream).await {
-                        debug!(%error, "read-only daemon connection ended");
-                    }
-                    drop(permit);
-                });
-            }
-            Err(error) => {
-                debug!(%error, "read-only daemon accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
@@ -315,82 +236,5 @@ mod tests {
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
         );
-    }
-
-    #[tokio::test]
-    async fn readonly_handler_allows_read_only_and_rejects_mutating_methods() {
-        let counting = Arc::new(Counting(AtomicUsize::new(0)));
-        let ro: Arc<dyn Handler> = Arc::new(ReadOnlyHandler::new(counting.clone()));
-
-        let read_only = [
-            Method::Status,
-            Method::Peers,
-            Method::Services,
-            Method::Stats,
-            Method::Events,
-            Method::Routes,
-            Method::Settings,
-            Method::LocalProxy,
-            Method::Doctor,
-            Method::PolicyExplain,
-            Method::PolicyDraftCheck,
-            Method::ListAccessRequests,
-        ];
-        for (i, method) in read_only.iter().enumerate() {
-            let request = Request {
-                v: LOCAL_PROTOCOL_VERSION,
-                id: i as u64 + 1,
-                method: method.as_str().to_owned(),
-                params: serde_json::json!({}),
-            };
-            let body = serde_json::to_vec(&request).expect("encode");
-            let response = respond(ro.clone(), &body).await;
-            assert!(
-                response.error.is_none(),
-                "{} must be allowed on read-only socket: {:?}",
-                method.as_str(),
-                response.error
-            );
-        }
-        assert_eq!(counting.0.load(Ordering::SeqCst), read_only.len());
-
-        let mutating = [
-            Method::Expose,
-            Method::ExposePorts,
-            Method::ExposeAll,
-            Method::Unexpose,
-            Method::Forward,
-            Method::Unforward,
-            Method::ForwardPorts,
-            Method::ForwardVia,
-            Method::Set,
-            Method::Proxy,
-            Method::Ping,
-            Method::DialCheck,
-            Method::Down,
-            Method::RequestAccess,
-        ];
-        for (i, method) in mutating.iter().enumerate() {
-            let request = Request {
-                v: LOCAL_PROTOCOL_VERSION,
-                id: 100 + i as u64,
-                method: method.as_str().to_owned(),
-                params: serde_json::json!({}),
-            };
-            let body = serde_json::to_vec(&request).expect("encode");
-            let response = respond(ro.clone(), &body).await;
-            let error = response
-                .error
-                .unwrap_or_else(|| panic!("{} must be rejected", method.as_str()));
-            assert_eq!(
-                error.code,
-                ErrorCode::PermissionDenied,
-                "{}",
-                method.as_str()
-            );
-            assert!(response.result.is_none());
-        }
-        // None of the mutating methods may ever reach the inner handler.
-        assert_eq!(counting.0.load(Ordering::SeqCst), read_only.len());
     }
 }

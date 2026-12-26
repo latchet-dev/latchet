@@ -50,9 +50,6 @@ Group=root
 # owned by the service user. The daemon also creates it when missing.
 StateDirectory=latchet
 StateDirectoryMode=0700
-# Runtime directory for the non-root read-only socket (gated by SO_PEERCRED).
-RuntimeDirectory=latchet
-RuntimeDirectoryMode=0755
 WorkingDirectory=/var/lib/latchet
 
 # Run in the foreground. --state-dir keeps the socket, the key and the map
