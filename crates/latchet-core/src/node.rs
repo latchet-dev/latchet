@@ -2422,6 +2422,34 @@ impl Node {
             .map_err(session_error)
     }
 
+    /// Opens a TCP connection to an external target through exactly `router`,
+    /// without failing over to standby routers.
+    pub async fn dial_tcp_via_only(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        self.dial_tcp_via_only_target(router.into(), target, port)
+            .await
+    }
+
+    #[inline(never)]
+    async fn dial_tcp_via_only_target(
+        &self,
+        router: Target,
+        target: &str,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .dial_tcp_via_only(router, target, port)
+            .await
+            .map_err(session_error)
+    }
+
     /// Opens a UDP association to an external target through a router node.
     ///
     /// The association is one flow: every datagram goes to the first address the
@@ -2453,6 +2481,35 @@ impl Node {
             .map_err(session_error)
     }
 
+    /// Opens a UDP association to an external target through exactly `router`,
+    /// without failing over to standby routers.
+    pub async fn dial_udp_via_only(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        self.dial_udp_via_only_target(router.into(), target, port)
+            .await
+    }
+
+    #[inline(never)]
+    async fn dial_udp_via_only_target(
+        &self,
+        router: Target,
+        target: &str,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .associate_udp_via_only(router, target, port)
+            .await
+            .map(UdpSocket::new)
+            .map_err(session_error)
+    }
+
     /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
     #[cfg(feature = "routed-icmp")]
     pub async fn icmp_echo_via(
@@ -2465,6 +2522,40 @@ impl Node {
     ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
         self.icmp_echo_via_target(router.into(), target, id, seq, payload)
             .await
+    }
+
+    /// Sends one unprivileged ICMPv4 echo to an external target through exactly
+    /// `router`, without failing over to standby routers.
+    #[cfg(feature = "routed-icmp")]
+    pub async fn icmp_echo_via_only(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
+        self.icmp_echo_via_only_target(router.into(), target, id, seq, payload)
+            .await
+    }
+
+    #[cfg(feature = "routed-icmp")]
+    #[inline(never)]
+    async fn icmp_echo_via_only_target(
+        &self,
+        router: Target,
+        target: &str,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .icmp_echo_via_only(router, target, id, seq, payload)
+            .await
+            .map_err(session_error)
     }
 
     #[cfg(feature = "routed-icmp")]

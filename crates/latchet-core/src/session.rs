@@ -2106,6 +2106,17 @@ impl SessionLayer {
         self.inner.dial_tcp_via(router, target, port).await
     }
 
+    /// Open a TCP connection to an external target through exactly `router`,
+    /// without failing over to any standby router.
+    pub async fn dial_tcp_via_only(
+        &self,
+        router: NodeId,
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<TcpStream, SessionError> {
+        self.inner.dial_tcp_via_one(router, target, port).await
+    }
+
     /// Open a TCP connection through whichever route of this node matches.
     ///
     /// The local proxy uses it: a target that no route covers is refused instead
@@ -2126,6 +2137,17 @@ impl SessionLayer {
         port: u16,
     ) -> Result<UdpAssociation, SessionError> {
         self.inner.associate_udp_via(router, target, port).await
+    }
+
+    /// Open a UDP association to an external target through exactly `router`,
+    /// without failing over to any standby router.
+    pub async fn associate_udp_via_only(
+        &self,
+        router: NodeId,
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<UdpAssociation, SessionError> {
+        self.inner.associate_udp_via_one(router, target, port).await
     }
 
     /// Round trip a cheap PING stream to 'peer'.
@@ -2152,6 +2174,29 @@ impl SessionLayer {
         match self
             .inner
             .icmp_probe_via(router, target, id, seq, None, payload)
+            .await?
+        {
+            crate::sys::IcmpProbeOutcome::Reply { rtt, payload } => {
+                Ok(crate::sys::IcmpEchoOutcome { rtt, payload })
+            }
+            crate::sys::IcmpProbeOutcome::TimeExceeded { .. } => Err(SessionError::Unreachable),
+        }
+    }
+
+    /// Sends one unprivileged ICMP echo to an external target through exactly
+    /// `router`, without failing over to any standby router.
+    #[cfg(feature = "routed-icmp")]
+    pub async fn icmp_echo_via_only(
+        &self,
+        router: NodeId,
+        target: ViaTarget,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, SessionError> {
+        match self
+            .inner
+            .icmp_probe_via_one(router, target, id, seq, None, payload)
             .await?
         {
             crate::sys::IcmpProbeOutcome::Reply { rtt, payload } => {
@@ -6510,5 +6555,158 @@ mod tests {
         assert!(!layer.is_paused());
         assert_eq!(listener.port(), 7000);
         assert_eq!(transport.dials.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn pinned_via_only_dials_exact_router_without_standby_failover() {
+        #[derive(Debug, Default)]
+        struct RecordingTransport {
+            dialed: Mutex<Vec<NodeKey>>,
+        }
+
+        impl RecordingTransport {
+            fn take_dialed_routers(&self) -> Vec<NodeKey> {
+                let mut seen = Vec::new();
+                for key in std::mem::take(&mut *lock(&self.dialed)) {
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                    }
+                }
+                seen
+            }
+        }
+
+        impl PeerTransport for RecordingTransport {
+            fn connect(
+                &self,
+                peer: NodeKey,
+            ) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
+                lock(&self.dialed).push(peer);
+                Box::pin(std::future::ready(Err(TransportError::Io(
+                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "unreachable"),
+                ))))
+            }
+            fn accept(&self) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
+                Box::pin(std::future::pending())
+            }
+            fn path_info(&self, _peer: NodeKey) -> Option<PathInfo> {
+                None
+            }
+            fn update_netmap(&self, _netmap: &Netmap) {}
+            fn close(&self) {}
+            fn wait_idle(&self) -> TransportFuture<'_, ()> {
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        let primary_key = [2; 32];
+        let standby_key = [3; 32];
+        let primary = NodeId::from_bytes(primary_key);
+        let standby = NodeId::from_bytes(standby_key);
+        let net_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+        let make_router = |key: NodeId, name: &str| latchet_proto::netmap::Peer {
+            key,
+            name: NodeName::parse(name).expect("name"),
+            ip6: latchet_proto::names::node_ip6(&net_id, &key),
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            endpoints: Vec::new(),
+            home_relay: None,
+            services: Vec::new(),
+            allow_in: Default::default(),
+            allow_out: Default::default(),
+            lock: None,
+            offers: latchet_proto::netmap::Offers::with_router(true),
+            shared: false,
+        };
+
+        let mut map = Netmap::clone(&valid_map(1));
+        map.peers.push(make_router(primary, "exit-a"));
+        map.peers.push(make_router(standby, "exit-b"));
+        let exit_route = RouteOut {
+            name: "exit".to_owned(),
+            via: primary,
+            targets: vec![
+                latchet_proto::routes::RouteTarget::parse("0.0.0.0/0").expect("default cidr")
+            ],
+            ports: latchet_proto::policy::AllowList::parse(vec![
+                latchet_proto::policy::PortSpec::tcp(443),
+                latchet_proto::policy::PortSpec::udp(53),
+                latchet_proto::policy::PortSpec::parse("icmp").expect("icmp"),
+            ])
+            .expect("ports"),
+            standby: vec![standby],
+        };
+        map.self_node.routes_out = Some(vec![exit_route]);
+        let map = Arc::new(map);
+
+        let make_layer = || {
+            let transport = Arc::new(RecordingTransport::default());
+            let (tx, rx) = watch::channel(Arc::clone(&map));
+            let layer =
+                SessionLayer::with_transport([1; 32], transport.clone(), rx).expect("layer");
+            (layer, transport, tx)
+        };
+
+        let (primary_layer, primary_transport, _tx1) = make_layer();
+        let (standby_layer, standby_transport, _tx2) = make_layer();
+        let (auto_layer, auto_transport, _tx3) = make_layer();
+        let target = ViaTarget::Ip(Ipv4Addr::new(1, 1, 1, 1));
+
+        let primary_check = async {
+            #[cfg(feature = "routed-icmp")]
+            let (tcp, udp, icmp) = tokio::join!(
+                primary_layer.dial_tcp_via_only(primary, target.clone(), 443),
+                primary_layer.associate_udp_via_only(primary, target.clone(), 53),
+                primary_layer.icmp_echo_via_only(primary, target.clone(), 7, 1, vec![1, 2, 3]),
+            );
+            #[cfg(not(feature = "routed-icmp"))]
+            let (tcp, udp) = tokio::join!(
+                primary_layer.dial_tcp_via_only(primary, target.clone(), 443),
+                primary_layer.associate_udp_via_only(primary, target.clone(), 53),
+            );
+            assert!(tcp.is_err());
+            assert!(udp.is_err());
+            #[cfg(feature = "routed-icmp")]
+            assert!(icmp.is_err());
+        };
+
+        let standby_check = async {
+            #[cfg(feature = "routed-icmp")]
+            let (tcp, udp, icmp) = tokio::join!(
+                standby_layer.dial_tcp_via_only(standby, target.clone(), 443),
+                standby_layer.associate_udp_via_only(standby, target.clone(), 53),
+                standby_layer.icmp_echo_via_only(standby, target.clone(), 7, 2, vec![1, 2, 3]),
+            );
+            #[cfg(not(feature = "routed-icmp"))]
+            let (tcp, udp) = tokio::join!(
+                standby_layer.dial_tcp_via_only(standby, target.clone(), 443),
+                standby_layer.associate_udp_via_only(standby, target.clone(), 53),
+            );
+            assert!(tcp.is_err());
+            assert!(udp.is_err());
+            #[cfg(feature = "routed-icmp")]
+            assert!(icmp.is_err());
+        };
+
+        let auto_check = async {
+            assert!(auto_layer
+                .dial_tcp_via(primary, target.clone(), 443)
+                .await
+                .is_err());
+        };
+
+        tokio::join!(primary_check, standby_check, auto_check);
+
+        // Pinning primary dialed only primary and never touched standby.
+        assert_eq!(primary_transport.take_dialed_routers(), vec![primary_key]);
+        // Pinning standby dialed only standby and never fell back to primary.
+        assert_eq!(standby_transport.take_dialed_routers(), vec![standby_key]);
+        // Unpinned dial_tcp_via still failed over from primary to standby.
+        assert_eq!(
+            auto_transport.take_dialed_routers(),
+            vec![primary_key, standby_key]
+        );
     }
 }
