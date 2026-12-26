@@ -518,3 +518,58 @@ test('the type declarations type nothing as any', () => {
     .replace(/\/\/.*$/gm, '')
   assert.ok(!/\bany\b/.test(text), 'index.d.ts must not use any')
 })
+
+test('events map path_changed fallbackReason, udp_drop peer/port, and shutdown_incomplete bytes', async () => {
+  const peerKey = 'ab'.repeat(32)
+  const queue = [
+    { kind: 'path_changed', peer: peerKey, path: 'direct', rttMs: 6, fallbackReason: null },
+    { kind: 'path_changed', peer: peerKey, path: 'relay-tcp:r1', rttMs: 28, fallbackReason: 'udp_blocked' },
+    { kind: 'udp_drop', reason: 'udp_receive_dropped', peer: peerKey, port: 5353, ts: 1700000001 },
+    { kind: 'shutdown_incomplete', undeliveredBytes: 2048, streams: 1 },
+  ]
+  let idx = 0
+  const nativeEvents = {
+    next: () => Promise.resolve(idx < queue.length ? queue[idx++] : null),
+    close: () => Promise.resolve(),
+  }
+  const node = new Node({
+    events: () => nativeEvents,
+    shutdown: async () => {},
+  })
+
+  const received = []
+  for await (const event of node.events()) {
+    received.push(event)
+  }
+
+  assert.equal(received.length, 4)
+  assert.deepEqual(received[0], {
+    type: 'path_changed',
+    peer: peerKey,
+    path: 'direct',
+    rttMs: 6,
+  })
+  assert.equal('fallbackReason' in received[0], false)
+
+  assert.deepEqual(received[1], {
+    type: 'path_changed',
+    peer: peerKey,
+    path: 'relay-tcp:r1',
+    rttMs: 28,
+    fallbackReason: 'udp_blocked',
+  })
+
+  assert.deepEqual(received[2], {
+    type: 'udp_drop',
+    reason: 'udp_receive_dropped',
+    peer: peerKey,
+    port: 5353,
+    ts: 1700000001,
+  })
+
+  assert.deepEqual(received[3], {
+    type: 'shutdown_incomplete',
+    undeliveredBytes: 2048,
+    streams: 1,
+  })
+})

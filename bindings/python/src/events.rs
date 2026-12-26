@@ -91,12 +91,19 @@ fn event_object(py: Python<'_>, event: NodeEvent) -> PyResult<Py<PyAny>> {
             }
         }
         NodeEvent::PathChanged {
-            peer, path, rtt_ms, ..
+            peer,
+            path,
+            rtt_ms,
+            fallback_reason,
+            ..
         } => {
             dict.set_item("kind", "path")?;
             dict.set_item("peer", peer.to_hex())?;
             dict.set_item("path", path.map(|path| path.to_string()))?;
             dict.set_item("rtt_ms", rtt_ms)?;
+            if let Some(reason) = fallback_reason {
+                dict.set_item("fallback_reason", reason.as_str())?;
+            }
         }
         NodeEvent::Connection(event) => {
             dict.set_item("kind", "connection")?;

@@ -60,6 +60,16 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(path.peer, "aa")
         XCTAssertEqual(path.path, "direct")
         XCTAssertEqual(path.rttMs, 12)
+        XCTAssertNil(path.fallbackReason)
+
+        let relayed = try NativeEvent.parse(
+            json: #"{"kind":"path","peer":"aa","path":"relay-tcp:r1","rtt_ms":28,"fallback_reason":"udp_blocked"}"#
+        )
+        XCTAssertEqual(relayed.kind, "path")
+        XCTAssertEqual(relayed.peer, "aa")
+        XCTAssertEqual(relayed.path, "relay-tcp:r1")
+        XCTAssertEqual(relayed.rttMs, 28)
+        XCTAssertEqual(relayed.fallbackReason, "udp_blocked")
 
         let conn = try NativeEvent.parse(
             json: #"{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}"#
@@ -79,6 +89,21 @@ final class UnitTests: XCTestCase {
         XCTAssertNil(drop.peer)
         XCTAssertEqual(drop.port, 53)
         XCTAssertEqual(drop.ts, 1700000001)
+
+        let dropWithPeer = try NativeEvent.parse(
+            json: #"{"kind":"udp_drop","reason":"udp_send_dropped","peer":"aa","port":5353,"ts":1700000002}"#
+        )
+        XCTAssertEqual(dropWithPeer.kind, "udp_drop")
+        XCTAssertEqual(dropWithPeer.reason, "udp_send_dropped")
+        XCTAssertEqual(dropWithPeer.peer, "aa")
+        XCTAssertEqual(dropWithPeer.port, 5353)
+
+        let incomplete = try NativeEvent.parse(
+            json: #"{"kind":"shutdown_incomplete","undelivered_bytes":512,"streams":1}"#
+        )
+        XCTAssertEqual(incomplete.kind, "shutdown_incomplete")
+        XCTAssertEqual(incomplete.undeliveredBytes, 512)
+        XCTAssertEqual(incomplete.streams, 1)
 
         let lagged = try NativeEvent.parse(json: #"{"kind":"lagged","missed":4}"#)
         XCTAssertEqual(lagged.kind, "lagged")

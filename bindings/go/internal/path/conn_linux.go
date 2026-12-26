@@ -97,13 +97,13 @@ func segmentMessage(size int) []byte {
 
 // write sends packets of one size. A refusal of segmentation is remembered and
 // the packets go out one by one.
-func (s *socket) write(data []byte, size int, to netip.AddrPort) {
+func (s *socket) write(data []byte, size int, to netip.AddrPort) error {
 	if len(data) > size && !s.single.Load() {
 		_, _, err := s.udp.WriteMsgUDPAddrPort(data, segmentMessage(size), to)
 		if !errors.Is(err, unix.EIO) && !errors.Is(err, unix.EINVAL) {
-			return
+			return err
 		}
 		s.single.Store(true)
 	}
-	writeEach(s.udp, data, size, to)
+	return writeEach(s.udp, data, size, to)
 }

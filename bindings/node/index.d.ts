@@ -100,6 +100,15 @@ export type UdpDropReason =
   | 'udp_send_dropped'
   | 'udp_receive_dropped'
 
+/** Why traffic to a peer is using a relay instead of a direct UDP path. */
+export type FallbackReason =
+  | 'udp_blocked'
+  | 'direct_blackhole'
+  | 'direct_send_error'
+  | 'hole_punch_timeout'
+  | 'no_direct_candidates'
+  | 'initial_probing'
+
 /** The protocol error object carried by a failure. */
 export interface NodeErrorInfo {
   /** Stable error code, for example "policy_denied". */
@@ -142,6 +151,8 @@ export type NodeEvent =
       /** Same values as PeerStatus.path, including "peer-relay:r1" and "peer-relay-chained:r1". */
       readonly path: string | null
       readonly rttMs: number | null
+      /** Why traffic is using a relay instead of a direct UDP path; omitted when direct or unknown. */
+      readonly fallbackReason?: FallbackReason
     }
   | {
       /** A connection attempt this node observed. */

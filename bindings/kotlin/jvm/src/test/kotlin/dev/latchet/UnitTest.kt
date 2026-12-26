@@ -138,6 +138,14 @@ class UnitTest {
         assertEquals("aa", path.peer)
         assertEquals("direct", path.path)
         assertEquals(12L, path.rttMs)
+        assertEquals(null, path.fallbackReason)
+
+        val relayed = NativeEvent.parse("""{"kind":"path","peer":"aa","path":"relay-tcp:r1","rtt_ms":28,"fallback_reason":"udp_blocked"}""".toByteArray())
+        assertEquals("path", relayed.kind)
+        assertEquals("aa", relayed.peer)
+        assertEquals("relay-tcp:r1", relayed.path)
+        assertEquals(28L, relayed.rttMs)
+        assertEquals("udp_blocked", relayed.fallbackReason)
 
         val conn = NativeEvent.parse("""{"kind":"connection","peer":"aa","proto":"tcp","port":443,"result":"allowed","ts":1700000000}""".toByteArray())
         assertEquals("connection", conn.kind)
@@ -151,6 +159,12 @@ class UnitTest {
         assertEquals("udp_receive_dropped", drop.reason)
         assertEquals(null, drop.peer)
         assertEquals(53, drop.port)
+
+        val dropWithPeer = NativeEvent.parse("""{"kind":"udp_drop","reason":"udp_send_dropped","peer":"aa","port":5353,"ts":1700000002}""".toByteArray())
+        assertEquals("udp_drop", dropWithPeer.kind)
+        assertEquals("udp_send_dropped", dropWithPeer.reason)
+        assertEquals("aa", dropWithPeer.peer)
+        assertEquals(5353, dropWithPeer.port)
 
         val lagged = NativeEvent.parse("""{"kind":"lagged","missed":4}""".toByteArray())
         assertEquals("lagged", lagged.kind)
