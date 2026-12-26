@@ -3,6 +3,7 @@
 //! this program decide which installer that can be.
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -17,6 +18,91 @@ use crate::sys::update::{self as sys_update, Running, StartError};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+/// External package manager that owns the running `latchet` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageManager {
+    Homebrew,
+    WinGet,
+}
+
+impl PackageManager {
+    fn name(self) -> &'static str {
+        match self {
+            PackageManager::Homebrew => "Homebrew",
+            PackageManager::WinGet => "WinGet",
+        }
+    }
+
+    fn upgrade_command(self) -> &'static str {
+        match self {
+            PackageManager::Homebrew => "brew upgrade latchet-dev/tap/latchet",
+            PackageManager::WinGet => "winget upgrade Latchet.Latchet",
+        }
+    }
+}
+
+/// Classifies a binary or symlink target path as Homebrew or WinGet managed.
+fn classify_package_manager_path(path: &Path) -> Option<PackageManager> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.contains("/cellar/latchet/")
+        || normalized.starts_with("/usr/local/opt/latchet/")
+        || normalized.contains("/linuxbrew/.linuxbrew/")
+    {
+        return Some(PackageManager::Homebrew);
+    }
+    if normalized.contains("/winget/packages/") || normalized.contains("/winget/links/") {
+        return Some(PackageManager::WinGet);
+    }
+    None
+}
+
+/// Detects whether `exe` (or its resolved symlink target) belongs to Homebrew
+/// or WinGet, including Intel Mac `/usr/local/bin/latchet` symlinks into Cellar.
+fn detect_package_manager_for_exe(exe: &Path) -> Option<PackageManager> {
+    if let Some(pm) = classify_package_manager_path(exe) {
+        return Some(pm);
+    }
+    if let Ok(canonical) = std::fs::canonicalize(exe) {
+        if let Some(pm) = classify_package_manager_path(&canonical) {
+            return Some(pm);
+        }
+    }
+    None
+}
+
+fn detected_package_manager() -> Option<PackageManager> {
+    let exe = std::env::current_exe().ok()?;
+    detect_package_manager_for_exe(&exe)
+}
+
+fn package_manager_update_error(pm: PackageManager) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Unsupported,
+        format!(
+            "This latchet was installed with {}, so it cannot update itself.",
+            pm.name()
+        ),
+    )
+    .with_hint(format!("Run: {}", pm.upgrade_command()))
+}
+
+fn installed_scope_for<F>(exe: &Path, layout_binary: F) -> Option<InstallScope>
+where
+    F: Fn(InstallScope) -> Option<PathBuf>,
+{
+    // Check package managers before matching installer paths so an Intel Mac
+    // Homebrew symlink at /usr/local/bin/latchet is never treated as a system install.
+    if detect_package_manager_for_exe(exe).is_some() {
+        return None;
+    }
+    [InstallScope::System, InstallScope::User]
+        .into_iter()
+        .find(|scope| layout_binary(*scope).is_some_and(|binary| install::same_file(exe, &binary)))
+}
+
 /// Which installer-made install this program is. None for a container, a
 /// package or a build of one's own, which cannot update themselves.
 pub fn installed_scope() -> Option<InstallScope> {
@@ -25,11 +111,9 @@ pub fn installed_scope() -> Option<InstallScope> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    [InstallScope::System, InstallScope::User]
-        .into_iter()
-        .find(|scope| {
-            install::layout_for(*scope).is_ok_and(|layout| install::same_file(&exe, &layout.binary))
-        })
+    installed_scope_for(&exe, |scope| {
+        install::layout_for(scope).ok().map(|layout| layout.binary)
+    })
 }
 
 /// Runs `latchet update`.
@@ -49,6 +133,9 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         .with_hint("Unset it to update from the Latchet download site."));
     }
     let scope = installed_scope().ok_or_else(|| {
+        if let Some(pm) = detected_package_manager() {
+            return package_manager_update_error(pm);
+        }
         ErrorObject::new(
             ErrorCode::Unsupported,
             "This latchet was not installed by the Latchet installer, so it cannot update itself.",
@@ -309,5 +396,105 @@ mod tests {
         ] {
             assert!(!is_web_address(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn homebrew_and_winget_paths_are_detected() {
+        for path in [
+            "/opt/homebrew/Cellar/latchet/0.2.7/bin/latchet",
+            "/usr/local/Cellar/latchet/0.2.7/bin/latchet",
+            "/usr/local/opt/latchet/bin/latchet",
+            "/home/linuxbrew/.linuxbrew/Cellar/latchet/0.2.7/bin/latchet",
+            "../Cellar/latchet/0.2.7/bin/latchet",
+        ] {
+            assert_eq!(
+                classify_package_manager_path(Path::new(path)),
+                Some(PackageManager::Homebrew),
+                "{path}"
+            );
+        }
+
+        for path in [
+            r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Packages\Latchet.Latchet_Microsoft.Winget.Source_8wekyb3d8bbwe\latchet.exe",
+            r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links\latchet.exe",
+            r"C:\Program Files\WinGet\Packages\Latchet.Latchet_Microsoft.Winget.Source_8wekyb3d8bbwe\latchet.exe",
+            r"C:\Program Files\WinGet\Links\latchet.exe",
+        ] {
+            assert_eq!(
+                classify_package_manager_path(Path::new(path)),
+                Some(PackageManager::WinGet),
+                "{path}"
+            );
+        }
+
+        for path in [
+            "/usr/local/bin/latchet",
+            "/opt/homebrew/bin/latchet",
+            "/Library/Latchet/latchet",
+            "/home/user/.local/bin/latchet",
+            r"C:\Program Files\Latchet\latchet.exe",
+            r"C:\Users\user\AppData\Local\Latchet\latchet.exe",
+        ] {
+            assert_eq!(
+                classify_package_manager_path(Path::new(path)),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_manager_errors_include_upgrade_commands() {
+        let brew = package_manager_update_error(PackageManager::Homebrew);
+        assert_eq!(brew.code, ErrorCode::Unsupported);
+        assert!(brew.message.contains("Homebrew"));
+        assert!(brew.hint.contains("brew upgrade latchet-dev/tap/latchet"));
+
+        let winget = package_manager_update_error(PackageManager::WinGet);
+        assert_eq!(winget.code, ErrorCode::Unsupported);
+        assert!(winget.message.contains("WinGet"));
+        assert!(winget.hint.contains("winget upgrade Latchet.Latchet"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intel_mac_homebrew_symlink_is_detected() {
+        use std::os::unix::fs::symlink;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root =
+            std::env::temp_dir().join(format!("latchet-brew-test.{}.{stamp}", std::process::id()));
+        let cellar_bin = root.join("Cellar/latchet/0.2.7/bin");
+        let usr_local_bin = root.join("bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        std::fs::create_dir_all(&usr_local_bin).unwrap();
+        let target = cellar_bin.join("latchet");
+        std::fs::write(&target, b"binary").unwrap();
+        let link = usr_local_bin.join("latchet");
+        symlink("../Cellar/latchet/0.2.7/bin/latchet", &link).unwrap();
+
+        assert_eq!(
+            detect_package_manager_for_exe(&link),
+            Some(PackageManager::Homebrew)
+        );
+        // Even when the symlink sits at the system installer's binary path,
+        // installed_scope must reject it rather than classifying it as System.
+        assert_eq!(
+            installed_scope_for(&link, |scope| (scope == InstallScope::System)
+                .then(|| link.clone())),
+            None
+        );
+        // A regular binary at the same layout path is still recognized as System.
+        let plain = usr_local_bin.join("latchet-plain");
+        std::fs::write(&plain, b"binary").unwrap();
+        assert_eq!(
+            installed_scope_for(&plain, |scope| (scope == InstallScope::System)
+                .then(|| plain.clone())),
+            Some(InstallScope::System)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

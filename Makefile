@@ -59,6 +59,7 @@ versions:
 .PHONY: script-self-tests
 script-self-tests:
 	python3 scripts/publish-r2.py --self-test
+	python3 scripts/gen-pkg-manifests.py --self-test
 	bash scripts/xwin.sh --self-test
 	python3 lab/lib/summarize.py --self-test
 
