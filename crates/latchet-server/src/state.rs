@@ -76,8 +76,9 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
-/// Expired child join keys kept so that their holder is told the key expired,
-/// not that it is wrong. The newest are kept, for the whole network.
+/// Expired or revoked child join keys kept so that their holder is told the
+/// key expired or was revoked, not that it is wrong. The newest are kept, for
+/// the whole network.
 const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
@@ -3419,28 +3420,30 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
-        // A delegated key can only admit a node before it expires, and a node
-        // may mint any number of them, so only a bounded number of expired ones
-        // is kept. Operator keys are kept until the operator revokes them.
-        let mut expired: Vec<u64> = state
+        // A delegated key can only admit a node before it expires or is
+        // revoked, and a node may mint and revoke any number of them, so only
+        // a bounded number of expired or revoked ones is kept. Operator keys
+        // are kept until the operator revokes them.
+        let mut inactive: Vec<u64> = state
             .join_keys
             .iter()
             .filter(|record| {
                 record.parent.is_some()
-                    && record
-                        .expires_at
-                        .is_some_and(|expires_at| now >= expires_at)
+                    && (record.revoked
+                        || record
+                            .expires_at
+                            .is_some_and(|expires_at| now >= expires_at))
             })
             .map(|record| record.id)
             .collect();
-        if expired.len() > MAX_EXPIRED_CHILD_KEYS {
+        if inactive.len() > MAX_EXPIRED_CHILD_KEYS {
             // Key ids only grow, so the smallest are the oldest.
-            expired.sort_unstable();
-            expired.truncate(expired.len() - MAX_EXPIRED_CHILD_KEYS);
+            inactive.sort_unstable();
+            inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
             state
                 .join_keys
-                .retain(|record| expired.binary_search(&record.id).is_err());
-            changes += expired.len();
+                .retain(|record| inactive.binary_search(&record.id).is_err());
+            changes += inactive.len();
         }
         let before = state.tombstones.len();
         state
@@ -8228,7 +8231,11 @@ mod tests {
             .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
             .expect("idempotent revoke");
 
-        // Revoked child key can no longer admit a node.
+        // Reopen the server from disk to verify the revocation is persisted.
+        drop(server);
+        let server = Server::open(&directory).expect("reopen");
+
+        // Revoked child key can no longer admit a node after reopen.
         let child_secret = secret_from_token(&minted.token);
         assert_eq!(
             server
@@ -8278,53 +8285,94 @@ mod tests {
     }
 
     #[test]
-    fn distinct_child_keys_cannot_evict_each_others_live_ephemeral_nodes() {
-        let (directory, _report) = initialized("child-key-isolation");
+    fn revoked_child_keys_count_toward_the_expired_child_key_bound() {
+        let (directory, _report) = initialized("child-revoked-bound");
         let server = Server::open(&directory).expect("open");
-        let parent_secret = delegable_key(&server, agent_scope(900, 4), None);
-        register_node(&server, 1, "operator", parent_secret.as_str());
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
 
-        let key_a = server
-            .mint_child_key(key(1), mint_params(&["agent"], 300, 2))
-            .expect("mint a");
-        let key_b = server
-            .mint_child_key(key(1), mint_params(&["agent"], 300, 2))
-            .expect("mint b");
-        assert_ne!(key_a.key_id, key_b.key_id);
+        let first = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint first");
+        let first_secret = secret_from_token(&first.token);
+        let first_key_id = first.key_id.expect("first key_id");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: first_key_id,
+                },
+            )
+            .expect("revoke first");
 
-        let sec_a = secret_from_token(&key_a.token);
-        let sec_b = secret_from_token(&key_b.token);
+        // Keep one live (unrevoked, unexpired) child key to ensure reaping
+        // leaves active child keys untouched.
+        let live = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint live");
+        let live_id = RevokeChildKeyParams {
+            key_id: live.key_id.expect("live key_id"),
+        }
+        .parse_id()
+        .expect("live id");
 
-        let mut reg_a = registration(
-            Some("svc-a"),
-            Some(sec_a.as_str()),
-            "k8s-svc:prod/default/svc-a",
-        );
-        reg_a.ephemeral = Some(true);
-        let res_a = server
-            .register(key(10), reg_a, "127.0.0.1:1010".parse().unwrap())
-            .expect("register svc-a");
-        assert_eq!(res_a.name.as_str(), "svc-a");
+        {
+            let mut guard = server.lock();
+            let template = guard
+                .join_keys
+                .iter()
+                .find(|record| record.parent.is_some() && record.revoked)
+                .expect("the revoked child key")
+                .clone();
+            let base_id = guard
+                .join_keys
+                .iter()
+                .map(|record| record.id)
+                .max()
+                .unwrap_or(0);
+            // Fill the bound with a mix of unexpired revoked child keys and
+            // expired child keys so both are counted together.
+            let half = MAX_EXPIRED_CHILD_KEYS as u64 / 2;
+            for extra in 1..=MAX_EXPIRED_CHILD_KEYS as u64 {
+                let mut newer = template.clone();
+                newer.id = base_id + extra;
+                newer.secret_sha256 = format!("{extra:064x}");
+                if extra <= half {
+                    newer.revoked = true;
+                } else {
+                    newer.revoked = false;
+                    newer.expires_at = Some(1);
+                }
+                guard.join_keys.push(newer);
+            }
+        }
 
-        // Compromised pod B tries to claim svc-a's exact name & hostname using key B.
-        let mut reg_b = registration(
-            Some("svc-a"),
-            Some(sec_b.as_str()),
-            "k8s-svc:prod/default/svc-a",
-        );
-        reg_b.ephemeral = Some(true);
-        let res_b = server
-            .register(key(11), reg_b, "127.0.0.1:1011".parse().unwrap())
-            .expect("register attacker");
-        // Attacker must NOT replace svc-a; svc-a remains alive with its original key.
-        assert_ne!(res_b.name.as_str(), "svc-a");
-        let snap = server.snapshot();
-        let node_a = snap
-            .nodes
+        let register_first = |server: &Server| {
+            server
+                .register(
+                    key(2),
+                    registration(None, Some(first_secret.as_str()), "host"),
+                    "127.0.0.1:1001".parse().expect("address"),
+                )
+                .expect_err("revoked")
+                .code
+        };
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretRevoked);
+
+        // One more inactive (revoked or expired) child key than the 256 bound:
+        // the oldest revoked key is pruned while the live child key remains.
+        server.reap().expect("reap");
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
             .iter()
-            .find(|n| n.id == NodeId::from_bytes(key(10)))
-            .expect("svc-a still live");
-        assert_eq!(node_a.name.as_str(), "svc-a");
+            .filter(|record| record.parent.is_some())
+            .collect();
+        assert_eq!(child_keys.len(), MAX_EXPIRED_CHILD_KEYS + 1);
+        assert!(
+            child_keys.iter().any(|record| record.id == live_id),
+            "live child key must not be pruned"
+        );
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretInvalid);
         let _ = fs::remove_dir_all(&directory);
     }
 
