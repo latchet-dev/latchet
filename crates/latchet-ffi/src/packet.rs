@@ -118,7 +118,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::convert::{require_out, write_out, write_string_out};
+use crate::convert::{optional_string_in, require_out, write_out, write_string_out};
 use crate::error::FfiError;
 use crate::handle::{registry, Entry};
 use crate::{call, node_of, runtime, LatchetNode};
@@ -203,6 +203,9 @@ pub(crate) struct PacketState {
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
     dns: OnceLock<Arc<Mutex<LiveDns>>>,
+    /// Optional peer name of the user-pinned exit router for default-route
+    /// (`0.0.0.0/0`) traffic. `None` means automatic router selection.
+    pinned_exit: Arc<Mutex<Option<String>>>,
     /// The node is held so the interface keeps working even when the caller
     /// releases the node handle first.
     _node: Option<Arc<Node>>,
@@ -219,8 +222,24 @@ impl PacketState {
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
             dns: OnceLock::new(),
+            pinned_exit: Arc::new(Mutex::new(None)),
             _node: node,
         }
+    }
+
+    fn set_pinned_exit(&self, router: Option<String>) {
+        *self
+            .pinned_exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = router;
+    }
+
+    #[cfg(test)]
+    fn pinned_exit(&self) -> Option<String> {
+        self.pinned_exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The node handle this interface was attached to.
@@ -829,12 +848,14 @@ fn start_interface(
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
+        let pinned_exit = Arc::clone(&state.pinned_exit);
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
             updates,
             node.clone(),
             names,
             resolver,
+            pinned_exit,
         ));
         // The extension consumes map notifications itself. Only publish
         // records when it takes the matching system settings snapshot.
@@ -1037,6 +1058,36 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
     i32::from(allowed)
 }
 
+/// Sets or clears the preferred exit router for default-route traffic.
+///
+/// Pass a peer name to pin default-route (`0.0.0.0/0`) traffic to that router,
+/// or `NULL` (or an empty string) to clear the pin and return to automatic
+/// router selection. More-specific non-default routes are never affected.
+///
+/// # Safety
+///
+/// `router` must be null or point to a readable, NUL-terminated UTF-8 string of
+/// at most `64 KiB`.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_set_exit(
+    handle: LatchetPacket,
+    router: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        if !state.accepts_input() {
+            return Err(unknown_packet());
+        }
+        // SAFETY: the caller guarantees `router` is null or a readable
+        // NUL-terminated UTF-8 string within the cap.
+        let pinned =
+            unsafe { optional_string_in(router, "router") }?.filter(|name| !name.is_empty());
+        state.set_pinned_exit(pinned);
+        Ok(())
+    })
+}
+
 /// Who carries the traffic when the host opts into an approved exit route.
 #[derive(Serialize)]
 struct ExitDocument {
@@ -1175,6 +1226,7 @@ async fn pump_flows(
     node: Arc<Node>,
     names: Names,
     resolver: Arc<Mutex<Responder>>,
+    pinned_exit: Arc<Mutex<Option<String>>>,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(Semaphore::new(PING_LIMIT));
@@ -1185,17 +1237,22 @@ async fn pump_flows(
                     if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
                         flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
                     } else {
-                        flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                        flows.spawn(serve_tcp(flow, node.clone(), names.clone(), pinned_exit.clone()));
                     }
                 }
                 Some(Event::Udp(flow)) => {
-                    flows.spawn(serve_udp(flow, node.clone(), names.clone()));
+                    flows.spawn(serve_udp(flow, node.clone(), names.clone(), pinned_exit.clone()));
                 }
                 Some(Event::Icmp { destination: std::net::IpAddr::V4(destination), packet, .. }) => {
                     if let Ok(permit) = pings.clone().try_acquire_owned() {
-                        let (node, names, updates) = (node.clone(), names.clone(), updates.clone());
+                        let (node, names, updates, pinned_exit) = (
+                            node.clone(),
+                            names.clone(),
+                            updates.clone(),
+                            pinned_exit.clone(),
+                        );
                         flows.spawn(async move {
-                            serve_ping(destination, packet, &node, &names, &updates).await;
+                            serve_ping(destination, packet, &node, &names, &updates, &pinned_exit).await;
                             drop(permit);
                         });
                     }
@@ -1212,6 +1269,69 @@ async fn pump_flows(
         }
     }
     flows.shutdown().await;
+}
+
+/// True when any route covers `address` with a non-default IP or CIDR target,
+/// so a pinned exit router must not hijack that more-specific route.
+fn has_specific_ip_route(routes: &[RouteOut], address: Ipv4Addr) -> bool {
+    routes.iter().any(|route| {
+        route.targets.iter().any(|target| match target {
+            RouteTarget::Ip(ip) => *ip == address,
+            RouteTarget::Cidr(cidr) => cidr.prefix() > 0 && cidr.contains(address),
+            RouteTarget::Host(_) => false,
+        })
+    })
+}
+
+fn is_default_route(route: &RouteOut) -> bool {
+    route
+        .targets
+        .iter()
+        .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
+}
+
+/// Resolves the pinned exit router for a default-route IPv4 destination.
+///
+/// Returns `Ok(None)` when no exit router is pinned or when `address` is
+/// covered by a more-specific non-default route. Returns `Ok(Some(router))`
+/// when the pinned router is offered on a default route and is online.
+/// Returns an error (fail-closed) when a router is pinned for default-route
+/// traffic but is missing, not an exit router, or offline.
+fn pinned_exit_router(
+    map: Option<&Netmap>,
+    routes: &[RouteOut],
+    address: Ipv4Addr,
+    pinned: Option<&str>,
+) -> Result<Option<ProtoNodeId>, Error> {
+    let Some(pinned) = pinned else {
+        return Ok(None);
+    };
+    if has_specific_ip_route(routes, address) {
+        return Ok(None);
+    }
+    let unavailable = || {
+        Error::new(
+            ErrorCode::PeerUnreachable,
+            format!("Pinned exit router {pinned} is unavailable."),
+        )
+        .with_hint("Choose another online exit router or switch to Auto or None.")
+    };
+    let Some(map) = map else {
+        return Err(unavailable());
+    };
+    let Some(peer) = map.peers.iter().find(|peer| peer.name.as_str() == pinned) else {
+        return Err(unavailable());
+    };
+    if !peer.online {
+        return Err(unavailable());
+    }
+    let offered = routes
+        .iter()
+        .any(|route| is_default_route(route) && route.routers().any(|router| router == peer.key));
+    if !offered {
+        return Err(unavailable());
+    }
+    Ok(Some(peer.key))
 }
 
 /// The one router whose routes allow ICMP to an address, or to the host name
@@ -1243,6 +1363,7 @@ async fn serve_ping(
     node: &Node,
     names: &Names,
     updates: &mpsc::Sender<StackUpdate>,
+    pinned_exit: &Mutex<Option<String>>,
 ) {
     let host = match names.destination(address, latchet_tun::now_ms()) {
         // A custom name stands for a node of this network, not a routed target.
@@ -1258,8 +1379,31 @@ async fn serve_ping(
         Ok(Destination::Node(_)) | Err(_) => return,
     };
     let routes = node.runtime_unstable().routes();
-    let Some(router) = icmp_router(&routes, address, host.as_deref()) else {
-        return;
+    let router = if host.is_none() {
+        let pinned = pinned_exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let map = node.runtime_unstable().netmap();
+        match pinned_exit_router(map.as_deref(), &routes, address, pinned.as_deref()) {
+            Ok(Some(router)) => {
+                if check_ip_icmp_dial(&routes, router, address).is_ok() {
+                    router
+                } else {
+                    return;
+                }
+            }
+            Ok(None) => match icmp_router(&routes, address, None) {
+                Some(router) => router,
+                None => return,
+            },
+            Err(_) => return,
+        }
+    } else {
+        match icmp_router(&routes, address, host.as_deref()) {
+            Some(router) => router,
+            None => return,
+        }
     };
     let Some((id, sequence, payload)) = echo_request(&request) else {
         return;
@@ -1323,6 +1467,7 @@ async fn dial(
     names: &Names,
     address: Ipv4Addr,
     port: u16,
+    pinned_exit: &Mutex<Option<String>>,
 ) -> Result<latchet::TcpStream, Error> {
     match names.destination(address, latchet_tun::now_ms())? {
         Destination::Mapped(name) => {
@@ -1335,7 +1480,23 @@ async fn dial(
             node.dial_via(router_of(route), &name, port).await
         }
         Destination::Node(name) => node.dial(name.as_str(), port).await,
-        Destination::Outside => node.dial_to(address, port).await,
+        Destination::Outside => {
+            let pinned = pinned_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let routes = node.runtime_unstable().routes();
+            let map = node.runtime_unstable().netmap();
+            if let Some(router) =
+                pinned_exit_router(map.as_deref(), &routes, address, pinned.as_deref())?
+            {
+                let target = Target::from(latchet::NodeId::from_bytes(*router.as_bytes()));
+                let ip = address.to_string();
+                node.dial_via(target, &ip, port).await
+            } else {
+                node.dial_to(address, port).await
+            }
+        }
     }
 }
 
@@ -1346,6 +1507,7 @@ async fn dial_udp(
     names: &Names,
     address: Ipv4Addr,
     port: u16,
+    pinned_exit: &Mutex<Option<String>>,
 ) -> Result<latchet::UdpSocket, Error> {
     match names.destination(address, latchet_tun::now_ms())? {
         Destination::Mapped(name) => {
@@ -1358,19 +1520,40 @@ async fn dial_udp(
             node.dial_udp_via(router_of(route), &name, port).await
         }
         Destination::Node(name) => node.dial_udp(name.as_str(), port).await,
-        Destination::Outside => node.dial_udp_to(address, port).await,
+        Destination::Outside => {
+            let pinned = pinned_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let routes = node.runtime_unstable().routes();
+            let map = node.runtime_unstable().netmap();
+            if let Some(router) =
+                pinned_exit_router(map.as_deref(), &routes, address, pinned.as_deref())?
+            {
+                let target = Target::from(latchet::NodeId::from_bytes(*router.as_bytes()));
+                let ip = address.to_string();
+                node.dial_udp_via(target, &ip, port).await
+            } else {
+                node.dial_udp_to(address, port).await
+            }
+        }
     }
 }
 
 /// Serves one terminated TCP connection by copying it to a network stream.
-async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
+async fn serve_tcp(
+    mut flow: TcpFlow,
+    node: Arc<Node>,
+    names: Names,
+    pinned_exit: Arc<Mutex<Option<String>>>,
+) {
     use tokio::io::AsyncWriteExt;
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         flow.abort();
         return;
     };
-    match dial(&node, &names, peer, remote.port()).await {
+    match dial(&node, &names, peer, remote.port(), &pinned_exit).await {
         Ok(mut stream) => {
             let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
             let _ = stream.shutdown().await;
@@ -1382,12 +1565,17 @@ async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
 }
 
 /// Serves one UDP flow by pumping it through one network association.
-async fn serve_udp(mut flow: UdpFlow, node: Arc<Node>, names: Names) {
+async fn serve_udp(
+    mut flow: UdpFlow,
+    node: Arc<Node>,
+    names: Names,
+    pinned_exit: Arc<Mutex<Option<String>>>,
+) {
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         return;
     };
-    let socket = match dial_udp(&node, &names, peer, remote.port()).await {
+    let socket = match dial_udp(&node, &names, peer, remote.port(), &pinned_exit).await {
         Ok(socket) => socket,
         Err(_error) => {
             return;
@@ -1858,5 +2046,111 @@ mod tests {
         );
         routes.pop();
         assert_eq!(icmp_router(&routes, public, None), None);
+    }
+
+    #[test]
+    fn set_exit_updates_and_clears_pinned_router() {
+        let (handle, state) = attached_with(|| {});
+        assert_eq!(state.pinned_exit(), None);
+
+        let router = std::ffi::CString::new("eu-central-1").expect("cstr");
+        // SAFETY: handle is attached and router is a valid NUL-terminated string.
+        let status =
+            unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_OK);
+        assert_eq!(state.pinned_exit().as_deref(), Some("eu-central-1"));
+
+        // Empty string clears the pin back to automatic selection.
+        let empty = std::ffi::CString::new("").expect("cstr");
+        // SAFETY: handle is attached and empty is a valid NUL-terminated string.
+        let status =
+            unsafe { latchet_packet_set_exit(handle, empty.as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_OK);
+        assert_eq!(state.pinned_exit(), None);
+
+        // Setting again, then clearing with NULL.
+        // SAFETY: handle is attached and router is a valid NUL-terminated string.
+        let status =
+            unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_OK);
+        assert_eq!(state.pinned_exit().as_deref(), Some("eu-central-1"));
+        // SAFETY: handle is attached and NULL is explicitly allowed to clear the pin.
+        let status =
+            unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_OK);
+        assert_eq!(state.pinned_exit(), None);
+
+        assert_eq!(detach(handle), crate::error::STATUS_OK);
+        // Detached handle is rejected.
+        // SAFETY: invalid/detached handle is rejected before dereferencing router.
+        let status =
+            unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn pinned_exit_router_pins_default_route_without_hijacking_specific_routes() {
+        let (_, mut map) = exit_map();
+        let standby = format!("{:02x}", 3u8).repeat(32);
+        let primary = format!("{:02x}", 2u8).repeat(32);
+        let multi_exit: RouteOut = latchet_proto::json::from_slice(
+            format!(
+                r#"{{"name":"out","via":"{primary}","standby":["{standby}"],"targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("exit route");
+        let specific_host: RouteOut = latchet_proto::json::from_slice(
+            format!(
+                r#"{{"name":"host","via":"{standby}","targets":["93.184.216.34"],"ports":["tcp:443"]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("host route");
+        let lan = map.self_node.routes_out.as_ref().expect("routes")[0].clone();
+        let routes = vec![lan, specific_host, multi_exit];
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let lan_ip = Ipv4Addr::new(10, 20, 0, 5);
+        let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let web_key = map
+            .peers
+            .iter()
+            .find(|p| p.name.as_str() == "web")
+            .expect("web")
+            .key;
+
+        // Auto mode (no pin) leaves routing to default selection.
+        assert_eq!(
+            pinned_exit_router(Some(&map), &routes, public, None).expect("auto"),
+            None
+        );
+
+        // Pinning standby exit router selects it for default-route traffic.
+        assert_eq!(
+            pinned_exit_router(Some(&map), &routes, public, Some("web")).expect("pinned"),
+            Some(web_key)
+        );
+
+        // More-specific subnet and host routes are never hijacked by a pinned exit.
+        assert_eq!(
+            pinned_exit_router(Some(&map), &routes, lan_ip, Some("db")).expect("lan"),
+            None
+        );
+        assert_eq!(
+            pinned_exit_router(Some(&map), &routes, host_ip, Some("db")).expect("host"),
+            None
+        );
+
+        // When the pinned router goes offline, default-route traffic fails closed
+        // even though another exit router is online.
+        map.peers
+            .iter_mut()
+            .find(|p| p.name.as_str() == "web")
+            .expect("web")
+            .online = false;
+        assert!(pinned_exit_router(Some(&map), &routes, public, Some("web")).is_err());
+
+        // Unknown router fails closed.
+        assert!(pinned_exit_router(Some(&map), &routes, public, Some("missing")).is_err());
     }
 }

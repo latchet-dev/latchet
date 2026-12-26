@@ -339,4 +339,5 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_detach`
 - `latchet_packet_wait`
 - `latchet_packet_can_forward`
+- `latchet_packet_set_exit`
 - `latchet_packet_config_json`

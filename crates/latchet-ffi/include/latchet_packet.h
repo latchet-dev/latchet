@@ -118,6 +118,20 @@ int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, size_t len);
 
 /*
+ * Sets or clears the preferred exit router for default-route traffic.
+ *
+ * Pass a peer name to pin default-route (0.0.0.0/0) traffic to that router,
+ * or NULL (or an empty string) to clear the pin and return to automatic
+ * router selection. More-specific non-default routes are never affected.
+ *
+ * Safety:
+ *
+ * router must be null or point to a readable, NUL-terminated UTF-8 string of
+ * at most 64 KiB.
+ */
+int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char ** out_error);
+
+/*
  * Returns what the host has to configure on its virtual interface as JSON.
  *
  * The object carries the interface address with prefix length 32, the MTU,
