@@ -38,6 +38,8 @@ const EVENTS_DEFAULT: u32 = 20;
 const EVENTS_MAX: u32 = 256;
 /// How often --follow asks the daemon for new events.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
+/// How long `latchet ping -c N` waits between pings.
+const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the doctor waits to start its temporary node.
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
@@ -499,6 +501,9 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
+        /// Number of pings to send.
+        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
+        count: u32,
     },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
@@ -2001,11 +2006,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping { node } => {
-            let view: PingView =
-                protocol::call_typed_once(&state_dir, Method::Ping, json!({ "node": node }))
-                    .await?;
-            print_ping(json, &view);
+        Command::Ping { node, count } => {
+            ping(&state_dir, node, count, json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Request {
@@ -2549,6 +2551,47 @@ async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, Er
         }
         answer => answer,
     }
+}
+
+// --- ping -------------------------------------------------------------------
+
+async fn ping(state_dir: &Path, node: String, count: u32, json: bool) -> Result<(), ErrorObject> {
+    if count == 0 {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "Ping count must be at least 1.")
+                .with_hint("Pass a positive count, for example -c 5."),
+        );
+    }
+    if count == 1 {
+        let view: PingView =
+            protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })).await?;
+        print_ping(json, &view);
+        return Ok(());
+    }
+    let shutdown = sys::signal::shutdown();
+    tokio::pin!(shutdown);
+    for index in 0..count {
+        let view: PingView = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            result = protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })) => result?,
+        };
+        if json {
+            match serde_json::to_string(&view) {
+                Ok(text) => println!("{text}"),
+                Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
+            }
+        } else {
+            print_ping(false, &view);
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if index + 1 < count {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(PING_INTERVAL) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- events -----------------------------------------------------------------
@@ -6521,5 +6564,37 @@ mod tests {
         })
         .await;
         assert_eq!((out, fired), (3, 1));
+    }
+
+    #[test]
+    fn ping_count_defaults_to_one_and_accepts_short_and_long_flags() {
+        let default_cli = Cli::try_parse_from(["latchet", "ping", "db"]).expect("default ping");
+        match default_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let short_cli =
+            Cli::try_parse_from(["latchet", "ping", "db", "-c", "3"]).expect("ping -c 3");
+        match short_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 3);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let long_cli =
+            Cli::try_parse_from(["latchet", "ping", "db", "--count", "5"]).expect("ping --count 5");
+        match long_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 5);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

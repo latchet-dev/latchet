@@ -649,6 +649,7 @@ optional `decided_at`.
 
 ```sh
 latchet ping api --json
+latchet ping api -c 5
 latchet events --json
 latchet events --count 50 --json
 latchet events --follow
@@ -658,8 +659,11 @@ latchet doctor --report
 latchet doctor --report /tmp/latchet-diag.json
 ```
 
-`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
-this node itself fails with `invalid_argument`.
+`ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
+times, one second apart. With `--json`, the default single ping prints one JSON
+object and `-c N` prints one JSON object per line. `ping` of a node that is
+offline fails with `peer_unreachable`, and `ping` of this node itself fails with
+`invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
 and `inbound` when the peer did.
