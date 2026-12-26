@@ -172,6 +172,20 @@ impl ExitNode {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_record(
+        switch: Arc<ExitSwitch>,
+        device: &str,
+        record: PathBuf,
+        runner: &dyn CommandRunner,
+    ) -> Self {
+        let mark = latchet_core::egress::bypass_mark().unwrap_or(super::EXIT_MARK);
+        Self {
+            switch,
+            rules: ExitRules::with_tool(crate::sys::tun::ROUTE_TOOL, device, mark, record, runner),
+        }
+    }
+
     /// The clock that says when to call [ExitNode::check].
     pub fn clock(&self) -> ExitClock {
         let start = tokio::time::Instant::now() + CHECK_PERIOD;

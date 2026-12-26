@@ -256,7 +256,7 @@ impl Attached {
             lock_responder(&self.responder).set_records(records);
             self.name_sync.update(set);
             let targets = crate::tun_guard::route_targets(&map);
-            let allowed = self.guard.allow_routes(&targets, &self.node);
+            let allowed = self.guard.allow_routes(&targets, &map);
             if let Err(error) = self.bridge.update_routes(&allowed) {
                 warn!(%error, "the routed target routes could not be updated");
             }
