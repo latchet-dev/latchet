@@ -4,9 +4,10 @@
 //! belongs to whoever started it, so a bare tool name must never be resolved
 //! through `PATH` or the current directory first.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 /// Output of a bounded external system tool invocation.
@@ -189,6 +190,63 @@ pub fn find(program: &str) -> Option<PathBuf> {
     Some(super::tun::system_directory().join(file))
 }
 
+/// Re-runs this executable with `args` through `sudo`, printing `notice` to
+/// stderr first. Returns `None` on Windows, when already root, when `sudo` is
+/// unavailable, or if `sudo` could not be started.
+#[cfg(unix)]
+pub fn rerun_with_sudo(args: &[OsString], notice: &str) -> Option<ExitCode> {
+    rerun_with_sudo_using(
+        super::uninstall::is_elevated(),
+        find("sudo"),
+        std::env::current_exe().ok(),
+        args,
+        notice,
+        |line| eprintln!("{line}"),
+    )
+}
+
+/// Windows does not use `sudo`.
+#[cfg(windows)]
+pub fn rerun_with_sudo(_args: &[OsString], _notice: &str) -> Option<ExitCode> {
+    None
+}
+
+#[cfg(unix)]
+fn rerun_with_sudo_using(
+    elevated: bool,
+    sudo: Option<PathBuf>,
+    program: Option<PathBuf>,
+    args: &[OsString],
+    notice: &str,
+    on_notice: impl FnOnce(&str),
+) -> Option<ExitCode> {
+    if elevated {
+        return None;
+    }
+    let sudo = sudo?;
+    let program = program?;
+    on_notice(notice);
+    let status = Command::new(sudo)
+        .arg("--")
+        .arg(program)
+        .args(args)
+        .status()
+        .ok()?;
+    Some(exit_code_from_status(status))
+}
+
+#[cfg(unix)]
+fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+    if status.success() {
+        return ExitCode::SUCCESS;
+    }
+    status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .map(ExitCode::from)
+        .unwrap_or(ExitCode::FAILURE)
+}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
@@ -280,5 +338,130 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_with_sudo_skips_when_elevated_or_unavailable_without_printing_notice() {
+        let mut noticed = false;
+        let args = [OsString::from("status")];
+        assert_eq!(
+            rerun_with_sudo_using(
+                true,
+                Some(PathBuf::from("/usr/bin/sudo")),
+                Some(PathBuf::from("/usr/local/bin/latchet")),
+                &args,
+                "notice",
+                |_| noticed = true,
+            ),
+            None
+        );
+        assert!(!noticed, "must not print notice when already elevated");
+
+        assert_eq!(
+            rerun_with_sudo_using(
+                false,
+                None,
+                Some(PathBuf::from("/usr/local/bin/latchet")),
+                &args,
+                "notice",
+                |_| noticed = true,
+            ),
+            None
+        );
+        assert!(!noticed, "must not print notice when sudo is missing");
+
+        assert_eq!(
+            rerun_with_sudo_using(
+                false,
+                Some(PathBuf::from("/usr/bin/sudo")),
+                None,
+                &args,
+                "notice",
+                |_| noticed = true,
+            ),
+            None
+        );
+        assert!(!noticed, "must not print notice when current_exe fails");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_with_sudo_passes_separator_program_args_and_propagates_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-sudo-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log_file = dir.join("argv.txt");
+        let fake_sudo = dir.join("fake-sudo");
+        let script = format!(
+            "#!/bin/sh\n: > '{}'\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nexit \"${{FAKE_SUDO_EXIT:-0}}\"\n",
+            log_file.display(),
+            log_file.display(),
+        );
+        std::fs::write(&fake_sudo, script).expect("write fake sudo");
+        std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake sudo");
+
+        let program = PathBuf::from("/usr/local/bin/latchet");
+        let args = [
+            OsString::from("--state-dir"),
+            OsString::from("/var/lib/latchet"),
+            OsString::from("status"),
+            OsString::from("--live"),
+        ];
+        let mut printed = None;
+        let code = rerun_with_sudo_using(
+            false,
+            Some(fake_sudo.clone()),
+            Some(program.clone()),
+            &args,
+            "The daemon socket needs root; running again with sudo.",
+            |line| printed = Some(line.to_owned()),
+        );
+        assert_eq!(code, Some(ExitCode::SUCCESS));
+        assert_eq!(
+            printed.as_deref(),
+            Some("The daemon socket needs root; running again with sudo.")
+        );
+        let recorded: Vec<String> = std::fs::read_to_string(&log_file)
+            .expect("read recorded args")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "--",
+                "/usr/local/bin/latchet",
+                "--state-dir",
+                "/var/lib/latchet",
+                "status",
+                "--live",
+            ]
+        );
+
+        let failing_sudo = dir.join("fake-sudo-fail");
+        std::fs::write(&failing_sudo, "#!/bin/sh\nexit 1\n").expect("write failing sudo");
+        std::fs::set_permissions(&failing_sudo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing sudo");
+        let fail_code = rerun_with_sudo_using(
+            false,
+            Some(failing_sudo),
+            Some(program),
+            &[OsString::from("peers")],
+            "notice",
+            |_| {},
+        );
+        assert_eq!(fail_code, Some(ExitCode::FAILURE));
+
+        std::fs::remove_dir_all(&dir).expect("clean up temp dir");
     }
 }
