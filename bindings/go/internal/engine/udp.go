@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"latchet.dev/latchet/internal/session"
@@ -24,6 +25,7 @@ type Datagram struct {
 // UDPListener is a published UDP port.
 type UDPListener struct {
 	node     *Node
+	port     uint16
 	listener *session.UDPListener
 	incoming chan Datagram
 	done     chan struct{}
@@ -42,6 +44,7 @@ func (n *Node) ListenUDP(ctx context.Context, port uint16) (*UDPListener, *wire.
 	}
 	l := &UDPListener{
 		node:     n,
+		port:     port,
 		listener: listener,
 		incoming: make(chan Datagram, incomingBacklog),
 		done:     make(chan struct{}),
@@ -99,7 +102,9 @@ func (l *UDPListener) receive(a *session.Association, peer *wire.Peer) {
 		select {
 		case l.incoming <- Datagram{data, peer}:
 		default:
-			l.node.session.Drop(session.DropReceive)
+			peerID := a.Peer()
+			port := l.port
+			l.node.session.Drop(session.DropReceive, &peerID, &port)
 		}
 	}
 	l.mu.Lock()
@@ -174,6 +179,25 @@ type UDPSocket struct {
 	done     chan struct{}
 	once     sync.Once
 	direct   *session.Association
+	peer     atomic.Pointer[wire.NodeID]
+}
+
+func (s *UDPSocket) setPeer(a *session.Association) {
+	if a == nil {
+		s.peer.Store(nil)
+		return
+	}
+	id := a.Peer()
+	s.peer.Store(&id)
+}
+
+func (s *UDPSocket) currentPeer() *wire.NodeID {
+	p := s.peer.Load()
+	if p == nil {
+		return nil
+	}
+	id := *p
+	return &id
 }
 
 // DialUDP opens an association with a port another member published.
@@ -195,6 +219,7 @@ func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSoc
 		return nil, wire.NewError(wire.CodeServiceUnavailable)
 	}
 	s.target, s.direct = target, nil
+	s.setPeer(a)
 	s.incoming, s.outgoing = make(chan []byte, socketBacklog), make(chan []byte, socketBacklog)
 	if !n.run(func() { s.follow(a) }) {
 		a.Close()
@@ -226,6 +251,7 @@ func (n *Node) DialUDPVia(ctx context.Context, router, target string, port uint1
 func (s *UDPSocket) follow(current *session.Association) {
 	n := s.node
 	defer func() {
+		s.setPeer(nil)
 		if current != nil {
 			current.Close()
 		}
@@ -245,7 +271,9 @@ func (s *UDPSocket) follow(current *session.Association) {
 			select {
 			case s.incoming <- data:
 			default:
-				n.session.Drop(session.DropReceive)
+				peerID := a.Peer()
+				port := s.port
+				n.session.Drop(session.DropReceive, &peerID, &port)
 			}
 		}
 	}
@@ -265,8 +293,10 @@ func (s *UDPSocket) follow(current *session.Association) {
 					current.Close()
 				}
 				if current = s.reopen(ctx); current == nil {
+					s.setPeer(nil)
 					continue
 				}
+				s.setPeer(current)
 				next := current
 				if !n.run(func() { watch(next) }) {
 					return
@@ -315,13 +345,15 @@ func (s *UDPSocket) Send(data []byte) *wire.Error {
 	default:
 	}
 	if len(data) > wire.MaxUDPPayload {
-		s.node.session.Drop(session.DropSend)
+		port := s.port
+		s.node.session.Drop(session.DropSend, s.currentPeer(), &port)
 		return wire.NewError(wire.CodeFrameTooLarge)
 	}
 	select {
 	case s.outgoing <- append([]byte(nil), data...):
 	default:
-		s.node.session.Drop(session.DropSend)
+		port := s.port
+		s.node.session.Drop(session.DropSend, s.currentPeer(), &port)
 	}
 	return nil
 }

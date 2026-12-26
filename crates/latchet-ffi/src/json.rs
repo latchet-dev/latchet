@@ -218,6 +218,26 @@ fn state_name(state: &ConnectionState) -> &'static str {
     }
 }
 
+fn serialize_path_changed<S: Serializer>(
+    serializer: S,
+    peer: &latchet::NodeId,
+    path: Option<&latchet::PathKind>,
+    rtt_ms: Option<u32>,
+    fallback_reason: Option<latchet::FallbackReason>,
+) -> Result<S::Ok, S::Error> {
+    let field_count = 4 + usize::from(fallback_reason.is_some());
+    let mut s = serializer.serialize_struct("EventJson", field_count)?;
+    s.serialize_field("kind", "path")?;
+    s.serialize_field("peer", &peer.to_hex())?;
+    let path_str = path.map(ToString::to_string);
+    s.serialize_field("path", &path_str)?;
+    s.serialize_field("rtt_ms", &rtt_ms)?;
+    if let Some(reason) = fallback_reason {
+        s.serialize_field("fallback_reason", reason.as_str())?;
+    }
+    s.end()
+}
+
 struct EventJson<'a>(&'a NodeEvent);
 
 impl<'a> Serialize for EventJson<'a> {
@@ -259,16 +279,12 @@ impl<'a> Serialize for EventJson<'a> {
                 s.end()
             }
             NodeEvent::PathChanged {
-                peer, path, rtt_ms, ..
-            } => {
-                let mut s = serializer.serialize_struct("EventJson", 4)?;
-                s.serialize_field("kind", "path")?;
-                s.serialize_field("peer", &peer.to_hex())?;
-                let path_str = path.as_ref().map(ToString::to_string);
-                s.serialize_field("path", &path_str)?;
-                s.serialize_field("rtt_ms", rtt_ms)?;
-                s.end()
-            }
+                peer,
+                path,
+                rtt_ms,
+                fallback_reason,
+                ..
+            } => serialize_path_changed(serializer, peer, path.as_ref(), *rtt_ms, *fallback_reason),
             NodeEvent::Connection(event) => {
                 let mut s = serializer.serialize_struct("EventJson", 6)?;
                 s.serialize_field("kind", "connection")?;
@@ -341,7 +357,26 @@ pub(crate) fn event_text(event: &NodeEvent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latchet::FallbackReason;
+    use latchet::{FallbackReason, NodeId, PathKind};
+
+    struct PathChangedCase {
+        peer: NodeId,
+        path: Option<PathKind>,
+        rtt_ms: Option<u32>,
+        fallback_reason: Option<FallbackReason>,
+    }
+
+    impl Serialize for PathChangedCase {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize_path_changed(
+                serializer,
+                &self.peer,
+                self.path.as_ref(),
+                self.rtt_ms,
+                self.fallback_reason,
+            )
+        }
+    }
 
     #[test]
     fn peer_status_json_omits_fallback_reason_when_none_and_includes_when_some() {
@@ -372,5 +407,49 @@ mod tests {
         let relayed_json = serde_json::to_value(&relayed).expect("relayed json");
         assert_eq!(relayed_json["path"], "relay-tcp:r1");
         assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+    }
+
+    #[test]
+    fn path_changed_serializer_omits_fallback_reason_when_none_and_includes_when_some() {
+        let peer = NodeId::from_bytes([0xab; 32]);
+        let peer_hex = peer.to_hex();
+
+        let direct = PathChangedCase {
+            peer,
+            path: Some(PathKind::Direct),
+            rtt_ms: Some(7),
+            fallback_reason: None,
+        };
+        let direct_json = serde_json::to_value(&direct).expect("direct event json");
+        assert_eq!(direct_json["kind"], "path");
+        assert_eq!(direct_json["peer"], peer_hex);
+        assert_eq!(direct_json["path"], "direct");
+        assert_eq!(direct_json["rtt_ms"], 7);
+        assert!(direct_json.get("fallback_reason").is_none());
+
+        let relayed = PathChangedCase {
+            peer,
+            path: Some(PathKind::RelayTcp(String::from("r1"))),
+            rtt_ms: Some(32),
+            fallback_reason: Some(FallbackReason::UdpBlocked),
+        };
+        let relayed_json = serde_json::to_value(&relayed).expect("relayed event json");
+        assert_eq!(relayed_json["kind"], "path");
+        assert_eq!(relayed_json["peer"], peer_hex);
+        assert_eq!(relayed_json["path"], "relay-tcp:r1");
+        assert_eq!(relayed_json["rtt_ms"], 32);
+        assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+
+        let cleared = PathChangedCase {
+            peer,
+            path: None,
+            rtt_ms: None,
+            fallback_reason: None,
+        };
+        let cleared_json = serde_json::to_value(&cleared).expect("cleared event json");
+        assert_eq!(cleared_json["kind"], "path");
+        assert!(cleared_json["path"].is_null());
+        assert!(cleared_json["rtt_ms"].is_null());
+        assert!(cleared_json.get("fallback_reason").is_none());
     }
 }

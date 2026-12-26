@@ -873,13 +873,18 @@ function mapEvent(event) {
       }
       return mapped
     }
-    case 'path_changed':
-      return {
+    case 'path_changed': {
+      const mapped = {
         type: 'path_changed',
         peer: event.peer,
         path: event.path ?? null,
         rttMs: event.rttMs ?? null,
       }
+      if (event.fallbackReason != null) {
+        mapped.fallbackReason = event.fallbackReason
+      }
+      return mapped
+    }
     case 'connection':
       return {
         type: 'connection',
