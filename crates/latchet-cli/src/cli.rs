@@ -38,6 +38,8 @@ const EVENTS_DEFAULT: u32 = 20;
 const EVENTS_MAX: u32 = 256;
 /// How often --follow asks the daemon for new events.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
+/// How long `latchet ping -c N` waits between pings.
+const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the doctor waits to start its temporary node.
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
@@ -499,35 +501,9 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
-        /// Number of probes to send (0 for continuous until interrupted).
-        #[arg(short = 'c', long, default_value_t = 10, value_name = "N")]
+        /// Number of pings to send.
+        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
         count: u32,
-        /// Stop as soon as a probe reports a direct path.
-        #[arg(
-            long,
-            default_value_t = true,
-            action = clap::ArgAction::Set,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            value_name = "BOOL"
-        )]
-        until_direct: bool,
-        /// Delay between probes (for example 500ms, 1s).
-        #[arg(
-            long,
-            default_value = "1s",
-            value_name = "DURATION",
-            allow_hyphen_values = true
-        )]
-        interval: String,
-        /// Maximum wait time for each probe (for example 250ms, 5s).
-        #[arg(
-            long,
-            default_value = "5s",
-            value_name = "DURATION",
-            allow_hyphen_values = true
-        )]
-        timeout: String,
     },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
@@ -2030,23 +2006,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping {
-            node,
-            count,
-            until_direct,
-            interval,
-            timeout,
-        } => {
-            ping(
-                &state_dir,
-                &node,
-                count,
-                until_direct,
-                &interval,
-                &timeout,
-                json,
-            )
-            .await
+        Command::Ping { node, count } => {
+            ping(&state_dir, node, count, json).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Request {
             target,
@@ -2593,240 +2555,43 @@ async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, Er
 
 // --- ping -------------------------------------------------------------------
 
-/// Parses a CLI duration such as `500ms`, `1s`, `0.5s`, `2m`, or `1h`.
-fn parse_ping_duration(raw: &str, flag: &str, allow_zero: bool) -> Result<Duration, ErrorObject> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            format!("{flag} requires a duration."),
-        )
-        .with_hint("Pass a duration such as 500ms, 1s, or 5s."));
+async fn ping(state_dir: &Path, node: String, count: u32, json: bool) -> Result<(), ErrorObject> {
+    if count == 0 {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "Ping count must be at least 1.")
+                .with_hint("Pass a positive count, for example -c 5."),
+        );
     }
-    if text.starts_with('-') {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            format!("{flag} must not be negative (got {text:?})."),
-        )
-        .with_hint(if allow_zero {
-            "Pass a non-negative duration such as 0ms, 500ms, or 1s."
-        } else {
-            "Pass a positive duration such as 500ms or 5s."
-        }));
+    if count == 1 {
+        let view: PingView =
+            protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })).await?;
+        print_ping(json, &view);
+        return Ok(());
     }
-    let (digits, multiplier_ms): (&str, u64) = if let Some(prefix) = text.strip_suffix("ms") {
-        (prefix, 1)
-    } else if let Some(prefix) = text.strip_suffix('s') {
-        (prefix, 1_000)
-    } else if let Some(prefix) = text.strip_suffix('m') {
-        (prefix, 60_000)
-    } else if let Some(prefix) = text.strip_suffix('h') {
-        (prefix, 3_600_000)
-    } else {
-        (text, 1_000)
-    };
-    let invalid = || {
-        ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            format!("{flag} value {text:?} is not a valid duration."),
-        )
-        .with_hint("Write a duration with ms, s, m, or h, such as 250ms, 1s, or 5s.")
-    };
-    let too_large = || {
-        ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            format!("{flag} value {text:?} is too large."),
-        )
-        .with_hint("Pass a smaller duration such as 5s or 30s.")
-    };
-    let millis: u64 = if let Some((whole_str, frac_str)) = digits.split_once('.') {
-        if whole_str.is_empty()
-            || frac_str.is_empty()
-            || !whole_str.bytes().all(|b| b.is_ascii_digit())
-            || !frac_str.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(invalid());
-        }
-        let whole: u64 = whole_str.parse().map_err(|_| too_large())?;
-        let whole_ms = whole.checked_mul(multiplier_ms).ok_or_else(too_large)?;
-        let frac: f64 = format!("0.{frac_str}").parse().map_err(|_| invalid())?;
-        let frac_ms = (frac * multiplier_ms as f64).round() as u64;
-        whole_ms.checked_add(frac_ms).ok_or_else(too_large)?
-    } else {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        let whole: u64 = digits.parse().map_err(|_| too_large())?;
-        whole.checked_mul(multiplier_ms).ok_or_else(too_large)?
-    };
-    if !allow_zero && millis == 0 {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            format!("{flag} must be greater than zero."),
-        )
-        .with_hint("Pass a positive duration such as 500ms or 5s."));
-    }
-    Ok(Duration::from_millis(millis))
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct PingSummary {
-    sent: u32,
-    received: u32,
-    min_ms: Option<u64>,
-    max_ms: Option<u64>,
-    sum_ms: u128,
-}
-
-impl PingSummary {
-    fn record_success(&mut self, elapsed_ms: u64) {
-        self.sent = self.sent.saturating_add(1);
-        self.received = self.received.saturating_add(1);
-        self.min_ms = Some(self.min_ms.map_or(elapsed_ms, |m| m.min(elapsed_ms)));
-        self.max_ms = Some(self.max_ms.map_or(elapsed_ms, |m| m.max(elapsed_ms)));
-        self.sum_ms = self.sum_ms.saturating_add(u128::from(elapsed_ms));
-    }
-
-    fn record_failure(&mut self) {
-        self.sent = self.sent.saturating_add(1);
-    }
-
-    fn loss_percent(&self) -> f64 {
-        if self.sent == 0 {
-            return 0.0;
-        }
-        let lost = self.sent.saturating_sub(self.received);
-        (f64::from(lost) / f64::from(self.sent)) * 100.0
-    }
-
-    fn avg_ms(&self) -> Option<f64> {
-        if self.received == 0 {
-            return None;
-        }
-        Some(self.sum_ms as f64 / f64::from(self.received))
-    }
-
-    fn format_line(&self, target: &str) -> String {
-        let loss = self.loss_percent();
-        let loss_text = if loss.fract().abs() < f64::EPSILON {
-            format!("{loss:.0}%")
-        } else {
-            format!("{loss:.1}%")
-        };
-        match (self.min_ms, self.avg_ms(), self.max_ms) {
-            (Some(min), Some(avg), Some(max)) => format!(
-                "summary ({target}): {} sent, {} received, {loss_text} loss, rtt min/avg/max = {min}/{avg:.1}/{max} ms",
-                self.sent, self.received
-            ),
-            _ => format!(
-                "summary ({target}): {} sent, 0 received, {loss_text} loss",
-                self.sent
-            ),
-        }
-    }
-}
-
-/// Errors that cannot recover on a later probe and should abort the ping loop.
-fn is_fatal_ping_error(code: ErrorCode) -> bool {
-    matches!(
-        code,
-        ErrorCode::NotRunning
-            | ErrorCode::NotFound
-            | ErrorCode::InvalidArgument
-            | ErrorCode::InvalidName
-            | ErrorCode::VersionUnsupported
-            | ErrorCode::PermissionDenied
-            | ErrorCode::Unauthorized
-            | ErrorCode::Forbidden
-            | ErrorCode::PolicyDenied
-            | ErrorCode::NodeRemoved
-            | ErrorCode::NodeExpired
-    )
-}
-
-async fn ping(
-    state_dir: &Path,
-    node: &str,
-    count: u32,
-    until_direct: bool,
-    interval_raw: &str,
-    timeout_raw: &str,
-    json: bool,
-) -> Result<ExitCode, ErrorObject> {
-    let interval = parse_ping_duration(interval_raw, "--interval", true)?;
-    let timeout = parse_ping_duration(timeout_raw, "--timeout", false)?;
-    let timeout_ms = u64::try_from(timeout.as_millis()).map_err(|_| {
-        ErrorObject::new(ErrorCode::InvalidArgument, "--timeout value is too large.")
-            .with_hint("Pass a smaller duration such as 5s or 30s.")
-    })?;
-
-    let single_shot = count == 1;
-    let mut summary = PingSummary::default();
-    let mut target_name = node.to_owned();
-    let mut interrupted = false;
-    let mut seq: u32 = 0;
-
     let shutdown = sys::signal::shutdown();
     tokio::pin!(shutdown);
-
-    while count == 0 || seq < count {
-        seq = seq.saturating_add(1);
-        let params = json!({
-            "node": node,
-            "timeout_ms": timeout_ms,
-            "single_probe": true,
-        });
-        let outcome = tokio::select! {
-            biased;
-            _ = &mut shutdown => {
-                interrupted = true;
-                break;
-            }
-            res = protocol::call_typed_once::<PingView>(state_dir, Method::Ping, params) => res,
+    for index in 0..count {
+        let view: PingView = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            result = protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })) => result?,
         };
-        match outcome {
-            Ok(view) => {
-                target_name = view.name.clone();
-                summary.record_success(view.elapsed_ms);
-                print_ping(json, single_shot, seq, &view);
-                if until_direct && view.path.as_deref() == Some("direct") {
-                    break;
-                }
+        if json {
+            match serde_json::to_string(&view) {
+                Ok(text) => println!("{text}"),
+                Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
             }
-            Err(error) => {
-                if is_fatal_ping_error(error.code) || single_shot {
-                    if !json && summary.sent > 1 {
-                        println!("{}", summary.format_line(&target_name));
-                    }
-                    return Err(error);
-                }
-                summary.record_failure();
-                print_ping_failure(json, seq, node, &error);
-            }
+        } else {
+            print_ping(false, &view);
         }
-        if count > 0 && seq >= count {
-            break;
-        }
-        if !interval.is_zero() {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if index + 1 < count {
             tokio::select! {
-                biased;
-                _ = &mut shutdown => {
-                    interrupted = true;
-                    break;
-                }
-                _ = tokio::time::sleep(interval) => {}
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(PING_INTERVAL) => {}
             }
         }
     }
-
-    if !json && summary.sent > 1 {
-        println!("{}", summary.format_line(&target_name));
-    }
-    if summary.received > 0 || (interrupted && summary.sent == 0) {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    Ok(())
 }
 
 // --- events -----------------------------------------------------------------
@@ -4931,17 +4696,9 @@ fn print_proxy(json: bool, view: &ProxyView) {
     println!("socks5 proxy  {}", view.socks5_url);
 }
 
-fn print_ping(json: bool, single_shot: bool, seq: u32, view: &PingView) {
+fn print_ping(json: bool, view: &PingView) {
     if json {
-        if single_shot {
-            print_json(view);
-        } else {
-            match serde_json::to_string(view) {
-                Ok(text) => println!("{text}"),
-                Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
-            }
-        }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        print_json(view);
         return;
     }
     let path = view.path.as_deref().unwrap_or("unknown path");
@@ -4950,36 +4707,9 @@ fn print_ping(json: bool, single_shot: bool, seq: u32, view: &PingView) {
         ms => format!("{ms} ms"),
     };
     println!(
-        "pong from {} ({}) seq={seq} via {path} in {took}",
+        "pong from {} ({}) via {path} in {took}",
         view.name, view.node
     );
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-}
-
-fn print_ping_failure(json: bool, seq: u32, node: &str, error: &ErrorObject) {
-    let error = without_false_promise(without_deadline(error.clone()));
-    if json {
-        let mut error_val = serde_json::to_value(&error).unwrap_or_else(|_| json!({}));
-        if let Value::Object(map) = &mut error_val {
-            map.insert(
-                "docs_url".to_owned(),
-                Value::String(crate::docs_link::url_for_code(error.code)),
-            );
-        }
-        let line = json!({
-            "seq": seq,
-            "node": node,
-            "error": error_val,
-        });
-        println!("{line}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        return;
-    }
-    println!(
-        "probe to {node} seq={seq} failed: {} ({})",
-        error.message, error.code
-    );
-    let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6837,140 +6567,34 @@ mod tests {
     }
 
     #[test]
-    fn ping_flags_parse_defaults_and_overrides() {
-        let parse_ping = |argv: &[&str]| {
-            let matches = cli_command()
-                .try_get_matches_from(argv)
-                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
-            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
-            match cli.command {
-                Command::Ping {
-                    node,
-                    count,
-                    until_direct,
-                    interval,
-                    timeout,
-                } => (node, count, until_direct, interval, timeout),
-                other => panic!("unexpected command: {other:?}"),
+    fn ping_count_defaults_to_one_and_accepts_short_and_long_flags() {
+        let default_cli = Cli::try_parse_from(["latchet", "ping", "db"]).expect("default ping");
+        match default_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 1);
             }
-        };
+            other => panic!("unexpected command: {other:?}"),
+        }
 
-        assert_eq!(
-            parse_ping(&["latchet", "ping", "db"]),
-            (
-                String::from("db"),
-                10,
-                true,
-                String::from("1s"),
-                String::from("5s")
-            )
-        );
-        assert_eq!(
-            parse_ping(&[
-                "latchet",
-                "ping",
-                "db",
-                "-c",
-                "20",
-                "--until-direct=false",
-                "--interval",
-                "500ms",
-                "--timeout",
-                "2s"
-            ]),
-            (
-                String::from("db"),
-                20,
-                false,
-                String::from("500ms"),
-                String::from("2s")
-            )
-        );
-        assert_eq!(
-            parse_ping(&[
-                "latchet",
-                "ping",
-                "db",
-                "--count",
-                "0",
-                "--until-direct",
-                "false"
-            ]),
-            (
-                String::from("db"),
-                0,
-                false,
-                String::from("1s"),
-                String::from("5s")
-            )
-        );
-        assert_eq!(
-            parse_ping(&["latchet", "ping", "db", "--until-direct"]),
-            (
-                String::from("db"),
-                10,
-                true,
-                String::from("1s"),
-                String::from("5s")
-            )
-        );
-    }
+        let short_cli =
+            Cli::try_parse_from(["latchet", "ping", "db", "-c", "3"]).expect("ping -c 3");
+        match short_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 3);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
-    #[test]
-    fn ping_duration_parsing_accepts_valid_and_rejects_invalid() {
-        assert_eq!(
-            parse_ping_duration("500ms", "--interval", true).unwrap(),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            parse_ping_duration("1s", "--interval", true).unwrap(),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            parse_ping_duration("0.5s", "--interval", true).unwrap(),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            parse_ping_duration("2m", "--timeout", false).unwrap(),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            parse_ping_duration("0ms", "--interval", true).unwrap(),
-            Duration::ZERO
-        );
-
-        let zero_timeout = parse_ping_duration("0s", "--timeout", false).unwrap_err();
-        assert_eq!(zero_timeout.code, ErrorCode::InvalidArgument);
-        let neg_interval = parse_ping_duration("-1s", "--interval", true).unwrap_err();
-        assert_eq!(neg_interval.code, ErrorCode::InvalidArgument);
-        let bad = parse_ping_duration("abc", "--timeout", false).unwrap_err();
-        assert_eq!(bad.code, ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn ping_summary_computes_rtt_stats_and_packet_loss() {
-        let mut summary = PingSummary::default();
-        summary.record_success(10);
-        summary.record_failure();
-        summary.record_success(30);
-        summary.record_success(20);
-        assert_eq!(summary.sent, 4);
-        assert_eq!(summary.received, 3);
-        assert_eq!(summary.min_ms, Some(10));
-        assert_eq!(summary.max_ms, Some(30));
-        assert_eq!(summary.avg_ms(), Some(20.0));
-        assert_eq!(summary.loss_percent(), 25.0);
-        assert_eq!(
-            summary.format_line("db"),
-            "summary (db): 4 sent, 3 received, 25% loss, rtt min/avg/max = 10/20.0/30 ms"
-        );
-
-        let mut all_failed = PingSummary::default();
-        all_failed.record_failure();
-        all_failed.record_failure();
-        assert_eq!(
-            all_failed.format_line("db"),
-            "summary (db): 2 sent, 0 received, 100% loss"
-        );
+        let long_cli =
+            Cli::try_parse_from(["latchet", "ping", "db", "--count", "5"]).expect("ping --count 5");
+        match long_cli.command {
+            Command::Ping { node, count } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, 5);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

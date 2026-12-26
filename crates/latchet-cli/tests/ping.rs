@@ -1,432 +1,222 @@
-//! End-to-end CLI tests for iterative `latchet ping` against a mock daemon socket.
+// SPDX-License-Identifier: Apache-2.0
+//! End-to-end integration tests for `latchet ping` and `-c` / `--count`
+//! against a local mock daemon socket.
 
 mod support;
 
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-use serde_json::{json, Value};
-use tokio::sync::{watch, Notify};
+use std::sync::Arc;
 
 use latchet_cli::daemon::protocol::Method;
 use latchet_cli::daemon::server::{serve, Handler, HandlerFuture};
 use latchet_cli::sys::socket::Listener;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use serde_json::{json, Value};
+use tokio::sync::watch;
 
-type ScriptedResponse = Result<Value, ErrorObject>;
-
-struct ScriptedPingHandler {
-    responses: Mutex<Vec<ScriptedResponse>>,
-    fallback: ScriptedResponse,
-    calls: AtomicUsize,
-    seen_params: Mutex<Vec<Value>>,
-    notify_after: Option<(usize, Arc<Notify>)>,
+fn bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_latchet"));
+    for var in [
+        "LATCHET_STATE_DIR",
+        "LATCHET_JOIN_KEY",
+        "LATCHET_NO_UPDATE_CHECK",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("LATCHET_NO_UPDATE_CHECK", "1");
+    cmd
 }
 
-impl ScriptedPingHandler {
-    fn new(responses: Vec<ScriptedResponse>, fallback: ScriptedResponse) -> Self {
-        Self {
-            responses: Mutex::new(responses),
-            fallback,
-            calls: AtomicUsize::new(0),
-            seen_params: Mutex::new(Vec::new()),
-            notify_after: None,
-        }
-    }
+struct MockPingDaemon {
+    calls: AtomicUsize,
+    responses: Vec<Result<Value, ErrorObject>>,
+}
 
-    fn with_notify_after(mut self, count: usize, notify: Arc<Notify>) -> Self {
-        self.notify_after = Some((count, notify));
-        self
+impl MockPingDaemon {
+    fn new(responses: Vec<Result<Value, ErrorObject>>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            responses,
+        })
     }
 
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
-
-    fn params(&self) -> Vec<Value> {
-        self.seen_params.lock().expect("seen_params").clone()
-    }
 }
 
-impl Handler for ScriptedPingHandler {
+impl Handler for MockPingDaemon {
     fn handle(&self, method: Method, params: Value) -> HandlerFuture {
-        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        self.seen_params.lock().expect("seen_params").push(params);
-        let response = if method == Method::Ping {
-            let mut queue = self.responses.lock().expect("responses");
-            if queue.is_empty() {
-                self.fallback.clone()
-            } else {
-                queue.remove(0)
-            }
-        } else {
-            Err(ErrorObject::new(
-                ErrorCode::Unsupported,
-                format!("unexpected method {method:?}"),
-            ))
-        };
-        if let Some((threshold, notify)) = &self.notify_after {
-            if count >= *threshold {
-                notify.notify_one();
-            }
-        }
+        assert_eq!(method, Method::Ping);
+        let obj = params.as_object().expect("ping params object");
+        assert_eq!(
+            obj.len(),
+            1,
+            "existing ping params only carry node: {obj:?}"
+        );
+        assert!(obj.contains_key("node"), "missing node param: {obj:?}");
+
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let response = self.responses.get(idx).cloned().unwrap_or_else(|| {
+            self.responses
+                .last()
+                .cloned()
+                .expect("at least one response")
+        });
         Box::pin(async move { response })
     }
 }
 
-fn ping_view(path: &str, elapsed_ms: u64, rtt_ms: u32) -> ScriptedResponse {
+fn ping_view(name: &str, path: &str, elapsed_ms: u64) -> Result<Value, ErrorObject> {
     Ok(json!({
-        "node": "0123456789abcdef",
-        "name": "db",
+        "node": "nd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "name": name,
         "path": path,
-        "rtt_ms": rtt_ms,
+        "rtt_ms": elapsed_ms,
         "elapsed_ms": elapsed_ms,
     }))
 }
 
-fn timeout_err(ms: u64) -> ScriptedResponse {
-    Err(ErrorObject::new(
-        ErrorCode::Timeout,
-        format!("Ping to db timed out after {ms} ms."),
-    )
-    .with_hint("Increase --timeout or run latchet doctor to check connectivity."))
-}
-
 async fn start_mock_daemon(
     directory: &std::path::Path,
-    handler: Arc<ScriptedPingHandler>,
+    handler: Arc<dyn Handler>,
 ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-    let listener = Listener::bind(directory).expect("bind mock daemon socket");
+    let listener = Listener::bind(directory).expect("bind daemon socket");
     let (shutdown, receiver) = watch::channel(false);
     let task = tokio::spawn(serve(listener, handler, receiver));
     (shutdown, task)
 }
 
-async fn run_cli(args: &[&str]) -> (i32, String, String) {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_latchet"))
-            .args(&owned)
+async fn run_cli(state_dir: &std::path::Path, args: &[&str]) -> Output {
+    let state_dir = state_dir.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        bin()
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(&args)
             .output()
-            .expect("run latchet binary")
+            .expect("run latchet")
     })
     .await
-    .expect("join cli task");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    .expect("join cli")
 }
 
 #[tokio::test]
-async fn ping_stops_early_when_path_upgrades_to_direct() {
-    let directory = support::TempDir::new("ping-until-direct");
-    let handler = Arc::new(ScriptedPingHandler::new(
-        vec![
-            ping_view("relay:r1", 34, 21),
-            ping_view("relay:r1", 28, 20),
-            ping_view("direct", 12, 11),
-            ping_view("direct", 10, 10),
-        ],
-        ping_view("direct", 10, 10),
-    ));
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
+async fn default_ping_sends_one_request_and_json_prints_single_document() {
+    let dir = support::TempDir::new("ping-default");
+    let handler = MockPingDaemon::new(vec![ping_view("db", "relay:r1", 21)]);
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler.clone()).await;
 
-    let (code, stdout, stderr) =
-        run_cli(&["ping", "db", "--interval", "10ms", "--state-dir", state]).await;
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(handler.call_count(), 3, "must stop on first direct probe");
+    let out = run_cli(dir.path(), &["ping", "db", "--json"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
 
-    let params = handler.params();
-    assert_eq!(params[0]["node"], "db");
-    assert_eq!(params[0]["timeout_ms"], 5000);
-    assert_eq!(params[0]["single_probe"], true);
-
-    assert!(stdout.contains("seq=1 via relay:r1 in 34 ms"), "{stdout}");
-    assert!(stdout.contains("seq=2 via relay:r1 in 28 ms"), "{stdout}");
-    assert!(stdout.contains("seq=3 via direct in 12 ms"), "{stdout}");
     assert!(
-        stdout
-            .contains("summary (db): 3 sent, 3 received, 0% loss, rtt min/avg/max = 12/24.7/34 ms"),
-        "{stdout}"
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    task.abort();
+    assert!(out.stderr.is_empty());
+    assert_eq!(handler.call_count(), 1);
+
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("single JSON document");
+    assert_eq!(doc["name"], "db");
+    assert_eq!(doc["path"], "relay:r1");
+    assert_eq!(doc["elapsed_ms"], 21);
 }
 
 #[tokio::test]
-async fn ping_runs_all_probes_when_until_direct_is_false() {
-    let directory = support::TempDir::new("ping-fixed-count");
-    let handler = Arc::new(ScriptedPingHandler::new(
-        vec![
-            ping_view("direct", 10, 10),
-            ping_view("direct", 20, 20),
-            ping_view("direct", 30, 30),
-            ping_view("direct", 40, 40),
-            ping_view("direct", 50, 50),
-        ],
-        ping_view("direct", 50, 50),
-    ));
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
+async fn count_flag_repeats_existing_request_in_human_and_json_modes() {
+    let dir = support::TempDir::new("ping-count");
+    let handler = MockPingDaemon::new(vec![
+        ping_view("db", "relay:r1", 20),
+        ping_view("db", "direct", 5),
+        ping_view("db", "direct", 4),
+    ]);
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler.clone()).await;
 
-    let (code, stdout, stderr) = run_cli(&[
-        "ping",
-        "db",
-        "-c",
-        "5",
-        "--until-direct=false",
-        "--interval",
-        "10ms",
-        "--state-dir",
-        state,
-    ])
-    .await;
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(handler.call_count(), 5);
+    let out = run_cli(dir.path(), &["ping", "db", "-c", "3"]).await;
     assert!(
-        stdout
-            .contains("summary (db): 5 sent, 5 received, 0% loss, rtt min/avg/max = 10/30.0/50 ms"),
-        "{stdout}"
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    task.abort();
-}
-
-#[tokio::test]
-async fn ping_reports_per_probe_timeouts_and_fails_only_if_all_probes_fail() {
-    let directory = support::TempDir::new("ping-partial-timeout");
-    let handler = Arc::new(ScriptedPingHandler::new(
-        vec![
-            ping_view("direct", 15, 14),
-            timeout_err(100),
-            ping_view("direct", 25, 24),
-        ],
-        timeout_err(100),
-    ));
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
-
-    let (code, stdout, stderr) = run_cli(&[
-        "ping",
-        "db",
-        "-c",
-        "3",
-        "--until-direct=false",
-        "--interval",
-        "10ms",
-        "--timeout",
-        "100ms",
-        "--state-dir",
-        state,
-    ])
-    .await;
-    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(out.stderr.is_empty());
     assert_eq!(handler.call_count(), 3);
-    assert_eq!(handler.params()[0]["timeout_ms"], 100);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+    assert!(lines[0].contains("pong from db") && lines[0].contains("via relay:r1 in 20 ms"));
+    assert!(lines[1].contains("pong from db") && lines[1].contains("via direct in 5 ms"));
+    assert!(lines[2].contains("pong from db") && lines[2].contains("via direct in 4 ms"));
+
+    let out_json = run_cli(dir.path(), &["ping", "db", "--count", "2", "--json"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
     assert!(
-        stdout.contains("probe to db seq=2 failed: Ping to db timed out after 100 ms. (timeout)"),
-        "{stdout}"
+        out_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_json.stderr)
     );
-    assert!(
-        stdout.contains(
-            "summary (db): 3 sent, 2 received, 33.3% loss, rtt min/avg/max = 15/20.0/25 ms"
-        ),
-        "{stdout}"
-    );
-    task.abort();
-
-    let directory_all_fail = support::TempDir::new("ping-all-timeout");
-    let all_fail_handler = Arc::new(ScriptedPingHandler::new(
-        vec![timeout_err(100), timeout_err(100)],
-        timeout_err(100),
-    ));
-    let (_shutdown2, task2) =
-        start_mock_daemon(directory_all_fail.path(), Arc::clone(&all_fail_handler)).await;
-    let state2 = directory_all_fail.path().to_str().expect("state path");
-
-    let (code2, stdout2, _stderr2) = run_cli(&[
-        "ping",
-        "db",
-        "-c",
-        "2",
-        "--until-direct=false",
-        "--interval",
-        "10ms",
-        "--timeout",
-        "100ms",
-        "--state-dir",
-        state2,
-    ])
-    .await;
-    assert_eq!(code2, 1, "all-failed ping must return non-zero");
-    assert!(
-        stdout2.contains("summary (db): 2 sent, 0 received, 100% loss"),
-        "{stdout2}"
-    );
-    task2.abort();
-}
-
-#[tokio::test]
-async fn ping_json_preserves_single_object_for_count_one_and_ndjson_for_multiple() {
-    let directory = support::TempDir::new("ping-json");
-    let handler = Arc::new(ScriptedPingHandler::new(
-        vec![
-            ping_view("relay:r1", 34, 21),
-            ping_view("relay:r1", 30, 20),
-            timeout_err(100),
-            ping_view("direct", 12, 11),
-        ],
-        ping_view("direct", 12, 11),
-    ));
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
-
-    // -c 1 --json must produce a single valid PingView JSON object.
-    let (code, stdout, stderr) =
-        run_cli(&["ping", "db", "-c", "1", "--json", "--state-dir", state]).await;
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let one: Value = serde_json::from_str(stdout.trim()).expect("single PingView JSON object");
-    assert_eq!(one["node"], "0123456789abcdef");
-    assert_eq!(one["name"], "db");
-    assert_eq!(one["path"], "relay:r1");
-    assert_eq!(one["rtt_ms"], 21);
-    assert_eq!(one["elapsed_ms"], 34);
-
-    // Multi-probe --json produces newline-delimited JSON objects.
-    let (code, stdout, stderr) = run_cli(&[
-        "ping",
-        "db",
-        "-c",
-        "3",
-        "--until-direct=false",
-        "--interval",
-        "10ms",
-        "--timeout",
-        "100ms",
-        "--json",
-        "--state-dir",
-        state,
-    ])
-    .await;
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let lines: Vec<Value> = stdout
+    assert!(out_json.stderr.is_empty());
+    let json_stdout = String::from_utf8_lossy(&out_json.stdout);
+    let json_lines: Vec<Value> = json_stdout
         .lines()
-        .map(|line| serde_json::from_str(line).expect("valid NDJSON line"))
+        .map(|line| serde_json::from_str(line).expect("valid JSON line"))
         .collect();
-    assert_eq!(lines.len(), 3, "expected 3 NDJSON lines: {stdout}");
-    assert_eq!(lines[0]["path"], "relay:r1");
-    assert_eq!(lines[1]["seq"], 2);
-    assert_eq!(lines[1]["error"]["code"], "timeout");
-    assert_eq!(lines[2]["path"], "direct");
-    task.abort();
+    assert_eq!(json_lines.len(), 2, "stdout: {json_stdout}");
+    assert_eq!(json_lines[0]["name"], "db");
+    assert_eq!(json_lines[1]["name"], "db");
 }
 
 #[tokio::test]
-async fn ping_rejects_invalid_flags_before_connecting_to_daemon() {
-    let directory = support::TempDir::new("ping-invalid-flags");
-    let state = directory.path().to_str().expect("state path");
+async fn count_zero_fails_with_invalid_argument_on_stderr_before_daemon() {
+    let dir = support::TempDir::new("ping-zero");
 
-    for extra in [
-        ["--timeout", "0s"],
-        ["--interval", "-1s"],
-        ["--timeout", "bad"],
-    ] {
-        let mut args = vec!["ping", "db", "--json", "--state-dir", state];
-        args.extend_from_slice(&extra);
-        let (code, stdout, _stderr) = run_cli(&args).await;
-        assert_eq!(code, 1, "{extra:?} must fail");
-        let err: Value = serde_json::from_str(stdout.trim()).expect("JSON error");
-        assert_eq!(
-            err["code"], "invalid_argument",
-            "{extra:?} must fail with invalid_argument before daemon connect, got {err}"
-        );
-    }
+    let out = run_cli(dir.path(), &["ping", "db", "-c", "0"]).await;
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid_argument"), "stderr: {stderr}");
+
+    let out_json = run_cli(dir.path(), &["ping", "db", "-c", "0", "--json"]).await;
+    assert!(!out_json.status.success());
+    let doc: Value = serde_json::from_slice(&out_json.stdout).expect("standard JSON error");
+    assert_eq!(doc["code"], "invalid_argument");
 }
 
 #[tokio::test]
-async fn ping_fatal_errors_abort_immediately() {
-    let directory = support::TempDir::new("ping-fatal");
-    let handler = Arc::new(ScriptedPingHandler::new(
-        vec![],
+async fn error_during_multi_ping_uses_standard_stderr_and_exits_nonzero() {
+    let dir = support::TempDir::new("ping-error");
+    let handler = MockPingDaemon::new(vec![
+        ping_view("db", "direct", 4),
         Err(
-            ErrorObject::new(ErrorCode::InvalidArgument, "self is this node itself.")
-                .with_hint("Ping another node. latchet peers lists them."),
+            ErrorObject::new(ErrorCode::PeerUnreachable, "db is offline.")
+                .with_hint("Start db, then try again."),
         ),
-    ));
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
+        ping_view("db", "direct", 5),
+    ]);
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler.clone()).await;
 
-    let (code, _stdout, stderr) =
-        run_cli(&["ping", "self", "--interval", "10ms", "--state-dir", state]).await;
-    assert_eq!(code, 1);
-    assert_eq!(handler.call_count(), 1, "fatal error must not retry");
-    assert!(stderr.contains("self is this node itself."), "{stderr}");
-    task.abort();
-}
+    let out = run_cli(dir.path(), &["ping", "db", "-c", "3"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
 
-#[cfg(unix)]
-#[tokio::test]
-async fn ping_continuous_exits_cleanly_on_sigint_with_summary() {
-    let directory = support::TempDir::new("ping-sigint");
-    let reached = Arc::new(Notify::new());
-    let handler = Arc::new(
-        ScriptedPingHandler::new(vec![], ping_view("relay:r1", 15, 12))
-            .with_notify_after(2, Arc::clone(&reached)),
-    );
-    let (_shutdown, task) = start_mock_daemon(directory.path(), Arc::clone(&handler)).await;
-    let state = directory.path().to_str().expect("state path");
+    assert!(!out.status.success());
+    assert_eq!(handler.call_count(), 2);
 
-    let child = Command::new(env!("CARGO_BIN_EXE_latchet"))
-        .args([
-            "ping",
-            "db",
-            "-c",
-            "0",
-            "--until-direct=false",
-            "--interval",
-            "20ms",
-            "--state-dir",
-            state,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn continuous ping");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+    assert!(stdout.contains("pong from db"), "stdout: {stdout}");
 
-    let pid = child.id();
-    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
-        .await
-        .expect("at least 2 probes must complete");
-
-    let status = tokio::task::spawn_blocking(move || {
-        Command::new("kill")
-            .args(["-INT", &pid.to_string()])
-            .status()
-            .expect("send SIGINT")
-    })
-    .await
-    .expect("join kill task");
-    assert!(status.success(), "kill -INT must succeed");
-
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || child.wait_with_output().expect("wait_with_output")),
-    )
-    .await
-    .expect("ping must exit promptly on SIGINT")
-    .expect("join wait task");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "expected clean exit 0 on SIGINT; stdout={stdout} stderr={stderr}"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("db is offline."), "stderr: {stderr}");
     assert!(
-        stdout.contains("summary (db):"),
-        "missing summary: {stdout}"
+        stderr.contains("code: peer_unreachable"),
+        "stderr: {stderr}"
     );
-    task.abort();
 }
