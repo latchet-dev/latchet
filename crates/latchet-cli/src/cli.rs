@@ -52,9 +52,6 @@ const DOCTOR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 )]
 pub struct Cli {
     /// Print one JSON object instead of human readable text.
-    ///
-    /// Streaming commands (`events --follow`, `login --stream`, and foreground
-    /// `up`) emit newline-delimited JSON objects instead.
     #[arg(long, global = true)]
     pub json: bool,
     /// State directory for the daemon socket and node identity.
@@ -348,8 +345,6 @@ pub struct UpArgs {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the daemon in the foreground.
-    ///
-    /// With --json, streams newline-delimited daemon lifecycle JSON events on stdout.
     Up {
         #[command(flatten)]
         args: UpArgs,
@@ -357,15 +352,12 @@ pub enum Command {
     /// Sign in with your account in a browser, then run the daemon or start the installed service.
     ///
     /// Prints a link and a short code, waits until you confirm the machine in
-    /// the browser, and joins the network you chose. With --json, sign-in
-    /// progress goes to stderr and stdout prints one final JSON object; pass
-    /// --json --stream to emit newline-delimited JSON progress events on
-    /// stdout instead. When a system or per-user service is installed and
-    /// `--state-dir` is omitted, saves the node identity in that service's
-    /// state directory and starts the service when permitted. The service keeps
-    /// an explicit --relay setting across restarts. The service accepts --name,
-    /// --tun, --exit-node, --dns=auto, --local-proxy, --router, --gateway and
-    /// --relay. Use a separate --state-dir for other up options.
+    /// the browser, and joins the network you chose. When a system or per-user
+    /// service is installed and `--state-dir` is omitted, saves the node
+    /// identity in that service's state directory and starts the service when
+    /// permitted. The service keeps an explicit --relay setting across restarts.
+    /// The service accepts --name, --tun, --exit-node, --dns=auto, --local-proxy,
+    /// --router, --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
         #[arg(
@@ -379,9 +371,6 @@ pub enum Command {
         /// Print the link and code without opening a browser.
         #[arg(long, help_heading = "Sign-in options")]
         no_browser: bool,
-        /// Stream newline-delimited JSON progress events on stdout (requires --json).
-        #[arg(long, requires = "json", help_heading = "Sign-in options")]
-        stream: bool,
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
@@ -578,7 +567,7 @@ pub enum Command {
     },
     /// Show recent local events.
     Events {
-        /// Keep printing new events until interrupted (streams multiple JSON objects with --json).
+        /// Keep printing new events until interrupted.
         #[arg(long)]
         follow: bool,
         /// How many events to show.
@@ -1016,7 +1005,6 @@ pub fn main() -> ExitCode {
         sys::malloc::limit_arenas(1);
     }
     let json = cli.json;
-    let stream_json = json && matches!(cli.command, Command::Login { stream: true, .. });
     let starting = matches!(cli.command, Command::Up { .. });
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(latchet_core::runtime::worker_threads_from_env(
@@ -1038,11 +1026,7 @@ pub fn main() -> ExitCode {
     match runtime.block_on(run(cli)) {
         Ok(code) => code,
         Err(error) => {
-            if stream_json {
-                print_error_line(&error);
-            } else {
-                print_error(json, &error);
-            }
+            print_error(json, &error);
             if starting && start_cannot_succeed_by_retrying(error.code) {
                 return ExitCode::from(EXIT_WILL_NOT_RETRY);
             }
@@ -1153,7 +1137,7 @@ fn clap_error_message(error: &clap::Error) -> String {
 fn print_error(json: bool, error: &ErrorObject) {
     let error = &without_false_promise(without_deadline(error.clone()));
     if json {
-        print_json(&error_value(error));
+        println!("{}", error_json(error));
         return;
     }
     eprintln!("error: {}", error.message);
@@ -1162,11 +1146,6 @@ fn print_error(json: bool, error: &ErrorObject) {
     }
     eprintln!("code: {}", error.code);
     eprintln!("docs: {}", crate::docs_link::url_for_code(error.code));
-}
-
-fn print_error_line(error: &ErrorObject) {
-    let error = &without_false_promise(without_deadline(error.clone()));
-    print_json_line(&error_value(error));
 }
 
 /// The shared timeout hint speaks of a deadline, which the command line has
@@ -1193,7 +1172,7 @@ pub(crate) const TIMEOUT_HINT: &str =
 
 /// The error object as printed with `--json`. The link is added here and not
 /// on `ErrorObject`, which is also the wire form.
-fn error_value(error: &ErrorObject) -> Value {
+fn error_json(error: &ErrorObject) -> String {
     let mut value = serde_json::to_value(error).unwrap_or_else(|_| json!({}));
     if let Value::Object(map) = &mut value {
         map.insert(
@@ -1201,13 +1180,7 @@ fn error_value(error: &ErrorObject) -> Value {
             Value::String(crate::docs_link::url_for_code(error.code)),
         );
     }
-    value
-}
-
-#[cfg(test)]
-fn error_json(error: &ErrorObject) -> String {
-    let value = error_value(error);
-    format_json(&value).unwrap_or_else(|_| value.to_string())
+    value.to_string()
 }
 
 /// Reads a firewall mark written in decimal or with a `0x` prefix.
@@ -1573,7 +1546,6 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         Command::Login {
             server,
             no_browser,
-            stream,
             env_file,
             kind,
             network,
@@ -1584,7 +1556,6 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             let options = LoginOptions {
                 no_browser,
-                stream,
                 env_file,
                 kind: kind.as_deref(),
                 network: network.as_deref(),
@@ -1838,7 +1809,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             )
             .await?;
             if json {
-                print_json(&json!({ "expose": views }));
+                print_json(&views);
             } else if views.is_empty() {
                 println!("removed    the saved entry; nothing was running for it");
             } else {
@@ -1869,7 +1840,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             let views: Vec<ForwardView> =
                 protocol::call_typed_once(&state_dir, Method::Unforward, params).await?;
             if json {
-                print_json(&json!({ "forward": views }));
+                print_json(&views);
             } else if views.is_empty() {
                 println!("removed    the saved entry; nothing was running for it");
             } else {
@@ -1933,10 +1904,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     manual_command,
                 } => {
                     if json {
-                        return Err(restore_system_proxy_error(&reason, &manual_command));
+                        print_json(&json!({
+                            "restored": false,
+                            "error": reason,
+                            "manual_command": manual_command,
+                        }));
+                    } else {
+                        eprintln!("Could not restore the system proxy setting automatically ({reason}); backup preserved.");
+                        eprintln!("Run this command to restore it manually: {manual_command}");
                     }
-                    eprintln!("Could not restore the system proxy setting automatically ({reason}); backup preserved.");
-                    eprintln!("Run this command to restore it manually: {manual_command}");
                     Ok(ExitCode::FAILURE)
                 }
             }
@@ -2126,7 +2102,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                         latchet_core::control::SavedLogout::Nothing => {
                             sys::state_dir::clear_removal(&state_dir);
                             if json {
-                                print_json(&json!({ "stopped": true, "logged_out": false }));
+                                println!("{}", json!({ "stopped": true, "logged_out": false }));
                             } else {
                                 println!("no saved registration");
                             }
@@ -2157,7 +2133,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     }
                     // Stopping what is stopped leaves what was asked for.
                     if json {
-                        print_json(&json!({ "stopped": true, "already_stopped": true }));
+                        println!("{}", json!({ "stopped": true, "already_stopped": true }));
                     } else {
                         println!("the daemon is already stopped");
                     }
@@ -2184,7 +2160,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 if let Some(cmd) = pending_restore {
                     value["restore_system_proxy_command"] = json!(cmd);
                 }
-                print_json(&value);
+                println!("{value}");
             } else {
                 if removed {
                     println!("node already removed on server; local registration cleared");
@@ -2297,7 +2273,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                             "consistent": true,
                         });
                     }
-                    print_json(&value);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+                    );
                 } else {
                     println!("verified {} approval log entries", report.size);
                     println!("origin: {}", report.origin);
@@ -2316,11 +2295,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             CrossOrgCommand::Keygen { out } => {
                 let public = crate::cross_org::keygen(&out)?;
                 if json {
-                    print_json(&json!({
-                        "ok": true,
-                        "out": out.to_string_lossy(),
-                        "public_key": public,
-                    }));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "public_key": public,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
                 } else {
                     println!("wrote {} (mode 0600)", out.display());
                     println!("public key: {}", public);
@@ -2345,14 +2328,18 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
                 if json {
-                    print_json(&json!({
-                        "ok": true,
-                        "out": out.to_string_lossy(),
-                        "authorization_id": id,
-                        "version": report.version,
-                        "signed_by": report.signed_by.as_str(),
-                        "complete": report.complete,
-                    }));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "authorization_id": id,
+                            "version": report.version,
+                            "signed_by": report.signed_by.as_str(),
+                            "complete": report.complete,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
                 } else {
                     println!(
                         "signed by {} -> {}",
@@ -3851,7 +3838,7 @@ fn print_expose_list(json: bool, services: &ServicesView) {
         if services.all_tcp {
             entries.push(json!({ "proto": "tcp", "all": true, "local": "127.0.0.1" }));
         }
-        print_json(&json!({ "expose": entries }));
+        print_json(&entries);
         return;
     }
     if services.all_tcp {
@@ -3872,7 +3859,7 @@ fn print_expose_list(json: bool, services: &ServicesView) {
 
 fn print_forward_list(json: bool, services: &ServicesView) {
     if json {
-        print_json(&json!({ "forward": services.forward }));
+        print_json(&services.forward);
         return;
     }
     if services.forward.is_empty() {
@@ -4296,7 +4283,7 @@ fn print_expose_all(json: bool, answer: &Value) {
 
 fn print_expose_many(json: bool, views: &[Added<ExposeView>]) {
     if json {
-        print_json(&json!({ "expose": views }));
+        print_json(&views);
         return;
     }
     for view in views {
@@ -4306,7 +4293,7 @@ fn print_expose_many(json: bool, views: &[Added<ExposeView>]) {
 
 fn print_forward_many(json: bool, views: &[Added<ForwardView>]) {
     if json {
-        print_json(&json!({ "forward": views }));
+        print_json(&views);
         return;
     }
     for view in views {
@@ -4923,29 +4910,8 @@ fn print_report(json: bool, report: &doctor::Report) {
     println!("Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail.");
 }
 
-fn restore_system_proxy_error(reason: &str, manual_command: &str) -> ErrorObject {
-    ErrorObject::new(
-        ErrorCode::IoError,
-        format!("Could not restore the system proxy setting automatically ({reason}); backup preserved."),
-    )
-    .with_hint(format!(
-        "Run this command to restore it manually: {manual_command}"
-    ))
-}
-
-pub(crate) fn format_json<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(value)
-}
-
-pub(crate) fn print_json<T: serde::Serialize>(value: &T) {
-    match format_json(value) {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
-    }
-}
-
-pub(crate) fn print_json_line<T: serde::Serialize>(value: &T) {
-    match serde_json::to_string(value) {
+fn print_json<T: serde::Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
         Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
     }
@@ -6497,58 +6463,5 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-    }
-
-    #[test]
-    fn error_json_uses_shared_pretty_format_and_standard_fields() {
-        let error = restore_system_proxy_error(
-            "permission denied",
-            "networksetup -setautoproxystate Wi-Fi off",
-        );
-        let rendered = error_json(&error);
-        let parsed: Value = serde_json::from_str(&rendered).expect("valid error JSON");
-        assert!(parsed.is_object(), "{rendered}");
-        assert_eq!(
-            rendered,
-            format_json(&parsed).expect("pretty json"),
-            "error_json must match shared format_json"
-        );
-        assert_eq!(parsed["code"], "io_error");
-        assert!(parsed["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("permission denied")));
-        assert!(parsed["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("networksetup -setautoproxystate Wi-Fi off")));
-        assert!(parsed["docs_url"]
-            .as_str()
-            .is_some_and(|u| u.ends_with("#io_error")));
-    }
-
-    #[test]
-    fn streaming_commands_are_documented_in_cli_help() {
-        let root_help = render_cli_help(&["latchet", "--help"]);
-        assert!(
-            root_help.contains("events --follow") && root_help.contains("login --stream"),
-            "root --help should document streaming commands: {root_help}"
-        );
-
-        let events_help = render_cli_help(&["latchet", "events", "--help"]);
-        assert!(
-            events_help.contains("streams multiple JSON objects"),
-            "events --help should document --follow streaming: {events_help}"
-        );
-
-        let login_help = render_cli_help(&["latchet", "login", "--help"]);
-        assert!(
-            login_help.contains("--stream") && login_help.contains("one final JSON object"),
-            "login --help should document single-object --json and --stream: {login_help}"
-        );
-
-        let up_help = render_cli_help(&["latchet", "up", "--help"]);
-        assert!(
-            up_help.contains("newline-delimited"),
-            "up --help should document streaming lifecycle events: {up_help}"
-        );
     }
 }

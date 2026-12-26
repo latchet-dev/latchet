@@ -1,14 +1,5 @@
-//! Automated CLI `--json` contract tests.
-//!
-//! Enforces:
-//! - Every non-streaming `--json` command prints exactly one pretty-printed
-//!   top-level JSON object on stdout (never a bare array, never multiple NDJSON
-//!   objects, never mixed compact/pretty formatting).
-//! - Every failed `--json` command exits non-zero and prints exactly one
-//!   pretty-printed `ErrorObject` JSON object with `code`, `message`, `hint`,
-//!   and `docs_url`.
-//! - Every top-level CLI subcommand is registered in the contract test matrix so
-//!   newly added subcommands cannot silently bypass the contract.
+//! Records the current `--json` output shape of CLI commands so accidental
+//! breaking changes fail CI.
 
 mod support;
 
@@ -40,9 +31,8 @@ fn run_bin(args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// Parses stdout and asserts it contains exactly one top-level JSON object,
-/// formatted with the shared pretty-printed serializer.
-fn assert_single_pretty_json_object(label: &str, stdout: &str) -> Value {
+/// Parses stdout and asserts it contains exactly one JSON value.
+fn parse_single_json(label: &str, stdout: &str) -> Value {
     let values: Vec<Value> = serde_json::Deserializer::from_str(stdout)
         .into_iter::<Value>()
         .map(|item| item.unwrap_or_else(|err| panic!("{label}: invalid JSON ({err}):\n{stdout}")))
@@ -50,33 +40,19 @@ fn assert_single_pretty_json_object(label: &str, stdout: &str) -> Value {
     assert_eq!(
         values.len(),
         1,
-        "{label}: expected exactly 1 JSON document on stdout, got {}:\n{stdout}",
+        "{label}: expected 1 JSON document on stdout, got {}:\n{stdout}",
         values.len()
     );
-    let value = values.into_iter().next().expect("one value");
-    let map = value.as_object().unwrap_or_else(|| {
-        panic!("{label}: expected top-level JSON object (not array/primitive), got:\n{stdout}")
-    });
-    let trimmed = stdout.trim();
-    if map.is_empty() {
-        assert_eq!(trimmed, "{}", "{label}: unexpected empty object formatting");
-    } else {
-        assert!(
-            trimmed.starts_with("{\n  \"") && trimmed.ends_with("\n}"),
-            "{label}: JSON output is not formatted with shared pretty-printed 2-space style:\n{stdout}"
-        );
-    }
-    value
+    values.into_iter().next().expect("one value")
 }
 
-/// Asserts a failed `--json` command exited non-zero and emitted one standard
-/// `ErrorObject` with `code`, `message`, `hint`, and `docs_url`.
-fn assert_standard_error_object(label: &str, code: i32, stdout: &str) -> Value {
+fn assert_error_object(label: &str, code: i32, stdout: &str) -> Value {
     assert_ne!(
         code, 0,
         "{label}: expected non-zero exit code, stdout:\n{stdout}"
     );
-    let value = assert_single_pretty_json_object(label, stdout);
+    let value = parse_single_json(label, stdout);
+    assert!(value.is_object(), "{label}: expected JSON object: {value}");
     let error_code = value["code"]
         .as_str()
         .unwrap_or_else(|| panic!("{label}: missing string `code` in {value}"));
@@ -100,15 +76,15 @@ fn assert_standard_error_object(label: &str, code: i32, stdout: &str) -> Value {
     value
 }
 
-struct ContractFakeHandler;
+struct FakeDaemonHandler;
 
-impl Handler for ContractFakeHandler {
-    fn handle(&self, method: Method, _params: Value) -> HandlerFuture {
+impl Handler for FakeDaemonHandler {
+    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
         Box::pin(async move {
             match method {
                 Method::Status => Ok(json!({
                     "version": "0.2.6",
-                    "node": "0123456789abcdef",
+                    "node": "node-box",
                     "name": "box",
                     "control": { "state": "registered" },
                     "ready": true,
@@ -122,7 +98,7 @@ impl Handler for ContractFakeHandler {
                 })),
                 Method::Peers => Ok(json!([
                     {
-                        "key": "fedcba9876543210",
+                        "key": "peer-db",
                         "name": "db",
                         "ip6": "fd00::1",
                         "tags": [],
@@ -150,7 +126,10 @@ impl Handler for ContractFakeHandler {
                     { "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" },
                     { "proto": "tcp", "overlay_port": 8001, "local": "127.0.0.1:8001" }
                 ])),
-                Method::ExposeAll => Ok(json!({ "all_tcp": true, "changed": true })),
+                Method::ExposeAll => {
+                    let on = params["on"].as_bool().unwrap_or(true);
+                    Ok(json!({ "all_tcp": on, "changed": true }))
+                }
                 Method::Unexpose => Ok(json!([
                     { "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" }
                 ])),
@@ -190,24 +169,16 @@ impl Handler for ContractFakeHandler {
                     "udp_receive_dropped": 0
                 })),
                 Method::Proxy => Ok(json!({
-                    "http_url": "http://tok:tok@127.0.0.1:41001",
-                    "socks5_url": "socks5h://tok:tok@127.0.0.1:41001",
+                    "http_url": "http://127.0.0.1:41001",
+                    "socks5_url": "socks5h://127.0.0.1:41001",
                     "port": 41001
                 })),
                 Method::Ping => Ok(json!({
-                    "node": "fedcba9876543210",
+                    "node": "peer-db",
                     "name": "db",
                     "path": "direct",
                     "rtt_ms": 2,
                     "elapsed_ms": 3
-                })),
-                Method::Settings => Ok(json!({
-                    "router": false,
-                    "relay": true,
-                    "tun": false,
-                    "exit_node": false,
-                    "gateway": false,
-                    "local_proxy": "off"
                 })),
                 Method::PolicyExplain => Ok(json!({
                     "src": "self",
@@ -232,34 +203,63 @@ async fn start_fake_daemon(
 ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let listener = Listener::bind(directory).expect("bind fake daemon socket");
     let (shutdown, receiver) = watch::channel(false);
-    let handle = tokio::spawn(serve(listener, Arc::new(ContractFakeHandler), receiver));
+    let handle = tokio::spawn(serve(listener, Arc::new(FakeDaemonHandler), receiver));
     (shutdown, handle)
 }
 
+async fn run_cli(label: &str, args: Vec<&str>) -> Value {
+    let args_owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        run_bin(&refs)
+    })
+    .await
+    .expect("join blocking");
+    assert_eq!(
+        code, 0,
+        "{label} failed; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    parse_single_json(label, &stdout)
+}
+
 #[tokio::test]
-async fn non_streaming_success_commands_emit_one_pretty_json_object() {
-    let dir = support::TempDir::new("json-contract-ok");
+async fn daemon_commands_keep_their_current_json_shapes() {
+    let dir = support::TempDir::new("json-output-daemon");
     let (_shutdown, handle) = start_fake_daemon(dir.path()).await;
     let state = dir.path().to_str().expect("state path").to_owned();
 
-    // Daemon-backed commands.
-    let daemon_cases: Vec<(&str, Vec<&str>)> = vec![
-        ("status", vec!["status", "--json", "--state-dir", &state]),
-        ("peers", vec!["peers", "--json", "--state-dir", &state]),
-        (
-            "services",
-            vec!["services", "--json", "--state-dir", &state],
-        ),
+    // `expose` and `expose list` return a bare JSON array with an `all: true`
+    // sentinel entry appended when `all_tcp` is active.
+    for (label, args) in [
         ("expose", vec!["expose", "--json", "--state-dir", &state]),
         (
             "expose list",
             vec!["expose", "list", "--json", "--state-dir", &state],
         ),
-        (
+    ] {
+        let value = run_cli(label, args).await;
+        assert_eq!(
+            value,
+            json!([
+                { "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" },
+                { "proto": "tcp", "all": true, "local": "127.0.0.1" }
+            ]),
+            "{label}"
+        );
+    }
+
+    // Single-port `expose add` returns one object; multi-port and `del` return
+    // bare arrays; `add all` / `del all` return an `all_tcp` status object.
+    assert_eq!(
+        run_cli(
             "expose add single",
-            vec!["expose", "add", "8000", "--json", "--state-dir", &state],
-        ),
-        (
+            vec!["expose", "add", "8000", "--json", "--state-dir", &state]
+        )
+        .await,
+        json!({ "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" })
+    );
+    assert_eq!(
+        run_cli(
             "expose add many",
             vec![
                 "expose",
@@ -267,27 +267,58 @@ async fn non_streaming_success_commands_emit_one_pretty_json_object() {
                 "8000,8001",
                 "--json",
                 "--state-dir",
-                &state,
-            ],
-        ),
-        (
+                &state
+            ]
+        )
+        .await,
+        json!([
+            { "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" },
+            { "proto": "tcp", "overlay_port": 8001, "local": "127.0.0.1:8001" }
+        ])
+    );
+    assert_eq!(
+        run_cli(
             "expose add all",
-            vec!["expose", "add", "all", "--json", "--state-dir", &state],
-        ),
-        (
+            vec!["expose", "add", "all", "--json", "--state-dir", &state]
+        )
+        .await,
+        json!({ "all_tcp": true, "changed": true })
+    );
+    assert_eq!(
+        run_cli(
             "expose del",
-            vec!["expose", "del", "8000", "--json", "--state-dir", &state],
-        ),
-        (
+            vec!["expose", "del", "8000", "--json", "--state-dir", &state]
+        )
+        .await,
+        json!([{ "proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8000" }])
+    );
+    assert_eq!(
+        run_cli(
             "expose del all",
-            vec!["expose", "del", "all", "--json", "--state-dir", &state],
-        ),
+            vec!["expose", "del", "all", "--json", "--state-dir", &state]
+        )
+        .await,
+        json!({ "all_tcp": false, "changed": true })
+    );
+
+    // `forward`, `forward list`, multi-port `forward add`, and `forward del`
+    // return bare JSON arrays; single-port `forward add` returns one object.
+    for (label, args) in [
         ("forward", vec!["forward", "--json", "--state-dir", &state]),
         (
             "forward list",
             vec!["forward", "list", "--json", "--state-dir", &state],
         ),
-        (
+    ] {
+        let value = run_cli(label, args).await;
+        assert_eq!(
+            value,
+            json!([{ "local": "127.0.0.1:18000", "node": "db", "port": 5432 }]),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        run_cli(
             "forward add single",
             vec![
                 "forward",
@@ -296,10 +327,14 @@ async fn non_streaming_success_commands_emit_one_pretty_json_object() {
                 "db:5432",
                 "--json",
                 "--state-dir",
-                &state,
-            ],
-        ),
-        (
+                &state
+            ]
+        )
+        .await,
+        json!({ "local": "127.0.0.1:18000", "node": "db", "port": 5432 })
+    );
+    assert_eq!(
+        run_cli(
             "forward add many",
             vec![
                 "forward",
@@ -308,176 +343,164 @@ async fn non_streaming_success_commands_emit_one_pretty_json_object() {
                 "db",
                 "--json",
                 "--state-dir",
-                &state,
-            ],
-        ),
-        (
+                &state
+            ]
+        )
+        .await,
+        json!([
+            { "local": "127.0.0.1:18000", "node": "db", "port": 18000 },
+            { "local": "127.0.0.1:18001", "node": "db", "port": 18001 }
+        ])
+    );
+    assert_eq!(
+        run_cli(
             "forward del",
-            vec!["forward", "del", "18000", "--json", "--state-dir", &state],
-        ),
-        ("routes", vec!["routes", "--json", "--state-dir", &state]),
-        ("proxy", vec!["proxy", "--json", "--state-dir", &state]),
-        ("ping", vec!["ping", "db", "--json", "--state-dir", &state]),
-        ("events", vec!["events", "--json", "--state-dir", &state]),
-        (
-            "request --list",
-            vec!["request", "--list", "--json", "--state-dir", &state],
-        ),
-        (
-            "admin stats",
-            vec!["admin", "stats", "--json", "--state-dir", &state],
-        ),
-        (
-            "policy explain",
-            vec![
-                "policy",
-                "explain",
-                "self",
-                "db",
-                "tcp:5432",
-                "--json",
-                "--state-dir",
-                &state,
-            ],
-        ),
-    ];
+            vec!["forward", "del", "18000", "--json", "--state-dir", &state]
+        )
+        .await,
+        json!([{ "local": "127.0.0.1:18000", "node": "db", "port": 5432 }])
+    );
 
-    for (label, args) in daemon_cases {
-        let args_owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
-        let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
-            let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-            run_bin(&refs)
-        })
-        .await
-        .expect("join blocking");
+    // Object-returning daemon commands.
+    let status = run_cli("status", vec!["status", "--json", "--state-dir", &state]).await;
+    assert_eq!(status["node"], "node-box");
+    assert_eq!(status["ready"], true);
+
+    let peers = run_cli("peers", vec!["peers", "--json", "--state-dir", &state]).await;
+    assert_eq!(peers["peers"][0]["name"], "db");
+    assert_eq!(peers["peers"][0]["key"], "peer-db");
+
+    let services = run_cli(
+        "services",
+        vec!["services", "--json", "--state-dir", &state],
+    )
+    .await;
+    assert_eq!(services["all_tcp"], true);
+    assert_eq!(services["expose"][0]["overlay_port"], 8000);
+    assert_eq!(services["forward"][0]["port"], 5432);
+
+    let routes = run_cli("routes", vec!["routes", "--json", "--state-dir", &state]).await;
+    assert_eq!(routes["routes"][0]["name"], "corp");
+
+    let proxy = run_cli("proxy", vec!["proxy", "--json", "--state-dir", &state]).await;
+    assert_eq!(proxy["port"], 41001);
+
+    let ping = run_cli("ping", vec!["ping", "db", "--json", "--state-dir", &state]).await;
+    assert_eq!(ping["name"], "db");
+    assert_eq!(ping["rtt_ms"], 2);
+
+    let events = run_cli("events", vec!["events", "--json", "--state-dir", &state]).await;
+    assert_eq!(events, json!({ "events": [], "last_seq": 0 }));
+
+    let requests = run_cli(
+        "request --list",
+        vec!["request", "--list", "--json", "--state-dir", &state],
+    )
+    .await;
+    assert_eq!(requests, json!({ "requests": [] }));
+
+    let stats = run_cli(
+        "admin stats",
+        vec!["admin", "stats", "--json", "--state-dir", &state],
+    )
+    .await;
+    assert_eq!(stats["udp_reassembly_timeout"], 0);
+
+    let explain = run_cli(
+        "policy explain",
+        vec![
+            "policy",
+            "explain",
+            "self",
+            "db",
+            "tcp:5432",
+            "--json",
+            "--state-dir",
+            &state,
+        ],
+    )
+    .await;
+    assert_eq!(explain["allowed"], true);
+    assert_eq!(explain["reason"], "allowed by rule");
+
+    handle.abort();
+}
+
+#[test]
+fn offline_commands_keep_their_current_json_shapes() {
+    let dir = support::TempDir::new("json-output-offline");
+    let state = dir.path().to_str().expect("empty path").to_owned();
+    let key_out = dir.path().join("cross-org.key");
+    let key_out_str = key_out.to_str().expect("key path").to_owned();
+
+    let run_ok = |label: &str, args: &[&str]| -> Value {
+        let (code, stdout, stderr) = run_bin(args);
         assert_eq!(
             code, 0,
             "{label} failed; stdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        let value = assert_single_pretty_json_object(label, &stdout);
+        parse_single_json(label, &stdout)
+    };
 
-        // Verify wrapped envelopes for expose and forward collection commands.
-        match label {
-            "expose" | "expose list" => {
-                let items = value["expose"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `expose` array in {value}"));
-                assert_eq!(items.len(), 2, "{label}: {value}");
-                assert_eq!(items[0]["overlay_port"], 8000);
-                assert_eq!(items[0]["proto"], "tcp");
-                assert_eq!(items[0]["local"], "127.0.0.1:8000");
-                assert_eq!(items[1]["all"], true);
-            }
-            "expose add many" => {
-                let items = value["expose"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `expose` array in {value}"));
-                assert_eq!(items.len(), 2, "{label}: {value}");
-                assert_eq!(items[0]["overlay_port"], 8000);
-                assert_eq!(items[1]["overlay_port"], 8001);
-            }
-            "expose del" => {
-                let items = value["expose"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `expose` array in {value}"));
-                assert_eq!(items.len(), 1, "{label}: {value}");
-                assert_eq!(items[0]["overlay_port"], 8000);
-            }
-            "forward" | "forward list" => {
-                let items = value["forward"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `forward` array in {value}"));
-                assert_eq!(items.len(), 1, "{label}: {value}");
-                assert_eq!(items[0]["local"], "127.0.0.1:18000");
-                assert_eq!(items[0]["node"], "db");
-                assert_eq!(items[0]["port"], 5432);
-            }
-            "forward add many" => {
-                let items = value["forward"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `forward` array in {value}"));
-                assert_eq!(items.len(), 2, "{label}: {value}");
-                assert_eq!(items[0]["port"], 18000);
-                assert_eq!(items[1]["port"], 18001);
-            }
-            "forward del" => {
-                let items = value["forward"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{label}: expected `forward` array in {value}"));
-                assert_eq!(items.len(), 1, "{label}: {value}");
-                assert_eq!(items[0]["local"], "127.0.0.1:18000");
-            }
-            _ => {}
-        }
-    }
+    let version = run_ok("version", &["version", "--json"]);
+    assert_eq!(version["version"], latchet_proto::naming::PRODUCT_VERSION);
+    assert_eq!(version["commit"], latchet_proto::naming::BUILD_COMMIT);
 
-    handle.abort();
-
-    // Offline / stopped-daemon success commands.
-    let empty_dir = support::TempDir::new("json-contract-offline");
-    let empty_state = empty_dir.path().to_str().expect("empty path").to_owned();
-    let key_out = empty_dir.path().join("cross-org.key");
-    let key_out_str = key_out.to_str().expect("key path").to_owned();
-
-    let offline_cases: Vec<(&str, Vec<&str>)> = vec![
-        ("version", vec!["version", "--json"]),
-        ("--version", vec!["--version", "--json"]),
-        (
-            "down (stopped)",
-            vec!["down", "--json", "--state-dir", &empty_state],
-        ),
-        (
+    assert_eq!(
+        run_ok("down (stopped)", &["down", "--json", "--state-dir", &state]),
+        json!({ "stopped": true, "already_stopped": true })
+    );
+    assert_eq!(
+        run_ok(
             "logout (no registration)",
-            vec!["logout", "--json", "--state-dir", &empty_state],
+            &["logout", "--json", "--state-dir", &state]
         ),
-        (
+        json!({ "stopped": true, "logged_out": false })
+    );
+    assert_eq!(
+        run_ok(
             "local-proxy --restore-system-proxy",
-            vec![
+            &[
                 "local-proxy",
                 "--restore-system-proxy",
                 "--json",
                 "--state-dir",
-                &empty_state,
-            ],
+                &state
+            ]
         ),
-        (
-            "uninstall",
-            vec![
-                "uninstall",
-                "--user",
-                "--yes",
-                "--json",
-                "--state-dir",
-                &empty_state,
-            ],
-        ),
-        (
-            "cross-org keygen",
-            vec!["cross-org", "keygen", "--out", &key_out_str, "--json"],
-        ),
-    ];
+        json!({ "restored": false })
+    );
 
-    for (label, args) in offline_cases {
-        let (code, stdout, stderr) = run_bin(&args);
-        assert_eq!(
-            code, 0,
-            "{label} failed; stdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-        assert_single_pretty_json_object(label, &stdout);
-    }
+    let uninstall = run_ok(
+        "uninstall",
+        &[
+            "uninstall",
+            "--user",
+            "--yes",
+            "--json",
+            "--state-dir",
+            &state,
+        ],
+    );
+    assert!(uninstall.is_object(), "uninstall: {uninstall}");
+    assert_eq!(uninstall["scope"], "user");
+
+    let keygen = run_ok(
+        "cross-org keygen",
+        &["cross-org", "keygen", "--out", &key_out_str, "--json"],
+    );
+    assert_eq!(keygen["ok"], true, "keygen: {keygen}");
+    assert_eq!(keygen["out"], key_out_str, "keygen: {keygen}");
+    assert!(keygen["public_key"].is_string(), "keygen: {keygen}");
 }
 
 #[test]
-fn every_cli_subcommand_is_covered_and_emits_standard_error_json_on_failure() {
-    let dir = support::TempDir::new("json-contract-errors");
+fn every_subcommand_emits_standard_error_json_on_failure() {
+    let dir = support::TempDir::new("json-output-errors");
     let state = dir.path().to_str().expect("state path").to_owned();
     let missing_file = dir.path().join("missing.json");
     let missing_str = missing_file.to_str().expect("missing path").to_owned();
 
-    // Every top-level subcommand in `Cli::command()` must be listed here (either
-    // in `error_cases` or in `always_succeeds_without_error_case`). If a new
-    // subcommand is added to `Command`, this test fails until its JSON contract
-    // is verified.
     let error_cases: Vec<(&str, Vec<&str>)> = vec![
         ("up", vec!["up", "--json", "--state-dir", &state]),
         (
@@ -592,8 +615,6 @@ fn every_cli_subcommand_is_covered_and_emits_standard_error_json_on_failure() {
                 "--json",
             ],
         ),
-        // `version`, `down`, and `logout` succeed cleanly offline; test parse
-        // errors with `--json` to verify they still emit standard ErrorObject.
         ("version", vec!["version", "--not-a-flag", "--json"]),
         ("down", vec!["down", "--not-a-flag", "--json"]),
         ("logout", vec!["logout", "--not-a-flag", "--json"]),
@@ -610,11 +631,11 @@ fn every_cli_subcommand_is_covered_and_emits_standard_error_json_on_failure() {
         .collect();
     assert_eq!(
         declared, covered,
-        "every CLI subcommand must be covered by json_contract.rs"
+        "every CLI subcommand must be covered by json_output.rs"
     );
 
     for (name, args) in error_cases {
         let (code, stdout, _stderr) = run_bin(&args);
-        assert_standard_error_object(name, code, &stdout);
+        assert_error_object(name, code, &stdout);
     }
 }

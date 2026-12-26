@@ -258,7 +258,7 @@ explained="$(explain "tcp:$SVC") $(explain "tcp:$FWD_AFTER")"
 if cli node_a host expose list | grep -qF "$line" \
     && cli node_a host services | grep -qF "$line" \
     && cli node_a host status | grep -qF "$line" \
-    && cli node_a host expose list --json | python3 -c 'import json,sys; sys.exit(not any(e.get("all") for e in json.load(sys.stdin)["expose"]))' \
+    && cli node_a host expose list --json | python3 -c 'import json,sys; sys.exit(not any(e.get("all") for e in json.load(sys.stdin)))' \
     && [ "$explained" = "True False" ]; then
     pass_step shown
 else

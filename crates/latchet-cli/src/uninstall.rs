@@ -996,7 +996,9 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
 
 fn emit_report(report: &UninstallReport, json_mode: bool) {
     if json_mode {
-        crate::cli::print_json(report);
+        if let Ok(text) = serde_json::to_string_pretty(report) {
+            println!("{text}");
+        }
         return;
     }
     print!("{}", render_report_text(report));

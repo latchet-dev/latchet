@@ -383,11 +383,7 @@ async fn running_daemon_exits_cleanly_on_panel_removal_and_clears_matching_state
         assert_eq!(added["already_exists"] == true, repeated, "{added}");
     }
     let listed = cli_json(&state_dir, &["expose"]);
-    assert_eq!(
-        listed["expose"].as_array().map(Vec::len),
-        Some(1),
-        "{listed}"
-    );
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
 
     // Simulate admin removing the node in the panel.
     let _ = tx.send(());
