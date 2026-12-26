@@ -195,14 +195,15 @@ pub struct UpArgs {
     /// Send this machine's traffic through an exit node, and keep doing so at
     /// the next start (Linux and macOS, needs TUN mode).
     ///
-    /// Same as latchet set exit-node on. Takes effect while an approved route through a router offers
-    /// 0.0.0.0/0 to this node. Only traffic that no more specific route of
-    /// this machine claims goes there: the local network, other VPNs and the
-    /// daemon's own connections keep their path. On Linux the daemon adds two
-    /// policy routing rules and its sockets get the mark of --bypass-mark, or
-    /// 0x4c54; on macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the device and
-    /// keeps the control plane, relays and peers on the original gateway. It
-    /// removes all of it when the route goes away or it stops. IPv4 only.
+    /// Same as latchet set exit-node on. Takes effect while an approved route
+    /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
+    /// more specific route of this machine claims goes there: the local
+    /// network, other VPNs and the daemon's own connections keep their path.
+    /// Exit routes carry IPv4. On Linux, other IPv6 traffic is blocked while
+    /// the exit node is on if the kernel supports IPv6 policy routing; on
+    /// macOS, IPv6 is not covered. Everything is removed when the route goes
+    /// away or the daemon stops. On Linux, change the daemon's socket mark
+    /// with --bypass-mark.
     #[arg(long, help_heading = "Access and networking")]
     pub exit_node: bool,
 
