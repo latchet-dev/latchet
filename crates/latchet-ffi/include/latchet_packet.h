@@ -18,7 +18,8 @@
  * interface. It must then keep the library's own sockets outside the tunnel:
  * there is no protect hook, so an Android app excludes itself with
  * addDisallowedApplication, and on iOS the node runs in the packet tunnel
- * provider (not verified on a device). The interface carries IPv4 only.
+ * provider (not verified on a device). The interface carries IPv4 and, when
+ * configured, the /48 overlay IPv6 prefix; exit routes are IPv4 only.
  *
  * The write callback runs on a library thread, one packet at a time; it must not
  * block and must not call latchet_packet_detach(). One node has at most one
@@ -68,7 +69,7 @@ int32_t latchet_packet_attach(latchet_node node, latchet_packet_write write_func
 /*
  * Feeds one inbound IP packet into the attached interface.
  *
- * The packet must be one whole IPv4 packet no longer than the interface MTU,
+ * The packet must be one whole IP packet no longer than the interface MTU,
  * exactly as the host's kernel handed it over. The bytes are copied before the
  * call returns. A full queue is reported as an error instead of growing without
  * bound; the packet is then the host's to drop.

@@ -67,10 +67,11 @@
 //!   library has not verified that on a device. A node in the containing app is
 //!   not excluded.
 //!
-//! The interface carries IPv4 only, and an exit route is IPv4 only. IPv6 keeps
-//! using the physical network unless the host also captures `::/0`; the stack
-//! rejects non-Latchet IPv6 packets it receives with ICMPv6 destination
-//! unreachable (administratively prohibited).
+//! The interface carries IPv4 and, when the network map provides an overlay
+//! IPv6 address, the `/48` overlay IPv6 prefix. Exit routes are IPv4 only.
+//! Public IPv6 keeps using the physical network unless the host also captures
+//! `::/0`; the stack rejects non-overlay IPv6 packets it receives with ICMPv6
+//! destination unreachable (administratively prohibited).
 //!
 //! A router refuses private addresses under an exit route, so the host should
 //! leave the local network's ranges outside the tunnel, while keeping every
@@ -91,7 +92,7 @@
 //! be at most [MTU] bytes; a longer one is refused instead of truncated.
 
 use std::ffi::{c_char, c_void};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,39 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
+
+/// Prefix length of the network's ULA overlay IPv6 subnet.
+const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// Derives the `/48` overlay IPv6 network address from a node's `0xfd...`
+/// overlay address.
+fn overlay_v6_network(address: Ipv6Addr) -> Option<Ipv6Addr> {
+    if address.octets()[0] != 0xfd {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    octets[..6].copy_from_slice(&address.octets()[..6]);
+    Some(Ipv6Addr::from(octets))
+}
+
+/// Builds the packet stack configuration for the chosen local block and
+/// initial network map.
+fn stack_config(block: LocalBlock, map: Option<&Netmap>) -> StackConfig {
+    let mut config = StackConfig::for_block(block);
+    config.mtu = MTU;
+    config.overlay_v6 = map
+        .and_then(|map| overlay_v6_network(map.self_node.ip6))
+        .map(|network| (network, OVERLAY_V6_PREFIX));
+    // Keep room for QUIC, the network map and the system extension itself.
+    #[cfg(feature = "packet-extension")]
+    {
+        config.max_connections = 64;
+        config.max_pending_handshakes = 16;
+        config.max_udp_associations = 32;
+        config.flow_channel_len = 2;
+    }
+    config
+}
 
 /// The C callback that receives one outbound IP packet.
 ///
@@ -770,16 +804,8 @@ fn start_interface(
 ) -> Result<(), FfiError> {
     let addresses = local_addresses(node)?;
     let LocalAddresses { block, seed } = addresses;
-    let mut config = StackConfig::for_block(block);
-    config.mtu = MTU;
-    // Keep room for QUIC, the network map and the system extension itself.
-    #[cfg(feature = "packet-extension")]
-    {
-        config.max_connections = 64;
-        config.max_pending_handshakes = 16;
-        config.max_udp_associations = 32;
-        config.flow_channel_len = 2;
-    }
+    let map = node.runtime_unstable().netmap();
+    let config = stack_config(block, map.as_deref());
     let stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
@@ -854,7 +880,7 @@ fn start_interface(
 
 /// Feeds one inbound IP packet into the attached interface.
 ///
-/// The packet must be one whole IPv4 packet no longer than the interface MTU,
+/// The packet must be one whole IP packet no longer than the interface MTU,
 /// exactly as the host's kernel handed it over. The bytes are copied before the
 /// call returns. A full queue is reported as an error instead of growing without
 /// bound; the packet is then the host's to drop.
@@ -880,7 +906,7 @@ pub unsafe extern "C" fn latchet_packet_input(
         if len == 0 || len > MTU {
             return Err(FfiError::argument(
                 format!("A packet must be between 1 and {MTU} bytes, not {len}."),
-                "Pass one whole IPv4 packet from the virtual interface, up to the interface MTU.",
+                "Pass one whole IP packet from the virtual interface, up to the interface MTU.",
             ));
         }
         if !state.accepts_input() {
@@ -1071,9 +1097,15 @@ fn packet_config(
     let mut domains = None;
     let mut suffix = String::new();
     let mut targets = Vec::new();
+    let mut address_v6 = None;
+    let mut overlay_v6 = None;
     if let Some(map) = map {
         suffix = map.network.suffix.clone();
         targets = ipv4_route_targets(map.self_node.routes_out.as_deref().unwrap_or_default());
+        if let Some(network) = overlay_v6_network(map.self_node.ip6) {
+            address_v6 = Some(map.self_node.ip6.to_string());
+            overlay_v6 = Some(format!("{network}/{OVERLAY_V6_PREFIX}"));
+        }
         // Hosts that route all DNS compare the entire JSON to decide whether
         // to rebuild the interface. Only split DNS needs per-zone changes.
         if let Some(dns) = live {
@@ -1100,6 +1132,10 @@ fn packet_config(
         exit: Option<ExitDocument>,
         #[serde(skip_serializing_if = "Option::is_none")]
         domains: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        address_v6: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        overlay_v6: Option<String>,
     }
     let document = PacketConfigDocument {
         address: block.self_addr().to_string(),
@@ -1113,6 +1149,8 @@ fn packet_config(
         domains,
         routes,
         exit: map.and_then(exit_document),
+        address_v6,
+        overlay_v6,
     };
     serde_json::to_string(&document)
         .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))
@@ -1362,15 +1400,50 @@ async fn dial_udp(
     }
 }
 
+/// Resolves an overlay IPv6 destination to the peer that owns it in the current
+/// network map.
+fn peer_for_v6(node: &Node, address: Ipv6Addr) -> Option<Target> {
+    let map = node.runtime_unstable().netmap()?;
+    map.peers
+        .iter()
+        .find(|peer| peer.ip6 == address)
+        .map(|peer| Target::from(latchet::NodeId::from_bytes(*peer.key.as_bytes())))
+}
+
+/// The error an unknown overlay IPv6 destination produces.
+fn unknown_v6_peer(address: Ipv6Addr) -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        format!("{address} is not the overlay IPv6 address of any peer in this network."),
+    )
+    .with_hint("Use the IPv6 address shown for a peer in your network.")
+}
+
+/// Opens the network stream behind one terminated IPv6 TCP connection.
+async fn dial_v6(node: &Node, address: Ipv6Addr, port: u16) -> Result<latchet::TcpStream, Error> {
+    let target = peer_for_v6(node, address).ok_or_else(|| unknown_v6_peer(address))?;
+    node.dial(target, port).await
+}
+
+/// Opens the network association behind one terminated IPv6 UDP flow.
+async fn dial_udp_v6(
+    node: &Node,
+    address: Ipv6Addr,
+    port: u16,
+) -> Result<latchet::UdpSocket, Error> {
+    let target = peer_for_v6(node, address).ok_or_else(|| unknown_v6_peer(address))?;
+    node.dial_udp(target, port).await
+}
+
 /// Serves one terminated TCP connection by copying it to a network stream.
 async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
     use tokio::io::AsyncWriteExt;
     let remote = flow.remote_addr();
-    let std::net::IpAddr::V4(peer) = remote.ip() else {
-        flow.abort();
-        return;
+    let result = match remote.ip() {
+        std::net::IpAddr::V4(peer) => dial(&node, &names, peer, remote.port()).await,
+        std::net::IpAddr::V6(peer) => dial_v6(&node, peer, remote.port()).await,
     };
-    match dial(&node, &names, peer, remote.port()).await {
+    match result {
         Ok(mut stream) => {
             let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
             let _ = stream.shutdown().await;
@@ -1384,10 +1457,11 @@ async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
 /// Serves one UDP flow by pumping it through one network association.
 async fn serve_udp(mut flow: UdpFlow, node: Arc<Node>, names: Names) {
     let remote = flow.remote_addr();
-    let std::net::IpAddr::V4(peer) = remote.ip() else {
-        return;
+    let result = match remote.ip() {
+        std::net::IpAddr::V4(peer) => dial_udp(&node, &names, peer, remote.port()).await,
+        std::net::IpAddr::V6(peer) => dial_udp_v6(&node, peer, remote.port()).await,
     };
-    let socket = match dial_udp(&node, &names, peer, remote.port()).await {
+    let socket = match result {
         Ok(socket) => socket,
         Err(_error) => {
             return;
@@ -1858,5 +1932,48 @@ mod tests {
         );
         routes.pop();
         assert_eq!(icmp_router(&routes, public, None), None);
+    }
+
+    #[test]
+    fn packet_config_and_stack_config_enable_overlay_v6() {
+        let (block, _, map) = latchet_tun::dns::block_fixture();
+        let expected_addr = map.self_node.ip6;
+        let expected_net = overlay_v6_network(expected_addr).expect("overlay /48 network");
+
+        let stack_cfg = stack_config(block, Some(&map));
+        assert_eq!(
+            stack_cfg.overlay_v6,
+            Some((expected_net, OVERLAY_V6_PREFIX))
+        );
+        assert!(Stack::new(stack_cfg).is_ok());
+
+        let config_json: serde_json::Value =
+            serde_json::from_str(&packet_config(block, Some(&map), None).expect("config"))
+                .expect("json");
+        assert_eq!(config_json["address"], block.self_addr().to_string());
+        assert_eq!(
+            config_json["routes"],
+            serde_json::json!([block.cidr().to_string()])
+        );
+        assert_eq!(config_json["address_v6"], expected_addr.to_string());
+        assert_eq!(
+            config_json["overlay_v6"],
+            format!("{expected_net}/{OVERLAY_V6_PREFIX}")
+        );
+
+        // Without a netmap, optional IPv6 fields are omitted and StackConfig stays IPv4-only.
+        let no_map_stack = stack_config(block, None);
+        assert_eq!(no_map_stack.overlay_v6, None);
+        let no_map_json: serde_json::Value =
+            serde_json::from_str(&packet_config(block, None, None).expect("config")).expect("json");
+        assert!(no_map_json.get("address_v6").is_none());
+        assert!(no_map_json.get("overlay_v6").is_none());
+
+        // Non-0xfd addresses never become an overlay_v6 prefix.
+        assert_eq!(
+            overlay_v6_network("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+            None
+        );
+        assert_eq!(overlay_v6_network(Ipv6Addr::UNSPECIFIED), None);
     }
 }
