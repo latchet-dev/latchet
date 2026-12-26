@@ -4,7 +4,7 @@
 #
 # Usage: scripts/crates-dry-run.sh [WORKDIR]
 #
-# Cargo 1.89 cannot run `cargo publish --dry-run` for a crate whose sibling
+# Cargo 1.91 cannot run `cargo publish --dry-run` for a crate whose sibling
 # dependencies are not on crates.io yet: it fails with "no matching package".
 # `cargo package` does the same packing and then builds the crate from its
 # tarball, which is what the dry run verifies, so each crate is packed with

@@ -90,7 +90,7 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 8520000,
+      "x86_64-unknown-linux-gnu": 8660000,
       "aarch64-unknown-linux-gnu": 6800000,
       "riscv64gc-unknown-linux-gnu": 6650000,
       "x86_64-unknown-linux-musl": 8390000,

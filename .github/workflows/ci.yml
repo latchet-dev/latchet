@@ -44,7 +44,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2" pytest
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
@@ -149,7 +149,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -180,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Swift comes with the runner image.
       - run: swift --version
@@ -198,8 +198,8 @@ jobs:
       - name: Build musllinux_1_2 x86_64 wheel
         run: |
           set -euo pipefail
-          docker run --rm -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
-            rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+          docker run --rm -e RUSTUP_TOOLCHAIN=1.91.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
+            rust:1.91-alpine@sha256:45c1c35cd364b8055e9e86f8ecd3e8c874b2dcb658d8a4f94b5d111aa0d651a2 \
             sh -c 'set -euo pipefail; apk add --no-cache -q bash musl-dev gcc python3 py3-pip patchelf; python3 -m venv /tmp/build-venv; /tmp/build-venv/bin/pip install --no-cache-dir -q "maturin>=1.16,<2"; PATH="/tmp/build-venv/bin:$PATH" bash build.sh --target x86_64-unknown-linux-musl --out-dir dist-musl --compatibility musllinux_1_2'
           sudo chown -R "$(id -u):$(id -g)" bindings/python/dist-musl
           ls -1 bindings/python/dist-musl | grep -Eq -- '-cp39-abi3-musllinux_1_2_x86_64\.whl$'
@@ -215,7 +215,7 @@ jobs:
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: clippy
           targets: aarch64-pc-windows-msvc
@@ -427,7 +427,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Measure current SDK sizes & crate attribution
         run: |

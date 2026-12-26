@@ -195,7 +195,7 @@ build_for() {
     local host_triple
     host_triple="$(rustc -vV | sed -n 's/^host: //p')"
     if [[ "$host_triple" != *-linux-musl ]]; then
-      echo "build.sh: $eff_target requires a musl host (for example rust:1.89-alpine) to build a musllinux wheel" >&2
+      echo "build.sh: $eff_target requires a musl host (for example rust:1.91-alpine) to build a musllinux wheel" >&2
       return 1
     fi
     # musl links statically by default, which cannot produce a Python cdylib;

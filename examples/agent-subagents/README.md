@@ -33,7 +33,7 @@ plane.
 
 ## Run
 
-You need Rust 1.89 or newer and a control server you run yourself (see
+You need Rust 1.91 or newer and a control server you run yourself (see
 [Operating the control server](../../docs/operator/server.md)). From a clone of
 the repository, build the two programs:
 

@@ -31,10 +31,10 @@ permissions:
   contents: read
 
 env:
-  # Every job installs 1.89.0 itself. Naming it here stops rustup from also
+  # Every job installs 1.91.0 itself. Naming it here stops rustup from also
   # installing the rust-toolchain.toml components (rustfmt, clippy) on the first
   # cargo call, which collides with the ones some runner images ship.
-  RUSTUP_TOOLCHAIN: "1.89.0"
+  RUSTUP_TOOLCHAIN: "1.91.0"
 
 jobs:
   # Publishing the Go module of an earlier tag builds nothing: without these
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - name: Check version consistency
         run: python3 scripts/check-versions.py
       - name: Package crates in dependency order and audit
@@ -106,7 +106,7 @@ jobs:
     runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         if: "!endsWith(matrix.target, '-linux-musl')"
         with:
           targets: ${{ matrix.target }}
@@ -136,14 +136,14 @@ jobs:
         # file also asks for clippy and rustfmt, and adding them on the Arm
         # Linux runner collides with its preinstalled cargo-clippy.
         env:
-          RUSTUP_TOOLCHAIN: "1.89.0"
+          RUSTUP_TOOLCHAIN: "1.91.0"
         run: |
           set -euo pipefail
           if [[ "${{ matrix.target }}" == *-linux-musl ]]; then
             # Build musllinux wheels natively inside Alpine so the extension links
             # against musl (not glibc) and loads on bare Alpine without libgcc.
-            docker run --rm -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
-              rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+            docker run --rm -e RUSTUP_TOOLCHAIN=1.91.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
+              rust:1.91-alpine@sha256:45c1c35cd364b8055e9e86f8ecd3e8c874b2dcb658d8a4f94b5d111aa0d651a2 \
               sh -c 'set -euo pipefail; apk add --no-cache -q bash musl-dev gcc python3 py3-pip patchelf; python3 -m venv /tmp/build-venv; /tmp/build-venv/bin/pip install --no-cache-dir -q "maturin==1.17.0"; PATH="/tmp/build-venv/bin:$PATH" bash build.sh --target "$1" --out-dir dist/python --compatibility "$2"' \
               -- "${{ matrix.target }}" "${{ matrix.manylinux }}"
             sudo chown -R "$(id -u):$(id -g)" bindings/python/dist
@@ -238,7 +238,7 @@ jobs:
     runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -261,7 +261,7 @@ jobs:
             # A musl addon must link against musl itself; on a glibc runner the
             # result loads glibc's dynamic linker and fails on Alpine.
             docker run --rm -v "$PWD:/work" -w /work/bindings/node \
-              rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+              rust:1.91-alpine@sha256:45c1c35cd364b8055e9e86f8ecd3e8c874b2dcb658d8a4f94b5d111aa0d651a2 \
               sh -c "apk add -q bash musl-dev && bash build.sh --target x86_64-unknown-linux-musl"
             sudo chown -R "$(id -u):$(id -g)" bindings/node
           else
@@ -332,7 +332,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           targets: ${{ matrix.target }}
       - name: Cross C toolchain for riscv64
@@ -376,7 +376,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Build both archives
@@ -695,7 +695,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       # The script takes a fresh trusted-publishing token for each crate: one
       # token lasts 30 minutes, less than the crates.io rate-limit waits.
       - name: Publish crates in dependency order

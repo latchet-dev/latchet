@@ -9,7 +9,7 @@
 # by setting LATCHET_ACCEPT_ANDROID_LICENSES=yes.
 #
 # Built by the Kotlin SDK lab scenario; nothing is published.
-FROM rust:1.89.0-bookworm AS rust
+FROM rust:1.91.0-bookworm AS rust
 FROM debian:bookworm-slim
 
 ARG GRADLE_VERSION=8.10.2
