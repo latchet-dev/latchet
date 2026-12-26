@@ -1312,7 +1312,7 @@ async fn run(
                         }
                     }
                 }
-                match server.reap() {
+                match server.reap_async().await {
                     Ok(0) => {}
                     Ok(changes) => info!(changes, "reaped nodes"),
                     Err(error) => warn!(code = %error.code, "reaping failed"),
@@ -1320,7 +1320,7 @@ async fn run(
             }
             _ = peer_refresh.tick() => server.reconcile_peer_relays(true),
             _ = ticket_refresh.tick() => {
-                if let Err(error) = server.refresh_maps() {
+                if let Err(error) = server.refresh_maps_async().await {
                     warn!(code = %error.code, "relay ticket refresh failed");
                 }
             }

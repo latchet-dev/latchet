@@ -139,7 +139,7 @@ impl Harness {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let _ = reaper_server.reap();
+                        let _ = reaper_server.reap_async().await;
                     }
                     _ = reaper_shutdown.changed() => break,
                 }

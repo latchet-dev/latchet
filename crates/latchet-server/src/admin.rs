@@ -167,7 +167,7 @@ async fn handle_connection(server: Arc<Server>, mut stream: UnixStream) -> io::R
 }
 
 /// Handles one admin request object.
-async fn dispatch_request(server: &Server, request: Value, operator_uid: u32) -> Value {
+async fn dispatch_request(server: &Arc<Server>, request: Value, operator_uid: u32) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(0, ErrorObject::from_code(ErrorCode::InvalidRequest));
     };
@@ -191,9 +191,19 @@ fn error_response(id: u64, error: ErrorObject) -> Value {
     serde_json::json!({ "id": id, "error": error })
 }
 
+async fn run_blocking<F>(server: &Arc<Server>, work: F) -> Result<Value, ErrorObject>
+where
+    F: FnOnce(&Server) -> Result<Value, ErrorObject> + Send + 'static,
+{
+    let server = Arc::clone(server);
+    tokio::task::spawn_blocking(move || crate::state::run_blocking_dispatch(|| work(&server)))
+        .await
+        .map_err(|_| internal())?
+}
+
 /// Executes one admin command.
 async fn dispatch(
-    server: &Server,
+    server: &Arc<Server>,
     command: &str,
     params: Value,
     operator_uid: u32,
@@ -203,44 +213,81 @@ async fn dispatch(
         "stats" => stats(server),
         "events.export" => events_export(server, params),
         "lock.status" => lock_status(server, params),
-        "key.create" => key_create(server, params),
+        "key.create" => run_blocking(server, move |server| key_create(server, params)).await,
         "key.list" => key_list(server, params),
-        "key.revoke" => key_revoke(server, params),
+        "key.revoke" => run_blocking(server, move |server| key_revoke(server, params)).await,
         "node.list" => node_list(server, params),
-        "node.remove" => node_remove(server, params, false),
-        "node.expire" => node_remove(server, params, true),
-        "node.tags" => node_tags(server, params, operator_uid),
-        "node.peer_relay" => node_peer_relay(server, params),
+        "node.remove" => {
+            run_blocking(server, move |server| node_remove(server, params, false)).await
+        }
+        "node.expire" => {
+            run_blocking(server, move |server| node_remove(server, params, true)).await
+        }
+        "node.tags" => {
+            run_blocking(server, move |server| {
+                node_tags(server, params, operator_uid)
+            })
+            .await
+        }
+        "node.peer_relay" => {
+            run_blocking(server, move |server| node_peer_relay(server, params)).await
+        }
         "route.list" => route_list(server),
         "policy.show" => policy_show(server, params),
         "policy.check" => policy_check(server, params),
         "policy.explain" => policy_explain(server, params),
         "policy.suggest" => policy_suggest(server, params),
-        "policy.propose" => policy_propose(server, params),
+        "policy.propose" => {
+            run_blocking(server, move |server| policy_propose(server, params)).await
+        }
         "policy.proposals" => policy_proposals(server, params),
         "policy.diff" => policy_diff(server, params),
         "policy.signable" => policy_signable(server, params),
-        "policy.apply" => policy_apply(server, params, operator_uid),
-        "policy.reject" => policy_reject(server, params),
+        "policy.apply" => {
+            run_blocking(server, move |server| {
+                policy_apply(server, params, operator_uid)
+            })
+            .await
+        }
+        "policy.reject" => run_blocking(server, move |server| policy_reject(server, params)).await,
         "requests.list" => requests_list(server, params),
-        "requests.approve" => requests_approve(server, params, operator_uid),
-        "requests.deny" => requests_deny(server, params, operator_uid),
+        "requests.approve" => {
+            run_blocking(server, move |server| {
+                requests_approve(server, params, operator_uid)
+            })
+            .await
+        }
+        "requests.deny" => {
+            run_blocking(server, move |server| {
+                requests_deny(server, params, operator_uid)
+            })
+            .await
+        }
         "audit.key" => audit_key(server),
-        "audit.export" => audit_export(server, params),
-        "cross-org.record" => cross_org_record(server, params, operator_uid),
+        "audit.export" => run_blocking(server, move |server| audit_export(server, params)).await,
+        "cross-org.record" => {
+            run_blocking(server, move |server| {
+                cross_org_record(server, params, operator_uid)
+            })
+            .await
+        }
         "cross-org.list" => cross_org_list(server),
-        "backup" => backup(server, params),
+        "backup" => run_blocking(server, move |server| backup(server, params)).await,
         "endpoint.list" => endpoint_list(server, params),
-        "server-key.rotate" => server_key_rotate(server, params),
+        "server-key.rotate" => {
+            run_blocking(server, move |server| server_key_rotate(server, params)).await
+        }
         "relay.add" => relay_add(server, params).await,
-        "relay.remove" => relay_remove(server, params),
+        "relay.remove" => run_blocking(server, move |server| relay_remove(server, params)).await,
         "relay.list" => relay_list(server, params),
-        "relay.peer_relay" => relay_peer_relay(server, params),
-        "name.add" => name_add(server, params),
-        "name.remove" => name_remove(server, params),
+        "relay.peer_relay" => {
+            run_blocking(server, move |server| relay_peer_relay(server, params)).await
+        }
+        "name.add" => run_blocking(server, move |server| name_add(server, params)).await,
+        "name.remove" => run_blocking(server, move |server| name_remove(server, params)).await,
         "name.list" => name_list(server),
         "suffix.show" => Ok(serde_json::json!({ "suffix": server.suffix() })),
-        "suffix.set" => suffix_set(server, params),
+        "suffix.set" => run_blocking(server, move |server| suffix_set(server, params)).await,
         other => Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
             format!("There is no admin command named {other}."),
@@ -1257,7 +1304,7 @@ fn default_region() -> String {
     "default".to_owned()
 }
 
-async fn relay_add(server: &Server, params: Value) -> Result<Value, ErrorObject> {
+async fn relay_add(server: &Arc<Server>, params: Value) -> Result<Value, ErrorObject> {
     let params: RelayAddParams = decode(params)?;
     let id = RelayId::parse(&params.id).map_err(|error| {
         ErrorObject::new(
@@ -1281,12 +1328,16 @@ async fn relay_add(server: &Server, params: Value) -> Result<Value, ErrorObject>
         region: params.region,
         shared: false,
     };
-    if params.replace {
-        server.replace_relay(relay)?;
-    } else {
-        server.add_relay(relay)?;
-    }
-    Ok(serde_json::json!({ "id": id, "added": true }))
+    let replace = params.replace;
+    run_blocking(server, move |server| {
+        if replace {
+            server.replace_relay(relay)?;
+        } else {
+            server.add_relay(relay)?;
+        }
+        Ok(serde_json::json!({ "id": id, "added": true }))
+    })
+    .await
 }
 
 async fn relay_endpoints(addresses: &[String]) -> Result<Vec<EndpointAddr>, ErrorObject> {
