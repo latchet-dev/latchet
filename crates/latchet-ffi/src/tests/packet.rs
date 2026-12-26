@@ -1,0 +1,1678 @@
+use super::test_support::{
+    ipv4, open_tcp_flow_with_data, tcp_packet_with_payload, udp_packet, wait_for_map_version,
+    PacketTestEnv, RouterBehavior,
+};
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc as sync_mpsc;
+use std::time::Duration;
+
+#[test]
+fn names_from_another_network_get_no_address() {
+    let (_, _, mut map) = latchet_tun::dns::block_fixture();
+    assert_eq!(
+        peer_names(&map),
+        ["db.latchet.internal", "web.latchet.internal"]
+    );
+    map.peers[0].shared = true;
+    assert_eq!(peer_names(&map), ["web.latchet.internal"]);
+}
+
+/// Registers an attached interface whose one task behaves like the packet
+/// loop: it runs `body` over and over, the way the loop calls the write
+/// callback, and can only be stopped between two runs.
+fn attached_with(body: impl Fn() + Send + 'static) -> (LatchetPacket, Arc<PacketState>) {
+    attached_with_node(u64::MAX - 1, body)
+}
+
+fn attached_with_node(
+    node_handle: u64,
+    body: impl Fn() + Send + 'static,
+) -> (LatchetPacket, Arc<PacketState>) {
+    let runtime = runtime().expect("the runtime starts");
+    let (inbound, _receiver) = mpsc::channel(1);
+    let state = Arc::new(PacketState::reserved(inbound, node_handle, None));
+    let started = state.start(|| {
+        vec![runtime.spawn(async move {
+            loop {
+                body();
+                tokio::task::yield_now().await;
+            }
+        })]
+    });
+    assert!(started);
+    let identifier = registry().insert(Entry::Packet(Arc::clone(&state)));
+    (LatchetPacket::from_raw(identifier), state)
+}
+
+fn detach(handle: LatchetPacket) -> i32 {
+    // SAFETY: the handle is a value from the registry or an invalid one,
+    // and a null out_error is allowed.
+    unsafe { latchet_packet_detach(handle, std::ptr::null_mut()) }
+}
+
+/// Detach releases the registry lock before it stops the packet loop. A
+/// callback that calls latchet_packet_input needs the registry, and a
+/// detach that held it while waiting for the loop would deadlock the two
+/// against each other.
+#[test]
+fn detach_does_not_deadlock_when_a_callback_reaches_the_registry() {
+    let (handle, _state) = attached_with(|| {
+        // Exactly what latchet_packet_input does from a callback.
+        let _ = registry().packet(u64::MAX);
+    });
+    // Let the task reach the registry once, so the race below is about the
+    // lock and not about who runs first.
+    std::thread::sleep(Duration::from_millis(50));
+    let (sender, receiver) = sync_mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(detach(handle));
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(3)),
+        Ok(crate::error::STATUS_OK),
+        "detach deadlocked while a callback reached the registry"
+    );
+    // SAFETY: the handle was just detached, and an invalid handle is refused
+    // before the packet bytes are read.
+    let status =
+        unsafe { latchet_packet_input(handle, [0u8; 20].as_ptr(), 20, std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+}
+
+/// Two threads detach the same interface while its callback is still
+/// running. The second one used to find the handle already removed and
+/// return at once, so its caller could free the callback's context while
+/// the first detach was still waiting for the callback to return. Both
+/// must return only after the callback has ended.
+#[test]
+fn a_concurrent_detach_waits_until_the_callback_has_ended() {
+    let in_callback = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let callback_ended = Arc::new(AtomicBool::new(false));
+    let (handle, state) = {
+        let in_callback = Arc::clone(&in_callback);
+        let release = Arc::clone(&release);
+        let callback_ended = Arc::clone(&callback_ended);
+        attached_with(move || {
+            // A callback that takes a while, as a host's write can.
+            in_callback.store(true, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            callback_ended.store(true, Ordering::SeqCst);
+        })
+    };
+    while !in_callback.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let returned = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let returned = Arc::clone(&returned);
+            let callback_ended = Arc::clone(&callback_ended);
+            std::thread::spawn(move || {
+                let status = detach(handle);
+                // What the caller is allowed to assume the moment detach
+                // returns: the callback is over.
+                let ended = callback_ended.load(Ordering::SeqCst);
+                returned.fetch_add(1, Ordering::SeqCst);
+                (status, ended)
+            })
+        })
+        .collect();
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        returned.load(Ordering::SeqCst),
+        0,
+        "a detach returned while the callback was still running"
+    );
+    // The interface is detaching: it takes no input, and the node still
+    // counts as having an interface.
+    assert!(!state.accepts_input());
+    assert!(registry().packet_for(u64::MAX - 1).is_some());
+
+    release.store(true, Ordering::SeqCst);
+    for thread in threads {
+        let (status, ended) = thread.join().expect("the detach thread");
+        assert_eq!(status, crate::error::STATUS_OK);
+        assert!(ended, "detach returned before the callback had ended");
+    }
+    assert!(registry().packet_for(u64::MAX - 1).is_none());
+    // A detach after the end is a no-op that still reports success.
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
+
+/// An interface whose slot is reserved but whose loop never started (the
+/// attach lost a race or failed) starts nothing later: once it has been
+/// detached, a late start is refused, so no callback can run for it.
+#[test]
+fn a_reserved_interface_that_was_detached_never_starts() {
+    let (inbound, _receiver) = mpsc::channel(1);
+    let state = PacketState::reserved(inbound, u64::MAX - 2, None);
+    assert!(!state.accepts_input());
+    state.detach().expect("detach");
+    let spawned = AtomicBool::new(false);
+    let started = state.start(|| {
+        spawned.store(true, Ordering::SeqCst);
+        Vec::new()
+    });
+    assert!(!started);
+    assert!(!spawned.load(Ordering::SeqCst));
+}
+
+/// Detach waits for the runtime's threads, so calling it from one of them
+/// (which is where the write callback runs) is refused instead of blocking
+/// the thread on itself.
+#[test]
+fn detach_from_a_runtime_thread_is_refused() {
+    let (handle, state) = attached_with(|| {});
+    let runtime = runtime().expect("the runtime starts");
+    let status = runtime.block_on(async move {
+        tokio::spawn(async move { detach(handle) })
+            .await
+            .expect("the task")
+    });
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+    assert!(state.accepts_input(), "the interface stays attached");
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
+
+fn names_for(block: LocalBlock, peers: &[&str]) -> Names {
+    let mut pinned = PinnedNames::new(block, [7; 16]);
+    pinned.sync(peers.iter().copied());
+    Names {
+        block,
+        mapping: Arc::new(MappingTable::new(block.dynamic(), 8, 60_000)),
+        pinned: Arc::new(Mutex::new(pinned)),
+        writer: None,
+    }
+}
+
+#[test]
+fn publishing_a_new_zone_also_changes_the_live_answerer() {
+    let (block, _, mut map) = latchet_tun::dns::block_fixture();
+    let custom = map.names.take();
+    let mut dns = LiveDns {
+        responder: Arc::new(Mutex::new(Responder::for_block(block, 8, 60_000))),
+        names: names_for(block, &[]),
+        version: 0,
+    };
+    let before = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+    assert!(!lock_responder(&dns.responder).owns("api.example.com"));
+    map.version += 1;
+    map.names = custom;
+    let after = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+    if cfg!(feature = "packet-extension") {
+        assert_ne!(before, after);
+    } else {
+        assert_eq!(before, after);
+    }
+    let resolver = lock_responder(&dns.responder);
+    assert!(resolver.owns("api.example.com"));
+    assert!(!resolver.owns("other.api.example.com"));
+}
+
+/// The host routes the one local block and the routed targets. A peer adds
+/// no route, so a phone with many peers still installs a handful of routes
+/// and takes nothing else from the other apps and tunnels on the device.
+#[test]
+fn the_config_carries_one_block_route_and_no_peer_routes() {
+    let block = LocalBlock::candidates()[0];
+    let routes = config_routes(
+        block,
+        &[
+            (Ipv4Addr::new(198, 51, 100, 0), 24),
+            (Ipv4Addr::UNSPECIFIED, 0),
+        ],
+    );
+    assert_eq!(routes, ["100.127.0.0/16", "198.51.100.0/24"]);
+    assert_eq!(config_routes(block, &[]), ["100.127.0.0/16"]);
+}
+
+/// Carriers hand out addresses in 100.64.0.0/10 to phones, so the first
+/// candidate inside that range is skipped; the tunnel's own address on the
+/// device does not count against its block.
+#[test]
+fn a_cellular_cgnat_address_moves_the_tunnel_off_100_127() {
+    let candidates = LocalBlock::candidates();
+    let wifi = ("en0".to_owned(), Ipv4Addr::new(192, 168, 1, 20));
+    let facts = host_facts(std::slice::from_ref(&wifi), &[]);
+    assert_eq!(pick_block(None, &facts).expect("block"), candidates[0]);
+
+    let cellular = ("pdp_ip0".to_owned(), Ipv4Addr::new(100, 80, 3, 9));
+    let facts = host_facts(&[wifi.clone(), cellular], &[]);
+    assert_eq!(pick_block(None, &facts).expect("block"), candidates[1]);
+
+    // A block stored while the phone was on wifi gives way to a new one.
+    let stored = Some(candidates[0].network());
+    let cellular = ("pdp_ip0".to_owned(), Ipv4Addr::new(100, 80, 3, 9));
+    let facts = host_facts(&[cellular], &[]);
+    assert_eq!(pick_block(stored, &facts).expect("block"), candidates[1]);
+
+    // The address the host configured on the tunnel itself is not a rival.
+    let own = ("utun4".to_owned(), candidates[0].self_addr());
+    let facts = host_facts(&[wifi, own], &[]);
+    assert_eq!(pick_block(stored, &facts).expect("block"), candidates[0]);
+
+    // A routed target that overlaps a candidate moves the tunnel as well.
+    let facts = host_facts(&[], &[(Ipv4Addr::new(198, 19, 4, 0), 24)]);
+    assert_eq!(pick_block(None, &facts).expect("block"), candidates[0]);
+    let facts = host_facts(&[], &[(Ipv4Addr::new(100, 127, 4, 0), 24)]);
+    assert_eq!(pick_block(None, &facts).expect("block"), candidates[1]);
+}
+
+/// An address inside the block resolves through the pinned table by name;
+/// one the table never handed out is refused instead of being dialled as a
+/// literal address, and an address outside the block is a routed target.
+#[test]
+fn a_dial_target_inside_the_block_must_be_a_pinned_name() {
+    let block = LocalBlock::candidates()[0];
+    let names = names_for(block, &["db.corp.test"]);
+    let pinned = names
+        .pinned
+        .lock()
+        .unwrap()
+        .address_of("db.corp.test")
+        .expect("pinned address");
+    assert!(block.pinned().contains(pinned));
+    assert_eq!(
+        names.destination(pinned, 0).expect("a node"),
+        Destination::Node("db.corp.test".to_owned())
+    );
+    let unpinned = Ipv4Addr::from(u32::from(block.pinned().network()) + 20_000);
+    assert!(names.destination(unpinned, 0).is_err());
+    assert!(names.destination(block.self_addr(), 0).is_err());
+    assert_eq!(
+        names
+            .destination(Ipv4Addr::new(10, 20, 0, 6), 0)
+            .expect("outside"),
+        Destination::Outside
+    );
+    let mapped = names.mapping.bind("http.corp.internal", 0).expect("mapped");
+    assert_eq!(
+        names.destination(mapped, 0).expect("mapped"),
+        Destination::Mapped("http.corp.internal".to_owned())
+    );
+}
+
+/// While an interface is attached the configuration describes its block,
+/// whatever a new choice would give now (a phone that moved to a carrier
+/// network would choose another one); the choice is made only without an
+/// interface, and again after detach.
+#[test]
+fn the_config_keeps_the_attached_block() {
+    let node_handle = u64::MAX - 3;
+    let candidates = LocalBlock::candidates();
+    let attached = LocalAddresses {
+        block: candidates[0],
+        seed: [1; 16],
+    };
+    let moved = LocalAddresses {
+        block: candidates[1],
+        seed: [1; 16],
+    };
+    assert_eq!(
+        config_block(node_handle, || Ok(moved)).expect("chosen"),
+        candidates[1]
+    );
+    let (inbound, _receiver) = mpsc::channel(1);
+    let state = Arc::new(PacketState::reserved(inbound, node_handle, None));
+    state.set_addresses(attached);
+    let identifier = registry().insert(Entry::Packet(Arc::clone(&state)));
+    for _ in 0..2 {
+        let block = config_block(node_handle, || -> Result<LocalAddresses, FfiError> {
+            panic!("an attached interface must not choose again")
+        })
+        .expect("attached");
+        assert_eq!(block, candidates[0]);
+    }
+    state.detach().expect("detach");
+    drop(registry().take_packet(identifier));
+    assert_eq!(
+        config_block(node_handle, || Ok(moved)).expect("chosen"),
+        candidates[1]
+    );
+}
+
+fn exit_map() -> (LocalBlock, Netmap) {
+    let (block, _, mut map) = latchet_tun::dns::block_fixture();
+    let route = |name: &str, via: u8, target: &str, ports: &str| {
+        let via = format!("{via:02x}").repeat(32);
+        let text = format!(
+            r#"{{"name":"{name}","via":"{via}","targets":["{target}"],"ports":[{ports}]}}"#
+        );
+        latchet_proto::json::from_slice::<RouteOut>(text.as_bytes()).expect("route")
+    };
+    map.self_node.routes_out = Some(vec![
+        route("lan", 3, "10.20.0.0/24", r#""tcp:22","icmp""#),
+        route("out", 2, "0.0.0.0/0", r#""tcp:443","udp:53","icmp""#),
+    ]);
+    (block, map)
+}
+
+/// The exit route is reported by router name and changes no route: a host
+/// that does not know the field captures exactly what it did before.
+#[test]
+fn an_approved_exit_route_is_offered_and_not_installed() {
+    let (block, mut map) = exit_map();
+    let read = |map: &Netmap| -> serde_json::Value {
+        serde_json::from_str(&packet_config(block, Some(map), None).expect("config")).expect("json")
+    };
+    let config = read(&map);
+    assert_eq!(config["exit"], serde_json::json!({"via": ["db"]}));
+    assert_eq!(
+        config["routes"],
+        serde_json::json!([block.cidr().to_string(), "10.20.0.0/24"])
+    );
+    map.self_node.routes_out.as_mut().expect("routes").pop();
+    assert_eq!(read(&map)["exit"], serde_json::Value::Null);
+}
+
+/// With the default route on the interface, what a phone sends to public
+/// addresses leaves the stack as flows and echo requests for the exit
+/// router. Nothing is answered locally except names.
+#[tokio::test]
+async fn public_packets_are_handed_on_for_routing() {
+    let (block, _) = exit_map();
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let mut written = Vec::new();
+
+    let udp = [0x9c, 0x40, 0, 53, 0, 9, 0, 0, 1];
+    stack.ingest(&ipv4(17, public, app, &udp), 0);
+    let flow = stack.take_udp_flow().expect("a UDP flow");
+    assert_eq!(flow.remote_addr(), std::net::SocketAddr::from((public, 53)));
+    let names = names_for(block, &[]);
+    assert_eq!(
+        names.destination(public, 0).expect("outside"),
+        Destination::Outside
+    );
+
+    // Type 8, code 0, identifier 7, sequence 9.
+    let echo = [8, 0, 0, 0, 0, 7, 0, 9, 42];
+    stack.ingest(&ipv4(1, public, app, &echo), 0);
+    stack.poll(1, &mut |packet| written.push(packet.to_vec()));
+    assert!(written.is_empty(), "a public address was answered locally");
+    let (destination, _, request) = stack.take_icmp_event().expect("an echo request");
+    assert_eq!(destination, std::net::IpAddr::V4(public));
+    assert_eq!(echo_request(&request), Some((7, 9, &[42u8][..])));
+
+    // The interface's own address is still answered in the stack.
+    stack.ingest(&ipv4(1, app, app, &echo), 2);
+    stack.poll(3, &mut |packet| written.push(packet.to_vec()));
+    assert_eq!(written.len(), 1);
+    assert!(stack.take_icmp_event().is_none());
+}
+
+#[test]
+fn public_echo_goes_to_the_exit_router_only_when_the_route_allows_it() {
+    let (_, mut map) = exit_map();
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let mut routes = map.self_node.routes_out.take().expect("routes");
+    assert_eq!(icmp_router(&routes, public, None), Some(routes[1].via));
+    // Private addresses are not reachable through an exit route.
+    assert_eq!(
+        icmp_router(&routes, Ipv4Addr::new(192, 168, 1, 1), None),
+        None
+    );
+    routes.pop();
+    assert_eq!(icmp_router(&routes, public, None), None);
+}
+
+#[test]
+fn set_exit_updates_and_clears_pinned_router() {
+    let (handle, state) = attached_with_node(u64::MAX - 10, || {});
+    let _keep_alive = state.pinned_exit.subscribe();
+    assert_eq!(state.pinned_exit(), None);
+
+    let key = ProtoNodeId::from_bytes([0xab; 32]);
+    let router = std::ffi::CString::new(key.to_hex()).expect("cstr");
+    // SAFETY: handle is attached and router is a valid NUL-terminated string.
+    let status = unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_OK);
+    assert_eq!(state.pinned_exit(), Some(key));
+
+    // Empty string clears the pin back to automatic selection.
+    let empty = std::ffi::CString::new("").expect("cstr");
+    // SAFETY: handle is attached and empty is a valid NUL-terminated string.
+    let status = unsafe { latchet_packet_set_exit(handle, empty.as_ptr(), std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_OK);
+    assert_eq!(state.pinned_exit(), None);
+
+    // Setting again, then clearing with NULL.
+    // SAFETY: handle is attached and router is a valid NUL-terminated string.
+    let status = unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_OK);
+    assert_eq!(state.pinned_exit(), Some(key));
+    // SAFETY: handle is attached and NULL is explicitly allowed to clear the pin.
+    let status = unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_OK);
+    assert_eq!(state.pinned_exit(), None);
+
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+    // Detached handle is rejected.
+    // SAFETY: invalid/detached handle is rejected before dereferencing router.
+    let status = unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+}
+
+#[test]
+fn decide_outside_route_matches_protocol_port_and_node_key() {
+    let (_, mut map) = exit_map();
+    let primary_key = map
+        .peers
+        .iter()
+        .find(|p| p.name.as_str() == "db")
+        .expect("db")
+        .key;
+    let standby_key = map
+        .peers
+        .iter()
+        .find(|p| p.name.as_str() == "web")
+        .expect("web")
+        .key;
+    let primary = primary_key.to_hex();
+    let standby = standby_key.to_hex();
+    let multi_exit: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"out","via":"{primary}","standby":["{standby}"],"targets":["0.0.0.0/0"],"ports":["tcp:80","tcp:443","udp:53","icmp"]}}"#
+        )
+        .as_bytes(),
+    )
+    .expect("exit route");
+    let specific_host: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"host","via":"{primary}","targets":["93.184.216.34"],"ports":["tcp:443"]}}"#
+        )
+        .as_bytes(),
+    )
+    .expect("host route");
+    let lan = map.self_node.routes_out.as_ref().expect("routes")[0].clone();
+    let routes = vec![lan, specific_host, multi_exit];
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let lan_ip = Ipv4Addr::new(10, 20, 0, 5);
+    let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+    // Auto mode (no pin) uses Auto { is_exit: true } for default-route destinations
+    // and Auto { is_exit: false } for narrower routes (preserving main's dial calls).
+    assert_eq!(
+        decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), None),
+        Some(OutsideRoute::Auto { is_exit: true })
+    );
+    assert_eq!(
+        decide_outside_route(Some(&map), &routes, host_ip, FlowKind::Tcp(443), None),
+        Some(OutsideRoute::Auto { is_exit: false })
+    );
+    assert_eq!(
+        decide_outside_route(Some(&map), &routes, host_ip, FlowKind::Tcp(80), None),
+        Some(OutsideRoute::Auto { is_exit: true })
+    );
+
+    // Pinning standby by node key selects it for default-route traffic.
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            public,
+            FlowKind::Tcp(443),
+            Some(standby_key)
+        ),
+        Some(OutsideRoute::ExitPinned(standby_key))
+    );
+
+    // Narrower host route matches tcp:443 ONLY and carries only its own router
+    // (never the default route's standby).
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            host_ip,
+            FlowKind::Tcp(443),
+            Some(standby_key)
+        ),
+        Some(OutsideRoute::Specific(vec![primary_key]))
+    );
+    // Same host on port 80, UDP 53, or ICMP is NOT allowed by the host route,
+    // so it uses the chosen exit router instead of falling back to automatic selection.
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            host_ip,
+            FlowKind::Tcp(80),
+            Some(standby_key)
+        ),
+        Some(OutsideRoute::ExitPinned(standby_key))
+    );
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            host_ip,
+            FlowKind::Udp(53),
+            Some(standby_key)
+        ),
+        Some(OutsideRoute::ExitPinned(standby_key))
+    );
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            host_ip,
+            FlowKind::Icmp,
+            Some(standby_key)
+        ),
+        Some(OutsideRoute::ExitPinned(standby_key))
+    );
+
+    // Narrower LAN route for tcp:22 skips the chosen exit; disallowed port on LAN fails closed.
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            lan_ip,
+            FlowKind::Tcp(22),
+            Some(primary_key)
+        ),
+        Some(OutsideRoute::Specific(vec![standby_key]))
+    );
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            lan_ip,
+            FlowKind::Tcp(443),
+            Some(primary_key)
+        ),
+        None
+    );
+
+    // Unknown node key blocks default-route traffic while narrower routes still work.
+    let unknown_key = ProtoNodeId::from_bytes([0xee; 32]);
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            public,
+            FlowKind::Tcp(443),
+            Some(unknown_key)
+        ),
+        None
+    );
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            host_ip,
+            FlowKind::Tcp(443),
+            Some(unknown_key)
+        ),
+        Some(OutsideRoute::Specific(vec![primary_key]))
+    );
+
+    // Offline chosen router fails closed even when another exit router is online.
+    map.peers
+        .iter_mut()
+        .find(|p| p.key == standby_key)
+        .expect("web")
+        .online = false;
+    assert_eq!(
+        decide_outside_route(
+            Some(&map),
+            &routes,
+            public,
+            FlowKind::Tcp(443),
+            Some(standby_key)
+        ),
+        None
+    );
+}
+
+#[test]
+fn set_exit_reports_failures_to_caller() {
+    let take_error = |ptr: *mut c_char| -> String {
+        assert!(!ptr.is_null(), "expected out_error to be populated");
+        // SAFETY: latchet_packet_set_exit allocated this NUL-terminated error string.
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: pointer came from the FFI library's out_error parameter.
+        unsafe { crate::latchet_string_free(ptr) };
+        text
+    };
+
+    // Invalid handle reports STATUS_INVALID_ARGUMENT and populates out_error.
+    let mut err = std::ptr::null_mut();
+    // SAFETY: invalid handle is rejected before dereferencing router; err is writable.
+    let status =
+        unsafe { latchet_packet_set_exit(LatchetPacket::from_raw(0), std::ptr::null(), &mut err) };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+    let json = take_error(err);
+    assert!(
+        json.contains("invalid_argument"),
+        "unexpected error: {json}"
+    );
+
+    // Invalid UTF-8 reports STATUS_INVALID_ARGUMENT and populates out_error.
+    let (handle, state) = attached_with_node(u64::MAX - 11, || {});
+    let keep_alive = state.pinned_exit.subscribe();
+    let bad_utf8 = [0xffu8, 0xfe, 0x00];
+    let mut err = std::ptr::null_mut();
+    // SAFETY: handle is attached, bad_utf8 is NUL-terminated, err is writable.
+    let status =
+        unsafe { latchet_packet_set_exit(handle, bad_utf8.as_ptr().cast::<c_char>(), &mut err) };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+    let json = take_error(err);
+    assert!(
+        json.contains("invalid_argument"),
+        "unexpected error: {json}"
+    );
+
+    // A peer name (not a 64-char lowercase hex node key) is rejected.
+    let name = std::ffi::CString::new("eu-central-1").expect("cstr");
+    let mut err = std::ptr::null_mut();
+    // SAFETY: handle is attached, name is NUL-terminated, err is writable.
+    let status = unsafe { latchet_packet_set_exit(handle, name.as_ptr(), &mut err) };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+    let json = take_error(err);
+    assert!(
+        json.contains("invalid_argument"),
+        "unexpected error: {json}"
+    );
+
+    // When the flow pump has stopped (all exit receivers dropped), set_exit
+    // fails and reports the error to the caller.
+    drop(keep_alive);
+    let key = ProtoNodeId::from_bytes([0x11; 32]).to_hex();
+    let router = std::ffi::CString::new(key).expect("cstr");
+    let mut err = std::ptr::null_mut();
+    // SAFETY: handle is attached, router is NUL-terminated, err is writable.
+    let status = unsafe { latchet_packet_set_exit(handle, router.as_ptr(), &mut err) };
+    assert_eq!(status, crate::error::STATUS_ERROR);
+    let json = take_error(err);
+    assert!(json.contains("cancelled"), "unexpected error: {json}");
+
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
+
+#[tokio::test]
+async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_without_failover() {
+    let env = PacketTestEnv::start().await;
+    let (node, handler, primary, standby, dials) = (
+        Arc::clone(&env.node),
+        Arc::clone(&env.handler),
+        &env.primary,
+        &env.standby,
+        Arc::clone(&env.dials),
+    );
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let names = names_for(block, &[]);
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(None);
+    let (updates_tx, mut updates_rx) = mpsc::channel(16);
+
+    // 1. Choose standby by node key: TCP, UDP, and ICMP to default route all dial standby ONLY.
+    exit_tx.send_replace(Some(standby.key));
+    primary.clear_dials();
+
+    let tcp_flow = open_tcp_flow_with_data(&mut stack, app, 41001, public, 443, b"hi");
+    let tcp_task = tokio::spawn(serve_tcp(
+        tcp_flow,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|d| d.kind != "tcp" || d.target != "1.1.1.1")
+    {
+        assert!(Instant::now() < deadline, "TCP dial not observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tcp_task.abort();
+
+    stack.ingest(&udp_packet(app, 41002, public, 53, b"dns"), 0);
+    let udp_flow = stack.take_udp_flow().expect("udp flow");
+    let udp_task = tokio::spawn(serve_udp(
+        udp_flow,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
+        assert!(Instant::now() < deadline, "UDP dial not observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    udp_task.abort();
+
+    let echo = [8, 0, 0, 0, 0, 7, 0, 1, 0xaa, 0xbb];
+    let icmp_pkt = ipv4(1, public, app, &echo);
+    serve_ping(
+        public,
+        icmp_pkt.clone(),
+        &node,
+        &names,
+        &updates_tx,
+        exit_rx.clone(),
+    )
+    .await;
+    let reply = updates_rx.try_recv().expect("ICMP reply from chosen exit");
+    assert!(matches!(reply, StackUpdate::Packet(_)));
+
+    {
+        let recorded = dials.lock().unwrap();
+        assert!(
+            recorded.iter().all(|d| d.router == standby.key),
+            "expected all default-route dials to hit standby, got: {recorded:?}"
+        );
+        assert!(recorded.iter().any(|d| d.kind == "tcp"));
+        assert!(recorded.iter().any(|d| d.kind == "udp"));
+        assert!(recorded.iter().any(|d| d.kind == "icmp"));
+    }
+
+    // 2. Narrower host route allows ONLY tcp:443 (via primary).
+    //    - tcp:80 to host_ip must use chosen exit (standby).
+    //    - tcp:443 to host_ip must use narrower route (primary).
+    primary.clear_dials();
+    let host_80 = open_tcp_flow_with_data(&mut stack, app, 41003, host_ip, 80, b"x");
+    let t80 = tokio::spawn(serve_tcp(
+        host_80,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials.lock().unwrap().iter().all(|d| d.port != 80) {
+        assert!(Instant::now() < deadline, "host:80 dial not observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t80.abort();
+    assert_eq!(
+        dials.lock().unwrap().last().map(|d| d.router),
+        Some(standby.key),
+        "disallowed port on narrower host route must use chosen exit"
+    );
+
+    primary.clear_dials();
+    let host_443 = open_tcp_flow_with_data(&mut stack, app, 41004, host_ip, 443, b"y");
+    let t443 = tokio::spawn(serve_tcp(
+        host_443,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials.lock().unwrap().iter().all(|d| d.port != 443) {
+        assert!(Instant::now() < deadline, "host:443 dial not observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t443.abort();
+    assert_eq!(
+        dials.lock().unwrap().last().map(|d| d.router),
+        Some(primary.key),
+        "allowed port on narrower host route must use narrower route"
+    );
+
+    // 3. When primary refuses, narrower host route (tcp:443) MUST NOT fail over
+    //    to the default route's standby.
+    primary.set_behavior(RouterBehavior::Refuse);
+    primary.clear_dials();
+    let host_443_fail = open_tcp_flow_with_data(&mut stack, app, 41005, host_ip, 443, b"z");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_tcp(
+            host_443_fail,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ),
+    )
+    .await
+    .expect("narrower host route must fail rather than failover to standby");
+    {
+        let recorded = dials.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected only primary dial: {recorded:?}"
+        );
+        assert_eq!(recorded[0].router, primary.key);
+    }
+
+    // 4. Pin primary while primary refuses and standby is healthy:
+    //    TCP, UDP, and ICMP MUST dial primary ONLY and fail without failing over to standby.
+    exit_tx.send_replace(Some(primary.key));
+    primary.clear_dials();
+    let fail_tcp = open_tcp_flow_with_data(&mut stack, app, 41006, public, 443, b"a");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_tcp(fail_tcp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+    )
+    .await
+    .expect("pinned TCP must fail rather than failover to standby");
+
+    stack.ingest(&udp_packet(app, 41007, public, 53, b"b"), 0);
+    stack.poll(0, &mut |_| {});
+    let fail_udp = stack.take_udp_flow().expect("fail udp");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_udp(fail_udp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+    )
+    .await
+    .expect("pinned UDP must fail rather than failover to standby");
+
+    serve_ping(
+        public,
+        icmp_pkt.clone(),
+        &node,
+        &names,
+        &updates_tx,
+        exit_rx.clone(),
+    )
+    .await;
+    assert!(
+        updates_rx.try_recv().is_err(),
+        "refused ping must not reply"
+    );
+    {
+        let recorded = dials.lock().unwrap();
+        assert!(
+            recorded.iter().all(|d| d.router == primary.key),
+            "pinned primary failed over to standby: {recorded:?}"
+        );
+        assert!(recorded.iter().any(|d| d.kind == "tcp"));
+        assert!(recorded.iter().any(|d| d.kind == "udp"));
+        assert!(recorded.iter().any(|d| d.kind == "icmp"));
+    }
+
+    // 5. Unknown valid key blocks all default-route dials.
+    exit_tx.send_replace(Some(ProtoNodeId::from_bytes([0xfe; 32])));
+    primary.clear_dials();
+    let blocked_tcp = open_tcp_flow_with_data(&mut stack, app, 41008, public, 443, b"c");
+    serve_tcp(
+        blocked_tcp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    )
+    .await;
+    serve_ping(
+        public,
+        icmp_pkt,
+        &node,
+        &names,
+        &updates_tx,
+        exit_rx.clone(),
+    )
+    .await;
+    assert!(
+        dials.lock().unwrap().is_empty(),
+        "unknown key must not dial any router"
+    );
+
+    // 6. Renaming peers does not move a key-pinned exit to another device.
+    primary.set_behavior(RouterBehavior::Echo);
+    exit_tx.send_replace(Some(standby.key));
+    let target_ver = handler.swap_router_names();
+    wait_for_map_version(&node, target_ver).await;
+    primary.clear_dials();
+    let mut stack2 = Stack::new(StackConfig::for_block(block)).expect("stack2");
+    let renamed_tcp = open_tcp_flow_with_data(&mut stack2, app, 41009, public, 443, b"r");
+    let t_ren = tokio::spawn(serve_tcp(
+        renamed_tcp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "renamed dial not observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t_ren.abort();
+    assert_eq!(
+        dials.lock().unwrap()[0].router,
+        standby.key,
+        "rename moved key-pinned exit to another router"
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old_flows() {
+    let env = PacketTestEnv::start().await;
+    let (node, primary, standby, dials) = (
+        Arc::clone(&env.node),
+        &env.primary,
+        &env.standby,
+        Arc::clone(&env.dials),
+    );
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let names = names_for(block, &[]);
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(Some(primary.key));
+    let (updates_tx, _updates_rx) = mpsc::channel(16);
+
+    // 1. In-flight TCP, UDP, and ICMP dials are cancelled immediately on exit change.
+    primary.set_behavior(RouterBehavior::Hold);
+    primary.clear_dials();
+
+    let inflight_tcp = open_tcp_flow_with_data(&mut stack, app, 42001, public, 443, b"");
+    let tcp_dial = tokio::spawn(serve_tcp(
+        inflight_tcp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+
+    stack.ingest(&udp_packet(app, 42002, public, 53, b"q"), 0);
+    let inflight_udp = stack.take_udp_flow().expect("inflight udp");
+    let udp_dial = tokio::spawn(serve_udp(
+        inflight_udp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+
+    let echo = [8, 0, 0, 0, 0, 9, 0, 1, 1, 2, 3];
+    let icmp_pkt = ipv4(1, public, app, &echo);
+    let node_ping = Arc::clone(&node);
+    let names_ping = names.clone();
+    let updates_ping = updates_tx.clone();
+    let rx_ping = exit_rx.clone();
+    let ping_dial = tokio::spawn(async move {
+        serve_ping(
+            public,
+            icmp_pkt,
+            &node_ping,
+            &names_ping,
+            &updates_ping,
+            rx_ping,
+        )
+        .await;
+    });
+
+    // Wait until primary has received all 3 in-flight dials.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dials.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "in-flight dials did not arrive");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Change exit while dials are held: all 3 must cancel promptly.
+    exit_tx.send_replace(Some(standby.key));
+    tokio::time::timeout(Duration::from_millis(500), tcp_dial)
+        .await
+        .expect("TCP dial did not cancel on exit change")
+        .expect("tcp join");
+    tokio::time::timeout(Duration::from_millis(500), udp_dial)
+        .await
+        .expect("UDP dial did not cancel on exit change")
+        .expect("udp join");
+    tokio::time::timeout(Duration::from_millis(500), ping_dial)
+        .await
+        .expect("ICMP dial did not cancel on exit change")
+        .expect("ping join");
+    primary.release_hold.notify_waiters();
+    primary.set_behavior(RouterBehavior::Echo);
+
+    // 2. Active exit TCP stream is RESET (not FINished) on exit change, active exit UDP
+    //    closes, and a narrower-route TCP flow stays open.
+    let exit_tcp = open_tcp_flow_with_data(&mut stack, app, 42003, public, 443, b"upload");
+    let exit_tcp_task = tokio::spawn(serve_tcp(
+        exit_tcp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let host_tcp = open_tcp_flow_with_data(&mut stack, app, 42004, host_ip, 443, b"keep");
+    let host_tcp_task = tokio::spawn(serve_tcp(
+        host_tcp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    stack.ingest(&udp_packet(app, 42005, public, 53, b"u1"), 0);
+    stack.poll(0, &mut |_| {});
+    let exit_udp = stack.take_udp_flow().expect("active exit udp");
+    let exit_udp_task = tokio::spawn(serve_udp(
+        exit_udp,
+        Arc::clone(&node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while standby.tcp_bytes.lock().unwrap().is_empty()
+        || primary.tcp_bytes.lock().unwrap().is_empty()
+        || standby.udp_datagrams.lock().unwrap().is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "active flows did not establish (standby_tcp={}, primary_tcp={}, standby_udp={})",
+            standby.tcp_bytes.lock().unwrap().len(),
+            primary.tcp_bytes.lock().unwrap().len(),
+            standby.udp_datagrams.lock().unwrap().len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Change exit to Auto: exit TCP resets, exit UDP closes, narrower-route TCP stays open.
+    exit_tx.send_replace(None);
+    tokio::time::timeout(Duration::from_secs(2), exit_tcp_task)
+        .await
+        .expect("exit TCP did not close")
+        .expect("exit tcp join");
+    tokio::time::timeout(Duration::from_secs(2), exit_udp_task)
+        .await
+        .expect("exit UDP did not close")
+        .expect("exit udp join");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while standby.tcp_resets.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "expected QUIC reset on cut exit TCP stream (fins={})",
+            standby.tcp_fins.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        standby.tcp_fins.load(Ordering::SeqCst),
+        0,
+        "cut exit TCP stream must be reset, not finished with FIN"
+    );
+    assert!(
+        !host_tcp_task.is_finished(),
+        "narrower-route TCP flow must stay open across exit change"
+    );
+    host_tcp_task.abort();
+
+    // 3. Biased select: a ready UDP datagram or TCP payload MUST NOT be sent after an
+    //    exit change, and bridge_udp exits when the watch channel closes.
+    standby.udp_datagrams.lock().unwrap().clear();
+    let udp_sock = node
+        .runtime_unstable()
+        .dial_udp_via_routers(&[standby.key], "1.1.1.1", 53)
+        .await
+        .expect("udp sock");
+    stack.ingest(&udp_packet(app, 42006, public, 53, b"stale"), 0);
+    stack.poll(0, &mut |_| {});
+    let stale_udp = stack.take_udp_flow().expect("stale udp");
+    let (stale_tx, mut stale_rx) = watch::channel(Some(standby.key));
+    let _ = stale_rx.borrow_and_update();
+    stale_tx.send_replace(None);
+    bridge_udp(stale_udp, udp_sock, true, stale_rx).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        standby.udp_datagrams.lock().unwrap().is_empty(),
+        "biased select must not send datagrams after exit change"
+    );
+
+    standby.tcp_bytes.lock().unwrap().clear();
+    let tcp_stream = node
+        .runtime_unstable()
+        .dial_tcp_via_routers(&[standby.key], "1.1.1.1", 443)
+        .await
+        .expect("tcp stream");
+    let stale_tcp = open_tcp_flow_with_data(&mut stack, app, 42008, public, 443, b"stale-tcp");
+    let (stale_tcp_tx, mut stale_tcp_rx) = watch::channel(Some(standby.key));
+    let _ = stale_tcp_rx.borrow_and_update();
+    stale_tcp_tx.send_replace(None);
+    bridge_tcp(stale_tcp, tcp_stream, true, stale_tcp_rx).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        standby.tcp_bytes.lock().unwrap().is_empty(),
+        "biased select must not send TCP data after exit change"
+    );
+
+    let udp_sock2 = node
+        .runtime_unstable()
+        .dial_udp_via_routers(&[standby.key], "1.1.1.1", 53)
+        .await
+        .expect("udp sock 2");
+    stack.ingest(&udp_packet(app, 42007, public, 53, b"w"), 0);
+    stack.poll(0, &mut |_| {});
+    let close_udp = stack.take_udp_flow().expect("close udp");
+    let (close_tx, mut close_rx) = watch::channel(Some(standby.key));
+    let _ = close_rx.borrow_and_update();
+    drop(close_tx);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        bridge_udp(close_udp, udp_sock2, true, close_rx),
+    )
+    .await
+    .expect("bridge_udp must break when watch channel closes");
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn packet_path_hostname_route_does_not_failover_to_default_standby() {
+    let env = PacketTestEnv::start().await;
+    let primary = &env.primary;
+    let standby = &env.standby;
+    let host_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"db","via":"{}","targets":["db.example.com"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            primary.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("hostname route");
+    let exit_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"exit","via":"{}","standby":["{}"],"targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            primary.key.to_hex(),
+            standby.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("exit route");
+    let ver = env.handler.set_routes(vec![host_route, exit_route]);
+    wait_for_map_version(&env.node, ver).await;
+
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let names = names_for(block, &[]);
+    let mapped = names
+        .mapping
+        .bind("db.example.com", latchet_tun::now_ms())
+        .expect("mapped ip");
+    let (_exit_tx, exit_rx) = watch::channel(Some(primary.key));
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+
+    primary.set_behavior(RouterBehavior::Refuse);
+    primary.clear_dials();
+
+    let tcp_flow = open_tcp_flow_with_data(&mut stack, app, 43001, mapped, 443, b"q");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_tcp(
+            tcp_flow,
+            Arc::clone(&env.node),
+            names.clone(),
+            exit_rx.clone(),
+        ),
+    )
+    .await
+    .expect("refused hostname TCP must fail without failing over to default standby");
+
+    stack.ingest(&udp_packet(app, 43002, mapped, 53, b"q"), 0);
+    stack.poll(0, &mut |_| {});
+    let udp_flow = stack.take_udp_flow().expect("udp flow");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_udp(
+            udp_flow,
+            Arc::clone(&env.node),
+            names.clone(),
+            exit_rx.clone(),
+        ),
+    )
+    .await
+    .expect("refused hostname UDP must fail without failing over to default standby");
+
+    let echo = [8, 0, 0, 0, 0, 11, 0, 1, 9, 8];
+    let icmp_pkt = ipv4(1, mapped, app, &echo);
+    serve_ping(
+        mapped,
+        icmp_pkt,
+        &env.node,
+        &names,
+        &updates_tx,
+        exit_rx.clone(),
+    )
+    .await;
+    assert!(
+        updates_rx.try_recv().is_err(),
+        "refused hostname ping must not reply via default standby"
+    );
+
+    {
+        let recorded = env.dials.lock().unwrap();
+        assert!(
+            recorded.iter().all(|d| d.router == primary.key),
+            "hostname route leaked to default standby: {recorded:?}"
+        );
+        assert!(recorded
+            .iter()
+            .any(|d| d.kind == "tcp" && d.target == "db.example.com"));
+        assert!(recorded
+            .iter()
+            .any(|d| d.kind == "udp" && d.target == "db.example.com"));
+        assert!(recorded
+            .iter()
+            .any(|d| d.kind == "icmp" && d.target == "db.example.com"));
+    }
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory() {
+    let env = PacketTestEnv::start().await;
+    let primary = &env.primary;
+    let standby = &env.standby;
+    let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+    let host_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"host","via":"{}","standby":["{}"],"targets":["93.184.216.34"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            primary.key.to_hex(),
+            standby.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("host route");
+    let exit_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"exit","via":"{}","standby":["{}"],"targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            primary.key.to_hex(),
+            standby.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("exit route");
+    let ver = env.handler.set_routes(vec![host_route, exit_route]);
+    wait_for_map_version(&env.node, ver).await;
+
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let names = names_for(block, &[]);
+    let (_exit_tx, exit_rx) = watch::channel(Some(primary.key));
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+
+    // Primary accepts the stream and never answers; standby answers normally.
+    primary.set_behavior(RouterBehavior::Hold);
+    primary.clear_dials();
+
+    // 1st connection: hits primary, times out at 2s (VIA_ATTEMPT_TIMEOUT),
+    // then succeeds on standby and records primary as failed.
+    let started = Instant::now();
+    let first_tcp = open_tcp_flow_with_data(&mut stack, app, 44001, host_ip, 443, b"first");
+    let t1 = tokio::spawn(serve_tcp(
+        first_tcp,
+        Arc::clone(&env.node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while standby.tcp_bytes.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "first Specific dial did not fail over to standby within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first_elapsed = started.elapsed();
+    t1.abort();
+    assert!(
+        first_elapsed < Duration::from_secs(5),
+        "first Specific dial took too long: {first_elapsed:?}"
+    );
+    assert!(
+        env.node.runtime_unstable().router_failed(primary.key),
+        "via_failover must remember failed primary router"
+    );
+    {
+        let recorded = env.dials.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected primary then standby: {recorded:?}"
+        );
+        assert_eq!(recorded[0].router, primary.key);
+        assert_eq!(recorded[1].router, standby.key);
+    }
+
+    // 2nd connection: primary is remembered as failed, so TCP, UDP, and ICMP
+    // go straight to standby without waiting another 2s on primary.
+    primary.clear_dials();
+    standby.tcp_bytes.lock().unwrap().clear();
+    let second_started = Instant::now();
+    let second_tcp = open_tcp_flow_with_data(&mut stack, app, 44002, host_ip, 443, b"second");
+    let t2 = tokio::spawn(serve_tcp(
+        second_tcp,
+        Arc::clone(&env.node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while standby.tcp_bytes.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "second Specific TCP dial did not skip failed primary immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second_elapsed = second_started.elapsed();
+    t2.abort();
+    assert!(
+        second_elapsed < Duration::from_millis(500),
+        "second Specific TCP dial waited on failed primary: {second_elapsed:?}"
+    );
+
+    stack.ingest(&udp_packet(app, 44003, host_ip, 53, b"u"), 0);
+    stack.poll(0, &mut |_| {});
+    let udp_flow = stack.take_udp_flow().expect("udp flow");
+    let tu = tokio::spawn(serve_udp(
+        udp_flow,
+        Arc::clone(&env.node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while env.dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
+        assert!(
+            Instant::now() < deadline,
+            "Specific UDP dial did not skip failed primary immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tu.abort();
+
+    let echo = [8, 0, 0, 0, 0, 12, 0, 1, 7, 7];
+    let icmp_pkt = ipv4(1, host_ip, app, &echo);
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        serve_ping(
+            host_ip,
+            icmp_pkt,
+            &env.node,
+            &names,
+            &updates_tx,
+            exit_rx.clone(),
+        ),
+    )
+    .await
+    .expect("Specific ICMP did not skip failed primary immediately");
+    assert!(updates_rx.try_recv().is_ok());
+
+    {
+        let recorded = env.dials.lock().unwrap();
+        assert!(
+            recorded.iter().all(|d| d.router == standby.key),
+            "expected remembered failure to route directly to standby: {recorded:?}"
+        );
+    }
+
+    primary.release_hold.notify_waiters();
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn packet_path_no_exit_chosen_keeps_main_ambiguous_route_behavior() {
+    let env = PacketTestEnv::start().await;
+    let primary = &env.primary;
+    let standby = &env.standby;
+    let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+    // Narrower route via B (standby) + default route via A (primary):
+    // on main this is ambiguous_route when no exit is chosen.
+    let host_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"host","via":"{}","targets":["93.184.216.34"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            standby.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("host route");
+    let exit_route: RouteOut = latchet_proto::json::from_slice(
+        format!(
+            r#"{{"name":"exit","via":"{}","targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+            primary.key.to_hex()
+        )
+        .as_bytes(),
+    )
+    .expect("exit route");
+    let ver = env.handler.set_routes(vec![host_route, exit_route]);
+    wait_for_map_version(&env.node, ver).await;
+
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    stack.set_defer_routed_icmp(true);
+    let app = block.self_addr();
+    let names = names_for(block, &[]);
+    let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(None);
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+
+    primary.clear_dials();
+
+    // Direct dial error check: must return AmbiguousRoute, not dial B.
+    let decision =
+        decide_flow(&env.node, &names, host_ip, FlowKind::Tcp(443), None).expect("auto decision");
+    let tcp_err = dial(&env.node, decision, host_ip, 443)
+        .await
+        .expect_err("expected ambiguous_route for TCP");
+    assert_eq!(tcp_err.code, ErrorCode::AmbiguousRoute);
+
+    let decision =
+        decide_flow(&env.node, &names, host_ip, FlowKind::Udp(53), None).expect("auto decision");
+    let udp_err = dial_udp(&env.node, decision, host_ip, 53)
+        .await
+        .expect_err("expected ambiguous_route for UDP");
+    assert_eq!(udp_err.code, ErrorCode::AmbiguousRoute);
+
+    let echo = [8, 0, 0, 0, 0, 13, 0, 1, 5];
+    let icmp_pkt = ipv4(1, host_ip, app, &echo);
+    serve_ping(
+        host_ip,
+        icmp_pkt,
+        &env.node,
+        &names,
+        &updates_tx,
+        exit_rx.clone(),
+    )
+    .await;
+    assert!(
+        updates_rx.try_recv().is_err(),
+        "ambiguous route ICMP must not reply when no exit is chosen"
+    );
+    assert!(
+        env.dials.lock().unwrap().is_empty(),
+        "ambiguous_route must not dial either router when no exit is chosen"
+    );
+
+    // Once exit A is chosen, the narrower route via B takes precedence for host_ip:443.
+    exit_tx.send_replace(Some(primary.key));
+    let host_tcp = open_tcp_flow_with_data(&mut stack, app, 44101, host_ip, 443, b"ok");
+    let task = tokio::spawn(serve_tcp(
+        host_tcp,
+        Arc::clone(&env.node),
+        names.clone(),
+        exit_rx.clone(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.dials.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "narrower route dial not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    task.abort();
+    assert_eq!(env.dials.lock().unwrap()[0].router, standby.key);
+
+    env.shutdown().await;
+}
+
+#[test]
+fn latchet_packet_set_exit_drives_running_flow_pump() {
+    let rt = runtime().expect("ffi runtime");
+    let env = rt.block_on(PacketTestEnv::start());
+
+    let node_id = registry().insert(Entry::Node(Arc::clone(&env.node)));
+    let node_handle = LatchetNode::from_raw(node_id);
+
+    let outbound: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let ctx_box = Box::new(Arc::clone(&outbound));
+    let ctx_ptr = Box::into_raw(ctx_box).cast::<c_void>();
+
+    unsafe extern "C" fn capture_write(context: *mut c_void, packet: *const u8, len: usize) -> i32 {
+        // SAFETY: context points to Box<Arc<Mutex<Vec<Vec<u8>>>>> kept alive until after detach.
+        let out = unsafe { &*(context.cast::<Arc<Mutex<Vec<Vec<u8>>>>>()) };
+        // SAFETY: packet is readable for len bytes for the duration of this callback.
+        let bytes = unsafe { std::slice::from_raw_parts(packet, len) };
+        out.lock().unwrap().push(bytes.to_vec());
+        0
+    }
+
+    let mut packet_handle = LatchetPacket::from_raw(0);
+    // SAFETY: node_handle is registered, capture_write is valid, ctx_ptr outlives detach.
+    let status = unsafe {
+        latchet_packet_attach(
+            node_handle,
+            Some(capture_write),
+            ctx_ptr,
+            &mut packet_handle,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, crate::error::STATUS_OK);
+
+    let app = registry()
+        .packet(packet_handle.raw())
+        .expect("attached packet")
+        .addresses()
+        .expect("local addresses")
+        .block
+        .self_addr();
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+
+    // Choose standby via the FFI function while pump_flows is running.
+    let standby_hex = std::ffi::CString::new(env.standby.key.to_hex()).expect("cstr");
+    // SAFETY: packet_handle is attached and standby_hex is a valid C string.
+    let status = unsafe {
+        latchet_packet_set_exit(packet_handle, standby_hex.as_ptr(), std::ptr::null_mut())
+    };
+    assert_eq!(status, crate::error::STATUS_OK);
+    env.primary.clear_dials();
+
+    // Feed UDP, TCP, and ICMP packets through latchet_packet_input into the live pump.
+    let feed = |pkt: &[u8]| {
+        // SAFETY: packet_handle is attached and pkt is readable for pkt.len() bytes.
+        let st = unsafe {
+            latchet_packet_input(packet_handle, pkt.as_ptr(), pkt.len(), std::ptr::null_mut())
+        };
+        assert_eq!(st, crate::error::STATUS_OK);
+    };
+
+    feed(&udp_packet(app, 45001, public, 53, b"dns"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
+        assert!(Instant::now() < deadline, "live pump UDP dial not observed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Complete TCP handshake through the live packet stack.
+    let src_port = 45002u16;
+    let client_seq = 100u32;
+    feed(&tcp_packet_with_payload(
+        (app, src_port),
+        (public, 443),
+        client_seq,
+        0,
+        0x02,
+        &[],
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let syn_ack = loop {
+        if let Some(pkt) = outbound.lock().unwrap().iter().find(|pkt| {
+            pkt.len() >= 40
+                && pkt[9] == 6
+                && u16::from_be_bytes([pkt[20], pkt[21]]) == 443
+                && u16::from_be_bytes([pkt[22], pkt[23]]) == src_port
+                && (pkt[33] & 0x12) == 0x12
+        }) {
+            break pkt.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SYN-ACK not emitted by live stack"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let server_seq = u32::from_be_bytes(syn_ack[24..28].try_into().expect("seq"));
+    feed(&tcp_packet_with_payload(
+        (app, src_port),
+        (public, 443),
+        client_seq + 1,
+        server_seq.wrapping_add(1),
+        0x18,
+        b"hi",
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.dials.lock().unwrap().iter().all(|d| d.kind != "tcp") {
+        assert!(Instant::now() < deadline, "live pump TCP dial not observed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let echo = [8, 0, 0, 0, 0, 14, 0, 1, 0xca, 0xfe];
+    feed(&ipv4(1, public, app, &echo));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.dials.lock().unwrap().iter().all(|d| d.kind != "icmp") {
+        assert!(
+            Instant::now() < deadline,
+            "live pump ICMP dial not observed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let recorded = env.dials.lock().unwrap();
+        assert!(
+            recorded.iter().all(|d| d.router == env.standby.key),
+            "live pump did not dial standby after latchet_packet_set_exit: {recorded:?}"
+        );
+        assert!(recorded.iter().any(|d| d.kind == "udp"));
+        assert!(recorded.iter().any(|d| d.kind == "tcp"));
+        assert!(recorded.iter().any(|d| d.kind == "icmp"));
+    }
+
+    // Switch exit to primary via latchet_packet_set_exit and verify new flow dials primary.
+    let primary_hex = std::ffi::CString::new(env.primary.key.to_hex()).expect("cstr");
+    // SAFETY: packet_handle is attached and primary_hex is a valid C string.
+    let status = unsafe {
+        latchet_packet_set_exit(packet_handle, primary_hex.as_ptr(), std::ptr::null_mut())
+    };
+    assert_eq!(status, crate::error::STATUS_OK);
+    env.primary.clear_dials();
+
+    feed(&udp_packet(app, 45003, public, 53, b"dns2"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.dials.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "switched UDP dial not observed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        env.dials.lock().unwrap()[0].router,
+        env.primary.key,
+        "live pump did not switch to primary after latchet_packet_set_exit"
+    );
+
+    assert_eq!(detach(packet_handle), crate::error::STATUS_OK);
+    // SAFETY: packet_handle is detached so capture_write cannot run again.
+    drop(unsafe { Box::from_raw(ctx_ptr.cast::<Arc<Mutex<Vec<Vec<u8>>>>>()) });
+    drop(registry().take_node(node_id));
+    rt.block_on(env.shutdown());
+}
