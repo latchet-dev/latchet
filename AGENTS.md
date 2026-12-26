@@ -139,6 +139,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `make check` | the gate a pull request must pass (see the `Makefile`) |
 | `make fmt`, `make clippy`, `make test`, `make deny` | single steps |
 | `make windows` | clippy and build for Windows x64 and ARM64 with `cargo-xwin` |
+| `cargo test -p latchet-tun` | run the device-independent TUN packet stack tests |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
 | `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |

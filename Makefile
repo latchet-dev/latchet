@@ -103,9 +103,9 @@ windows:
 	$(CARGO) xwin build --target x86_64-pc-windows-msvc \
 		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 	CARGO=$(CARGO) bash scripts/xwin.sh clippy --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -- -D warnings
+		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
 	CARGO=$(CARGO) bash scripts/xwin.sh build --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli
+		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 
 android:
 	scripts/android-build.sh
