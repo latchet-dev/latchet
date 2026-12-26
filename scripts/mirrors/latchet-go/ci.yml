@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends shellcheck
           GOBIN="$RUNNER_TEMP/public-tools" go install github.com/zricethezav/gitleaks/v8@v8.24.3
           echo "$RUNNER_TEMP/public-tools" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native

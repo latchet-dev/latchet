@@ -128,7 +128,7 @@ commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
 
 ## Build and check
 
-Toolchain: Rust 1.89.0 (pinned in `rust-toolchain.toml`) with `rustfmt` and
+Toolchain: Rust 1.91.0 (pinned in `rust-toolchain.toml`) with `rustfmt` and
 `clippy`. `make check` also needs `cargo-deny`, `cargo-xwin`, Node.js 22,
 Python 3.11 or newer, `shellcheck` and `gitleaks`;
 `scripts/check.Dockerfile` builds an image that has all of them.

@@ -3068,4 +3068,340 @@ mod tests {
             "accepted flow datagram must not be lost behind undrained refused datagrams"
         );
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_segment_with_options(
+        src: SocketAddr,
+        dst: SocketAddr,
+        control: smoltcp::wire::TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+        window_len: u16,
+        window_scale: Option<u8>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_repr = smoltcp::wire::TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|n| smoltcp::wire::TcpSeqNumber(n as i32)),
+            window_len,
+            window_scale,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = smoltcp::wire::IpRepr::new(
+            src.ip().into(),
+            dst.ip().into(),
+            IpProtocol::Tcp,
+            tcp_repr.buffer_len(),
+            64,
+        );
+        let checksums = ChecksumCapabilities::default();
+        let mut buffer = vec![0u8; ip_repr.buffer_len()];
+        ip_repr.emit(&mut buffer[..], &checksums);
+        let mut tcp = TcpPacket::new_unchecked(&mut buffer[ip_repr.header_len()..]);
+        tcp_repr.emit(&mut tcp, &src.ip().into(), &dst.ip().into(), &checksums);
+        buffer
+    }
+
+    #[tokio::test]
+    async fn half_close_duplicate_ack_retransmits_lost_segment() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, mut client_seq, peer_seq) =
+            establish_tcp(&mut stack, 45_000, 0);
+
+        // Local peer half-closes its write side so the stack socket enters CloseWait.
+        let fin = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Fin,
+            client_seq,
+            Some(peer_seq),
+            &[],
+        );
+        client_seq = client_seq.wrapping_add(1);
+        stack.ingest(&fin, 1);
+        stack.poll(1, &mut |_| {});
+
+        // Write two segments (MTU 1500 -> MSS 1460) and drain all initial
+        // transmissions so nothing unsent remains to re-arm the timer.
+        let payload = vec![0x5a; 2 * 1400];
+        let writer = tokio::spawn(async move {
+            flow.write_all(&payload).await.expect("write_all");
+            flow
+        });
+
+        let mut sent_seqs = Vec::new();
+        for step in 0..20u64 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(10 + step, &mut |pkt| out.push(pkt.to_vec()));
+            for repr in out.iter().filter_map(|pkt| parse_tcp(pkt)) {
+                if repr.dst_port == local.port() && !repr.payload.is_empty() {
+                    sent_seqs.push(repr.seq_number.0 as u32);
+                }
+            }
+            if sent_seqs.len() >= 2 && out.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            sent_seqs.len() >= 2,
+            "expected at least 2 data segments in flight, got {}",
+            sent_seqs.len()
+        );
+        let lost_seq = sent_seqs[0];
+
+        // Local peer receives the second segment (dropping lost_seq) and sends
+        // a duplicate ACK for lost_seq (fewer than 3, so RTO must fire).
+        let mut now_ms = 50u64;
+        let dup_ack = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq,
+            Some(lost_seq),
+            &[],
+        );
+        stack.ingest(&dup_ack, now_ms);
+        stack.poll(now_ms, &mut |_| {});
+        now_ms += 1;
+
+        // Advance time well short of the 10-minute idle timeout; the stack must
+        // retransmit lost_seq instead of stalling.
+        let mut retransmitted = false;
+        while now_ms <= 10_000 {
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+            if out.iter().filter_map(|pkt| parse_tcp(pkt)).any(|repr| {
+                repr.dst_port == local.port()
+                    && !repr.payload.is_empty()
+                    && (repr.seq_number.0 as u32) == lost_seq
+            }) {
+                retransmitted = true;
+                break;
+            }
+            let next = stack.poll_at(now_ms).unwrap_or(now_ms + 50);
+            now_ms = next.max(now_ms + 1);
+        }
+        assert!(
+            retransmitted,
+            "half-closed connection must retransmit lost segment after duplicate ACKs"
+        );
+        drop(writer.await.expect("writer"));
+    }
+
+    #[tokio::test]
+    async fn lost_window_update_triggers_zero_window_probe() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, client_seq, mut peer_seq) =
+            establish_tcp(&mut stack, 45_001, 0);
+
+        // Send enough data so bytes remain queued after the first segment is ACKed.
+        let payload = vec![0x3c; 4 * 1400];
+        let writer = tokio::spawn(async move {
+            flow.write_all(&payload).await.expect("write_all");
+            flow
+        });
+
+        let mut first_len = 0usize;
+        for step in 0..20u64 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(10 + step, &mut |pkt| out.push(pkt.to_vec()));
+            for repr in out.iter().filter_map(|pkt| parse_tcp(pkt)) {
+                if repr.dst_port == local.port() && !repr.payload.is_empty() {
+                    first_len = repr.payload.len();
+                    break;
+                }
+            }
+            if first_len > 0 {
+                break;
+            }
+        }
+        assert!(first_len > 0, "expected initial outbound data segment");
+        peer_seq = peer_seq.wrapping_add(first_len as u32);
+
+        // Local peer ACKs the first segment with window = 0, then its later
+        // window-open update is lost.
+        let zero_win_ack = tcp_segment_with_options(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq,
+            Some(peer_seq),
+            0,
+            None,
+            &[],
+        );
+        stack.ingest(&zero_win_ack, 40);
+        stack.poll(40, &mut |_| {});
+
+        // Advance time well short of the 10-minute idle timeout; the stack must
+        // emit a zero-window probe so the connection recovers without stalling.
+        let mut probed = false;
+        let mut now_ms = 41u64;
+        while now_ms <= 15_000 {
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+            if out.iter().filter_map(|pkt| parse_tcp(pkt)).any(|repr| {
+                repr.dst_port == local.port()
+                    && repr.control != smoltcp::wire::TcpControl::Rst
+                    && (!repr.payload.is_empty() || repr.ack_number.is_some())
+            }) {
+                probed = true;
+                break;
+            }
+            let next = stack.poll_at(now_ms).unwrap_or(now_ms + 100);
+            now_ms = next.max(now_ms + 1);
+        }
+        assert!(
+            probed,
+            "stack must send zero-window probe when a window update is lost"
+        );
+        drop(writer.await.expect("writer"));
+    }
+
+    #[tokio::test]
+    async fn tcp_rx_bytes_above_65535_handles_full_buffer_with_window_scaling() {
+        use tokio::io::AsyncReadExt;
+
+        // Default remains 16 KiB; validation accepts 1280..=1048576.
+        let default_cfg = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        assert_eq!(default_cfg.tcp_rx_bytes, 16 * 1024);
+
+        let mut too_small = default_cfg.clone();
+        too_small.tcp_rx_bytes = 1279;
+        assert_eq!(too_small.validate(), Err(ConfigError::TcpRxBytes));
+
+        let mut max_ok = default_cfg.clone();
+        max_ok.tcp_rx_bytes = 1024 * 1024;
+        assert_eq!(max_ok.validate(), Ok(()));
+
+        let mut too_large = default_cfg.clone();
+        too_large.tcp_rx_bytes = 1024 * 1024 + 1;
+        assert_eq!(too_large.validate(), Err(ConfigError::TcpRxBytes));
+
+        // Configure a receive buffer larger than 65,535 bytes so smoltcp enables
+        // TCP window scaling, and fill the receive buffer completely without reading.
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.tcp_rx_bytes = 128 * 1024;
+        config.app_buffer_bytes = 1024;
+        config.flow_channel_len = 1;
+        let mut stack = Stack::new(config).expect("stack with 128 KiB tcp_rx_bytes");
+
+        let local = SocketAddr::from((LOCAL_APP, 45_002));
+        let remote = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 5), 8000));
+        let mut client_seq = 50_000u32;
+
+        let syn = tcp_segment_with_options(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Syn,
+            client_seq,
+            None,
+            65_535,
+            Some(2),
+            &[],
+        );
+        stack.ingest(&syn, 0);
+        let mut out = Vec::new();
+        stack.poll(0, &mut |pkt| out.push(pkt.to_vec()));
+        let syn_ack = out
+            .iter()
+            .filter_map(|pkt| parse_tcp(pkt))
+            .find(|repr| repr.control == smoltcp::wire::TcpControl::Syn)
+            .expect("SYN-ACK");
+        assert!(
+            syn_ack.window_scale.is_some(),
+            "expected TCP window scaling to be negotiated for tcp_rx_bytes > 65535"
+        );
+        client_seq = client_seq.wrapping_add(1);
+        let peer_seq = (syn_ack.seq_number.0 as u32).wrapping_add(1);
+
+        let ack = tcp_segment_with_options(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq,
+            Some(peer_seq),
+            65_535,
+            None,
+            &[],
+        );
+        stack.ingest(&ack, 1);
+        stack.poll(1, &mut |_| {});
+        let mut flow = stack.take_tcp_flow().expect("established TcpFlow");
+
+        // Send enough segments to fill the application buffer, channel, and the
+        // entire 128 KiB smoltcp receive buffer without reading from TcpFlow.
+        let chunk = vec![0x7e; 1400];
+        let mut now_ms = 2u64;
+        let mut saw_zero_window = false;
+        let mut acked_seq = client_seq;
+        for _ in 0..120 {
+            let seg = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq,
+                Some(peer_seq),
+                &chunk,
+            );
+            client_seq = client_seq.wrapping_add(chunk.len() as u32);
+            stack.ingest(&seg, now_ms);
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+            for repr in out.iter().filter_map(|pkt| parse_tcp(pkt)) {
+                if repr.dst_port == local.port() {
+                    if let Some(a) = repr.ack_number {
+                        acked_seq = a.0 as u32;
+                    }
+                    if repr.window_len == 0 {
+                        saw_zero_window = true;
+                    }
+                }
+            }
+            now_ms += 1;
+            if saw_zero_window {
+                break;
+            }
+        }
+        assert!(
+            saw_zero_window,
+            "receive buffer should have filled to a zero advertised window without panicking"
+        );
+
+        let expected_bytes = acked_seq.wrapping_sub(50_001) as usize;
+        assert!(
+            expected_bytes >= 128 * 1024,
+            "expected at least 128 KiB buffered before zero window, got {expected_bytes}"
+        );
+
+        // Drain all acknowledged bytes from TcpFlow and verify integrity.
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; expected_bytes];
+            flow.read_exact(&mut got).await.expect("read_exact");
+            got
+        });
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+            stack.poll(now_ms, &mut |_| {});
+            now_ms += 1;
+            if reader.is_finished() {
+                break;
+            }
+        }
+        let got = reader.await.expect("reader");
+        assert!(got.iter().all(|&b| b == 0x7e));
+    }
 }

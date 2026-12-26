@@ -256,7 +256,7 @@ impl Bbr {
                 // the policed rate, so checking starts after them.
                 let rounds = self.policer.rounds;
                 if rounds >= POLICED_CHECK_SKIP_ROUNDS
-                    && (rounds - POLICED_CHECK_SKIP_ROUNDS) % POLICED_CHECK_ROUNDS == 0
+                    && (rounds - POLICED_CHECK_SKIP_ROUNDS).is_multiple_of(POLICED_CHECK_ROUNDS)
                 {
                     let lost = self.total_lost - self.policer.lost_at_start;
                     let delivered = self.acked_bytes - self.policer.delivered_at_start;

@@ -1,7 +1,7 @@
 # Rust and language tools for the lab binaries and SDK fixtures.
 ARG REGISTRY_PREFIX
 FROM ${REGISTRY_PREFIX}node:22-bookworm-slim AS node
-FROM ${REGISTRY_PREFIX}rust:1.89.0-bookworm AS dev
+FROM ${REGISTRY_PREFIX}rust:1.91.0-bookworm AS dev
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \

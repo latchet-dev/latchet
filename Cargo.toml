@@ -21,7 +21,7 @@ exclude = ["third_party"]
 [workspace.package]
 version = "0.2.7"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 authors = ["Latchet contributors"]
 repository = "https://github.com/latchet-dev/latchet"
 homepage = "https://latchet.dev"
@@ -72,7 +72,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 # TUN mode. The userspace stack is device independent; the TUN device crate is
 # Linux/macOS only and is pulled in by the CLI crate for Unix targets.
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tokio-tun = "1.0"
 
 [profile.release]
