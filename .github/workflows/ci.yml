@@ -221,9 +221,9 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy Windows ARM64 crates
-        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli --all-targets -- -D warnings
+        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun --all-targets -- -D warnings
       - name: Test Windows ARM64 crates
-        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
       - name: Build release installer zip and smoke-test get.ps1 -User
         shell: pwsh
         run: |
