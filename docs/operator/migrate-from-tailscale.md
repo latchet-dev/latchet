@@ -1,75 +1,60 @@
 # Migrate from Tailscale
 
-Move machines, services, DNS names, access rules, subnet routes, exit nodes, and
-embedded applications from Tailscale to Latchet without interrupting active
-traffic. Latchet can run side by side with Tailscale on the same host, so you
-can cut over one service at a time and keep Tailscale as a fallback until every
-check passes.
+Run Latchet beside Tailscale on the same host and move one service at a time.
+Pointing an app at a new address reconnects it, so keep Tailscale up until each
+service checks out.
 
-## Command mapping
+The default install is a system service, so Linux and macOS commands need `sudo`
+(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (the
+account that ran the installer uses a normal PowerShell).
+
+## Mapping
 
 | Tailscale | Latchet | Notes |
 |---|---|---|
-| `tailscale login` | `latchet login` | Prints a sign-in link and code for the hosted service (`https://app.latchet.dev`), or saves the identity for an installed service. Pass `--no-browser` over SSH. |
-| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key> latchet up --name <node>` | Prefer the `LATCHET_JOIN` environment variable over `--join` so the key stays out of process arguments. For managed hosts, use the [installer](install.md#unattended-installs-with-a-join-key). |
-| `tailscale status` | `latchet status` and `latchet peers` | Add `--json` on any command for machine-readable output. `latchet status --ready` exits 0 once the node can reach peers. |
-| `tailscale ping <peer>` | `latchet ping <node>` | Reports whether the path is `direct` or `relay:<id>` and the round-trip time. |
-| `tailscale serve <port>` | `latchet expose add <port>` | Publishes a local port to the private network and saves it across restarts. Pass a second argument (`latchet expose add 8000 127.0.0.1:8080`) or `--udp` when needed. |
-| `tailscale funnel <port>` | Hosted **Public ingress**, self-hosted `--gateway`, or [your own nginx](../reference/recipe-public-tcp-udp.md) | On the hosted service, HTTPS ingress is configured under **Public ingress** in the panel. Self-hosted networks use a `--gateway` node with `endpoints` in policy. |
-| `tailscale set --advertise-routes=<cidr>` | `latchet set router on` plus `routes` in policy | Both sides are required: the router node opts in with `latchet set router on`, and a human approves the `routes` entry in policy. |
-| `tailscale set --advertise-exit-node` | `latchet set router on` plus an exit route (`0.0.0.0/0`) in policy | See [Exit routes](../reference/policy-guide.md#exit-routes). |
-| `tailscale set --exit-node=<node>` | `sudo latchet set exit-node on` | Sends unmatched default-route traffic on Linux and macOS through an approved exit route. Turn off with `sudo latchet set exit-node off`. |
-| `tailscale down` | `latchet down` | Stops the daemon and removes its TUN device, routes, and host DNS entries. |
-| `tailscale logout` | `latchet logout` | Leaves the network, deletes local node state, and stops the daemon. |
-| `tailscale netcheck` | `latchet doctor` | Checks control, relay, path, policy, services, routes, and TUN health. Add `--connect <node>:<port>` to test a specific peer port. |
+| `tailscale login` | `sudo latchet login` | Browser sign-in for `https://app.latchet.dev`; `--no-browser` over SSH. |
+| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` + [installer](install.md#unattended-installs-with-a-join-key) | One node per key by default (`--reusable` to share). `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. |
+| `tailscale status` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
+| `tailscale ping <peer>` | `sudo latchet ping <node>` | Shows `direct` or `relay:<id>` and RTT. |
+| `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` is an HTTPS proxy with certificates; `latchet expose` forwards raw TCP or UDP. |
+| `tailscale funnel <port>` | **Public ingress**, `--gateway`, or [nginx](../reference/recipe-public-tcp-udp.md) | Hosted ingress is HTTPS-only under **Public ingress**; self-hosted uses `--gateway` and `endpoints`. |
+| `--advertise-routes=<cidr>` | `sudo latchet set router on` + `routes` | Needs both the router role and an approved policy route. |
+| Exit node | `sudo latchet set router on` + `0.0.0.0/0` route, then `sudo latchet set exit-node on` | IPv4 only, on Linux and macOS. |
+| `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; see [Rollback](#rollback) to restart the service. |
+| `tailscale netcheck` | `sudo latchet doctor` | Add `--connect <node>:<port>` to test a peer port. |
+| MagicDNS | Private DNS names (`<node>.<suffix>`, **Names**) | No shared IPv4; TUN maps names to a host-local block. See [Give a service a name](../reference/recipe-split-domain.md). |
+| `tsnet` | [Latchet SDKs](../reference/install-sdk.md) | Rust, Go, Python, Node.js, Kotlin, Swift. |
+| Tailscale SSH | No equivalent | Tailscale SSH signs users in by identity. `sudo latchet expose add 22` forwards SSH, but normal SSH keys or certificates still apply. |
 
-Every Latchet command and flag is documented in the [Command line reference](../reference/cli.md).
+Full CLI options: [Command line reference](../reference/cli.md).
 
-## Concept mapping
+## What to know first
 
-| Tailscale concept | Latchet equivalent | Key difference |
-|---|---|---|
-| MagicDNS (`<node>.<tailnet>.ts.net`) | Private DNS names (`<node>.<suffix>` and custom domains under **Names**) | Nodes have no shared IPv4 address on the network. Applications connect by name (or derived IPv6 Latchet IP); TUN mode maps names to a host-local IPv4 block. See [Give a service a name](../reference/recipe-split-domain.md). |
-| ACLs / Grants (HuJSON) | Default-deny `latchet-policy.json` | A connection needs both a published port (`latchet expose add`) and an allow rule. Policy documents have no deny rules and no rule order, and carry built-in `tests` that block broken proposals. See the [Policy guide](../reference/policy-guide.md). |
-| Auth keys | Join keys (`LATCHET_JOIN`) | Created per network in the panel or with `latchet-server`. Join keys can attach tags (`tag:<name>`) and optional expiry or reuse limits. |
-| Subnet routers | Router nodes (`latchet set router on`) + policy `routes` | Routes list exact `targets` (IPs, CIDRs, or `*.domain` host names), `ports`, and `src` selectors. Adding or widening a route is flagged as a widening change for human approval. See [Deploy a router node](../reference/recipe-router.md). |
-| Exit nodes | Exit route (`0.0.0.0/0`) + `latchet set exit-node on` | Private, loopback, link-local, multicast, and `100.64.0.0/10` ranges stay refused under an exit route unless named by a separate route. See [Send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md). |
-| `tsnet` (Go embedded node) | Latchet SDKs (Rust, Go, Python, Node.js, Kotlin, Swift) | Embed a node directly inside an application process with no root or virtual network adapter. See [Installing an SDK](../reference/install-sdk.md). |
-| Tailscale SSH / port reachability | Explicit `latchet expose add` + `latchet forward add` | Joining a Latchet network publishes nothing by default. Publish only the ports a service needs (for example `latchet expose add 22` if you want SSH over Latchet). |
+- **A new network starts open.** Panel and `latchet-server init` networks start
+  with one allow-all rule (`*` to `*` on `*`). Replace it before publishing a
+  port.
+- **No users or groups in policy.** Like Tailscale, Latchet is default-deny, has
+  no deny rules, and supports policy tests. Selectors are only `*`, `tag:<name>`,
+  and `node:<name>`, and access requires both a rule and `latchet expose add`.
+- **Published services see `127.0.0.1`.** This affects `pg_hba.conf`, address
+  allowlists, and logs. Pass `--proxy-protocol` to `latchet expose add` where
+  supported ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
+- **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
+  open connections back into Latchet.
+- **Exit nodes carry IPv4 only, on Linux and macOS.**
+- **Self-hosted servers need their own ports open.** Nodes are outbound-only,
+  but `latchet-server` needs TCP 7300 and UDP/TCP 7301 open
+  ([Operating the control server](server.md)).
 
-## Translate ACLs to `latchet-policy.json`
+## Policy
 
-Tailscale ACLs list `acls` and optional `tests` in HuJSON. Latchet uses a single
-standard JSON document (`latchet-policy.json`) with three required top-level
-fields (`rules`, `tests`, `endpoints`) and an optional `routes` field.
-
-1. Map each `src` and `dst` group or tag to `node:<name>` or `tag:<name>`
-   selectors.
-2. Replace port numbers with lowercase `<proto>:<port>` entries such as
-   `tcp:5432` or `udp:514`.
-3. Add at least one `expect: "allow"` test and one `expect: "deny"` test so the
-   server rejects any proposal that opens an unintended port.
-4. Keep `"endpoints": []` on the hosted service (public HTTPS ingress is managed
-   separately under **Public ingress**).
-
-Example `latchet-policy.json` covering a web-to-API rule, a database rule, and a
-subnet route:
+Map Tailscale users, groups, and tags to `node:`, `tag:`, or `*`, keep
+`"endpoints": []` on the hosted service, and include an `expect: "deny"` test:
 
 ```json
 {
-  "rules": [
-    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
-    {"src": ["tag:worker"], "dst": ["node:db"], "ports": ["tcp:5432"]}
-  ],
-  "routes": [
-    {
-      "name": "corp-db",
-      "via": "node:router1",
-      "targets": ["10.20.0.5", "10.20.0.0/24"],
-      "ports": ["tcp:5432"],
-      "src": ["tag:worker"]
-    }
-  ],
+  "rules": [{"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]}],
+  "routes": [{"name": "corp-db", "via": "node:router1", "targets": ["10.20.0.0/24"], "ports": ["tcp:5432"], "src": ["node:web"]}],
   "tests": [
     {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
     {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
@@ -78,115 +63,56 @@ subnet route:
 }
 ```
 
-Validate the draft locally before submitting it in the panel's **Access** tab
-(or with `latchet-server admin policy propose` on a self-hosted server):
+Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
+— it sees only what this node can see, so submit in **Access** (or
+`latchet-server admin policy propose`) for a network-wide check. To inspect the
+**policy in force** (not a draft), run
+`sudo latchet policy explain self api tcp:8000`. See the
+[Policy guide](../reference/policy-guide.md).
 
-```sh
-latchet policy draft-check latchet-policy.json --json
-latchet policy explain self db tcp:5432 --json
-```
+## Running alongside Tailscale
 
-`latchet policy draft-check` runs the document's `tests` and shows whether the
-change widens access against the node's local network map. Submit the document
-in the panel's **Access** tab, review the reachability diff, and select
-**Approve and apply**.
+When `tailscale0` uses `100.64.0.0/10`, Latchet TUN mode skips `100.127.0.0/16`
+and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
+[The local address block](node-networking.md#the-local-address-block)).
 
-## Zero-downtime coexistence with Tailscale
+- Do not run two exit nodes at once; turn off Tailscale's first.
+- Do not advertise the same subnet CIDR from both at once. On Linux, Tailscale
+  keeps its routes in table 52, which is consulted first. Cut over one CIDR at a
+  time, or test with `sudo latchet forward add --via` or `sudo latchet proxy`.
+- To skip TUN: `--no-tun` (still a system install) or `--user --local-proxy`
+  (without root). Windows uses the PowerShell installer:
+  `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))` (add
+  `-User -LocalProxy` without Administrator rights).
 
-You do not need to stop Tailscale to bring up Latchet. On a host where
-`tailscale0` holds an address in `100.64.0.0/10`, Latchet detects the overlap in
-TUN mode and automatically skips its default local block (`100.127.0.0/16`) in
-favor of `198.19.0.0/16`. If a proxy tool such as Clash, Mihomo, or Surge also
-holds `198.18.0.0/15`, Latchet moves to `10.213.0.0/16`. See
-[The local address block](node-networking.md#the-local-address-block) for the
-full selection order.
+## Cutover
 
-If Latchet was already running on `100.127.0.0/16` when Tailscale starts,
-Latchet moves its TUN device, routes, and DNS answerer to `198.19.0.0/16` and
-records the move in `latchet status` and `latchet doctor` (see
-[tun-block](../troubleshooting.md#tun-block) and
-[tun-addr](../troubleshooting.md#tun-addr)):
-
-```text
-tun      Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because the interface tailscale0 uses 100.64.0.0/10, which contains 100.127.0.0/16.
-```
-
-Keep these coexistence rules in mind while both daemons run:
-
-- **Do not run two exit nodes at the same time.** Turn off the Tailscale exit
-  node before running `sudo latchet set exit-node on`.
-- **Avoid overlapping subnet routes on the same client.** If both Tailscale and
-  Latchet advertise the same CIDR, Latchet skips overlapping host routes and
-  lists them under `tun-routes` in `latchet doctor --json` (see
-  [tun-routes](../troubleshooting.md#tun-routes)). Cut over subnet routes one
-  CIDR at a time, or reach the target through `latchet forward add --via` or
-  `latchet proxy` during testing.
-- **No-TUN alternative.** If you want zero changes to host routing or DNS during
-  initial evaluation, install with `--no-tun` or `--user --local-proxy` (see
-  [Install a Latchet node](install.md) and [Local proxy](local-proxy.md)), or
-  embed a Latchet SDK directly in the application.
-
-## Cutover steps
-
-1. **Install Latchet alongside Tailscale** on a pilot pair of hosts (for example
-   a client and one backend service):
+1. **Install and sign in on two hosts**, naming each node:
 
    ```sh
-   curl -fsSL https://get.latchet.dev | sh
+   curl -fsSL https://get.latchet.dev | sh -s -- --name api   # backend host
+   curl -fsSL https://get.latchet.dev | sh -s -- --name web   # client host
    ```
 
-   For unattended hosts or CI, export `LATCHET_JOIN` first (see
-   [Unattended installs with a join key](install.md#unattended-installs-with-a-join-key)).
+   Confirm each sign-in link and code in a browser (`https://app.latchet.dev`),
+   or export a separate `LATCHET_JOIN` key per host first (or a `--reusable`
+   key).
 
-2. **Verify coexistence** on each host:
+2. **Verify both nodes:** `sudo latchet status` and `sudo latchet doctor`.
+3. **Replace the open starting policy** in **Access** (or `latchet-server admin policy propose` and `apply`) before publishing ports.
+4. **Publish the port on `api`:** `sudo latchet expose add 8000`.
+5. **Test from `web`:** `sudo latchet ping api` and `sudo latchet doctor --connect api:8000` (for routed targets, `sudo latchet routes` or `sudo latchet forward add 15432 --via router1 10.20.0.5:5432`).
+6. **Point the app** at the Latchet private DNS name (or local forward / SDK), then repeat service by service.
 
-   ```sh
-   latchet status
-   latchet doctor
-   ```
+## Rollback
 
-   Confirm `tun-block` reports `198.19.0.0/16` (or `10.213.0.0/16`) and
-   `control`, `relay`, `path`, and `tun-addr` are `ok`.
-
-3. **Publish the service port on the backend node**:
-
-   ```sh
-   latchet expose add 8000
-   ```
-
-4. **Approve the least-privilege policy** in the panel's **Access** tab (or on
-   your self-hosted server), including at least one `expect: "deny"` test.
-
-5. **Configure custom private DNS names** (optional) under **Names** in the
-   panel if clients expect a domain name instead of `<node>.<suffix>` (see
-   [Give a service a name](../reference/recipe-split-domain.md)).
-
-6. **Test end-to-end reachability from the client node**:
-
-   ```sh
-   latchet ping api
-   latchet doctor --connect api:8000
-   ```
-
-   If the service runs behind a router node, check `latchet routes` and test
-   through TUN or `latchet forward add 15432 --via router1 10.20.0.5:5432`.
-
-7. **Switch application configuration** from the Tailscale IP or `.ts.net` name
-   to the Latchet private DNS name (or local forwarded port / SDK dial call).
-
-8. **Repeat service by service** until no workload depends on `tailscale0`.
-
-## Rollback and decommission
-
-- **To roll back a single service**, point the client back to its Tailscale
-  hostname or IP and, if needed, stop publishing the port on Latchet with
-  `latchet expose del <port>`.
-- **To roll back an exit node**, run `sudo latchet set exit-node off` and
-  verify `latchet status` shows `exit-node off`.
-- **To pause Latchet on a host without deleting its identity**, run
-  `latchet down`. Tailscale traffic continues unaffected.
-- **Before retiring Tailscale on a host**, run `latchet doctor` and verify that
-  every required peer, service port, and route succeeds. Then run
-  `tailscale down` (or `tailscale logout`). Note that Latchet keeps the local
-  address block it selected (`198.19.0.0/16`) even after `tailscale0` is
-  removed, so cached addresses do not shift unexpectedly.
+- **Service:** switch the client back to Tailscale and run `sudo latchet expose del <port>` if needed.
+- **Exit node:** `sudo latchet set exit-node off`.
+- **Pause and restart Latchet:** `sudo latchet down` stops the daemon while
+  keeping state. Start the installed service again with
+  `sudo systemctl start latchet` (Linux),
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist`
+  (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows).
+- **Retire Tailscale:** once `sudo latchet doctor` passes, run `tailscale down`
+  or `tailscale logout`. Latchet keeps its chosen local block after `tailscale0`
+  is removed.

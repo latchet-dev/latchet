@@ -1,60 +1,53 @@
 # Migrate from WireGuard
 
-Replace static `wg0.conf` peer files, manual key distribution, and root-only TUN
-interfaces with Latchet join keys, automatic peer maps, default-deny JSON
-policies, and direct QUIC NAT traversal with automatic relay fallback. You can
-run Latchet alongside existing WireGuard interfaces and retire `wg0.conf` host
-by host after verifying connectivity.
+Run Latchet beside `wg0` on the same host, move one service at a time, and
+retire `wg0.conf` once everything checks out. Pointing an app at a new address
+reconnects it, so keep `wg0` up until each service is verified.
 
-## Configuration and command mapping
+The default install is a system service, so Linux and macOS commands need `sudo`
+(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (the
+account that ran the installer uses a normal PowerShell).
+
+## Mapping
 
 | WireGuard (`wg` / `wg-quick`) | Latchet | Notes |
 |---|---|---|
-| `wg genkey` and `wg pubkey` | Automatic Ed25519 identity on join | Each node generates its own keypair on first join and stores it in its state directory (`node.key`). No manual public-key copy between peers. |
-| `[Peer]` `PublicKey = ...` in every `wg0.conf` | Join key (`LATCHET_JOIN`) + automatic network map | The control plane distributes the current peer list to each node automatically. Adding or removing a host does not require editing peer configs across the fleet. |
-| Manual key rotation (edit every peer's `wg0.conf`) | Revoke/remove node or re-join with a fresh join key | Removing a node from the network revokes its access across all peers on the next network map update. |
-| `AllowedIPs = 10.0.0.2/32` (peer identity + access) | Default-deny `latchet-policy.json` + `latchet expose add` | WireGuard couples routing and access in `AllowedIPs`. Latchet separates them: a peer can reach a port only when the destination publishes it and policy allows the `src`, `dst`, and `ports` triple. |
-| `AllowedIPs = 10.20.0.0/24` (subnet forwarding + `iptables`) | `latchet set router on` + policy `routes` | No manual `ip_forward` or `PostUp`/`PostDown` NAT rules on clients. Policy names the exact `targets`, `ports`, and allowed `src` nodes. |
-| `Endpoint = 203.0.113.10:51820` + `ListenPort = 51820` | Automatic QUIC NAT traversal + relay fallback | Nodes open outbound connections only; no inbound UDP port needs to be opened on firewalls. Direct paths are established when NAT allows, with end-to-end encrypted relay fallback otherwise. |
-| `PersistentKeepalive = 25` | Automatic QUIC session and path keepalive | Latchet maintains control and peer path liveness without per-peer keepalive tuning. |
-| `wg-quick up wg0` / `wg-quick down wg0` | `latchet up` / `latchet down` (or installed systemd/launchd service) | Installed hosts run as a managed service. See [Install a Latchet node](install.md). |
-| `wg show` | `latchet status` and `latchet peers` | Shows peer online status, `direct` vs `relay:<id>` path, RTT, key exchange (`X25519MLKEM768`), and published ports. Add `--json` for scripts. |
-| Root `wg0` TUN interface required | Optional TUN, `--local-proxy`, `latchet forward`, or SDKs | Use TUN mode when host applications expect system routing, or run without root via `--user --local-proxy`, `latchet forward add`, or an embedded SDK. |
+| `wg genkey` / `wg pubkey` + `[Peer]` blocks | Join keys (`LATCHET_JOIN`) + automatic network map | Each node creates its own `node.key`. A join key admits one node by default (`--reusable` to share). |
+| Manual key rotation | Remove node or re-join | Removing a node revokes its access on the next network map update. |
+| `AllowedIPs = 10.0.0.2/32` | `latchet-policy.json` + `sudo latchet expose add` | Access needs both a published port and a policy rule. |
+| `AllowedIPs = 10.20.0.0/24` + gateway `ip_forward`/NAT | `sudo latchet set router on` + policy `routes` | Router forwards in userspace without `ip_forward` or NAT on the gateway (WireGuard clients never needed those; only the gateway did). |
+| `Endpoint`, `ListenPort`, `PersistentKeepalive` | Direct QUIC + relay fallback | Nodes are outbound-only. A self-hosted `latchet-server` needs TCP 7300 and UDP/TCP 7301 open ([server guide](server.md)). |
+| `wg-quick up wg0` / `down wg0` | Installed service / `sudo latchet down` | `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. See [Rollback](#rollback) to restart the service. |
+| `wg show` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
+| Static IPs (`Address = 10.x.x.x/24`) | Private DNS names (`<node>.<suffix>`, **Names**) | TUN maps names to a host-local IPv4 block ([Node networking](node-networking.md)). |
+| Kernel `wg0` or userspace WireGuard | TUN, `--user --local-proxy`, `latchet forward`, or [SDKs](../reference/install-sdk.md) | WireGuard also runs without root in userspace; Latchet ships built-in no-root proxy, forward, and SDK modes alongside TUN. |
 
-Every Latchet command and flag is documented in the [Command line reference](../reference/cli.md).
+Full CLI options: [Command line reference](../reference/cli.md).
 
-## Concept mapping
+## What to know first
 
-| WireGuard concept | Latchet equivalent | Why it changes operations |
-|---|---|---|
-| Static mesh or hub-and-spoke `wg0.conf` files | Control plane + per-node minimized network map | Each node only receives peers and routes that policy allows it to talk to. You manage membership in one place instead of synchronizing config files. |
-| Static IPv4 addresses per peer (`Address = 10.x.x.x/24`) | Private DNS names (`<node>.<suffix>` and custom **Names**) | Nodes connect by name instead of hard-coded WireGuard IPs. In TUN mode, Latchet maps each name to a host-local IPv4 block (never copied between machines). See [Node networking](node-networking.md). |
-| Packet-level L3 tunnel (`iptables` for port filtering) | Port-level default-deny policy + explicit publication | Joining a network exposes zero ports. You do not maintain host firewall scripts to block SSH or admin ports over the tunnel. |
-| Root kernel/TUN device on every host | User-space SDKs, `--local-proxy`, `latchet forward`, or `--tun` | Containers, CI runners, and developer laptops can join without `CAP_NET_ADMIN` or root privileges. See [Installing an SDK](../reference/install-sdk.md) and [Local proxy](local-proxy.md). |
-| Publicly reachable hub/bounce server | Direct QUIC + stateless encrypted relays | Traffic goes peer-to-peer whenever UDP hole punching succeeds and falls back to relays without exposing plaintext. See [Threat model](../threat-model.md). |
+- **A new network starts open.** Panel and `latchet-server init` networks start
+  with one allow-all rule (`*` to `*` on `*`). Replace it before publishing a
+  port.
+- **Policy selectors are `*`, `tag:`, and `node:`.** There are no users or
+  groups.
+- **Published services see `127.0.0.1`.** This affects `pg_hba.conf`, address
+  allowlists, and logs. Pass `--proxy-protocol` to `latchet expose add` where
+  supported ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
+- **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
+  open connections back into Latchet.
+- **Exit nodes carry IPv4 only, on Linux and macOS.**
+- **Self-hosted servers need TCP 7300 and UDP/TCP 7301 open.**
 
-## Replace `AllowedIPs` with policy rules and routes
+## Policy
 
-In WireGuard, `AllowedIPs` grants IP-level reachability to every listening port
-on a peer or subnet unless you layer `iptables` or `nftables` rules on top. In
-Latchet, write one `latchet-policy.json` document that declares exact services
-and includes built-in allow and deny tests:
+Replace `AllowedIPs` with one `latchet-policy.json` naming exact ports and at
+least one `expect: "deny"` test:
 
 ```json
 {
-  "rules": [
-    {"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]},
-    {"src": ["tag:ops"], "dst": ["tag:app"], "ports": ["tcp:22"]}
-  ],
-  "routes": [
-    {
-      "name": "vpc-internal",
-      "via": "node:gw1",
-      "targets": ["10.20.0.0/24"],
-      "ports": ["tcp:443", "tcp:5432"],
-      "src": ["tag:app"]
-    }
-  ],
+  "rules": [{"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}],
+  "routes": [{"name": "vpc-internal", "via": "node:gw1", "targets": ["10.20.0.0/24"], "ports": ["tcp:5432"], "src": ["tag:app"]}],
   "tests": [
     {"src": "tag:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
     {"src": "tag:app", "dst": "node:db", "port": "tcp:22", "expect": "deny"}
@@ -63,111 +56,64 @@ and includes built-in allow and deny tests:
 }
 ```
 
-Check the draft locally before submitting it in the panel's **Access** tab (or
-with `latchet-server admin policy propose` on a self-hosted server):
+Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
+— it sees only what this node can see, so submit in **Access** (or
+`latchet-server admin policy propose`) for a network-wide check. To inspect the
+**policy in force** (not a draft), run
+`sudo latchet policy explain self db tcp:5432`. See the
+[Policy guide](../reference/policy-guide.md) and
+[Deploy a router node](../reference/recipe-router.md).
 
-```sh
-latchet policy draft-check latchet-policy.json --json
-```
+## Install modes
 
-See the [Policy guide](../reference/policy-guide.md) and
-[Deploy a router node](../reference/recipe-router.md) for full details.
+- **Linux / macOS system install (TUN):** `curl -fsSL https://get.latchet.dev | sh` (add `--no-tun` for a system install without TUN).
+- **Windows (PowerShell):** `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))` (add `-User -LocalProxy` without Administrator rights).
+- **Without root on Linux / macOS:** `curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy` (or `--user` with `latchet forward add`). `--no-tun` alone is still a system install; without root means `--user`.
+- **Inside your app:** link a [Latchet SDK](../reference/install-sdk.md) (Rust, Go, Python, Node.js, Kotlin, Swift).
 
-## Choose a mode for each host
+## Cutover
 
-You do not need TUN mode on every machine that previously ran `wg0`:
+1. **Check overlaps.** TUN picks `100.127.0.0/16` by default and skips blocks
+   already in use ([The local address block](node-networking.md#the-local-address-block)).
+   Keep any overlapping routed subnet on `wg0` until ready to switch, or test
+   with `sudo latchet forward add --via`.
 
-- **Linux, macOS, or Windows servers with existing tools that resolve hostnames**:
-  use the default system install (`curl -fsSL https://get.latchet.dev | sh`)
-  with TUN and DNS enabled.
-- **Unprivileged containers, CI jobs, or developer laptops without root**:
-  install with `--user --local-proxy` (or `--no-tun`) and use
-  `latchet forward add` or `eval "$(latchet local-proxy --env)"`.
-- **Services you own in Rust, Go, Python, Node.js, Kotlin, or Swift**:
-  link a Latchet SDK so the process joins the network directly with no sidecar
-  and no root TUN device (see [Quick start](../quickstart.md) and
-  [Installing an SDK](../reference/install-sdk.md)).
+2. **Create one join key per host** in `https://app.latchet.dev` or with
+   `latchet-server --data /var/lib/latchet admin key create` (pass `--tags app`
+   for client keys, or `--reusable` if several hosts share the same tags).
 
-## Coexistence and cutover steps
-
-Latchet can run in parallel with `wg0` on the same host while you migrate
-services one at a time.
-
-1. **Check for address or route overlaps.**
-   Latchet TUN mode uses `100.127.0.0/16` by default and automatically skips any
-   local block already used by a host interface or route (falling back to
-   `198.19.0.0/16`, `198.18.0.0/16`, or `10.213.0.0/16`; see
-   [The local address block](node-networking.md#the-local-address-block)). If
-   your `wg0.conf` routes a subnet that you also plan to serve through a Latchet
-   router node, keep that CIDR on WireGuard until you are ready to flip it, or
-   test it first with `latchet forward add --via`.
-
-2. **Create a join key** in the panel (`https://app.latchet.dev`) or on your
-   self-hosted server (`latchet-server admin key create`), with the tags your
-   policy expects (for example `tag:app`).
-
-3. **Install Latchet on the server and client hosts**:
+3. **Install on `db` and `app`** with their own keys and names:
 
    ```sh
+   # On the database host (paste db's join key)
    read -rs LATCHET_JOIN && export LATCHET_JOIN
    curl -fsSL https://get.latchet.dev | sh -s -- --name db
+   unset LATCHET_JOIN
+
+   # On the client host (paste app's join key)
+   read -rs LATCHET_JOIN && export LATCHET_JOIN
+   curl -fsSL https://get.latchet.dev | sh -s -- --name app
+   unset LATCHET_JOIN
    ```
 
-   For hosts where you do not want a TUN device yet, add `--no-tun` or
-   `--user --local-proxy`.
-
-4. **Publish the target service port on the server node**:
+4. **Replace the open starting policy** in **Access** (or `latchet-server admin policy propose` and `apply`) before publishing ports.
+5. **Publish on `db`:** `sudo latchet expose add 5432` (and `sudo latchet set router on` if it also routes a subnet).
+6. **Verify from `app`:**
 
    ```sh
-   latchet expose add 5432
+   sudo latchet status
+   sudo latchet peers
+   sudo latchet ping db
+   sudo latchet doctor --connect db:5432
    ```
 
-   If the server also forwards traffic to a private subnet that `wg0` used to
-   route, enable the router role on that node:
+7. **Switch clients** from the WireGuard IP to `db.<suffix>:5432`, a custom
+   name under **Names**, or `sudo latchet forward add 15432 db:5432`.
+8. **Retire `wg0.conf`:** `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`, then close UDP `ListenPort` if no longer needed.
 
-   ```sh
-   latchet set router on
-   ```
+## Rollback
 
-5. **Approve the policy** in the panel's **Access** tab (or via
-   `latchet-server admin policy propose` and `apply`).
-
-6. **Verify connectivity before changing clients**:
-
-   ```sh
-   latchet status
-   latchet peers
-   latchet ping db
-   latchet doctor --connect db:5432
-   ```
-
-   Check that `latchet peers` shows `path: direct` (or `relay:<id>` behind
-   strict NAT) and `latchet doctor` reports `ok` for `control`, `relay`, `path`,
-   `policy`, and `connect:db:5432`. If `tun-routes` lists a skipped route because
-   `wg0` still holds the same CIDR, that is expected until you remove that CIDR
-   from `wg0.conf` (see [tun-routes](../troubleshooting.md#tun-routes)).
-
-7. **Switch clients** from the WireGuard IP (for example `10.0.0.2:5432`) to the
-   Latchet private DNS name (`db.<suffix>:5432`, a custom name from **Names**,
-   or a local forward created with `latchet forward add 15432 db:5432`).
-
-8. **Retire `wg0.conf`** on each host once all services on that host pass
-   verification over Latchet:
-
-   ```sh
-   sudo wg-quick down wg0
-   sudo systemctl disable wg-quick@wg0
-   ```
-
-   Remove the old firewall rule for UDP `ListenPort` (such as `51820`) once
-   `wg0` is no longer needed.
-
-## Rollback checks
-
-- **Keep `wg0.conf` intact during cutover.** Bringing up Latchet does not modify
-  WireGuard interfaces or `wg0.conf`.
-- **To roll back a service**, switch the client back to the WireGuard IP.
-- **To stop Latchet on a host**, run `latchet down` (keeps node identity and
-  settings) or `latchet logout` (removes the node from the network).
-- **If you already stopped `wg0`**, bring it back with `sudo wg-quick up wg0`
-  and verify `wg show` before stopping Latchet with `latchet down`.
+- **Keep `wg0.conf` intact** during cutover; Latchet does not modify it.
+- **Service:** point the client back to the WireGuard IP.
+- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start the installed service again with `sudo systemctl start latchet` (Linux), `sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows).
+- **Restore `wg0` if stopped:** `sudo wg-quick up wg0` and check `wg show` before running `sudo latchet down`.
