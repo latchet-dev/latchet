@@ -6,6 +6,7 @@
 //! the only command that also works when no daemon runs, in which case it
 //! checks the network itself with a temporary node.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -41,6 +42,8 @@ const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
 const DOCTOR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `latchet doctor` runs before printing a progress note on stderr.
+const DOCTOR_SLOW_NOTICE_DELAY: Duration = Duration::from_secs(3);
 
 /// The Latchet command line tool.
 #[derive(Debug, Parser)]
@@ -2598,6 +2601,30 @@ struct DoctorOutcome {
     events: Vec<EventView>,
 }
 
+/// Runs `future`, calling `on_slow` once if it is still pending after `delay`.
+async fn run_with_slow_notice<T, F>(
+    enabled: bool,
+    delay: Duration,
+    on_slow: impl FnOnce(),
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !enabled {
+        return future.await;
+    }
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => result,
+        () = tokio::time::sleep(delay) => {
+            on_slow();
+            future.await
+        }
+    }
+}
+
 async fn doctor(
     state_dir: &Path,
     join: Option<&str>,
@@ -2605,8 +2632,17 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let mut outcome = collect_doctor(state_dir, join, targets).await?;
-    append_proxy_checks(state_dir, &mut outcome).await;
+    let outcome = run_with_slow_notice(
+        !json && std::io::stderr().is_terminal(),
+        DOCTOR_SLOW_NOTICE_DELAY,
+        || eprintln!("Still checking. This can take up to a minute."),
+        async {
+            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            append_proxy_checks(state_dir, &mut outcome).await;
+            Ok::<_, ErrorObject>(outcome)
+        },
+    )
+    .await?;
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
 }
@@ -6463,5 +6499,27 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn slow_notice_fires_only_when_enabled_and_delayed() {
+        let mut fired = 0usize;
+        let out =
+            run_with_slow_notice(true, Duration::from_secs(10), || fired += 1, async { 1 }).await;
+        assert_eq!((out, fired), (1, 0));
+
+        let out = run_with_slow_notice(false, Duration::from_millis(1), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            2
+        })
+        .await;
+        assert_eq!((out, fired), (2, 0));
+
+        let out = run_with_slow_notice(true, Duration::from_millis(5), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            3
+        })
+        .await;
+        assert_eq!((out, fired), (3, 1));
     }
 }

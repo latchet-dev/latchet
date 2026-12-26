@@ -71,6 +71,9 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             (version != CURRENT).then_some(version)
         }
         None => {
+            if !json && io::stderr().is_terminal() {
+                eprintln!("Checking for the latest release.");
+            }
             let text = sys_update::fetch(&format!("{base}/VERSION"))
                 .map_err(|reason| download_error(base, &reason))?;
             let latest = published_version(&text)
