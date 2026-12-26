@@ -76,6 +76,9 @@ pub struct Config {
     /// Largest IPv4 packet the stack accepts; also the smoltcp MTU.
     pub mtu: usize,
     /// TCP receive buffer per connection.
+    ///
+    /// Capped at 65535 bytes to keep the advertised receive window within an
+    /// unscaled 16-bit TCP window (window scaling off).
     pub tcp_rx_bytes: usize,
     /// TCP transmit buffer per connection.
     pub tcp_tx_bytes: usize,
@@ -224,7 +227,8 @@ impl Config {
                 return Err(ConfigError::Mtu);
             }
         }
-        if !(1280..=1024 * 1024).contains(&self.tcp_rx_bytes) {
+        // 65535 keeps TCP window scaling off; see the field docs.
+        if !(1280..=65535).contains(&self.tcp_rx_bytes) {
             return Err(ConfigError::TcpRxBytes);
         }
         if !(1280..=1024 * 1024).contains(&self.tcp_tx_bytes) {
@@ -290,7 +294,7 @@ pub enum ConfigError {
     Overlay,
     #[error("mtu must be between 576 and 9216")]
     Mtu,
-    #[error("TCP receive buffer must be between 1280 and 1048576 bytes")]
+    #[error("TCP receive buffer must be between 1280 and 65535 bytes")]
     TcpRxBytes,
     #[error("TCP transmit buffer must be between 1280 and 1048576 bytes")]
     TcpTxBytes,
