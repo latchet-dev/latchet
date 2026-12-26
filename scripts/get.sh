@@ -649,6 +649,9 @@ write_bootstrap() {
 
 start_background() {
     state_run install -d -m 0700 "$state_dir"
+    if [ "$platform" = linux ] && [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then
+        as_root install -d -m 0755 /run/latchet
+    fi
     # Let an existing foreground node keep running across a binary upgrade,
     # unless this run turns on a setting or the node is no longer registered.
     existing_status=$(state_run "$binary" --state-dir "$state_dir" status --json 2>/dev/null) || existing_status=
@@ -1015,6 +1018,29 @@ warn_other_running_daemon() {
     fi
 }
 
+# Record the installing non-root numeric UID for the Linux read-only daemon
+# socket. Direct root installs without SUDO_USER/DOAS_USER record nothing so
+# no read-only socket is bound.
+record_operator_uid() {
+    [ "$platform" = linux ] && [ "$user_mode" = false ] && [ "$ephemeral" = false ] || return 0
+    operator_uid=
+    if [ "$root" = true ]; then
+        caller_user=${SUDO_USER:-${DOAS_USER:-}}
+        if [ -n "$caller_user" ] && [ "$caller_user" != root ]; then
+            operator_uid=$(id -u "$caller_user" 2>/dev/null || true)
+        fi
+    else
+        operator_uid=$(id -u 2>/dev/null || true)
+    fi
+    case "$operator_uid" in
+        ''|0|*[!0-9]*) return 0 ;;
+    esac
+    [ "$operator_uid" -gt 0 ] 2>/dev/null || return 0
+    as_root install -d -m 0700 "$state_dir"
+    # shellcheck disable=SC2016
+    printf '%s\n' "$operator_uid" | as_root sh -c 'umask 077; file=$(mktemp "$1/.operator.uid.XXXXXXXX"); cat > "$file" && chmod 0600 "$file" && mv -f "$file" "$1/operator.uid"' sh "$state_dir"
+}
+
 start_service() {
 case "$mode" in
     systemd)
@@ -1038,6 +1064,8 @@ case "$mode" in
             # or packaged one before it suggests running this script again.
             printf '# Written by the Latchet install script; it replaces this file.\n'
             printf '[Service]\n'
+            printf 'RuntimeDirectory=latchet\n'
+            printf 'RuntimeDirectoryMode=0755\n'
             printf 'ExecStart=\n'
             printf 'ExecStart=/usr/local/bin/latchet up --state-dir /var/lib/latchet --json\n'
             printf 'AmbientCapabilities=\n'
@@ -1184,6 +1212,7 @@ if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = fals
         esac
     fi
 fi
+record_operator_uid
 start_service
 
 if [ "$configured" = false ]; then

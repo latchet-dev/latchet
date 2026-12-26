@@ -133,6 +133,7 @@ const KNOWN_STATE_FILES: &[&str] = &[
     "join.env",
     "join.env.new",
     crate::sys::socket::OPERATOR_SID_FILE,
+    crate::sys::socket::OPERATOR_UID_FILE,
     crate::sys::state_dir::REMOVAL_FILE,
 ];
 

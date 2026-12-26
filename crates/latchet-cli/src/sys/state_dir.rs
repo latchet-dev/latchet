@@ -718,7 +718,15 @@ pub fn resolve_client_state_dir(
         system_state_dir(),
         system_service_installed(),
         allow_permission_denied_fallback,
-        socket::probe,
+        |dir| match socket::probe(dir) {
+            DaemonProbe::PermissionDenied
+                if allow_permission_denied_fallback
+                    && socket::probe_readonly(dir) == DaemonProbe::Running =>
+            {
+                DaemonProbe::Running
+            }
+            other => other,
+        },
         has_saved_state,
     )
 }
