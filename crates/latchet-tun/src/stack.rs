@@ -741,9 +741,9 @@ impl Stack {
 
     fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
         if let Some(association) = self.udp.get_mut(&remote) {
+            self.dirty_udp.insert(remote);
             if let Some(flow) = association.flows.get_mut(&local) {
                 flow.last_active_ms = now_ms;
-                self.dirty_udp.insert(remote);
                 return;
             }
         }
@@ -3015,5 +3015,57 @@ mod tests {
         assert!(stack.udp.is_empty());
         assert_eq!(stack.udp_flow_count, 0);
         assert!(stack.dirty_udp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_udp_sources_mark_existing_association_dirty_and_do_not_starve_accepted_flow() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_udp_associations = 1;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+        let remote = SocketAddr::from((peer_ip, 9000));
+
+        // Fill the single allowed UDP flow slot with an accepted source.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-1"),
+            0,
+        );
+        stack.poll(0, &mut |_| {});
+        let mut accepted = stack.take_udp_flow().expect("accepted udp flow");
+        assert_eq!(accepted.try_recv(), Some(b"accepted-1".to_vec()));
+
+        // Send more than 8 datagrams from refused sources to the same known remote
+        // (the smoltcp UDP socket RX metadata ring holds 8 datagrams). Each must
+        // still mark the association dirty so drain_udp discards them instead of
+        // letting them fill the buffer.
+        for i in 0..10u16 {
+            let now_ms = 1 + u64::from(i);
+            stack.ingest(
+                &udp_datagram(LOCAL_APP, 5001 + i, peer_ip, 9000, b"refused"),
+                now_ms,
+            );
+            assert!(
+                stack.dirty_udp.contains(&remote),
+                "refused datagram to an existing association must mark remote dirty"
+            );
+            stack.poll(now_ms, &mut |_| {});
+            assert!(stack.dirty_udp.is_empty());
+        }
+        assert!(
+            stack.take_udp_flow().is_none(),
+            "refused sources must not open flows past max_udp_associations"
+        );
+
+        // The next datagram on the accepted flow must still be delivered.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-2"),
+            20,
+        );
+        stack.poll(20, &mut |_| {});
+        assert_eq!(
+            accepted.try_recv(),
+            Some(b"accepted-2".to_vec()),
+            "accepted flow datagram must not be lost behind undrained refused datagrams"
+        );
     }
 }
