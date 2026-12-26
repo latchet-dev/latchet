@@ -6,6 +6,7 @@
 //! the only command that also works when no daemon runs, in which case it
 //! checks the network itself with a temporary node.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -41,6 +42,8 @@ const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
 const DOCTOR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `latchet doctor` runs before printing a progress note on stderr.
+const DOCTOR_SLOW_NOTICE_DELAY: Duration = Duration::from_secs(3);
 
 /// The Latchet command line tool.
 #[derive(Debug, Parser)]
@@ -1470,36 +1473,9 @@ pub(crate) async fn start_up(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Exit status after an interrupt signal (SIGINT / SIGTERM).
-pub(crate) const EXIT_INTERRUPTED: u8 = 130;
-
-async fn run_interruptible<F>(future: F) -> Result<ExitCode, ErrorObject>
-where
-    F: std::future::Future<Output = Result<ExitCode, ErrorObject>>,
-{
-    tokio::select! {
-        result = future => result,
-        _ = sys::signal::shutdown() => {
-            crate::progress::clear_active();
-            Ok(ExitCode::from(EXIT_INTERRUPTED))
-        }
-    }
-}
-
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
     if let Command::Update { version } = cli.command {
-        let json = cli.json;
-        return run_interruptible(async move {
-            tokio::task::spawn_blocking(move || crate::update::run(version, json))
-                .await
-                .map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        format!("The update task did not complete: {error}."),
-                    )
-                })?
-        })
-        .await;
+        return crate::update::run(version, cli.json);
     }
     if let Command::Uninstall {
         user,
@@ -1892,9 +1868,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Set { name, value } => {
-            run_interruptible(set_command(&state_dir, &name, &value, json)).await
-        }
+        Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
         Command::LocalProxy {
             restore_system_proxy: true,
             ..
@@ -2170,29 +2144,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 Err(error) => return Err(error),
             };
-            if was_running {
-                let message = if logout {
-                    "Logging out and stopping daemon..."
-                } else {
-                    "Stopping daemon..."
-                };
-                let progress = crate::progress::Progress::start(json, message);
-                let exited = tokio::select! {
-                    exited = wait_for_daemon_exit(&state_dir) => exited,
-                    _ = sys::signal::shutdown() => {
-                        drop(progress);
-                        crate::progress::clear_active();
-                        return Ok(ExitCode::from(EXIT_INTERRUPTED));
-                    }
-                };
-                progress.finish();
-                if !exited {
-                    return Err(ErrorObject::new(
-                        ErrorCode::Timeout,
-                        "The daemon was told to stop and is still stopping.",
-                    )
-                    .with_hint("Run latchet down again in a moment."));
-                }
+            if was_running && !wait_for_daemon_exit(&state_dir).await {
+                return Err(ErrorObject::new(
+                    ErrorCode::Timeout,
+                    "The daemon was told to stop and is still stopping.",
+                )
+                .with_hint("Run latchet down again in a moment."));
             }
             if logout {
                 sys::state_dir::clear_removal(&state_dir);
@@ -2254,22 +2211,19 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Doctor { connect, report } => {
             let targets = parse_connects(&connect)?;
-            run_interruptible(async {
-                let ok = doctor(
-                    &state_dir,
-                    join.as_deref(),
-                    json,
-                    targets,
-                    report.as_deref(),
-                )
-                .await?;
-                Ok(if ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                })
+            let ok = doctor(
+                &state_dir,
+                join.as_deref(),
+                json,
+                targets,
+                report.as_deref(),
+            )
+            .await?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             })
-            .await
         }
         Command::Policy { action } => match action {
             PolicyCommand::Explain { src, dst, port } => {
@@ -2647,6 +2601,30 @@ struct DoctorOutcome {
     events: Vec<EventView>,
 }
 
+/// Runs `future`, calling `on_slow` once if it is still pending after `delay`.
+async fn run_with_slow_notice<T, F>(
+    enabled: bool,
+    delay: Duration,
+    on_slow: impl FnOnce(),
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !enabled {
+        return future.await;
+    }
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => result,
+        () = tokio::time::sleep(delay) => {
+            on_slow();
+            future.await
+        }
+    }
+}
+
 async fn doctor(
     state_dir: &Path,
     join: Option<&str>,
@@ -2654,11 +2632,17 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let progress = crate::progress::Progress::start(json, "Collecting diagnostics...");
-    let mut outcome = collect_doctor(state_dir, join, targets, &progress).await?;
-    progress.set_message("Checking local proxy...");
-    append_proxy_checks(state_dir, &mut outcome).await;
-    progress.finish();
+    let outcome = run_with_slow_notice(
+        !json && std::io::stderr().is_terminal(),
+        DOCTOR_SLOW_NOTICE_DELAY,
+        || eprintln!("Still checking. This can take up to a minute."),
+        async {
+            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            append_proxy_checks(state_dir, &mut outcome).await;
+            Ok::<_, ErrorObject>(outcome)
+        },
+    )
+    .await?;
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
 }
@@ -2708,11 +2692,9 @@ async fn collect_doctor(
     state_dir: &Path,
     join: Option<&str>,
     targets: Vec<doctor::ConnectTarget>,
-    progress: &crate::progress::Progress,
 ) -> Result<DoctorOutcome, ErrorObject> {
     match protocol::Client::connect(state_dir).await {
         Ok(_) => {
-            progress.set_message("Collecting daemon diagnostics...");
             let snapshot: DoctorSnapshot =
                 protocol::call_typed_once(state_dir, Method::Doctor, json!({})).await?;
             let events = protocol::call_typed_once::<EventsView>(
@@ -2740,7 +2722,7 @@ async fn collect_doctor(
                 TokenState::Missing
             };
             let prober = doctor::DaemonProber::new(state_dir);
-            let report = doctor::report_with_progress(
+            let report = doctor::report(
                 Inputs {
                     mode: String::from("daemon"),
                     snapshot: snapshot.clone(),
@@ -2748,7 +2730,6 @@ async fn collect_doctor(
                     targets,
                 },
                 &prober,
-                progress,
             )
             .await;
             return Ok(DoctorOutcome {
@@ -2783,14 +2764,13 @@ async fn collect_doctor(
             }
         }
     }
-    standalone_doctor(state_dir, join, targets, progress).await
+    standalone_doctor(state_dir, join, targets).await
 }
 
 async fn standalone_doctor(
     state_dir: &Path,
     join: Option<&str>,
     targets: Vec<doctor::ConnectTarget>,
-    progress: &crate::progress::Progress,
 ) -> Result<DoctorOutcome, ErrorObject> {
     let directory = StateLocation::directory(state_dir.to_path_buf());
     let saved = match state::load(&directory) {
@@ -2827,7 +2807,6 @@ async fn standalone_doctor(
             // reconnects from its state and never fetches the document.
             Ok(JoinCredential::Short(_)) if saved.is_some() => None,
             Ok(JoinCredential::Short(key)) => {
-                progress.set_message("Resolving join key...");
                 let proxy = latchet_core::proxy::ProxySettings::from_environment(None, None)
                     .ok()
                     .flatten();
@@ -2918,7 +2897,6 @@ async fn standalone_doctor(
             events: Vec::new(),
         });
     };
-    progress.set_message("Checking control plane...");
     if !control_reachable(&endpoint).await {
         let error = ErrorObject::new(
             ErrorCode::ControlUnavailable,
@@ -2979,7 +2957,6 @@ async fn standalone_doctor(
             config = config.with_token(token.clone());
         }
     }
-    progress.set_message("Starting standalone node...");
     let started = tokio::time::timeout(DOCTOR_NODE_TIMEOUT, Node::start(config)).await;
     let node = match started {
         Ok(Ok(node)) => node,
@@ -3034,15 +3011,9 @@ async fn standalone_doctor(
             });
         }
     };
-    let (report, snapshot) = doctor::node_report_with_snapshot_and_progress(
-        &node,
-        "standalone",
-        state_dir,
-        token_state,
-        targets,
-        progress,
-    )
-    .await;
+    let (report, snapshot) =
+        doctor::node_report_with_snapshot(&node, "standalone", state_dir, token_state, targets)
+            .await;
     let report = report.with_standalone_context(temporary_node);
     let _ = node.shutdown().await;
     Ok(DoctorOutcome {
@@ -3723,7 +3694,6 @@ async fn set_command(
         Err(error) => return Err(error),
     };
     if reply["restart"] == json!(true) {
-        let progress = crate::progress::Progress::start(json, "Restarting daemon...");
         // The daemon answers, then stops this run of the node and starts the
         // next one; the settings call succeeds once the next one runs.
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3754,7 +3724,6 @@ async fn set_command(
                 }
             }
         }
-        progress.finish();
     }
     let settings: crate::daemon::settings::SettingsView =
         protocol::call_typed_once(state_dir, Method::Settings, json!({})).await?;
@@ -6530,5 +6499,27 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn slow_notice_fires_only_when_enabled_and_delayed() {
+        let mut fired = 0usize;
+        let out =
+            run_with_slow_notice(true, Duration::from_secs(10), || fired += 1, async { 1 }).await;
+        assert_eq!((out, fired), (1, 0));
+
+        let out = run_with_slow_notice(false, Duration::from_millis(1), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            2
+        })
+        .await;
+        assert_eq!((out, fired), (2, 0));
+
+        let out = run_with_slow_notice(true, Duration::from_millis(5), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            3
+        })
+        .await;
+        assert_eq!((out, fired), (3, 1));
     }
 }
