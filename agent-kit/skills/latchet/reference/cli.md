@@ -712,12 +712,21 @@ file (see
 `doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
 `services`, and optional `connect:<node>:<port>` checks, plus `routes`/`router`,
 `exit-node`, `tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
-(exit status 1 on failure; see [The checks](<DOCS_URL>/troubleshooting.md#the-checks-latchet-doctor---json-runs)):
+(exit status 1 on failure; see [The checks](<DOCS_URL>/troubleshooting.md#the-checks-latchet-doctor---json-runs)).
+When relays are configured in the network map, `doctor` probes every relay
+concurrently and prints a `Relays:` list (one line per relay with reachability
+and round trip, fastest reachable first) alongside the `relays` array in
+`--json` and `--report` (each entry has `id`, `reachable`, and `rtt_ms` when
+reachable; omitted when no relays were probed):
 
 ```json
 {
   "ok": true,
   "mode": "daemon",
+  "relays": [
+    {"id": "r1", "reachable": true, "rtt_ms": 14},
+    {"id": "r2", "reachable": false}
+  ],
   "checks": [
     {"name": "token", "verdict": "ok", "message": "...", "hint": ""},
     {"name": "control", "verdict": "ok", "message": "...", "hint": ""}
