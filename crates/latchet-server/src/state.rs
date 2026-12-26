@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -1151,68 +1151,6 @@ impl Drop for CommittedRegistration {
     }
 }
 
-/// Runtime state mutations that can run while a durable commit releases
-/// `Server::state` during disk I/O and are replayed when the candidate publishes.
-enum BatchedOp {
-    SetEndpoints {
-        node_id: NodeId,
-        endpoints: Vec<Endpoint>,
-        home_relay: Option<RelayId>,
-        now: u64,
-    },
-    SetServices {
-        node_id: NodeId,
-        services: Vec<Service>,
-        offers: Offers,
-        now: u64,
-    },
-    Touch {
-        node_id: NodeId,
-        now: u64,
-    },
-    Pause {
-        node_id: NodeId,
-        now: u64,
-    },
-    Offline {
-        node_id: NodeId,
-        now: u64,
-    },
-    SetNodePeerRelay {
-        node_id: NodeId,
-        excluded: bool,
-    },
-    SetNetworkPeerRelay {
-        enabled: bool,
-    },
-    SetLastRunAddress {
-        address: String,
-    },
-}
-
-/// Disarms `durable_in_flight` and clears any recorded batched operations if a
-/// durable commit returns early or panics before publishing.
-struct InFlightGuard<'a> {
-    server: &'a Server,
-    active: bool,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _state = self.server.lock();
-            self.server
-                .durable_in_flight
-                .store(false, Ordering::Release);
-            self.server
-                .in_flight_batched
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
-        }
-    }
-}
-
 #[derive(Default)]
 struct RegistrationQueue {
     closed: bool,
@@ -1252,11 +1190,6 @@ pub struct Server {
     /// append) so `state` can be released during disk I/O without racing two
     /// durable writers or interleaving policy commits with approval-log entries.
     commit_gate: Mutex<()>,
-    /// True while a durable commit has cloned `state` and released the lock for
-    /// validation and disk I/O; batched updates record themselves for replay.
-    durable_in_flight: AtomicBool,
-    /// Batched runtime mutations recorded under `state` while `durable_in_flight`.
-    in_flight_batched: Mutex<Vec<BatchedOp>>,
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
@@ -1279,6 +1212,10 @@ pub struct Server {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     on_write_state: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only callback invoked after a policy commit and before its approval-log append.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_before_policy_approval: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The verifiable approval log of this data directory.
     audit: Mutex<crate::audit::AuditLog>,
     /// Reused buffer for encoding the state file.
@@ -1477,8 +1414,6 @@ impl Server {
             registrations: Mutex::default(),
             registration_wake: tokio::sync::Notify::new(),
             commit_gate: Mutex::new(()),
-            durable_in_flight: AtomicBool::new(false),
-            in_flight_batched: Mutex::new(Vec::new()),
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1490,6 +1425,8 @@ impl Server {
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             on_write_state: Mutex::new(None),
+            #[cfg(test)]
+            on_before_policy_approval: Mutex::new(None),
             persist_buffer: Mutex::new(Vec::new()),
             netmap_snapshot: Mutex::new(None),
             snapshot_gate: Mutex::new(()),
@@ -1643,61 +1580,50 @@ impl Server {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Records a batched runtime update while `Server::state` is held so an
-    /// in-flight durable commit replays it before publishing.
-    fn record_batched_op(&self, op: BatchedOp) {
-        if self.durable_in_flight.load(Ordering::Acquire) {
-            self.in_flight_batched
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(op);
-        }
-    }
-
-    /// Clones `Server::state` under the state lock and arms batched-op recording
-    /// so validation and disk I/O can run without holding `Server::state`.
-    fn begin_durable_commit(&self) -> (ServerState, u64, InFlightGuard<'_>) {
+    /// Clones `Server::state` under the state lock so validation and disk I/O
+    /// can run without holding `Server::state`.
+    fn begin_durable_commit(&self) -> (ServerState, u64) {
         let guard = self.lock();
         #[cfg(test)]
         self.candidate_clones.fetch_add(1, Ordering::Relaxed);
         let base_generation = self.write_generation.load(Ordering::Acquire);
         let candidate = guard.clone();
-        self.in_flight_batched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.durable_in_flight.store(true, Ordering::Release);
         drop(guard);
-        (
-            candidate,
-            base_generation,
-            InFlightGuard {
-                server: self,
-                active: true,
-            },
-        )
+        (candidate, base_generation)
     }
 
-    /// Publishes a persisted candidate into `Server::state`, preserving
-    /// concurrent `events` and replaying any batched updates recorded during I/O.
-    fn finish_durable_commit(
-        &self,
-        mut candidate: ServerState,
-        mut in_flight: InFlightGuard<'_>,
-        bump_maps: bool,
-        force_full: bool,
-    ) {
+    /// Copies runtime fields that can change while `Server::state` is unlocked
+    /// during disk I/O from the live state onto the committed candidate.
+    fn merge_runtime_state(candidate: &mut ServerState, live: &mut ServerState) {
+        candidate.events = std::mem::take(&mut live.events);
+        candidate.config.peer_relay_enabled = live.config.peer_relay_enabled;
+        candidate.config.last_run_address = std::mem::take(&mut live.config.last_run_address);
+        let mut live_nodes: HashMap<NodeId, &mut NodeRecord> =
+            live.nodes.iter_mut().map(|node| (node.id, node)).collect();
+        for node in &mut candidate.nodes {
+            let Some(live_node) = live_nodes.get_mut(&node.id) else {
+                continue;
+            };
+            node.endpoints = std::mem::take(&mut live_node.endpoints);
+            node.home_relay = live_node
+                .home_relay
+                .take()
+                .filter(|id| candidate.relays.iter().any(|r| &r.id == id));
+            node.services = std::mem::take(&mut live_node.services);
+            node.offers = std::mem::take(&mut live_node.offers);
+            node.last_seen = live_node.last_seen;
+            node.online = live_node.online;
+            node.paused = live_node.paused;
+            node.offline_since = live_node.offline_since;
+            node.peer_relay_excluded = live_node.peer_relay_excluded;
+        }
+    }
+
+    /// Publishes a persisted candidate into `Server::state`, preserving runtime
+    /// updates that landed while `Server::state` was unlocked during I/O.
+    fn finish_durable_commit(&self, mut candidate: ServerState, bump_maps: bool, force_full: bool) {
         let mut state = self.lock();
-        in_flight.active = false;
-        self.durable_in_flight.store(false, Ordering::Release);
-        let ops = std::mem::take(
-            &mut *self
-                .in_flight_batched
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        candidate.events = std::mem::take(&mut state.events);
-        let (ops_changed_nodes, ops_bumped_maps) = Self::replay_batched_ops(&mut candidate, ops);
+        Self::merge_runtime_state(&mut candidate, &mut state);
         let min_version = if bump_maps {
             state.netmap_version.saturating_add(1)
         } else {
@@ -1712,100 +1638,10 @@ impl Server {
         }
         self.mark_changed();
         *state = candidate;
-        if bump_maps || ops_changed_nodes {
+        if bump_maps {
             self.publish_node_counts(&state);
-        }
-        if bump_maps || ops_bumped_maps {
             self.publish_netmap_version(&state);
         }
-    }
-
-    fn replay_batched_ops(candidate: &mut ServerState, ops: Vec<BatchedOp>) -> (bool, bool) {
-        let mut changed_nodes = false;
-        let mut bumped_maps = false;
-        for op in ops {
-            match op {
-                BatchedOp::SetEndpoints {
-                    node_id,
-                    endpoints,
-                    home_relay,
-                    now,
-                } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        node.endpoints = endpoints;
-                        node.home_relay =
-                            home_relay.filter(|id| candidate.relays.iter().any(|r| &r.id == id));
-                        node.last_seen = node.last_seen.max(now);
-                        bumped_maps = true;
-                    }
-                }
-                BatchedOp::SetServices {
-                    node_id,
-                    services,
-                    offers,
-                    now,
-                } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        node.services = services;
-                        node.offers = offers;
-                        node.last_seen = node.last_seen.max(now);
-                        bumped_maps = true;
-                    }
-                }
-                BatchedOp::Touch { node_id, now } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        let was_online = node.online;
-                        let was_paused = node.paused;
-                        node.last_seen = node.last_seen.max(now);
-                        node.online = true;
-                        node.paused = false;
-                        node.offline_since = None;
-                        if !was_online || was_paused {
-                            changed_nodes = true;
-                        }
-                        if was_paused {
-                            bumped_maps = true;
-                        }
-                    }
-                }
-                BatchedOp::Pause { node_id, now } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        node.paused = true;
-                        node.online = false;
-                        node.offline_since = None;
-                        node.endpoints.clear();
-                        node.home_relay = None;
-                        node.last_seen = node.last_seen.max(now);
-                        changed_nodes = true;
-                        bumped_maps = true;
-                    }
-                }
-                BatchedOp::Offline { node_id, now } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        if node.online && !node.paused {
-                            node.online = false;
-                            node.offline_since = Some(now);
-                            changed_nodes = true;
-                            bumped_maps = true;
-                        }
-                    }
-                }
-                BatchedOp::SetNodePeerRelay { node_id, excluded } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
-                        node.peer_relay_excluded = excluded;
-                        bumped_maps = true;
-                    }
-                }
-                BatchedOp::SetNetworkPeerRelay { enabled } => {
-                    candidate.config.peer_relay_enabled = enabled;
-                    bumped_maps = true;
-                }
-                BatchedOp::SetLastRunAddress { address } => {
-                    candidate.config.last_run_address = address;
-                }
-            }
-        }
-        (changed_nodes, bumped_maps)
     }
 
     /// Runs a durable mutation under the caller's `commit_gate`, releasing
@@ -1817,7 +1653,7 @@ impl Server {
         force_full: bool,
         change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
     ) -> Result<T, ErrorObject> {
-        let (mut candidate, base_generation, in_flight) = self.begin_durable_commit();
+        let (mut candidate, base_generation) = self.begin_durable_commit();
         let (result, should_commit) = change(&mut candidate)?;
         if !should_commit {
             return Ok(result);
@@ -1827,7 +1663,7 @@ impl Server {
         }
         let bytes = self.encode_state(&candidate)?;
         self.write_state(base_generation + 1, &bytes)?;
-        self.finish_durable_commit(candidate, in_flight, bump_maps, force_full);
+        self.finish_durable_commit(candidate, bump_maps, force_full);
         Ok(result)
     }
 
@@ -2033,9 +1869,6 @@ impl Server {
             return Ok(());
         }
         guard.config.last_run_address = address.to_owned();
-        self.record_batched_op(BatchedOp::SetLastRunAddress {
-            address: address.to_owned(),
-        });
         self.mark_changed();
         Ok(())
     }
@@ -3305,12 +3138,6 @@ impl Server {
             node.endpoints = params.candidates.clone();
             node.home_relay = params.home_relay.clone();
             node.last_seen = now;
-            self.record_batched_op(BatchedOp::SetEndpoints {
-                node_id,
-                endpoints: params.candidates.clone(),
-                home_relay: params.home_relay.clone(),
-                now,
-            });
             Ok(())
         })?;
         let (net, enabled) = self.relay_settings();
@@ -3352,15 +3179,9 @@ impl Server {
             let mut services = params.services.clone();
             services.sort_by_key(|service| (service.proto, service.port));
             let node = node_mut(state, node_id)?;
-            node.services = services.clone();
+            node.services = services;
             node.offers = params.offers.clone();
             node.last_seen = now;
-            self.record_batched_op(BatchedOp::SetServices {
-                node_id,
-                services,
-                offers: params.offers.clone(),
-                now,
-            });
             Ok(())
         })
     }
@@ -3380,7 +3201,6 @@ impl Server {
             node.online = true;
             node.paused = false;
             node.offline_since = None;
-            self.record_batched_op(BatchedOp::Touch { node_id, now });
             if !was_online || was_paused {
                 self.publish_node_counts(&guard);
             }
@@ -3447,7 +3267,6 @@ impl Server {
                 node.endpoints.clear();
                 node.home_relay = None;
                 node.last_seen = now;
-                self.record_batched_op(BatchedOp::Pause { node_id, now });
                 changed = true;
             }
         }
@@ -3478,7 +3297,6 @@ impl Server {
             if node.online && !node.paused {
                 node.online = false;
                 node.offline_since = Some(now);
-                self.record_batched_op(BatchedOp::Offline { node_id, now });
                 changed = true;
             }
         }
@@ -3495,22 +3313,37 @@ impl Server {
     pub fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
         let now = unix_now();
-        self.update(true, true, |state| {
+        let commit = self.lock_commit_gate();
+        let permanent = self.commit_durable(&commit, true, false, |state| {
             let Some(index) = state.nodes.iter().position(|node| node.id == node_id) else {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             };
             if state.nodes[index].ephemeral {
                 let removed = state.nodes[index].id;
                 remove_node_and_children(state, removed, TombstoneReason::Expired, now);
+                Ok(false)
             } else {
                 let node = &mut state.nodes[index];
                 node.online = false;
                 node.paused = false;
                 node.offline_since = Some(now);
                 node.last_seen = now;
+                Ok(true)
             }
-            Ok(())
-        })
+        })?;
+        if permanent {
+            let mut guard = self.lock();
+            if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
+                node.online = false;
+                node.paused = false;
+                node.offline_since = Some(now);
+                node.last_seen = node.last_seen.max(now);
+                self.publish_node_counts(&guard);
+                guard.netmap_version = guard.netmap_version.saturating_add(1);
+                self.publish_netmap_version(&guard);
+            }
+        }
+        Ok(())
     }
 
     /// Removes a node by name.
@@ -3567,6 +3400,7 @@ impl Server {
                 format!("The tag {tag} is in both the add and the remove list."),
             ));
         }
+        let commit = self.lock_commit_gate();
         let (node_id, before) = {
             let state = self.lock();
             if state.lock.is_some() {
@@ -3623,7 +3457,7 @@ impl Server {
         // entry was written, and then the entry only records a change that
         // found nothing to change.
         let applied = after.clone();
-        self.update(true, true, move |state| {
+        self.commit_durable(&commit, true, false, move |state| {
             let node = state
                 .nodes
                 .iter_mut()
@@ -3660,54 +3494,15 @@ impl Server {
     /// instead of one per node.
     pub fn reap(&self) -> Result<usize, ErrorObject> {
         let now = unix_now();
-        let needs_reap = {
-            let guard = self.lock();
-            Self::needs_reap(&guard, now)
-        };
-        let changes = if needs_reap {
-            let commit = self.lock_commit_gate();
-            self.commit_durable_if(&commit, true, false, |state| {
-                let changes = self.reap_locked(state, now)?;
-                Ok((changes, changes > 0))
-            })?
-        } else {
-            0
-        };
+        let commit = self.lock_commit_gate();
+        let changes = self.commit_durable_if(&commit, true, false, |state| {
+            let changes = self.reap_locked(state, now)?;
+            Ok((changes, changes > 0))
+        })?;
+        drop(commit);
         self.retry_lagging_builds();
         self.retry_peer_relays();
         Ok(changes)
-    }
-
-    fn needs_reap(state: &ServerState, now: u64) -> bool {
-        let has_gone_node = state.nodes.iter().any(|node| {
-            let expired = node.expires_at.is_some_and(|expires_at| now >= expires_at);
-            let ephemeral_gone = node.ephemeral
-                && !node.paused
-                && node
-                    .offline_since
-                    .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
-            expired || ephemeral_gone
-        });
-        if has_gone_node {
-            return true;
-        }
-        let expired_child_keys = state
-            .join_keys
-            .iter()
-            .filter(|record| {
-                record.parent.is_some()
-                    && record
-                        .expires_at
-                        .is_some_and(|expires_at| now >= expires_at)
-            })
-            .count();
-        if expired_child_keys > MAX_EXPIRED_CHILD_KEYS {
-            return true;
-        }
-        state
-            .tombstones
-            .iter()
-            .any(|tombstone| now.saturating_sub(tombstone.at) >= TOMBSTONE_RETENTION_SECS)
     }
 
     /// Raises the map generation once a deferred build may run again.
@@ -4663,6 +4458,7 @@ impl Server {
             version: leaf.authorization_version,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4691,6 +4487,7 @@ impl Server {
             body_sha256: leaf.body_sha256,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4913,14 +4710,25 @@ impl Server {
             };
             Ok((summary, compiled))
         })?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .on_before_policy_approval
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let approval = {
             let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
             Self::reconcile_approval(&guard, &mut audit)
         };
-        drop(commit);
         // The policy is already active even if publishing its approval failed.
         self.rebuild_peer_relays(self.lock(), Arc::new(compiled), false, false);
+        drop(commit);
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -6340,10 +6148,6 @@ impl Server {
             let excluded = !allowed;
             if node.peer_relay_excluded != excluded {
                 node.peer_relay_excluded = excluded;
-                self.record_batched_op(BatchedOp::SetNodePeerRelay {
-                    node_id: node.id,
-                    excluded,
-                });
                 changed = true;
             }
             node_id = Some(node.id);
@@ -6359,7 +6163,6 @@ impl Server {
         self.update(false, true, |state| {
             if state.config.peer_relay_enabled != enabled {
                 state.config.peer_relay_enabled = enabled;
-                self.record_batched_op(BatchedOp::SetNetworkPeerRelay { enabled });
                 changed = true;
             }
             Ok(())
@@ -12807,56 +12610,115 @@ mod tests {
         let (directory, _) = initialized("concurrent-policy-apply-restart");
         let server = Server::open(&directory).expect("open");
 
-        let policy_a = serde_json::json!({
-            "rules": [
-                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:8080"] }
-            ],
-            "tests": [],
-            "endpoints": [],
-        })
-        .to_string();
-        let policy_b = serde_json::json!({
-            "rules": [
-                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:9090"] }
-            ],
-            "tests": [],
-            "endpoints": [],
-        })
-        .to_string();
+        let make_policy = |port: u16| {
+            serde_json::json!({
+                "rules": [
+                    { "src": ["tag:a"], "dst": ["tag:b"], "ports": [format!("tcp:{port}")] }
+                ],
+                "tests": [],
+                "endpoints": [],
+            })
+            .to_string()
+        };
 
-        let first = server.propose(policy_a.as_bytes()).expect("propose first");
-        let second = server.propose(policy_b.as_bytes()).expect("propose second");
-
-        let barrier = Arc::new(std::sync::Barrier::new(2));
         let now = unix_now();
+        let baseline = server
+            .propose(make_policy(7070).as_bytes())
+            .expect("propose baseline");
+        server
+            .apply_proposal(baseline.id, &baseline.policy_sha256, now, 1000)
+            .expect("apply baseline");
+
+        let first = server
+            .propose(make_policy(8080).as_bytes())
+            .expect("propose first");
+        let second = server
+            .propose(make_policy(9090).as_bytes())
+            .expect("propose second");
+
+        let start_second = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_wrote = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes_seen = Arc::new(AtomicU64::new(0));
+        let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let start_second = Arc::clone(&start_second);
+            let second_wrote = Arc::clone(&second_wrote);
+            let writes_seen = Arc::clone(&writes_seen);
+            *server.on_write_state.lock().expect("write hook") = Some(Arc::new(move || {
+                let n = writes_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (lock, cvar) = &*start_second;
+                    *lock.lock().expect("start_second") = true;
+                    cvar.notify_all();
+                } else {
+                    let (lock, cvar) = &*second_wrote;
+                    *lock.lock().expect("second_wrote") = true;
+                    cvar.notify_all();
+                }
+            }));
+        }
+        {
+            let second_wrote = Arc::clone(&second_wrote);
+            let second_raced = Arc::clone(&second_raced);
+            let paused_once = Arc::clone(&paused_once);
+            *server
+                .on_before_policy_approval
+                .lock()
+                .expect("approval hook") = Some(Arc::new(move || {
+                if paused_once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (lock, cvar) = &*second_wrote;
+                let guard = lock.lock().expect("second_wrote");
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_millis(80), |wrote| !*wrote)
+                    .expect("wait");
+                if *guard {
+                    second_raced.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
         let (r1, r2) = std::thread::scope(|scope| {
             let s1 = Arc::clone(&server);
-            let b1 = Arc::clone(&barrier);
             let sha1 = first.policy_sha256.clone();
-            let h1 = scope.spawn(move || {
-                b1.wait();
-                s1.apply_proposal(first.id, &sha1, now, 1000)
-            });
+            let h1 = scope.spawn(move || s1.apply_proposal(first.id, &sha1, now + 1, 1000));
 
             let s2 = Arc::clone(&server);
-            let b2 = Arc::clone(&barrier);
+            let start_second = Arc::clone(&start_second);
             let sha2 = second.policy_sha256.clone();
             let h2 = scope.spawn(move || {
-                b2.wait();
-                s2.apply_proposal(second.id, &sha2, now + 1, 1000)
+                let (lock, cvar) = &*start_second;
+                let guard = lock.lock().expect("start_second");
+                let _guard = cvar
+                    .wait_while(guard, |started| !*started)
+                    .expect("wait start_second");
+                s2.apply_proposal(second.id, &sha2, now + 2, 1000)
             });
 
             (h1.join().expect("thread 1"), h2.join().expect("thread 2"))
         });
 
+        *server.on_write_state.lock().expect("write hook") = None;
+        *server
+            .on_before_policy_approval
+            .lock()
+            .expect("approval hook") = None;
+
         r1.expect("first concurrent apply");
         r2.expect("second concurrent apply");
+        assert!(
+            !second_raced.load(Ordering::SeqCst),
+            "second policy apply must not write before the first approval-log entry is appended"
+        );
 
         let export_path = directory.join("audit-export.json");
         let exported = server.audit_export(&export_path).expect("audit export");
         assert!(
-            exported.leaves >= 2,
-            "both policy applications must be recorded in the approval log"
+            exported.leaves >= 3,
+            "all three policy applications must be recorded in the approval log"
         );
         let active_version = server.lock().policy_version;
         drop(server);
@@ -12871,8 +12733,8 @@ mod tests {
     fn state_lock_is_not_held_during_durable_disk_write() {
         let (directory, _) = initialized("state-unlocked-during-write");
         let server = Server::open(&directory).expect("open");
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let state_unlocked = Arc::new(AtomicBool::new(false));
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         {
             let hook_server = Arc::clone(&server);
@@ -12912,15 +12774,17 @@ mod tests {
         let (directory, report) = initialized("durable-preserves-batched");
         let secret = secret_from_token(&report.token);
         let server = Server::open(&directory).expect("open");
-        server
-            .register(
-                key(1),
-                registration(Some("alpha"), Some(secret.as_str()), "host-alpha"),
-                "127.0.0.1:4101".parse().expect("address"),
-            )
-            .expect("register alpha");
+        for (i, name) in [(1u8, "alpha"), (2u8, "beta"), (3u8, "gamma")] {
+            server
+                .register(
+                    key(i),
+                    registration(Some(name), Some(secret.as_str()), &format!("host-{name}")),
+                    format!("127.0.0.1:410{i}").parse().expect("address"),
+                )
+                .expect("register node");
+        }
 
-        let injected = Arc::new(AtomicBool::new(false));
+        let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let hook_server = Arc::clone(&server);
             let injected = Arc::clone(&injected);
@@ -12955,6 +12819,14 @@ mod tests {
                     )
                     .expect("set_services during write_state");
                 hook_server
+                    .set_node_peer_relay(&NodeName::parse("alpha").expect("name"), false)
+                    .expect("set_node_peer_relay during write_state");
+                hook_server.pause(key(2)).expect("pause during write_state");
+                hook_server.offline(key(3));
+                hook_server
+                    .set_network_peer_relay(false)
+                    .expect("set_network_peer_relay during write_state");
+                hook_server
                     .set_last_run_address("10.0.0.1:7443")
                     .expect("set_last_run_address during write_state");
             }));
@@ -12975,22 +12847,43 @@ mod tests {
         assert!(injected.load(Ordering::SeqCst));
         {
             let guard = server.lock();
-            let node = guard
+            let alpha = guard
                 .nodes
                 .iter()
                 .find(|n| n.id == NodeId::from_bytes(key(1)))
                 .expect("alpha node");
-            assert_eq!(node.endpoints.len(), 1);
-            assert_eq!(node.services.len(), 1);
-            assert_eq!(node.services[0].port, 8080);
+            assert_eq!(alpha.endpoints.len(), 1);
+            assert_eq!(alpha.services.len(), 1);
+            assert_eq!(alpha.services[0].port, 8080);
+            assert!(alpha.peer_relay_excluded);
+
+            let beta = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(2)))
+                .expect("beta node");
+            assert!(beta.paused);
+            assert!(!beta.online);
+            assert!(beta.offline_since.is_none());
+
+            let gamma = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(3)))
+                .expect("gamma node");
+            assert!(!gamma.online);
+            assert!(!gamma.paused);
+            assert!(gamma.offline_since.is_some());
+
+            assert!(!guard.config.peer_relay_enabled);
             assert_eq!(guard.config.last_run_address, "10.0.0.1:7443");
         }
         assert!(
             server.write_generation.load(Ordering::Acquire)
                 > server.persisted_generation.load(Ordering::Acquire),
-            "replayed batched updates must remain dirty until flushed"
+            "merged runtime updates must remain dirty until flushed"
         );
-        server.flush_dirty().expect("flush replayed updates");
+        server.flush_dirty().expect("flush merged updates");
 
         let _ = fs::remove_dir_all(&directory);
     }
@@ -13009,7 +12902,6 @@ mod tests {
             .expect_err("expected error");
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(server.lock().config.last_run_address, before);
-        assert!(!server.durable_in_flight.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&directory);
     }
@@ -13030,7 +12922,6 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(server.lock().config.last_run_address, before);
-        assert!(!server.durable_in_flight.load(Ordering::Acquire));
 
         server
             .create_join_key(JoinKeyRequest {
