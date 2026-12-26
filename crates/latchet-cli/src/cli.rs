@@ -1014,9 +1014,10 @@ pub fn main() -> ExitCode {
     }
     let json = cli.json;
     let starting = matches!(cli.command, Command::Up { .. });
-    let retry_with_sudo = can_retry_with_sudo(&cli.command);
-    let env_state_dir =
-        matches.value_source("state_dir") == Some(clap::parser::ValueSource::EnvVariable);
+    let retry_allowed = can_retry_with_sudo(&cli);
+    let given_state_dir = cli.state_dir.clone();
+    let state_dir_on_cmdline =
+        matches.value_source("state_dir") == Some(clap::parser::ValueSource::CommandLine);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(latchet_core::runtime::worker_threads_from_env(
             DEFAULT_WORKER_THREADS,
@@ -1034,23 +1035,36 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    let result = runtime.block_on(run(cli));
+    drop(runtime);
+    match result {
         Ok(code) => code,
         Err(error) => {
-            if should_retry_with_sudo(
-                retry_with_sudo,
-                json,
-                env_state_dir,
-                error.code,
-                std::io::stdin().is_terminal(),
-                std::io::stderr().is_terminal(),
-            ) {
-                let rerun_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-                if let Some(code) = sys::tool::rerun_with_sudo(
-                    &rerun_args,
-                    "The daemon socket needs root; running again with sudo.",
+            if retry_allowed && error.code == ErrorCode::PermissionDenied {
+                let resolved =
+                    sys::state_dir::resolve_client_state_dir(given_state_dir.as_deref(), true);
+                let system_dir = sys::state_dir::system_state_dir();
+                let ttys = (
+                    std::io::stdin().is_terminal(),
+                    std::io::stdout().is_terminal(),
+                    std::io::stderr().is_terminal(),
+                );
+                let sys_bin =
+                    crate::update::installed_scope() == Some(sys::uninstall::InstallScope::System);
+                let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                if let Some(rerun) = sudo_retry_args(
+                    retry_allowed,
+                    error.code,
+                    ttys,
+                    sys_bin,
+                    state_dir_on_cmdline,
+                    (resolved.as_deref(), system_dir.as_deref()),
+                    &raw,
                 ) {
-                    return code;
+                    sys::tool::exec_with_sudo(
+                        &rerun,
+                        "The system daemon can only be read as root. Running this command again with sudo.",
+                    );
                 }
             }
             print_error(json, &error);
@@ -1062,42 +1076,51 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Read-only inspection commands that may re-run through `sudo` when the
-/// daemon socket denies access in an interactive terminal.
-fn can_retry_with_sudo(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Status { .. }
-            | Command::Peers
-            | Command::Services
-            | Command::Routes
-            | Command::Events { .. }
-            | Command::Admin {
-                command: AdminCommand::Stats,
-            }
-            | Command::Doctor { .. }
-    )
+/// Read-only inspection commands eligible to re-run through `sudo`.
+fn can_retry_with_sudo(cli: &Cli) -> bool {
+    !cli.json
+        && cli.join.is_none()
+        && matches!(
+            &cli.command,
+            Command::Status { .. }
+                | Command::Peers
+                | Command::Services
+                | Command::Routes
+                | Command::Events { .. }
+                | Command::Admin {
+                    command: AdminCommand::Stats,
+                }
+                | Command::Doctor { report: None, .. }
+        )
 }
 
-/// Whether a failed CLI command should re-run through `sudo`.
-///
-/// Only interactive, non-JSON runs of the allowlisted read-only commands
-/// retry on `PermissionDenied`. Runs configured via `LATCHET_STATE_DIR` stay
-/// on the error path because `sudo` drops environment variables.
-fn should_retry_with_sudo(
+/// Returns the argument list for re-running through `sudo` against the system
+/// state directory, or `None` when the original error should be printed.
+fn sudo_retry_args(
     can_retry: bool,
-    json: bool,
-    env_state_dir: bool,
     code: ErrorCode,
-    stdin_is_terminal: bool,
-    stderr_is_terminal: bool,
-) -> bool {
-    can_retry
-        && !json
-        && !env_state_dir
-        && code == ErrorCode::PermissionDenied
-        && stdin_is_terminal
-        && stderr_is_terminal
+    terminals: (bool, bool, bool),
+    system_install: bool,
+    state_dir_on_cmdline: bool,
+    dirs: (Option<&Path>, Option<&Path>),
+    raw_args: &[std::ffi::OsString],
+) -> Option<Vec<std::ffi::OsString>> {
+    let (resolved, system_dir) = (dirs.0?, dirs.1?);
+    if !can_retry
+        || code != ErrorCode::PermissionDenied
+        || terminals != (true, true, true)
+        || !system_install
+        || !sys::uninstall::same_file(resolved, system_dir)
+    {
+        return None;
+    }
+    let mut args = Vec::with_capacity(raw_args.len() + 2);
+    if !state_dir_on_cmdline {
+        args.push(std::ffi::OsString::from("--state-dir"));
+        args.push(system_dir.as_os_str().to_os_string());
+    }
+    args.extend(raw_args.iter().cloned());
+    Some(args)
 }
 
 /// Exit status after a panic, the one an unwinding Rust program reports.
@@ -6656,113 +6679,58 @@ mod tests {
     }
 
     #[test]
-    fn only_allowed_read_only_commands_retry_with_sudo() {
-        let allowed = [
-            vec!["latchet", "status"],
-            vec!["latchet", "status", "--live"],
-            vec!["latchet", "status", "--ready"],
-            vec!["latchet", "peers"],
-            vec!["latchet", "services"],
-            vec!["latchet", "routes"],
-            vec!["latchet", "events"],
-            vec!["latchet", "events", "--follow", "--count", "10"],
-            vec!["latchet", "admin", "stats"],
-            vec!["latchet", "doctor"],
-            vec!["latchet", "doctor", "--connect", "db:5432"],
-        ];
-        for argv in allowed {
-            let cli = Cli::try_parse_from(&argv).expect("parse allowed command");
-            assert!(
-                can_retry_with_sudo(&cli.command),
-                "expected sudo retry to be allowed for {argv:?}"
-            );
-        }
-
-        let disallowed = [
-            vec!["latchet", "up"],
-            vec!["latchet", "down"],
-            vec!["latchet", "logout"],
-            vec!["latchet", "expose"],
-            vec!["latchet", "expose", "add", "8080"],
-            vec!["latchet", "forward"],
-            vec!["latchet", "set", "tun", "on"],
-            vec!["latchet", "local-proxy"],
-            vec!["latchet", "ping", "db"],
-            vec!["latchet", "policy", "explain", "self", "db", "tcp:5432"],
-            vec!["latchet", "uninstall"],
-            vec!["latchet", "update"],
-        ];
-        for argv in disallowed {
-            let cli = Cli::try_parse_from(&argv).expect("parse disallowed command");
-            assert!(
-                !can_retry_with_sudo(&cli.command),
-                "expected sudo retry to be disallowed for {argv:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_retry_with_sudo_requires_tty_non_json_and_permission_denied() {
-        assert!(should_retry_with_sudo(
-            true,
-            false,
-            false,
+    fn sudo_retry_decision_table() {
+        let (sys, other) = (Path::new("/var/lib/latchet"), Path::new("/tmp/other"));
+        let (pd, nr, tty) = (
             ErrorCode::PermissionDenied,
-            true,
-            true,
-        ));
-        // --json must keep the JSON error and hint.
-        assert!(!should_retry_with_sudo(
-            true,
-            true,
-            false,
-            ErrorCode::PermissionDenied,
-            true,
-            true,
-        ));
-        // Non-terminal stdin or stderr must keep the error and hint.
-        assert!(!should_retry_with_sudo(
-            true,
-            false,
-            false,
-            ErrorCode::PermissionDenied,
-            false,
-            true,
-        ));
-        assert!(!should_retry_with_sudo(
-            true,
-            false,
-            false,
-            ErrorCode::PermissionDenied,
-            true,
-            false,
-        ));
-        // Other error codes must not retry with sudo.
-        assert!(!should_retry_with_sudo(
-            true,
-            false,
-            false,
             ErrorCode::NotRunning,
-            true,
-            true,
-        ));
-        // Disallowed commands must not retry with sudo.
-        assert!(!should_retry_with_sudo(
-            false,
-            false,
-            false,
-            ErrorCode::PermissionDenied,
-            true,
-            true,
-        ));
-        // LATCHET_STATE_DIR from environment would be stripped by sudo.
-        assert!(!should_retry_with_sudo(
-            true,
-            false,
-            true,
-            ErrorCode::PermissionDenied,
-            true,
-            true,
-        ));
+            (true, true, true),
+        );
+        let explicit = "--state-dir /var/lib/latchet status";
+        let cases = [
+            ("status", pd, tty, true, sys, true),
+            ("peers", pd, tty, true, sys, true),
+            ("services", pd, tty, true, sys, true),
+            ("routes", pd, tty, true, sys, true),
+            ("events --follow", pd, tty, true, sys, true),
+            ("admin stats", pd, tty, true, sys, true),
+            ("doctor", pd, tty, true, sys, true),
+            (explicit, pd, tty, true, sys, true),
+            ("doctor --report", pd, tty, true, sys, false),
+            ("--join KEY doctor", pd, tty, true, sys, false),
+            ("--json status", pd, tty, true, sys, false),
+            ("down", pd, tty, true, sys, false),
+            ("status", pd, (false, true, true), true, sys, false),
+            ("status", pd, (true, false, true), true, sys, false),
+            ("status", pd, (true, true, false), true, sys, false),
+            ("status", nr, tty, true, sys, false),
+            ("status", pd, tty, false, sys, false),
+            ("status", pd, tty, true, other, false),
+        ];
+        for (cmd, code, ttys, sys_bin, dir, retry) in cases {
+            let argv: Vec<&str> = std::iter::once("latchet")
+                .chain(cmd.split_whitespace())
+                .collect();
+            let m = cli_command().try_get_matches_from(&argv).expect("parse");
+            let cli = Cli::from_arg_matches(&m).expect("from_arg_matches");
+            let on_cli =
+                m.value_source("state_dir") == Some(clap::parser::ValueSource::CommandLine);
+            let raw: Vec<std::ffi::OsString> = argv[1..].iter().map(Into::into).collect();
+            let got = sudo_retry_args(
+                can_retry_with_sudo(&cli),
+                code,
+                ttys,
+                sys_bin,
+                on_cli,
+                (Some(dir), Some(sys)),
+                &raw,
+            );
+            let mut want: Vec<std::ffi::OsString> = Vec::new();
+            if !on_cli {
+                want.extend(["--state-dir".into(), sys.as_os_str().to_os_string()]);
+            }
+            want.extend(raw);
+            assert_eq!(got, retry.then_some(want), "case `{cmd}`");
+        }
     }
 }
