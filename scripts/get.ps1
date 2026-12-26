@@ -1164,6 +1164,7 @@ try {
     }
     $sums = Join-Path $download 'SHA256SUMS'
     $zip = Join-Path $download $archive
+    Write-LatchetParagraph 'Downloading Latchet...'
     Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
     # ssh-keygen 8.2 or newer can check the release signature; older ones do
     # not know `-Y verify` and answer with an option error.
@@ -1276,6 +1277,7 @@ try {
         Install-LatchetProgram -Source $verifiedExe -Destination $exe
         if (-not $Ephemeral) { Update-LatchetPath $installDir User,Process }
         Set-LatchetSettings
+        Write-LatchetParagraph 'Starting Latchet...'
         $daemonLog = Join-Path $installDir 'daemon.log'
         $status = $null
         for ($attempt = 0; $attempt -lt 2; $attempt++) {
@@ -1398,6 +1400,7 @@ try {
         $firstStart = Join-Path $installDir 'first-start'
         [IO.File]::WriteAllText($firstStart, '')
         try {
+            Write-LatchetParagraph 'Starting Latchet...'
             Start-ScheduledTask -TaskName $taskName -TaskPath '\'
         } catch {
             Remove-Item -LiteralPath $firstStart -Force -ErrorAction SilentlyContinue
