@@ -195,14 +195,20 @@ pub struct UpArgs {
     /// Send this machine's traffic through an exit node, and keep doing so at
     /// the next start (Linux and macOS, needs TUN mode).
     ///
-    /// Same as latchet set exit-node on. Takes effect while an approved route through a router offers
-    /// 0.0.0.0/0 to this node. Only traffic that no more specific route of
-    /// this machine claims goes there: the local network, other VPNs and the
-    /// daemon's own connections keep their path. On Linux the daemon adds two
-    /// policy routing rules and its sockets get the mark of --bypass-mark, or
-    /// 0x4c54; on macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the device and
-    /// keeps the control plane, relays and peers on the original gateway. It
-    /// removes all of it when the route goes away or it stops. IPv4 only.
+    /// Same as latchet set exit-node on. Takes effect while an approved route
+    /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
+    /// more specific route of this machine claims goes there: the local
+    /// network, other VPNs and the daemon's own connections keep their path.
+    /// Exit routes carry IPv4 traffic. On Linux the daemon adds three policy
+    /// routing rule stages (specific main-table routes, the machine's own
+    /// default-interface addresses, and unmarked traffic into the TUN device)
+    /// and marks its own sockets with --bypass-mark, or 0x4c54; when the
+    /// kernel supports IPv6 policy routing, it also installs matching IPv6
+    /// rules into the TUN device so non-Latchet IPv6 egress is rejected rather
+    /// than leaking. On macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the
+    /// device, keeps the control plane, relays and peers on the original
+    /// gateway, and does not cover IPv6. It removes all of it when the route
+    /// goes away or it stops.
     #[arg(long, help_heading = "Access and networking")]
     pub exit_node: bool,
 
@@ -6537,6 +6543,41 @@ mod tests {
             assert!(
                 !help.contains(&format!("{omitted} ")) && !help.contains(&format!("{omitted}\n")),
                 "login --help must omit {omitted}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_node_help_describes_linux_three_rule_stages_and_ipv6_handling() {
+        for sub in ["up", "login"] {
+            let help = render_cli_help(&["latchet", sub, "--help"]);
+            let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+
+            assert!(
+                !normalized.contains("two policy routing rules"),
+                "{sub} --help still mentions two policy routing rules:\n{help}"
+            );
+            assert!(
+                !normalized.contains("IPv4 only."),
+                "{sub} --help still claims IPv4 only:\n{help}"
+            );
+            assert!(
+                normalized.contains("Exit routes carry IPv4 traffic."),
+                "{sub} --help missing IPv4 exit route summary:\n{help}"
+            );
+            assert!(
+                normalized.contains("three policy routing rule stages"),
+                "{sub} --help missing three Linux policy routing rule stages:\n{help}"
+            );
+            assert!(
+                normalized.contains("matching IPv6 rules into the TUN device")
+                    && normalized.contains("non-Latchet IPv6 egress is rejected"),
+                "{sub} --help missing Linux IPv6 rejection details:\n{help}"
+            );
+            assert!(
+                normalized.contains("0.0.0.0/1 and 128.0.0.0/1")
+                    && normalized.contains("does not cover IPv6"),
+                "{sub} --help missing macOS exit route and IPv6 details:\n{help}"
             );
         }
     }
