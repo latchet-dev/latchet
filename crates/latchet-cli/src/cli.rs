@@ -989,9 +989,57 @@ pub(crate) fn cli_command() -> clap::Command {
         .mut_subcommand("doctor", |sub| sub.arg(visible_join))
 }
 
-fn write_completion(shell: CompletionShell, out: &mut impl std::io::Write) {
-    let mut cmd = cli_command();
-    clap_complete::generate(shell.into_clap_shell(), &mut cmd, naming::BINARY_NAME, out);
+/// Copies a `clap::Command` tree without hidden arguments or subcommands so
+/// `clap_complete` does not emit internal flags or the hidden global `--join`.
+fn strip_hidden_args(cmd: &clap::Command) -> clap::Command {
+    let mut out = clap::Command::new(cmd.get_name().to_owned())
+        .visible_aliases(cmd.get_visible_aliases().map(str::to_owned));
+    if let Some(about) = cmd.get_about() {
+        out = out.about(about.to_string());
+    }
+    if let Some(version) = cmd.get_version() {
+        out = out.version(version.to_owned());
+    }
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
+        // Drop conflicts referencing stripped hidden args so clap's conflict
+        // lookup (used by zsh completion) does not panic on unknown ids.
+        let visible_conflicts: Vec<clap::Id> = cmd
+            .get_arg_conflicts_with(arg)
+            .into_iter()
+            .filter(|other| !other.is_hide_set())
+            .map(|other| other.get_id().clone())
+            .collect();
+        out = out.arg(
+            arg.clone()
+                .conflicts_with(clap::builder::Resettable::Reset)
+                .conflicts_with_all(visible_conflicts),
+        );
+    }
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        out = out.subcommand(strip_hidden_args(sub));
+    }
+    out
+}
+
+fn render_completion(shell: CompletionShell) -> Vec<u8> {
+    let mut cmd = strip_hidden_args(&cli_command());
+    let mut buf = Vec::new();
+    clap_complete::generate(
+        shell.into_clap_shell(),
+        &mut cmd,
+        naming::BINARY_NAME,
+        &mut buf,
+    );
+    buf
+}
+
+fn write_completion(shell: CompletionShell, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let bytes = render_completion(shell);
+    match out.write_all(&bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Runs the command line tool and returns its exit code.
@@ -1039,7 +1087,10 @@ pub fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Command::Completion { shell } = cli.command {
-        write_completion(shell, &mut std::io::stdout());
+        if let Err(err) = write_completion(shell, &mut std::io::stdout()) {
+            eprintln!("error: failed to write completion script: {err}");
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
     init_logging();
@@ -6600,7 +6651,7 @@ mod tests {
             (CompletionShell::PowerShell, "Register-ArgumentCompleter"),
         ] {
             let mut buf = Vec::new();
-            write_completion(shell, &mut buf);
+            write_completion(shell, &mut buf).expect("write_completion into Vec");
             let script = String::from_utf8(buf)
                 .unwrap_or_else(|err| panic!("{shell:?} completion is not valid UTF-8: {err}"));
             assert!(
@@ -6626,8 +6677,71 @@ mod tests {
             };
             assert!(
                 script.contains(join_flag),
-                "{shell:?} completion script should include {join_flag}"
+                "{shell:?} completion script should include {join_flag} on up/doctor"
+            );
+            for hidden in ["env-file", "kind", "restore-system-proxy", "summary"] {
+                let flag = if shell == CompletionShell::Fish {
+                    format!("-l {hidden}")
+                } else {
+                    format!("--{hidden}")
+                };
+                assert!(
+                    !script.contains(&flag),
+                    "{shell:?} completion script should omit hidden flag {flag}"
+                );
+            }
+        }
+
+        // Global `--join` is hidden on root and unrelated subcommands; only `up`
+        // and `doctor` expose it.
+        let stripped = strip_hidden_args(&cli_command());
+        assert!(
+            stripped.get_arguments().all(|arg| arg.get_id() != "join"),
+            "root completion command must omit hidden global --join"
+        );
+        for name in ["up", "doctor"] {
+            let sub = stripped
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing {name} subcommand"));
+            assert!(
+                sub.get_arguments().any(|arg| arg.get_id() == "join"),
+                "{name} completion subcommand must keep visible --join"
             );
         }
+        for name in ["status", "peers", "login", "completion"] {
+            let sub = stripped
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing {name} subcommand"));
+            assert!(
+                sub.get_arguments().all(|arg| arg.get_id() != "join"),
+                "{name} completion subcommand must not inherit hidden global --join"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_treats_broken_pipe_as_success_and_propagates_other_io_errors() {
+        struct FailingWriter(std::io::ErrorKind);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated write error"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        write_completion(
+            CompletionShell::Bash,
+            &mut FailingWriter(std::io::ErrorKind::BrokenPipe),
+        )
+        .expect("BrokenPipe should be treated as a normal end");
+
+        let err = write_completion(
+            CompletionShell::Bash,
+            &mut FailingWriter(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect_err("non-BrokenPipe write error should propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

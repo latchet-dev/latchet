@@ -614,3 +614,28 @@ fn cli_reports_running_sdk_process_for_status_down_doctor_up_logout_and_login() 
         "latchet logout must not remove saved keys while an SDK process holds the state dir"
     );
 }
+
+#[test]
+fn completion_exits_cleanly_when_stdout_pipe_closes() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["completion", "bash"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn latchet completion bash");
+    // Drop the read end immediately so writing to stdout hits BrokenPipe,
+    // matching `latchet completion bash | true`.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for child");
+    assert!(
+        output.status.success(),
+        "expected exit 0 on closed pipe, got {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr on closed pipe, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
