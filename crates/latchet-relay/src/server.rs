@@ -922,12 +922,10 @@ async fn run_housekeeping(inner: Arc<RelayInner>) {
                 let (expired, due) = {
                     let mut state = inner.lock();
                     let expired = state.sessions.expire(now_ms, inner.expiry_ms, unix_secs);
-                    let live: Vec<_> = state
-                        .sessions
-                        .networks_in_use()
-                        .copied()
-                        .collect();
-                    state.networks.prune(&live, now_ms);
+                    let state = &mut *state;
+                    state
+                        .networks
+                        .prune(now_ms, |net| state.sessions.count_in_net(net) > 0);
                     state.preauth.expire(now_ms);
                     let due = state.probes.take_due(now_ms);
                     // An echo goes out only while the session that asked for it
