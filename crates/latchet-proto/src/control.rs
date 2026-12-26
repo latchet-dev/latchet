@@ -178,6 +178,8 @@ pub enum Method {
     Logout,
     /// Mint a narrower, shorter lived join key for a child node.
     MintChildKey,
+    /// Revoke an unused child join key minted by this node.
+    RevokeChildKey,
     /// Ask for a whole network map after a delta or a part sequence was rejected.
     NetmapResync,
     /// Ask an administrator to allow outbound access to a target and port.
@@ -209,6 +211,7 @@ impl Method {
         Method::Pause,
         Method::Logout,
         Method::MintChildKey,
+        Method::RevokeChildKey,
         Method::NetmapResync,
         Method::RequestAccess,
         Method::ListAccessRequests,
@@ -231,6 +234,7 @@ impl Method {
             Method::Pause => "pause",
             Method::Logout => "logout",
             Method::MintChildKey => "mint_child_key",
+            Method::RevokeChildKey => "revoke_child_key",
             Method::NetmapResync => "netmap_resync",
             Method::RequestAccess => "request_access",
             Method::ListAccessRequests => "list_access_requests",
@@ -254,6 +258,7 @@ impl Method {
             "pause" => Some(Method::Pause),
             "logout" => Some(Method::Logout),
             "mint_child_key" => Some(Method::MintChildKey),
+            "revoke_child_key" => Some(Method::RevokeChildKey),
             "netmap_resync" => Some(Method::NetmapResync),
             "request_access" => Some(Method::RequestAccess),
             "list_access_requests" => Some(Method::ListAccessRequests),
@@ -1323,6 +1328,9 @@ pub struct MintChildKeyResult {
     /// UNIX seconds when the child node expires, or null when it does not.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Parent-scoped identifier for the minted child join key (e.g. `"k42"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl fmt::Debug for MintChildKeyResult {
@@ -1330,7 +1338,36 @@ impl fmt::Debug for MintChildKeyResult {
         f.debug_struct("MintChildKeyResult")
             .field("token", &"<redacted>")
             .field("expires_at", &self.expires_at)
+            .field("key_id", &self.key_id)
             .finish()
+    }
+}
+
+/// Parameters of the `revoke_child_key` method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeChildKeyParams {
+    /// Identifier of the child join key returned by `mint_child_key` (e.g. `"k42"`).
+    pub key_id: String,
+}
+
+impl RevokeChildKeyParams {
+    /// Validates and parses the child key identifier (`k<u64>`).
+    pub fn parse_id(&self) -> Result<u64, ErrorObject> {
+        let invalid = || ErrorObject::new(ErrorCode::InvalidParams, "invalid child key identifier");
+        if self.key_id.len() > 24 {
+            return Err(invalid());
+        }
+        let digits = self.key_id.strip_prefix('k').ok_or_else(invalid)?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        digits.parse::<u64>().map_err(|_| invalid())
+    }
+
+    /// Validates the parameters against the wire bounds.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        self.parse_id().map(|_| ())
     }
 }
 
