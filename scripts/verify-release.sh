@@ -29,6 +29,8 @@ validate_version GO_VERSION "$GO_VERSION"
 GET="${LATCHET_GET:-https://get.latchet.dev}"
 DOCS="${LATCHET_DOCS:-https://docs.latchet.dev}"
 APP="${LATCHET_APP:-https://app.latchet.dev}"
+HOMEBREW_FORMULA="${LATCHET_HOMEBREW_FORMULA_URL:-https://raw.githubusercontent.com/latchet-dev/homebrew-tap/main/Formula/latchet.rb}"
+WINGET_BASE="${LATCHET_WINGET_MANIFEST_BASE:-https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/l/Latchet/Latchet}"
 failures=0
 ok() { printf 'ok    %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; failures=$((failures + 1)); }
@@ -57,6 +59,76 @@ sha256_matches() {
     want="$(curl -fsS --max-time 20 "$sums_url" | awk -v name="$name" '$2 == name {print $1}')" || return 1
     got="$(curl -fsS --max-time 20 "$file_url" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 1
     [ -n "$want" ] && [ "$want" = "$got" ]
+}
+homebrew_matches_sums() {
+    local sums_url="$1" formula_url="$2" version="$3" base="$4" sums formula
+    sums="$(curl -fsS --max-time 20 "$sums_url")" || return 1
+    formula="$(curl -fsS --max-time 20 "$formula_url")" || return 1
+    python3 - "$version" "$base" "$sums" "$formula" <<'PY'
+import re, sys
+
+version, base, sums_text, formula = sys.argv[1:5]
+base = base.rstrip("/")
+sums = {}
+for line in sums_text.splitlines():
+    if "  " in line:
+        digest, name = line.split("  ", 1)
+        sums[name.strip()] = digest.strip().lower()
+
+if f'version "{version}"' not in formula:
+    sys.exit(1)
+if re.search(r"^\s*service\s+do\b", formula, re.MULTILINE):
+    sys.exit(1)
+
+pairs = dict(
+    re.findall(r'url\s+"([^"]+)"\s*\n\s*sha256\s+"([0-9a-fA-F]{64})"', formula)
+)
+for archive in ("latchet-darwin-arm64.tar.gz", "latchet-darwin-amd64.tar.gz"):
+    want = sums.get(archive)
+    got = pairs.get(f"{base}/{version}/{archive}", "").lower()
+    if not want or got != want:
+        sys.exit(1)
+PY
+}
+winget_matches_sums() {
+    local sums_url="$1" winget_base="$2" version="$3" base="$4" sums ver_yaml inst_yaml
+    sums="$(curl -fsS --max-time 20 "$sums_url")" || return 1
+    ver_yaml="$(curl -fsS --max-time 20 "${winget_base%/}/$version/Latchet.Latchet.yaml")" || return 1
+    inst_yaml="$(curl -fsS --max-time 20 "${winget_base%/}/$version/Latchet.Latchet.installer.yaml")" || return 1
+    python3 - "$version" "$base" "$sums" "$ver_yaml" "$inst_yaml" <<'PY'
+import re, sys
+
+version, base, sums_text, ver_yaml, inst_yaml = sys.argv[1:6]
+base = base.rstrip("/")
+sums = {}
+for line in sums_text.splitlines():
+    if "  " in line:
+        digest, name = line.split("  ", 1)
+        sums[name.strip()] = digest.strip().lower()
+
+for doc in (ver_yaml, inst_yaml):
+    if f"PackageIdentifier: Latchet.Latchet" not in doc:
+        sys.exit(1)
+    if f"PackageVersion: {version}" not in doc:
+        sys.exit(1)
+
+if "InstallerType: zip" not in inst_yaml or "NestedInstallerType: portable" not in inst_yaml:
+    sys.exit(1)
+if "wintun" in inst_yaml.lower():
+    sys.exit(1)
+
+pairs = dict(
+    re.findall(
+        r"InstallerUrl:\s*(\S+)\s*\n\s*InstallerSha256:\s*([0-9a-fA-F]{64})",
+        inst_yaml,
+    )
+)
+for archive in ("latchet-windows-amd64.zip", "latchet-windows-arm64.zip"):
+    want = sums.get(archive)
+    got = pairs.get(f"{base}/{version}/{archive}", "").lower()
+    if not want or got != want:
+        sys.exit(1)
+PY
 }
 
 # Registries.
@@ -117,6 +189,10 @@ fi
 check "$GET/sdk/$VERSION/SHA256SUMS" has "$GET/sdk/$VERSION/SHA256SUMS"
 check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
 check "get.sh installs $VERSION" body_contains "$GET/get.sh" 'SHA256SUMS'
+
+# Package managers: Homebrew tap and WinGet portable manifests match signed SHA256SUMS.
+check "Homebrew tap formula matches $VERSION SHA256SUMS" homebrew_matches_sums "$GET/$VERSION/SHA256SUMS" "$HOMEBREW_FORMULA" "$VERSION" "$GET"
+check "WinGet manifest matches $VERSION SHA256SUMS" winget_matches_sums "$GET/$VERSION/SHA256SUMS" "$WINGET_BASE" "$VERSION" "$GET"
 
 # Docs site.
 # The install page pins the Go module to the release; llms.txt only names the

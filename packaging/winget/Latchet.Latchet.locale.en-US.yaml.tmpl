@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Latchet.Latchet
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: Latchet
+PublisherUrl: https://latchet.dev
+PublisherSupportUrl: https://github.com/latchet-dev/latchet/issues
+PackageName: Latchet
+PackageUrl: https://latchet.dev
+License: Apache-2.0
+LicenseUrl: https://github.com/latchet-dev/latchet/blob/main/LICENSE-APACHE
+ShortDescription: Encrypted private networking CLI for machines, services, and containers.
+Description: |-
+  Latchet connects machines, services, and containers over an encrypted private
+  network. This portable package installs the latchet.exe CLI only and does not
+  bundle wintun.dll or register a Windows service. For system-wide TUN mode,
+  install via the official PowerShell script documented at
+  https://docs.latchet.dev/operator/install.
+Moniker: latchet
+Tags:
+- cli
+- mesh
+- networking
+- quic
+- vpn
+Documentations:
+- DocumentLabel: Installation Guide
+  DocumentUrl: https://docs.latchet.dev/operator/install
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
