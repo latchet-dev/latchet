@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import pathlib
+import typing
 
 import pytest
 
@@ -211,6 +212,15 @@ def test_asgi_middleware_skips_non_http_scopes():
     scope = {"type": "lifespan"}
     result = asyncio.run(_run_middleware(_Node(_Peer("client")), scope))
     assert "state" not in result
+
+
+def test_asgi_middleware_type_hints_resolve():
+    init_hints = typing.get_type_hints(latchet.PeerMiddleware.__init__)
+    call_hints = typing.get_type_hints(latchet.PeerMiddleware.__call__)
+    peer_hints = typing.get_type_hints(latchet.PeerMiddleware.peer)
+    assert "app" in init_hints
+    assert {"scope", "receive", "send", "return"} <= set(call_hints)
+    assert {"scope", "return"} <= set(peer_hints)
 
 
 class _AsyncProxyNode:
