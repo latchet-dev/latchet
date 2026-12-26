@@ -26,8 +26,9 @@ use crate::daemon::view::{DialCheckView, DoctorSnapshot, EventView, PeerView};
 
 /// How long one relay probe waits for the challenge.
 pub const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Most relays one doctor run probes.
-pub const MAX_RELAY_PROBES: usize = 4;
+/// Head start given to UDP before starting TCP fallback within the same
+/// [`RELAY_PROBE_TIMEOUT`] budget.
+const RELAY_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 /// Most peer services one doctor run dials.
 pub const MAX_SERVICE_PROBES: usize = 8;
 /// Schema identifier carried by files written by `latchet doctor --report`.
@@ -38,6 +39,8 @@ pub const DEFAULT_DIAGNOSTIC_REPORT_PATH: &str = "latchet-doctor-report.json";
 pub const MAX_DIAGNOSTIC_REPORT_BYTES: usize = 256 * 1024;
 /// Maximum peer path entries kept in one diagnostic report.
 pub const MAX_DIAGNOSTIC_PEERS: usize = 128;
+/// Maximum relay probe entries kept in one diagnostic report.
+pub const MAX_DIAGNOSTIC_RELAYS: usize = 128;
 /// Maximum recent error entries kept in one diagnostic report.
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 64;
 
@@ -147,6 +150,18 @@ pub const TEMPORARY_NODE_NOTICE: &str =
 pub const STOPPED_NODE_NOTICE: &str =
     "No running daemon was found; running a standalone check against the saved node identity.";
 
+/// Probe outcome for one relay in the network map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayProbeResult {
+    /// Relay identifier from the network map.
+    pub id: String,
+    /// Whether the relay answered a probe.
+    pub reachable: bool,
+    /// Round-trip time in milliseconds, when reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+}
+
 /// The whole doctor answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Report {
@@ -163,6 +178,9 @@ pub struct Report {
     /// How applications on this host reach the network, as status reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::daemon::view::AccessView>,
+    /// Per-relay reachability and round-trip times, sorted fastest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayProbeResult>,
     /// The checks in output order.
     pub checks: Vec<Check>,
 }
@@ -294,6 +312,9 @@ pub struct DiagnosticReport {
     pub control: DiagnosticControl,
     /// Visible peer path states (IPv6 address and path/RTT only).
     pub paths: Vec<DiagnosticPeerPath>,
+    /// Per-relay reachability and round-trip times after redaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayProbeResult>,
     /// Doctor checks after secret/path redaction.
     pub checks: Vec<Check>,
     /// Recent control errors, failed check codes, and non-allowed local events.
@@ -343,6 +364,18 @@ impl DiagnosticReport {
                 rtt_ms: peer.rtt_ms,
                 fallback_reason: peer.fallback_reason.as_deref().map(redact_sensitive_text),
                 kx: peer.kx.as_deref().map(redact_sensitive_text),
+            });
+        }
+
+        let mut relays = Vec::with_capacity(report.relays.len().min(MAX_DIAGNOSTIC_RELAYS));
+        if report.relays.len() > MAX_DIAGNOSTIC_RELAYS {
+            truncated = true;
+        }
+        for relay in report.relays.iter().take(MAX_DIAGNOSTIC_RELAYS) {
+            relays.push(RelayProbeResult {
+                id: redact_sensitive_text(&relay.id),
+                reachable: relay.reachable,
+                rtt_ms: relay.rtt_ms,
             });
         }
 
@@ -437,6 +470,7 @@ impl DiagnosticReport {
                     .map(|tun| redact_sensitive_text(&tun.mode)),
             },
             paths,
+            relays,
             checks,
             recent_errors,
             truncated,
@@ -456,6 +490,11 @@ impl DiagnosticReport {
             if !bounded.paths.is_empty() {
                 let next = bounded.paths.len() / 2;
                 bounded.paths.truncate(next);
+                continue;
+            }
+            if !bounded.relays.is_empty() {
+                let next = bounded.relays.len() / 2;
+                bounded.relays.truncate(next);
                 continue;
             }
             if !bounded.recent_errors.is_empty() {
@@ -906,7 +945,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     if let Some(proxy) = proxy.as_ref() {
         checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
     }
-    let relay = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
+    let (relay, relays) = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
     let relay_down = relay.verdict == Verdict::Fail;
     checks.push(relay);
     checks.push(path_check(
@@ -938,6 +977,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         temporary_node: false,
         notice: None,
         access: (!access.mode.is_empty()).then(|| access.clone()),
+        relays,
         checks,
     }
 }
@@ -1068,77 +1108,122 @@ async fn relay_check(
     snapshot: &DoctorSnapshot,
     registered: bool,
     proxy: Option<&ProxySettings>,
-) -> Check {
+) -> (Check, Vec<RelayProbeResult>) {
     if !registered {
-        return Check::warn(
-            "relay",
-            String::from("Skipped: the node has no network map, so no relay is known."),
-            String::from("Fix the control plane check above first."),
+        return (
+            Check::warn(
+                "relay",
+                String::from("Skipped: the node has no network map, so no relay is known."),
+                String::from("Fix the control plane check above first."),
+            ),
+            Vec::new(),
         );
     }
     if snapshot.relays.is_empty() {
-        return Check::fail(
-            "relay",
-            ErrorCode::RelayUnavailable,
-            String::from("The network has no relay, so peers behind a NAT cannot be reached."),
+        return (
+            Check::fail(
+                "relay",
+                ErrorCode::RelayUnavailable,
+                String::from("The network has no relay, so peers behind a NAT cannot be reached."),
+            ),
+            Vec::new(),
         );
     }
     let Some(self_node) = &snapshot.self_node else {
-        return Check::warn(
-            "relay",
-            String::from("Skipped: the node has no network map entry."),
-            String::from("Fix the control plane check above first."),
+        return (
+            Check::warn(
+                "relay",
+                String::from("Skipped: the node has no network map entry."),
+                String::from("Fix the control plane check above first."),
+            ),
+            Vec::new(),
         );
     };
     let Ok(node_key) = NodeId::from_hex(&self_node.key) else {
-        return Check::fail(
-            "relay",
-            ErrorCode::Internal,
-            String::from("The node identity in the network map is not valid."),
+        return (
+            Check::fail(
+                "relay",
+                ErrorCode::Internal,
+                String::from("The node identity in the network map is not valid."),
+            ),
+            Vec::new(),
         );
     };
-    let mut probes = JoinSet::new();
     let has_proxy = proxy.is_some();
     let proxy = proxy.cloned();
-    for relay in snapshot.relays.iter().take(MAX_RELAY_PROBES) {
-        let id = relay.id.clone();
+    let mut outcomes: Vec<Result<(&'static str, Duration), String>> =
+        vec![Err(String::from("relay probe did not complete")); snapshot.relays.len()];
+
+    let mut probes = JoinSet::new();
+    for (idx, relay) in snapshot.relays.iter().enumerate() {
         let key = NodeId::from_hex(&relay.key).ok();
         let udp = relay.udp.clone();
         let tcp = relay.tcp.clone();
         let proxy = proxy.clone();
         probes.spawn(async move {
-            let udp_ports = extract_udp_ports(&udp);
-            match probe_relay_any(&udp, &tcp, key, node_key, proxy.as_ref()).await {
-                Ok((transport, elapsed)) => Ok((id, transport, elapsed, udp_ports)),
-                Err(error) => Err((id, error)),
-            }
+            let outcome = probe_one_relay(udp, tcp, key, node_key, proxy).await;
+            (idx, outcome)
         });
     }
-    let mut failures = Vec::new();
-    let mut tcp_fallback: Option<(String, Duration, Vec<u16>)> = None;
     while let Some(joined) = probes.join_next().await {
-        match joined {
-            Ok(Ok((id, transport, elapsed, udp_ports))) => {
-                if transport == "UDP" || has_proxy || udp_ports.is_empty() {
-                    return Check::ok(
-                        "relay",
-                        format!(
-                            "Relay {id} answered over {transport} in {} ms.",
-                            elapsed.as_millis()
-                        ),
-                    );
-                }
-                if tcp_fallback.is_none() {
-                    tcp_fallback = Some((id, elapsed, udp_ports));
-                }
-            }
-            Ok(Err((id, error))) => failures.push(format!("{id}: {error}")),
-            Err(_) => failures.push(String::from("relay probe did not complete")),
+        if let Ok((idx, outcome)) = joined {
+            outcomes[idx] = outcome;
         }
     }
-    if let Some((id, elapsed, udp_ports)) = tcp_fallback {
+
+    let mut relays = Vec::with_capacity(snapshot.relays.len());
+    let mut best_ok: Option<(String, &'static str, Duration)> = None;
+    let mut best_tcp_warn: Option<(String, Duration, Vec<u16>)> = None;
+    let mut failures = Vec::new();
+    for (relay, outcome) in snapshot.relays.iter().zip(outcomes) {
+        match outcome {
+            Ok((transport, elapsed)) => {
+                let rtt_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+                relays.push(RelayProbeResult {
+                    id: relay.id.clone(),
+                    reachable: true,
+                    rtt_ms: Some(rtt_ms),
+                });
+                let udp_ports = extract_udp_ports(&relay.udp);
+                if transport == "UDP" || has_proxy || udp_ports.is_empty() {
+                    if best_ok.as_ref().is_none_or(|(_, _, prev)| elapsed < *prev) {
+                        best_ok = Some((relay.id.clone(), transport, elapsed));
+                    }
+                } else if best_tcp_warn
+                    .as_ref()
+                    .is_none_or(|(_, prev, _)| elapsed < *prev)
+                {
+                    best_tcp_warn = Some((relay.id.clone(), elapsed, udp_ports));
+                }
+            }
+            Err(error) => {
+                relays.push(RelayProbeResult {
+                    id: relay.id.clone(),
+                    reachable: false,
+                    rtt_ms: None,
+                });
+                failures.push(format!("{}: {error}", relay.id));
+            }
+        }
+    }
+    relays.sort_by(|a, b| {
+        b.reachable
+            .cmp(&a.reachable)
+            .then_with(|| a.rtt_ms.cmp(&b.rtt_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let check = if let Some((id, transport, elapsed)) = best_ok {
+        Check::ok(
+            "relay",
+            format!(
+                "Relay {id} answered over {transport} in {} ms.",
+                elapsed.as_millis()
+            ),
+        )
+    } else if let Some((id, elapsed, udp_ports)) = best_tcp_warn {
         let ports = format_port_list(&udp_ports);
-        return Check::warn(
+        Check::warn(
             "relay",
             format!(
                 "Relay {id} answered over TCP in {} ms after UDP probes failed; outbound UDP appears blocked.",
@@ -1147,52 +1232,161 @@ async fn relay_check(
             format!(
                 "Allow outbound {ports} in your firewall or security group so traffic can use direct UDP paths instead of TCP relay fallback, then run latchet doctor again."
             ),
-        );
-    }
-    Check::fail_with(
-        "relay",
-        ErrorCode::RelayUnavailable,
-        format!(
-            "No relay answered a UDP probe ({}).",
-            if failures.is_empty() {
-                String::from("no UDP address configured")
-            } else {
-                failures.join("; ")
-            }
-        ),
-        String::from(
-            "Check that the relay is running and that this host may send UDP to its address, then run latchet doctor again.",
-        ),
-    )
+        )
+    } else {
+        Check::fail_with(
+            "relay",
+            ErrorCode::RelayUnavailable,
+            format!(
+                "No relay answered a UDP probe ({}).",
+                if failures.is_empty() {
+                    String::from("no UDP address configured")
+                } else {
+                    failures.join("; ")
+                }
+            ),
+            String::from(
+                "Check that the relay is running and that this host may send UDP to its address, then run latchet doctor again.",
+            ),
+        )
+    };
+    (check, relays)
 }
 
-async fn probe_relay_any(
-    udp: &[String],
-    tcp: &[String],
-    relay_key: Option<NodeId>,
-    node: NodeId,
-    proxy: Option<&ProxySettings>,
-) -> Result<(&'static str, Duration), String> {
-    let mut failures = Vec::new();
-    for address in udp {
-        match probe_relay(address, node).await {
-            Ok(elapsed) => return Ok(("UDP", elapsed)),
-            Err(error) => failures.push(format!("udp {address}: {error}")),
-        }
+fn join_probe_errors(first: String, second: String) -> String {
+    if first.is_empty() {
+        second
+    } else if second.is_empty() {
+        first
+    } else {
+        format!("{first}; {second}")
     }
-    if let Some(relay_key) = relay_key {
-        for address in tcp {
-            match probe_relay_tcp(address, relay_key, proxy).await {
-                Ok(elapsed) => return Ok(("TCP", elapsed)),
-                Err(error) => failures.push(format!("tcp {address}: {error}")),
+}
+
+async fn probe_one_relay(
+    udp: Vec<String>,
+    tcp: Vec<String>,
+    relay_key: Option<NodeId>,
+    node_key: NodeId,
+    proxy: Option<ProxySettings>,
+) -> Result<(&'static str, Duration), String> {
+    let deadline = tokio::time::Instant::now() + RELAY_PROBE_TIMEOUT;
+    if udp.is_empty() {
+        return match relay_key {
+            Some(key) => probe_relay_tcp_any(&tcp, key, proxy.as_ref(), deadline)
+                .await
+                .map(|elapsed| ("TCP", elapsed)),
+            None => Err(String::from("no relay address is configured")),
+        };
+    }
+    let Some(key) = relay_key.filter(|_| !tcp.is_empty()) else {
+        return probe_relay_udp_any(&udp, node_key, deadline)
+            .await
+            .map(|elapsed| ("UDP", elapsed));
+    };
+
+    // Give UDP a short head start so healthy relays do not open a TCP fallback
+    // connection, then run TCP concurrently within the same deadline if UDP has
+    // not answered yet (or immediately if UDP fails early).
+    let udp_fut = probe_relay_udp_any(&udp, node_key, deadline);
+    tokio::pin!(udp_fut);
+
+    let udp_err = match tokio::time::timeout(RELAY_TCP_FALLBACK_DELAY, &mut udp_fut).await {
+        Ok(Ok(elapsed)) => return Ok(("UDP", elapsed)),
+        Ok(Err(err)) => Some(err),
+        Err(_) => None,
+    };
+
+    if let Some(udp_err) = udp_err {
+        return match probe_relay_tcp_any(&tcp, key, proxy.as_ref(), deadline).await {
+            Ok(elapsed) => Ok(("TCP", elapsed)),
+            Err(tcp_err) => Err(join_probe_errors(udp_err, tcp_err)),
+        };
+    }
+
+    let tcp_fut = probe_relay_tcp_any(&tcp, key, proxy.as_ref(), deadline);
+    tokio::pin!(tcp_fut);
+    let mut tcp_result: Option<Result<Duration, String>> = None;
+
+    let udp_err = loop {
+        tokio::select! {
+            udp_res = &mut udp_fut => match udp_res {
+                Ok(elapsed) => return Ok(("UDP", elapsed)),
+                Err(err) => break err,
+            },
+            tcp_res = &mut tcp_fut, if tcp_result.is_none() => {
+                tcp_result = Some(tcp_res);
             }
         }
+    };
+
+    let tcp_res = match tcp_result {
+        Some(res) => res,
+        None => tcp_fut.await,
+    };
+    match tcp_res {
+        Ok(elapsed) => Ok(("TCP", elapsed)),
+        Err(tcp_err) => Err(join_probe_errors(udp_err, tcp_err)),
     }
-    if failures.is_empty() {
-        Err(String::from("no relay address is configured"))
-    } else {
-        Err(failures.join("; "))
+}
+
+async fn probe_relay_udp_any(
+    udp: &[String],
+    node: NodeId,
+    deadline: tokio::time::Instant,
+) -> Result<Duration, String> {
+    if udp.is_empty() {
+        return Err(String::from("no relay address is configured"));
     }
+    let mut probes = JoinSet::new();
+    for address in udp {
+        let address = address.clone();
+        probes.spawn(async move {
+            probe_relay(&address, node, deadline)
+                .await
+                .map_err(|error| format!("udp {address}: {error}"))
+        });
+    }
+    let mut failures = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok(Ok(elapsed)) => return Ok(elapsed),
+            Ok(Err(error)) => failures.push(error),
+            Err(_) => failures.push(String::from("udp probe did not complete")),
+        }
+    }
+    Err(failures.join("; "))
+}
+
+async fn probe_relay_tcp_any(
+    tcp: &[String],
+    relay_key: NodeId,
+    proxy: Option<&ProxySettings>,
+    deadline: tokio::time::Instant,
+) -> Result<Duration, String> {
+    if tcp.is_empty() {
+        return Err(String::from("no relay address is configured"));
+    }
+    let mut probes = JoinSet::new();
+    let proxy = proxy.cloned();
+    for address in tcp {
+        let address = address.clone();
+        let proxy = proxy.clone();
+        probes.spawn(async move {
+            probe_relay_tcp(&address, relay_key, proxy.as_ref(), deadline)
+                .await
+                .map_err(|error| format!("tcp {address}: {error}"))
+        });
+    }
+    let mut failures = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok(Ok(elapsed)) => return Ok(elapsed),
+            Ok(Err(error)) => failures.push(error),
+            Err(_) => failures.push(String::from("tcp probe did not complete")),
+        }
+    }
+    Err(failures.join("; "))
 }
 
 /// Proves the relay answers on its TCP/TLS fallback with the expected key.
@@ -1204,6 +1398,7 @@ async fn probe_relay_tcp(
     address: &str,
     relay_key: NodeId,
     proxy: Option<&ProxySettings>,
+    deadline: tokio::time::Instant,
 ) -> Result<Duration, String> {
     let config = latchet_core::tls::client_config_relay_fallback(*relay_key.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -1211,13 +1406,14 @@ async fn probe_relay_tcp(
     let server_name = rustls::pki_types::ServerName::try_from(String::from("relay.invalid"))
         .map_err(|_| String::from("could not prepare the TLS connection"))?;
     let started = Instant::now();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let proxy = proxy.cloned();
     let address = address.to_owned();
     let connect = async move {
         let target: TargetAddr = parse_target_addr(&address)?;
         let stream = match proxy.as_ref() {
             Some(proxy) => proxy
-                .connect(&target, RELAY_PROBE_TIMEOUT)
+                .connect(&target, remaining)
                 .await
                 .map_err(|error| error.to_string())?,
             None => latchet_core::egress::connect_tcp(address.as_str())
@@ -1229,18 +1425,27 @@ async fn probe_relay_tcp(
             .await
             .map_err(|error| error.to_string())
     };
-    match tokio::time::timeout(RELAY_PROBE_TIMEOUT, connect).await {
+    match tokio::time::timeout_at(deadline, connect).await {
         Ok(Ok(_stream)) => Ok(started.elapsed()),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(String::from("no answer in time")),
     }
 }
 
-async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
+async fn probe_relay(
+    address: &str,
+    node: NodeId,
+    deadline: tokio::time::Instant,
+) -> Result<Duration, String> {
     let address: SocketAddr = address
         .parse()
         .map_err(|_| format!("{address} is not an address"))?;
-    let socket = latchet_core::egress::bind_udp("0.0.0.0:0")
+    let bind_addr = if address.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = latchet_core::egress::bind_udp(bind_addr)
         .await
         .map_err(|error| error.to_string())?;
     socket
@@ -1261,7 +1466,7 @@ async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
         .await
         .map_err(|error| error.to_string())?;
     let mut buffer = [0u8; 1500];
-    tokio::time::timeout(RELAY_PROBE_TIMEOUT, async {
+    tokio::time::timeout_at(deadline, async {
         loop {
             let len = socket.recv(&mut buffer).await.map_err(|error| error.to_string())?;
             if matches!(RelayMessage::decode(&buffer[..len]), Ok(RelayMessage::Challenge(challenge)) if challenge.nonce == nonce) {
@@ -3667,6 +3872,7 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            relays: Vec::new(),
             checks: vec![
                 Check {
                     name: String::from("token"),
@@ -3793,6 +3999,7 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            relays: Vec::new(),
             checks: vec![Check::fail("control", ErrorCode::ControlUnavailable, huge)],
         };
         let diag = DiagnosticReport::from_doctor(&report, &snap, &[]);
@@ -4007,6 +4214,7 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         };
         let daemon_diag = DiagnosticReport::from_doctor(&daemon_report, &snap, &[]);
@@ -4020,6 +4228,7 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         }
         .with_standalone_context(true);
@@ -4402,11 +4611,250 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         };
         let diag = DiagnosticReport::from_doctor(&doc, &snap, &[]);
         let json = serde_json::to_value(&diag).expect("diag json");
         assert_eq!(json["paths"][0]["fallback_reason"], "udp_blocked");
         assert!(json["paths"][1].get("fallback_reason").is_none());
+    }
+
+    async fn fake_delayed_relay(delay: Duration) -> String {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+                if let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(&buffer[..len]) {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reply = RelayMessage::Challenge(Challenge {
+                        nonce: hello.nonce,
+                        cookie: [7u8; 16],
+                        observed_addr: EndpointAddr::new(Ipv4Addr::LOCALHOST, from.port()),
+                    })
+                    .encode()
+                    .expect("encode");
+                    let _ = socket.send_to(&reply, from).await;
+                }
+            }
+        });
+        addr.to_string()
+    }
+
+    #[tokio::test]
+    async fn relay_check_probes_all_relays_concurrently_and_sorts_by_rtt() {
+        let fast = fake_delayed_relay(Duration::ZERO).await;
+        let slow = fake_delayed_relay(Duration::from_millis(60)).await;
+        // Blackhole UDP socket that never replies.
+        let silent_a = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent a");
+        let silent_a_addr = silent_a.local_addr().expect("addr").to_string();
+        let silent_b = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent b");
+        let silent_b_addr = silent_b.local_addr().expect("addr").to_string();
+        // Also give silent_a a blackhole TCP listener to prove TCP fallback does not add a second timeout.
+        let silent_tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent tcp");
+        let silent_tcp_addr = silent_tcp.local_addr().expect("addr").to_string();
+
+        let relays = vec![
+            RelayView {
+                id: String::from("r-down-b"),
+                key: String::from("11"),
+                udp: vec![silent_b_addr],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-slow"),
+                key: String::from("22"),
+                udp: vec![slow],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-down-a"),
+                key: String::from("33"),
+                udp: vec![silent_a_addr],
+                tcp: vec![silent_tcp_addr],
+            },
+            RelayView {
+                id: String::from("r-fast"),
+                key: String::from("44"),
+                udp: vec![fast],
+                tcp: Vec::new(),
+            },
+        ];
+        let snap = snapshot(registered(), vec![peer("b", Some("direct"), &[])], relays);
+        let started = Instant::now();
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        drop((silent_a, silent_b, silent_tcp));
+
+        assert!(
+            elapsed < RELAY_PROBE_TIMEOUT + Duration::from_millis(700),
+            "concurrent probing should finish within one timeout window, took {elapsed:?}"
+        );
+        let check = find(&result, "relay");
+        assert_eq!(check.verdict, Verdict::Ok);
+        assert!(check.message.contains("r-fast"), "{check:?}");
+
+        let ids: Vec<&str> = result.relays.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["r-fast", "r-slow", "r-down-a", "r-down-b"]);
+        assert!(result.relays[0].reachable && result.relays[0].rtt_ms.is_some());
+        assert!(result.relays[1].reachable && result.relays[1].rtt_ms.is_some());
+        assert!(!result.relays[2].reachable && result.relays[2].rtt_ms.is_none());
+        assert!(!result.relays[3].reachable && result.relays[3].rtt_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_check_marks_udp_blocked_tcp_working_relay_reachable_when_another_answers_udp() {
+        let udp_ok_addr = fake_delayed_relay(Duration::ZERO).await;
+        let (tcp_ok_addr, tcp_key_hex) = fake_tcp_relay().await;
+        // Blackhole UDP socket: silently drops UDP probes so TCP fallback must run within the same timeout.
+        let silent_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent udp");
+        let silent_udp_addr = silent_udp.local_addr().expect("addr").to_string();
+
+        let relays = vec![
+            RelayView {
+                id: String::from("r-udp"),
+                key: String::from("11"),
+                udp: vec![udp_ok_addr],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-tcp-fallback"),
+                key: tcp_key_hex,
+                udp: vec![silent_udp_addr],
+                tcp: vec![tcp_ok_addr],
+            },
+        ];
+        let snap = snapshot(registered(), vec![peer("b", Some("direct"), &[])], relays);
+        let started = Instant::now();
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        drop(silent_udp);
+
+        assert!(
+            elapsed < RELAY_PROBE_TIMEOUT + Duration::from_millis(700),
+            "mixed UDP + TCP fallback should stay within one timeout window, took {elapsed:?}"
+        );
+        let check = find(&result, "relay");
+        assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
+        assert!(check.message.contains("r-udp"), "{check:?}");
+
+        let by_id: std::collections::HashMap<&str, &RelayProbeResult> =
+            result.relays.iter().map(|r| (r.id.as_str(), r)).collect();
+        let udp_entry = by_id.get("r-udp").expect("r-udp entry");
+        let tcp_entry = by_id.get("r-tcp-fallback").expect("r-tcp-fallback entry");
+        assert!(udp_entry.reachable && udp_entry.rtt_ms.is_some());
+        assert!(
+            tcp_entry.reachable && tcp_entry.rtt_ms.is_some(),
+            "relay with UDP blocked and TCP working must be reachable: {tcp_entry:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_check_probes_silent_tcp_only_relay_once() {
+        let identity = latchet_core::tls::Identity::generate().expect("relay identity");
+        let key_hex = NodeId::from_bytes(identity.node_key()).to_hex();
+        let silent_tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent tcp");
+        let silent_tcp_addr = silent_tcp.local_addr().expect("addr").to_string();
+
+        let relays = vec![RelayView {
+            id: String::from("r-tcp-only"),
+            key: key_hex,
+            udp: Vec::new(),
+            tcp: vec![silent_tcp_addr.clone()],
+        }];
+        let snap = snapshot(registered(), vec![peer("b", Some("direct"), &[])], relays);
+        let started = Instant::now();
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        drop(silent_tcp);
+
+        assert!(
+            elapsed < RELAY_PROBE_TIMEOUT + Duration::from_millis(700),
+            "silent TCP-only relay should only be probed once, took {elapsed:?}"
+        );
+        let check = find(&result, "relay");
+        assert_eq!(check.verdict, Verdict::Fail, "{check:?}");
+        assert_eq!(
+            check.message.matches(&silent_tcp_addr).count(),
+            1,
+            "TCP error must not be duplicated: {}",
+            check.message
+        );
+        assert_eq!(result.relays.len(), 1);
+        assert!(!result.relays[0].reachable && result.relays[0].rtt_ms.is_none());
+    }
+
+    #[test]
+    fn diagnostic_report_redacts_and_trims_relays() {
+        let snap = snapshot(registered(), Vec::new(), Vec::new());
+        let mut relays = Vec::new();
+        for idx in 0..(MAX_DIAGNOSTIC_RELAYS + 5) {
+            relays.push(RelayProbeResult {
+                id: format!("relay-{idx}-/home/bob/.latchet"),
+                reachable: true,
+                rtt_ms: Some(idx as u32),
+            });
+        }
+        let doc = Report {
+            ok: true,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            access: None,
+            relays,
+            checks: Vec::new(),
+        };
+        let diag = DiagnosticReport::from_doctor(&doc, &snap, &[]);
+        assert!(diag.truncated);
+        assert_eq!(diag.relays.len(), MAX_DIAGNOSTIC_RELAYS);
+        assert!(
+            !diag.relays[0].id.contains("/home/bob"),
+            "relay id must be redacted: {:?}",
+            diag.relays[0]
+        );
+        let rendered = diag.render_json().expect("render json");
+        assert!(rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES);
     }
 }

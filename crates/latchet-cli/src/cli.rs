@@ -5042,8 +5042,15 @@ fn print_report(json: bool, report: &doctor::Report) {
         print_json(report);
         return;
     }
+    print!("{}", format_report(report));
+}
+
+fn format_report(report: &doctor::Report) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     if let Some(notice) = &report.notice {
-        println!("Note: {notice}");
+        let _ = writeln!(out, "Note: {notice}");
     }
     let width = report
         .checks
@@ -5070,17 +5077,42 @@ fn print_report(json: bool, report: &doctor::Report) {
                 "fail"
             }
         };
-        println!("{:<width$} {verdict:<4} {}", check.name, check.message);
+        let _ = writeln!(out, "{:<width$} {verdict:<4} {}", check.name, check.message);
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
-            println!("{:<width$}      fix: {}", "", check.hint);
+            let _ = writeln!(out, "{:<width$}      fix: {}", "", check.hint);
         }
         if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
-                println!("{:<width$}      docs: {url}", "");
+                let _ = writeln!(out, "{:<width$}      docs: {url}", "");
             }
         }
     }
-    println!("Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail.");
+    if !report.relays.is_empty() {
+        let _ = writeln!(out, "Relays:");
+        let id_width = report
+            .relays
+            .iter()
+            .map(|relay| relay.id.len())
+            .max()
+            .unwrap_or(8)
+            .max(8);
+        for relay in &report.relays {
+            if relay.reachable {
+                let rtt = relay
+                    .rtt_ms
+                    .map(|ms| format!("{ms} ms"))
+                    .unwrap_or_else(|| String::from("-"));
+                let _ = writeln!(out, "  {:<id_width$} reachable    {rtt}", relay.id);
+            } else {
+                let _ = writeln!(out, "  {:<id_width$} unreachable", relay.id);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail."
+    );
+    out
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
@@ -6658,6 +6690,44 @@ mod tests {
         })
         .await;
         assert_eq!((out, fired), (3, 1));
+    }
+
+    #[test]
+    fn format_report_renders_relay_list() {
+        let report = doctor::Report {
+            ok: true,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            access: None,
+            relays: vec![
+                doctor::RelayProbeResult {
+                    id: String::from("us-east"),
+                    reachable: true,
+                    rtt_ms: Some(12),
+                },
+                doctor::RelayProbeResult {
+                    id: String::from("eu-west"),
+                    reachable: true,
+                    rtt_ms: Some(84),
+                },
+                doctor::RelayProbeResult {
+                    id: String::from("sa-east"),
+                    reachable: false,
+                    rtt_ms: None,
+                },
+            ],
+            checks: vec![doctor::Check::ok(
+                "relay",
+                String::from("Relay us-east answered over UDP in 12 ms."),
+            )],
+        };
+        let text = format_report(&report);
+        assert!(text.contains("Relays:\n"), "{text}");
+        assert!(text.contains("  us-east  reachable    12 ms\n"), "{text}");
+        assert!(text.contains("  eu-west  reachable    84 ms\n"), "{text}");
+        assert!(text.contains("  sa-east  unreachable\n"), "{text}");
+        assert!(text.contains("Summary: 1 ok, 0 warn, 0 fail.\n"), "{text}");
     }
 
     #[test]
