@@ -1,6 +1,8 @@
 // swift-tools-version:5.9
 //
 // The Latchet Swift package: a thin layer over the C ABI in latchet.h.
+// The manifest stays on swift-tools-version:5.9 to keep Swift 5 language mode;
+// Linux builds require Swift 6.0 or newer.
 //
 // Two ways to get the native library:
 //   - a Latchet.xcframework next to this file, which is what an app release
