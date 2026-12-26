@@ -21,7 +21,7 @@ need an Administrator PowerShell).
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` is an HTTPS proxy with certificates; `latchet expose` forwards raw TCP or UDP. |
 | `tailscale funnel <port>` | **Public ingress**, `--gateway`, or [nginx](../reference/recipe-public-tcp-udp.md) | Hosted ingress is HTTPS-only under **Public ingress**; self-hosted uses `--gateway` and `endpoints`. |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + `routes` | Needs both the router role and an approved policy route. |
-| Exit node | `sudo latchet set router on` + `0.0.0.0/0` route, then `sudo latchet set exit-node on` | IPv4 only, on Linux and macOS. |
+| Exit node | `sudo latchet set router on` on the exit node + `0.0.0.0/0` route, then `sudo latchet set exit-node on` on the client | IPv4 only, on Linux and macOS. |
 | `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; see [Rollback](#rollback) to restart the service. |
 | MagicDNS | Private DNS names (`<node>.<suffix>`, **Names**) | No shared IPv4; TUN maps names to a host-local block. See [Give a service a name](../reference/recipe-split-domain.md). |
 | `tsnet` | [Latchet SDKs](../reference/install-sdk.md) | Rust, Go, Python, Node.js, Kotlin, Swift. |
@@ -40,9 +40,12 @@ Full CLI options: [Command line reference](../reference/cli.md).
 - **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`
   forwards to `127.0.0.1:<port>` unless `--target <host:port>` is given, so a
   service bound only to its Tailscale address is not reachable until it also
-  listens on `127.0.0.1` or you pass `--target`. Incoming connections arrive from
-  `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
-  `--proxy-protocol` where supported
+  listens on `127.0.0.1` or you pass `--target`. A `--target` pointing at the
+  Tailscale address stops working when Tailscale is retired: before retiring it,
+  make the service listen on `127.0.0.1`, then run
+  `sudo latchet expose del <port>` and `sudo latchet expose add <port>`.
+  Incoming connections arrive from `127.0.0.1`, which affects `pg_hba.conf`,
+  address allowlists, and logs; pass `--proxy-protocol` where supported
   ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
 - **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
   open connections back into Latchet.
@@ -70,10 +73,11 @@ Map Tailscale users, groups, and tags to `node:`, `tag:`, or `*`, keep
 If you also migrate subnet routes, add a `"routes"` entry naming an installed
 router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
 draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
-sees only what this node can see, so submit in **Access** (or
-`latchet-server --data /var/lib/latchet admin policy propose`) for a
+sees only what this node can see, so submit in **Access** (or run
+`latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`
+and then `latchet-server --data /var/lib/latchet admin policy apply <id>`) for a
 network-wide check. To inspect the **policy in force** (not a draft), run
-`sudo latchet policy explain self api tcp:8000`. See the
+`sudo latchet policy explain self api tcp:8000` on `web`. See the
 [Policy guide](../reference/policy-guide.md).
 
 ## Running alongside Tailscale
@@ -105,7 +109,7 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
    `LATCHET_JOIN` key per host first (or use a `--reusable` key).
 
 2. **Verify both nodes:** `sudo latchet status` and `sudo latchet doctor`.
-3. **Replace the open starting policy** (if present) in **Access** (or `latchet-server --data /var/lib/latchet admin policy propose` and `apply`) before publishing ports.
+3. **Apply the policy above.** It replaces the whole current policy. Do this before publishing ports: submit it in **Access**, or run `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json` and then `latchet-server --data /var/lib/latchet admin policy apply <id>`.
 4. **Publish the port on `api`:** `sudo latchet expose add 8000`.
 5. **Test from `web`:** `sudo latchet ping api` and `sudo latchet doctor --connect api:8000`.
 6. **Point the app** at the Latchet private DNS name (or local forward / SDK), then repeat service by service.
@@ -120,7 +124,14 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
   `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or
   `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator
   PowerShell). For `--user` installs, use `systemctl --user start latchet`
-  (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS).
-- **Retire Tailscale:** once `sudo latchet doctor` passes, run `tailscale down`
-  or `tailscale logout`. Latchet keeps its chosen local block after `tailscale0`
-  is removed.
+  (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS); on
+  Windows with `-User` there is no scheduled task, so run the installer again
+  with `-User`.
+- **SSH over Tailscale:** If you use SSH over the old network, first allow
+  `tcp:22` from your node (replace the `tcp:22` deny test), run
+  `sudo latchet expose add 22`, and log in over Latchet. Retire the old network
+  from that session.
+- **Retire Tailscale:** once `sudo latchet doctor` passes, run
+  `sudo tailscale down` (wait to run `sudo tailscale logout` until everything
+  works). To go back, run `sudo tailscale up`. Latchet keeps its chosen local
+  block after `tailscale0` is removed.

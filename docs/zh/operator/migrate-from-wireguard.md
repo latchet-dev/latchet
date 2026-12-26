@@ -1,4 +1,4 @@
-<!-- source-sha256: cc8586e2bcfaa0ae6ae3a67e5eae0c1cd54410d8ad6a446d9a5edace311154fb -->
+<!-- source-sha256: 3ce925992ead42a5682c29bee678a2c98216f97a884b9cd02974879db3374b5b -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
@@ -25,7 +25,7 @@
 
 - **首个网络默认全放行。** 面板中创建的第一个网络，以及用 `latchet-server init` 初始化的网络，默认带有一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口）。发布端口前请先替换为最小权限策略。
 - **策略选择器只有 `*`、`tag:` 和 `node:`。** 没有用户或分组。
-- **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
+- **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。如果 `--target` 指向 `wg0` 地址，停用 `wg0` 后会失效：停用前需先让服务监听 `127.0.0.1`，再运行 `sudo latchet expose del <port>` 和 `sudo latchet expose add <port>`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping，不支持 site-to-site。** 路由节点后面的机器无法主动向 Latchet 网络内发起连接。
 - **出口节点仅承载 IPv4，仅支持 Linux 和 macOS。**
 - **自建服务端需要开放 TCP 7300 和 UDP/TCP 7301。**
@@ -45,7 +45,7 @@
 }
 ```
 
-如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **Access** 提交提案（或运行 `latchet-server --data /var/lib/latchet admin policy propose`）。查看**当前生效策略**（而非草案）请运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)。
+如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **Access** 提交提案（或运行 `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`，再运行 `latchet-server --data /var/lib/latchet admin policy apply <id>`）。查看**当前生效策略**（而非草案）请在 `app` 上运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)。
 
 ## 安装方式
 
@@ -56,7 +56,7 @@
 
 ## 切换步骤
 
-1. **检查网段和路由重叠。** TUN 默认选用 `100.127.0.0/16`，并自动跳过已被占用的网段（[本地地址段](node-networking.md#the-local-address-block)）。若 `wg0` 路由了准备迁移的子网，正式切换前请先保留在 `wg0` 上，或先用 `sudo latchet forward add --via` 测试。
+1. **检查网段和路由重叠。** TUN 默认选用 `100.127.0.0/16`，并自动跳过已被占用的网段（[本地地址段](node-networking.md#the-local-address-block)）。若 `wg0` 路由了准备迁移的子网，正式切换前请先保留在 `wg0` 上。
 
 2. **为每台主机创建各自的加入密钥：** 在 `https://app.latchet.dev` 或自建服务端运行 `latchet-server --data /var/lib/latchet admin key create`（客户端可加 `--tags app`，多台同标签主机共用时加 `--reusable`）。
 
@@ -74,7 +74,7 @@
    unset LATCHET_JOIN
    ```
 
-4. **发布端口前先替换默认全放行策略（如存在）：** 在面板 **Access**（或 `latchet-server --data /var/lib/latchet admin policy propose` 与 `apply`）批准最小权限策略。
+4. **应用上面的策略。** 它会替换当前的整份策略。在发布端口前完成：在面板 **Access** 提交，或运行 `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`，再运行 `latchet-server --data /var/lib/latchet admin policy apply <id>`。
 5. **在 `db` 上发布端口：** `sudo latchet expose add 5432`。
 6. **在 `app` 上验证：**
 
@@ -85,12 +85,13 @@
    sudo latchet doctor --connect db:5432
    ```
 
-7. **切换客户端：** 把 WireGuard IP 改为 `db.<suffix>:5432`、面板 **Names** 自定义域名或 `sudo latchet forward add 15432 db:5432`。
-8. **下线 `wg0.conf`：** 运行 `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`，不再需要时关闭原 UDP `ListenPort` 防火墙规则。
+7. **切换客户端：** 把 WireGuard IP 改为 `db.<suffix>:5432`、面板 **Names** 自定义域名或 `sudo latchet forward add 15432 db:5432`。若需在切换重叠子网前经路由节点测试目标主机，可运行 `sudo latchet forward add 15432 <host>:5432 --via <router>`。
+8. **经 `wg0` SSH 登录时：** 如果平时经旧网络 SSH 登录，先在策略里允许你的节点访问 `tcp:22`（替换对应的 deny 测试），运行 `sudo latchet expose add 22`，再经 Latchet 登录。确认能登录后，在这个会话里停用旧网络。
+9. **下线 `wg0.conf`：** 运行 `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`，不再需要时关闭原 UDP `ListenPort` 防火墙规则。
 
 ## 回退
 
 - **切换期间保留 `wg0.conf`，** Latchet 不会改动 WireGuard 接口或配置文件。
 - **单个服务：** 把客户端改回原来的 WireGuard IP。
-- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动系统安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl kickstart system/com.latchet.daemon`，Windows 在管理员 PowerShell 中运行 `Start-ScheduledTask -TaskName Latchet`。使用 `--user` 安装时：Linux 运行 `systemctl --user start latchet`，macOS 运行 `launchctl kickstart gui/$(id -u)/com.latchet.agent`。
-- **如果已停掉 `wg0`：** 运行 `sudo wg-quick up wg0` 并用 `wg show` 确认恢复，再执行 `sudo latchet down`。
+- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动系统安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl kickstart system/com.latchet.daemon`，Windows 在管理员 PowerShell 中运行 `Start-ScheduledTask -TaskName Latchet`。使用 `--user` 安装时：Linux 运行 `systemctl --user start latchet`，macOS 运行 `launchctl kickstart gui/$(id -u)/com.latchet.agent`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
+- **如果已停掉 `wg0`：** 运行 `sudo systemctl enable --now wg-quick@wg0`，如果关闭过原 UDP `ListenPort` 防火墙规则则重新放行，并用 `sudo wg show` 确认恢复，再执行 `sudo latchet down`。

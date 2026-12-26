@@ -36,7 +36,10 @@ Full CLI options: [Command line reference](../reference/cli.md).
 - **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`
   forwards to `127.0.0.1:<port>` unless `--target <host:port>` is given, so a
   service bound only to its `wg0` address is not reachable until it also listens
-  on `127.0.0.1` or you pass `--target`. Incoming connections arrive from
+  on `127.0.0.1` or you pass `--target`. A `--target` pointing at the `wg0`
+  address stops working when `wg0` is retired: before retiring it, make the
+  service listen on `127.0.0.1`, then run `sudo latchet expose del <port>` and
+  `sudo latchet expose add <port>`. Incoming connections arrive from
   `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
   `--proxy-protocol` where supported
   ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
@@ -64,10 +67,11 @@ least one `expect: "deny"` test:
 If you also migrate routed subnets, add a `"routes"` entry naming an installed
 router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
 draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
-sees only what this node can see, so submit in **Access** (or
-`latchet-server --data /var/lib/latchet admin policy propose`) for a
+sees only what this node can see, so submit in **Access** (or run
+`latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`
+and then `latchet-server --data /var/lib/latchet admin policy apply <id>`) for a
 network-wide check. To inspect the **policy in force** (not a draft), run
-`sudo latchet policy explain self db tcp:5432`. See the
+`sudo latchet policy explain self db tcp:5432` on `app`. See the
 [Policy guide](../reference/policy-guide.md).
 
 ## Install modes
@@ -81,8 +85,7 @@ network-wide check. To inspect the **policy in force** (not a draft), run
 
 1. **Check overlaps.** TUN picks `100.127.0.0/16` by default and skips blocks
    already in use ([The local address block](node-networking.md#the-local-address-block)).
-   Keep any overlapping routed subnet on `wg0` until ready to switch, or test
-   with `sudo latchet forward add --via`.
+   Keep any overlapping routed subnet on `wg0` until ready to switch.
 
 2. **Create one join key per host** in `https://app.latchet.dev` or with
    `latchet-server --data /var/lib/latchet admin key create` (pass `--tags app`
@@ -102,7 +105,7 @@ network-wide check. To inspect the **policy in force** (not a draft), run
    unset LATCHET_JOIN
    ```
 
-4. **Replace the open starting policy** (if present) in **Access** (or `latchet-server --data /var/lib/latchet admin policy propose` and `apply`) before publishing ports.
+4. **Apply the policy above.** It replaces the whole current policy. Do this before publishing ports: submit it in **Access**, or run `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json` and then `latchet-server --data /var/lib/latchet admin policy apply <id>`.
 5. **Publish on `db`:** `sudo latchet expose add 5432`.
 6. **Verify from `app`:**
 
@@ -114,12 +117,18 @@ network-wide check. To inspect the **policy in force** (not a draft), run
    ```
 
 7. **Switch clients** from the WireGuard IP to `db.<suffix>:5432`, a custom
-   name under **Names**, or `sudo latchet forward add 15432 db:5432`.
-8. **Retire `wg0.conf`:** `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`, then close UDP `ListenPort` if no longer needed.
+   name under **Names**, or `sudo latchet forward add 15432 db:5432`. To test a
+   host on an overlapping routed subnet through a router before cutting the
+   subnet over, run `sudo latchet forward add 15432 <host>:5432 --via <router>`.
+8. **SSH over `wg0`:** If you use SSH over the old network, first allow
+   `tcp:22` from your node (replace the `tcp:22` deny test), run
+   `sudo latchet expose add 22`, and log in over Latchet. Retire the old network
+   from that session.
+9. **Retire `wg0.conf`:** `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`, then close UDP `ListenPort` if no longer needed.
 
 ## Rollback
 
 - **Keep `wg0.conf` intact** during cutover; Latchet does not modify it.
 - **Service:** point the client back to the WireGuard IP.
-- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a system install again with `sudo systemctl start latchet` (Linux), `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator PowerShell). For `--user` installs, use `systemctl --user start latchet` (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS).
-- **Restore `wg0` if stopped:** `sudo wg-quick up wg0` and check `wg show` before running `sudo latchet down`.
+- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a system install again with `sudo systemctl start latchet` (Linux), `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator PowerShell). For `--user` installs, use `systemctl --user start latchet` (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS); on Windows with `-User` there is no scheduled task, so run the installer again with `-User`.
+- **Restore `wg0` if stopped:** `sudo systemctl enable --now wg-quick@wg0`, reopen UDP `ListenPort` if you closed it, and check `sudo wg show` before running `sudo latchet down`.
