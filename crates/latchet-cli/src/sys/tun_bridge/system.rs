@@ -141,7 +141,7 @@ struct RouteState {
 impl RouteState {
     fn apply_map(&mut self, map: &Netmap) {
         let targets = crate::tun_guard::route_targets(map);
-        let allowed = self.guard.allow_routes_for_map(&targets, Some(map));
+        let allowed = self.guard.allow_routes(&targets, map);
         let desired: Vec<RoutePlan> = allowed
             .into_iter()
             .filter_map(|(address, prefix)| {
@@ -209,6 +209,7 @@ struct PendingWork {
 enum RouteWork {
     Idle(Box<RouteState>),
     Running(JoinHandle<Box<RouteState>>),
+    Failed,
 }
 
 impl RouteWork {
@@ -247,10 +248,20 @@ impl RouteWork {
         Self::Idle(state)
     }
 
-    async fn finish(&mut self) -> Result<Box<RouteState>, tokio::task::JoinError> {
-        match self {
-            Self::Idle(_) => std::future::pending().await,
+    async fn finish(&mut self) -> Result<(), tokio::task::JoinError> {
+        let result = match self {
+            Self::Idle(_) | Self::Failed => return std::future::pending().await,
             Self::Running(handle) => (&mut *handle).await,
+        };
+        match result {
+            Ok(state) => {
+                *self = Self::Idle(state);
+                Ok(())
+            }
+            Err(error) => {
+                *self = Self::Failed;
+                Err(error)
+            }
         }
     }
 
@@ -258,6 +269,7 @@ impl RouteWork {
         match self {
             Self::Idle(state) => Some(state),
             Self::Running(handle) => handle.await.ok(),
+            Self::Failed => None,
         }
     }
 }
@@ -508,18 +520,7 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
-    let exit_device = device_name.clone();
-    let exit_runner = Arc::clone(&runner);
-    let exit = tokio::task::spawn_blocking(move || {
-        ExitNode::new(exit, &exit_device, exit_runner.as_ref())
-    })
-    .await
-    .map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::IoError,
-            format!("Exit routing could not be initialized: {error}."),
-        )
-    })?;
+    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
@@ -535,17 +536,7 @@ pub async fn start_system(
     // The route targets are routed before the bridge counts as started.
     if let Some(map) = node.netmap() {
         apply_names(&map, &responder, &names, &name_sync);
-        route_state = tokio::task::spawn_blocking(move || {
-            route_state.apply_map(&map);
-            route_state
-        })
-        .await
-        .map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!("Initial TUN routes could not be applied: {error}."),
-            )
-        })?;
+        route_state.apply_map(&map);
     }
     guard.keep_block();
     let resources = Resources {
@@ -607,10 +598,6 @@ async fn run(
     let mut lost6 = resources.guard.lost6();
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
-    if let Some(reason) = lost6.borrow_and_update().clone() {
-        withdraw_ipv6_names(&node, &responder, &resources, &reason, &mut pending);
-        route_work = route_work.maybe_start(&mut pending, || node.netmap());
-    }
     let mut buffer = vec![0u8; engine.mtu() + 4];
     let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
@@ -637,8 +624,8 @@ async fn run(
                 pump(&mut engine, &mut writer).await;
             }
             done = route_work.finish() => match done {
-                Ok(state) => {
-                    route_work = RouteWork::Idle(state).maybe_start(&mut pending, || node.netmap());
+                Ok(()) => {
+                    route_work = route_work.maybe_start(&mut pending, || node.netmap());
                 }
                 Err(error) => {
                     warn!(%error, "route reconciliation task failed");
@@ -1264,6 +1251,8 @@ mod tests {
         assert!(error.message.contains("busy"), "{}", error.message);
     }
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
     struct BlockingRunner {
         entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -1279,7 +1268,8 @@ mod tests {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release.lock().unwrap().take() {
-                    let _ = rx.recv();
+                    rx.recv_timeout(TEST_TIMEOUT)
+                        .expect("blocking pass timed out waiting for release");
                 }
             }
             Ok(crate::tun::CommandOutput {
@@ -1288,6 +1278,61 @@ mod tests {
                 stderr: String::new(),
             })
         }
+    }
+
+    struct PanickingRunner;
+
+    impl CommandRunner for PanickingRunner {
+        fn run(&self, _program: &str, args: &[String]) -> io::Result<crate::tun::CommandOutput> {
+            if args.iter().any(|arg| arg.contains("10.200.1.0/24")) {
+                panic!("simulated route command panic");
+            }
+            Ok(crate::tun::CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn test_record_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "latchet-system-exit-record-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    fn test_route_state(runner: Arc<dyn CommandRunner>, tag: &str) -> (RouteState, PathBuf) {
+        let guard = TunGuard::bare_for_test();
+        let names = Arc::new(LocalNames::new(
+            guard.block(),
+            guard.seed(),
+            &latchet_core::state::StateLocation::Memory,
+            false,
+        ));
+        let record = test_record_path(tag);
+        let exit = ExitNode::with_record(
+            Arc::new(super::super::exit::ExitSwitch::new(false)),
+            "latchet0",
+            record.clone(),
+            runner.as_ref(),
+        );
+        (
+            RouteState {
+                routes: Vec::new(),
+                map_routes: Vec::new(),
+                exit,
+                runner,
+                device: String::from("latchet0"),
+                guard,
+                names,
+            },
+            record,
+        )
     }
 
     fn map_with_route(cidr: &str) -> Arc<Netmap> {
@@ -1311,34 +1356,17 @@ mod tests {
             release: std::sync::Mutex::new(Some(release_rx)),
             commands: std::sync::Mutex::new(Vec::new()),
         });
-        let guard = TunGuard::bare_for_test();
-        let names = Arc::new(LocalNames::new(
-            guard.block(),
-            guard.seed(),
-            &latchet_core::state::StateLocation::Memory,
-            false,
-        ));
-        let exit = ExitNode::new(
-            Arc::new(super::super::exit::ExitSwitch::new(false)),
-            "latchet0",
-            runner.as_ref(),
-        );
-        let state = RouteState {
-            routes: Vec::new(),
-            map_routes: Vec::new(),
-            exit,
-            runner: runner.clone(),
-            device: String::from("latchet0"),
-            guard,
-            names,
-        };
+        let (state, record) = test_route_state(runner.clone(), "coalesce");
         let mut work = RouteWork::Idle(Box::new(state));
         let mut pending = PendingWork {
             map: Some(map_with_route("10.200.1.0/24")),
             ..PendingWork::default()
         };
         work = work.maybe_start(&mut pending, || None);
-        entered_rx.await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, entered_rx)
+            .await
+            .expect("blocking pass did not start off the loop")
+            .unwrap();
 
         // While the blocking pass is stalled in `ip`/`route`, the current-thread
         // async loop still polls other arms immediately.
@@ -1353,14 +1381,46 @@ mod tests {
         pending.map = Some(map_with_route("10.200.3.0/24"));
 
         release_tx.send(()).unwrap();
-        let state = work.finish().await.unwrap();
-        work = RouteWork::Idle(state).maybe_start(&mut pending, || None);
-        let mut state = work.into_state().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, work.finish())
+            .await
+            .expect("blocking pass did not finish in time")
+            .unwrap();
+        work = work.maybe_start(&mut pending, || None);
+        let mut state = tokio::time::timeout(TEST_TIMEOUT, work.into_state())
+            .await
+            .expect("shutdown wait did not finish in time")
+            .unwrap();
         state.cleanup();
+        let _ = std::fs::remove_file(&record);
 
         let cmds = runner.commands.lock().unwrap();
         assert!(cmds.iter().any(|c| c.contains("10.200.1.0/24")));
         assert!(!cmds.iter().any(|c| c.contains("10.200.2.0/24")));
         assert!(cmds.iter().any(|c| c.contains("10.200.3.0/24")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn route_work_into_state_after_failed_pass_returns_none() {
+        let (state, record) = test_route_state(Arc::new(PanickingRunner), "failed");
+        let mut work = RouteWork::Idle(Box::new(state));
+        let mut pending = PendingWork {
+            map: Some(map_with_route("10.200.1.0/24")),
+            ..PendingWork::default()
+        };
+        work = work.maybe_start(&mut pending, || None);
+
+        let error = tokio::time::timeout(TEST_TIMEOUT, work.finish())
+            .await
+            .expect("failed pass did not resolve in time")
+            .expect_err("panicking pass must return JoinError");
+        assert!(error.is_panic());
+
+        // Shutdown calls into_state after breaking out of the loop; this must
+        // not re-await the finished JoinHandle.
+        let state = tokio::time::timeout(TEST_TIMEOUT, work.into_state())
+            .await
+            .expect("into_state timed out after failed pass");
+        assert!(state.is_none());
+        let _ = std::fs::remove_file(&record);
     }
 }

@@ -369,18 +369,7 @@ impl TunGuard {
     /// clash with the host; those are recorded.
     ///
     /// The host is read again only when the targets changed.
-    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], node: &Node) -> Vec<(Ipv4Addr, u8)> {
-        self.allow_routes_for_map(targets, node.netmap().as_deref())
-    }
-
-    /// Like [`allow_routes`](Self::allow_routes), using an already-captured
-    /// network map snapshot so background reconcilers stay decoupled from
-    /// [`Node`].
-    pub fn allow_routes_for_map(
-        &self,
-        targets: &[(Ipv4Addr, u8)],
-        map: Option<&Netmap>,
-    ) -> Vec<(Ipv4Addr, u8)> {
+    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
         if !self.facts_available {
             return targets.to_vec();
         }
@@ -403,7 +392,7 @@ impl TunGuard {
             return targets.to_vec();
         };
         facts.control = self.control_addresses();
-        let relays = map.map(relay_addresses).unwrap_or_default();
+        let relays = relay_addresses(map);
         let own = self.device_name();
         let (allowed, skipped) = partition_targets(
             targets,
