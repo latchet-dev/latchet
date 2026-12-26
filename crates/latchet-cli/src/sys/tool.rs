@@ -4,6 +4,7 @@
 //! belongs to whoever started it, so a bare tool name must never be resolved
 //! through `PATH` or the current directory first.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -189,6 +190,62 @@ pub fn find(program: &str) -> Option<PathBuf> {
     Some(super::tun::system_directory().join(file))
 }
 
+/// Builds a `sudo -- [env ...] <current_exe> <args...>` command for this
+/// executable, or `None` if already root or `sudo` is unavailable.
+#[cfg(unix)]
+pub fn sudo_self(
+    env: &[OsString],
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Option<Command> {
+    if super::uninstall::is_elevated() {
+        return None;
+    }
+    Some(sudo_command(
+        find("sudo")?,
+        std::env::current_exe().ok()?,
+        env,
+        args,
+    ))
+}
+
+#[cfg(unix)]
+fn sudo_command(
+    sudo: PathBuf,
+    program: PathBuf,
+    env: &[OsString],
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Command {
+    let mut command = Command::new(sudo);
+    command.arg("--");
+    if !env.is_empty() {
+        command.arg("env").args(env);
+    }
+    command.arg(program).args(args);
+    command
+}
+
+#[cfg(unix)]
+fn exec_sudo(mut command: Command, notice: &str) {
+    use std::io::Write as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let _ = writeln!(std::io::stderr(), "{notice}");
+    let _ = command.exec();
+}
+
+/// Replaces this process with `sudo -- <current_exe> <args...>`, printing
+/// `notice` to stderr first. Returns only if `sudo` cannot be started.
+#[cfg(unix)]
+pub fn exec_with_sudo(args: &[OsString], notice: &str) {
+    if let Some(command) = sudo_self(&[], args) {
+        exec_sudo(command, notice);
+    }
+}
+
+/// Windows does not use `sudo`.
+#[cfg(windows)]
+pub fn exec_with_sudo(_args: &[OsString], _notice: &str) {}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
@@ -279,6 +336,52 @@ mod tests {
                 .expect_err("must not run")
                 .kind(),
             std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_with_sudo_forwards_args_prints_notice_and_preserves_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "LATCHET_TEST_EXEC_SUDO";
+        const NAME: &str =
+            "sys::tool::tests::exec_with_sudo_forwards_args_prints_notice_and_preserves_exit_code";
+        const NOTICE: &str =
+            "The system daemon can only be read as root. Running this command again with sudo.";
+
+        if let Some(fake_sudo) = std::env::var_os(CHILD) {
+            exec_sudo(
+                sudo_command(
+                    PathBuf::from(fake_sudo),
+                    PathBuf::from("/usr/local/bin/latchet"),
+                    &[],
+                    ["--state-dir", "/var/lib/latchet", "status", "--live"],
+                ),
+                NOTICE,
+            );
+            panic!("exec_sudo returned");
+        }
+
+        let dir = std::env::temp_dir().join(format!("latchet-sudo-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fake = dir.join("fake-sudo");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 42\n").expect("write");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, &fake)
+            .output()
+            .expect("run child");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+
+        assert_eq!(out.status.code(), Some(42));
+        assert_eq!(String::from_utf8_lossy(&out.stderr), format!("{NOTICE}\n"));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).ends_with(
+                "--\n/usr/local/bin/latchet\n--state-dir\n/var/lib/latchet\nstatus\n--live\n"
+            ),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }
