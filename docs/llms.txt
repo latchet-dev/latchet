@@ -63,6 +63,8 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
 - [Running a standby control plane](reference/cold-standby.md): Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 - [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
+- [Migrate from Tailscale](operator/migrate-from-tailscale.md): Map Tailscale commands, MagicDNS, ACLs, subnet routers, exit nodes and tsnet to Latchet, running side by side during cutover.
+- [Migrate from WireGuard](operator/migrate-from-wireguard.md): Replace static wg0.conf peer files, AllowedIPs and keepalives with Latchet join keys, policies and QUIC traversal.
 
 ## Protocol specification
 
@@ -103,7 +105,8 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-public-tcp-udp.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to reference/cold-standby.md
-- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/node-networking.md to troubleshooting.md
+- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/node-networking.md to resource-usage.md
+- [llms-full-operations-4.txt](llms-full-operations-4.txt): Operations, policy and security (part 4): troubleshooting.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
 - [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/peer-relay.md
 - [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/compat.md to spec/errors.md

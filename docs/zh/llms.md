@@ -1,4 +1,4 @@
-<!-- source-sha256: 5b5e2c5852af11d16208aade3f7176ec444f84f0ae48133abaf2ed7b1bac0413 -->
+<!-- source-sha256: f74bf3f02146f2583ebb37e096aea4bed61ac6a61ca94bdeb23cc7469091c840 -->
 # Latchet
 
 > Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -22,6 +22,8 @@
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
 - [在浏览器、curl 和 git 里使用私有域名](operator/local-proxy.md)：浏览器和命令行程序经本机 HTTP 代理用私有域名访问私网服务，不开 TUN，不改系统 DNS。
 - [TUN、DNS 与声明式节点配置](operator/node-networking.md)：系统 DNS 集成、TUN 排查、声明式配置和容器健康检查。
+- [从 Tailscale 迁移](operator/migrate-from-tailscale.md)：将 Tailscale 命令、MagicDNS、ACL、子网路由、出口节点和 tsnet 映射到 Latchet，并在切换期间并行运行。
+- [从 WireGuard 迁移](operator/migrate-from-wireguard.md)：用 Latchet 加入密钥、默认拒绝策略和 QUIC NAT 穿透替代静态 wg0.conf、AllowedIPs 和保活配置。
 
 ## 参考与背景
 

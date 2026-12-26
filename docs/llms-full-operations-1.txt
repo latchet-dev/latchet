@@ -1,4 +1,4 @@
-# Latchet: Operations, policy and security (part 1 of 3)
+# Latchet: Operations, policy and security (part 1 of 4)
 
 
 <!-- source: https://docs.latchet.dev/reference/browser-access.md -->
