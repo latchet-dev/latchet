@@ -229,6 +229,9 @@ async fn handle_conn(
                     tokio::select! {
                         _ = rx => {
                             let _ = write_event(&mut write_half, PushEvent::MapError { error: removal.clone() }).await;
+                            // Closing with a request still unread resets the
+                            // connection, and the daemon may then lose the event.
+                            while let Ok(Some(_)) = reader.next_payload().await {}
                             return Ok(());
                         }
                         payload = reader.next_payload() => {
@@ -553,8 +556,12 @@ async fn running_daemon_exits_cleanly_with_rejoined_message_when_replaced() {
     let status = wait_for_exit(&mut child, Duration::from_secs(10));
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
-        panic!("old daemon stayed alive after being replaced by a newer registration");
+        let output = child.wait_with_output().expect("wait output");
+        panic!(
+            "old daemon stayed alive after being replaced by a newer registration\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "expected clean exit 0");
