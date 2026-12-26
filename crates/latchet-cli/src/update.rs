@@ -48,7 +48,6 @@ fn classify_package_manager_path(path: &Path) -> Option<PackageManager> {
         .replace('\\', "/")
         .to_ascii_lowercase();
     if normalized.contains("/cellar/latchet/")
-        || normalized.starts_with("/opt/homebrew/")
         || normalized.starts_with("/usr/local/opt/latchet/")
         || normalized.contains("/linuxbrew/.linuxbrew/")
     {
@@ -402,7 +401,6 @@ mod tests {
     #[test]
     fn homebrew_and_winget_paths_are_detected() {
         for path in [
-            "/opt/homebrew/bin/latchet",
             "/opt/homebrew/Cellar/latchet/0.2.7/bin/latchet",
             "/usr/local/Cellar/latchet/0.2.7/bin/latchet",
             "/usr/local/opt/latchet/bin/latchet",
@@ -431,6 +429,7 @@ mod tests {
 
         for path in [
             "/usr/local/bin/latchet",
+            "/opt/homebrew/bin/latchet",
             "/Library/Latchet/latchet",
             "/home/user/.local/bin/latchet",
             r"C:\Program Files\Latchet\latchet.exe",

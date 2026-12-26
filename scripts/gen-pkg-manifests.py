@@ -214,7 +214,7 @@ def generate_manifests(
     for template_path, dest_path in outputs:
         rendered = render_template(template_path, replacements)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_text(rendered, encoding="utf-8", newline="\n")
+        dest_path.write_bytes(rendered.encode("utf-8"))
         written.append(dest_path)
     return written
 
