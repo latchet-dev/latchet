@@ -414,14 +414,17 @@ fn public_echo_goes_to_the_exit_router_only_when_the_route_allows_it() {
     let (_, mut map) = exit_map();
     let public = Ipv4Addr::new(1, 1, 1, 1);
     let mut routes = map.self_node.routes_out.take().expect("routes");
-    assert_eq!(icmp_router(&routes, public, None), Some(routes[1].via));
-    // Private addresses are not reachable through an exit route.
+    let echo = |routes: &[RouteOut], address| {
+        decide_outside_route(None, routes, address, FlowKind::Icmp, None)
+    };
     assert_eq!(
-        icmp_router(&routes, Ipv4Addr::new(192, 168, 1, 1), None),
-        None
+        echo(&routes, public),
+        Some(OutsideRoute::Exit(vec![routes[1].via]))
     );
+    // Private addresses are not reachable through an exit route.
+    assert_eq!(echo(&routes, Ipv4Addr::new(192, 168, 1, 1)), None);
     routes.pop();
-    assert_eq!(icmp_router(&routes, public, None), None);
+    assert_eq!(echo(&routes, public), None);
 }
 
 #[test]
@@ -498,19 +501,19 @@ fn decide_outside_route_matches_protocol_port_and_node_key() {
     let lan_ip = Ipv4Addr::new(10, 20, 0, 5);
     let host_ip = Ipv4Addr::new(93, 184, 216, 34);
 
-    // Auto mode (no pin) uses Auto { is_exit: true } for default-route destinations
-    // and Auto { is_exit: false } for narrower routes (preserving main's dial calls).
+    // With no exit chosen, default-route traffic may use every exit router in
+    // order, and a narrower route keeps to its own.
     assert_eq!(
         decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), None),
-        Some(OutsideRoute::Auto { is_exit: true })
+        Some(OutsideRoute::Exit(vec![primary_key, standby_key]))
     );
     assert_eq!(
         decide_outside_route(Some(&map), &routes, host_ip, FlowKind::Tcp(443), None),
-        Some(OutsideRoute::Auto { is_exit: false })
+        Some(OutsideRoute::Specific(vec![primary_key]))
     );
     assert_eq!(
         decide_outside_route(Some(&map), &routes, host_ip, FlowKind::Tcp(80), None),
-        Some(OutsideRoute::Auto { is_exit: true })
+        Some(OutsideRoute::Exit(vec![primary_key, standby_key]))
     );
 
     // Pinning standby by node key selects it for default-route traffic.
@@ -522,7 +525,7 @@ fn decide_outside_route_matches_protocol_port_and_node_key() {
             FlowKind::Tcp(443),
             Some(standby_key)
         ),
-        Some(OutsideRoute::ExitPinned(standby_key))
+        Some(OutsideRoute::Exit(vec![standby_key]))
     );
 
     // Narrower host route matches tcp:443 ONLY and carries only its own router
@@ -547,7 +550,7 @@ fn decide_outside_route_matches_protocol_port_and_node_key() {
             FlowKind::Tcp(80),
             Some(standby_key)
         ),
-        Some(OutsideRoute::ExitPinned(standby_key))
+        Some(OutsideRoute::Exit(vec![standby_key]))
     );
     assert_eq!(
         decide_outside_route(
@@ -557,7 +560,7 @@ fn decide_outside_route_matches_protocol_port_and_node_key() {
             FlowKind::Udp(53),
             Some(standby_key)
         ),
-        Some(OutsideRoute::ExitPinned(standby_key))
+        Some(OutsideRoute::Exit(vec![standby_key]))
     );
     assert_eq!(
         decide_outside_route(
@@ -567,7 +570,7 @@ fn decide_outside_route_matches_protocol_port_and_node_key() {
             FlowKind::Icmp,
             Some(standby_key)
         ),
-        Some(OutsideRoute::ExitPinned(standby_key))
+        Some(OutsideRoute::Exit(vec![standby_key]))
     );
 
     // Narrower LAN route for tcp:22 skips the chosen exit; disallowed port on LAN fails closed.
@@ -1422,97 +1425,70 @@ async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory
 }
 
 #[tokio::test]
-async fn packet_path_no_exit_chosen_keeps_main_ambiguous_route_behavior() {
+async fn packet_path_without_a_chosen_exit_tries_separate_exit_routes_in_order() {
     let env = PacketTestEnv::start().await;
-    let primary = &env.primary;
-    let standby = &env.standby;
+    let (primary, standby) = (&env.primary, &env.standby);
+    let route = |name: &str, via: ProtoNodeId, target: &str| -> RouteOut {
+        latchet_proto::json::from_slice(
+            format!(
+                r#"{{"name":"{name}","via":"{}","targets":["{target}"],"ports":["tcp:443","udp:53","icmp"]}}"#,
+                via.to_hex()
+            )
+            .as_bytes(),
+        )
+        .expect("route")
+    };
+    let public = Ipv4Addr::new(1, 1, 1, 1);
     let host_ip = Ipv4Addr::new(93, 184, 216, 34);
-    // Narrower route via B (standby) + default route via A (primary):
-    // on main this is ambiguous_route when no exit is chosen.
-    let host_route: RouteOut = latchet_proto::json::from_slice(
-        format!(
-            r#"{{"name":"host","via":"{}","targets":["93.184.216.34"],"ports":["tcp:443","udp:53","icmp"]}}"#,
-            standby.key.to_hex()
-        )
-        .as_bytes(),
-    )
-    .expect("host route");
-    let exit_route: RouteOut = latchet_proto::json::from_slice(
-        format!(
-            r#"{{"name":"exit","via":"{}","targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#,
-            primary.key.to_hex()
-        )
-        .as_bytes(),
-    )
-    .expect("exit route");
-    let ver = env.handler.set_routes(vec![host_route, exit_route]);
-    wait_for_map_version(&env.node, ver).await;
-
-    let block = LocalBlock::candidates()[0];
-    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
-    stack.set_defer_routed_icmp(true);
-    let app = block.self_addr();
-    let names = names_for(block, &[]);
-    let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(None);
-    let (updates_tx, mut updates_rx) = mpsc::channel(8);
-
+    let shared_ip = Ipv4Addr::new(93, 184, 216, 35);
+    let version = env.handler.set_routes(vec![
+        route("exit-a", primary.key, "0.0.0.0/0"),
+        route("exit-b", standby.key, "0.0.0.0/0"),
+        route("host", standby.key, "93.184.216.34"),
+        route("shared-a", primary.key, "93.184.216.35"),
+        route("shared-b", standby.key, "93.184.216.35"),
+    ]);
+    wait_for_map_version(&env.node, version).await;
+    let names = names_for(LocalBlock::candidates()[0], &[]);
+    let decide = |address, kind| decide_flow(&env.node, &names, address, kind, None);
+    let dialed = || -> Vec<ProtoNodeId> {
+        let recorded = std::mem::take(&mut *env.dials.lock().unwrap());
+        recorded.into_iter().map(|dial| dial.router).collect()
+    };
     primary.clear_dials();
 
-    // Direct dial error check: must return AmbiguousRoute, not dial B.
-    let decision =
-        decide_flow(&env.node, &names, host_ip, FlowKind::Tcp(443), None).expect("auto decision");
-    let tcp_err = dial(&env.node, decision, host_ip, 443)
+    // Both exits answer: the first one the network lists carries everything.
+    let decision = decide(public, FlowKind::Tcp(443)).expect("exit");
+    assert!(decision.is_exit());
+    dial(&env.node, decision, public, 443).await.expect("tcp");
+    let decision = decide(public, FlowKind::Udp(53)).expect("exit");
+    dial_udp(&env.node, decision, public, 53)
         .await
-        .expect_err("expected ambiguous_route for TCP");
-    assert_eq!(tcp_err.code, ErrorCode::AmbiguousRoute);
-
-    let decision =
-        decide_flow(&env.node, &names, host_ip, FlowKind::Udp(53), None).expect("auto decision");
-    let udp_err = dial_udp(&env.node, decision, host_ip, 53)
+        .expect("udp");
+    let decision = decide(public, FlowKind::Icmp).expect("exit");
+    send_ping(&env.node, decision, public, 7, 1, vec![1])
         .await
-        .expect_err("expected ambiguous_route for UDP");
-    assert_eq!(udp_err.code, ErrorCode::AmbiguousRoute);
+        .expect("ping");
+    assert_eq!(dialed(), vec![primary.key; 3]);
 
-    let echo = [8, 0, 0, 0, 0, 13, 0, 1, 5];
-    let icmp_pkt = ipv4(1, host_ip, app, &echo);
-    serve_ping(
-        host_ip,
-        icmp_pkt,
-        &env.node,
-        &names,
-        &updates_tx,
-        exit_rx.clone(),
-    )
-    .await;
-    assert!(
-        updates_rx.try_recv().is_err(),
-        "ambiguous route ICMP must not reply when no exit is chosen"
-    );
-    assert!(
-        env.dials.lock().unwrap().is_empty(),
-        "ambiguous_route must not dial either router when no exit is chosen"
-    );
+    // A narrower route wins over both exits and is not an exit flow.
+    let decision = decide(host_ip, FlowKind::Tcp(443)).expect("narrower route");
+    assert!(!decision.is_exit());
+    dial(&env.node, decision, host_ip, 443).await.expect("tcp");
+    assert_eq!(dialed(), vec![standby.key]);
 
-    // Once exit A is chosen, the narrower route via B takes precedence for host_ip:443.
-    exit_tx.send_replace(Some(primary.key));
-    let host_tcp = open_tcp_flow_with_data(&mut stack, app, 44101, host_ip, 443, b"ok");
-    let task = tokio::spawn(serve_tcp(
-        host_tcp,
-        Arc::clone(&env.node),
-        names.clone(),
-        exit_rx.clone(),
-    ));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while env.dials.lock().unwrap().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "narrower route dial not observed"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    // Two narrower routes may lead to different networks, so none is guessed.
+    for kind in [FlowKind::Tcp(443), FlowKind::Udp(53), FlowKind::Icmp] {
+        assert_eq!(decide(shared_ip, kind), None);
     }
-    task.abort();
-    assert_eq!(env.dials.lock().unwrap()[0].router, standby.key);
 
+    // The first exit does not answer: the next one carries the flow.
+    primary.set_behavior(RouterBehavior::Hold);
+    let decision = decide(public, FlowKind::Tcp(443)).expect("exit");
+    dial(&env.node, decision, public, 443).await.expect("tcp");
+    assert_eq!(dialed().last(), Some(&standby.key));
+
+    primary.release_hold.notify_waiters();
     env.shutdown().await;
 }
 

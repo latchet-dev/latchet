@@ -1309,22 +1309,20 @@ enum FlowKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutsideRoute {
-    /// No exit chosen: keep the pre-existing automatic dial path and use
-    /// `is_exit` only to decide whether the flow closes when an exit is later
-    /// chosen.
-    Auto { is_exit: bool },
-    /// Covered by a narrower (non-default) route while an exit is chosen.
-    /// Carries only that route's own routers, stays open across exit changes,
-    /// and does not fall back to the default route's standbys.
+    /// Covered by a narrower (non-default) route. Carries only that route's
+    /// own routers, stays open across exit changes, and does not fall back to
+    /// the default route's routers.
     Specific(Vec<ProtoNodeId>),
-    /// Default-route traffic using a user-chosen exit router (single router
-    /// only, no failover; closes on exit change).
-    ExitPinned(ProtoNodeId),
+    /// Default-route traffic, which closes when the exit choice changes: the
+    /// chosen router alone, or every exit router in turn when none is chosen.
+    Exit(Vec<ProtoNodeId>),
 }
 
 impl OutsideRoute {
-    fn is_exit(&self) -> bool {
-        matches!(self, Self::Auto { is_exit: true } | Self::ExitPinned(_))
+    fn routers(&self) -> &[ProtoNodeId] {
+        match self {
+            Self::Specific(routers) | Self::Exit(routers) => routers,
+        }
     }
 }
 
@@ -1342,7 +1340,7 @@ enum FlowDecision {
 
 impl FlowDecision {
     fn is_exit(&self) -> bool {
-        matches!(self, Self::Outside(route) if route.is_exit())
+        matches!(self, Self::Outside(OutsideRoute::Exit(_)))
     }
 }
 
@@ -1442,13 +1440,14 @@ fn hostname_route_routers(
 
 /// Decides once per flow how an outside IPv4 destination is routed.
 ///
-/// With no exit chosen, routing stays identical to automatic mode and the
-/// decision only records whether the flow uses the default exit route (so it
-/// closes if an exit is later chosen). With an exit chosen, a narrower
-/// (non-default) route takes precedence only when it allows the flow's
+/// A narrower (non-default) route takes precedence when it allows the flow's
 /// protocol and port, and carries only its own routers so it never fails over
-/// to a default route's standbys; otherwise the flow uses only the chosen exit
-/// router (failing closed if unavailable or disallowed).
+/// to a default route's routers. Two such routes through different routers may
+/// lead to different private networks that use the same addresses, so the flow
+/// is refused instead of guessing. Every exit router reaches the same
+/// internet, so with no exit chosen the default routes' routers are tried in
+/// the order the network lists them. With an exit chosen, the flow uses only
+/// that router (failing closed if unavailable or disallowed).
 fn decide_outside_route(
     map: Option<&Netmap>,
     routes: &[RouteOut],
@@ -1456,16 +1455,6 @@ fn decide_outside_route(
     kind: FlowKind,
     pinned: Option<ProtoNodeId>,
 ) -> Option<OutsideRoute> {
-    let Some(key) = pinned else {
-        let has_specific = routes.iter().any(|route| {
-            narrowed_route(route)
-                .is_some_and(|narrowed| route_allows(&narrowed, narrowed.via, address, kind))
-        });
-        return Some(OutsideRoute::Auto {
-            is_exit: !has_specific,
-        });
-    };
-
     let mut specific_primary: Option<ProtoNodeId> = None;
     let mut specific_routers: Vec<ProtoNodeId> = Vec::new();
     for route in routes {
@@ -1489,33 +1478,32 @@ fn decide_outside_route(
         return Some(OutsideRoute::Specific(specific_routers));
     }
 
-    let online = map
-        .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
-        .is_some_and(|peer| peer.online && !peer.paused);
-    if !online {
-        return None;
+    let mut exits: Vec<ProtoNodeId> = Vec::new();
+    for route in routes.iter().filter(|route| is_default_route(route)) {
+        for router in route.routers() {
+            if !exits.contains(&router) && route_allows(route, router, address, kind) {
+                exits.push(router);
+            }
+        }
     }
-    let allowed = routes.iter().any(|route| {
-        is_default_route(route) && route.served_by(key) && route_allows(route, key, address, kind)
-    });
-    allowed.then_some(OutsideRoute::ExitPinned(key))
+    if let Some(key) = pinned {
+        let online = map
+            .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
+            .is_some_and(|peer| peer.online && !peer.paused);
+        exits.retain(|router| online && *router == key);
+    }
+    (!exits.is_empty()).then_some(OutsideRoute::Exit(exits))
 }
 
-/// The one router whose routes allow ICMP to an address, or to the host name
-/// behind a mapped address. Two candidates are as good as none, as on the
-/// desktop.
-fn icmp_router(routes: &[RouteOut], address: Ipv4Addr, host: Option<&str>) -> Option<ProtoNodeId> {
-    let pattern = match host {
-        Some(host) => Some(HostPattern::parse(host).ok()?),
-        None => None,
-    };
+/// The one router whose routes allow ICMP to a host name. Two candidates are
+/// as good as none, as on the desktop.
+fn icmp_router(routes: &[RouteOut], host: &str) -> Option<ProtoNodeId> {
+    let pattern = HostPattern::parse(host).ok()?;
     let mut found = None;
     for route in routes {
-        let allowed = match &pattern {
-            Some(pattern) => check_host_icmp_dial(routes, route.via, pattern).is_ok(),
-            None => check_ip_icmp_dial(routes, route.via, address).is_ok(),
-        };
-        if allowed && found.replace(route.via).is_some_and(|via| via != route.via) {
+        if check_host_icmp_dial(routes, route.via, &pattern).is_ok()
+            && found.replace(route.via).is_some_and(|via| via != route.via)
+        {
             return None;
         }
     }
@@ -1551,7 +1539,7 @@ fn decide_flow(
                     FlowKind::Udp(port) => {
                         route_for_hostname(&routes, &name, Proto::Udp, port).map(router_of)?
                     }
-                    FlowKind::Icmp => icmp_router(&routes, address, Some(&name))?,
+                    FlowKind::Icmp => icmp_router(&routes, &name)?,
                 };
                 Some(FlowDecision::MappedRouteAuto(router, name))
             }
@@ -1583,23 +1571,9 @@ async fn send_ping(
             .icmp_echo_via_routers(&routers, &name, id, sequence, payload)
             .await
             .ok(),
-        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+        FlowDecision::Outside(route) => {
             let target = address.to_string();
-            core.icmp_echo_via_routers(&routers, &target, id, sequence, payload)
-                .await
-                .ok()
-        }
-        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
-            let target = address.to_string();
-            core.icmp_echo_via_routers(&[router], &target, id, sequence, payload)
-                .await
-                .ok()
-        }
-        FlowDecision::Outside(OutsideRoute::Auto { .. }) => {
-            let routes = core.routes();
-            let router = icmp_router(&routes, address, None)?;
-            let target = address.to_string();
-            core.icmp_echo_via(router, &target, id, sequence, payload)
+            core.icmp_echo_via_routers(route.routers(), &target, id, sequence, payload)
                 .await
                 .ok()
         }
@@ -1698,15 +1672,10 @@ async fn dial(
         FlowDecision::MappedRoute(routers, name) => {
             core.dial_tcp_via_routers(&routers, &name, port).await
         }
-        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+        FlowDecision::Outside(route) => {
             let ip = address.to_string();
-            core.dial_tcp_via_routers(&routers, &ip, port).await
+            core.dial_tcp_via_routers(route.routers(), &ip, port).await
         }
-        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
-            let ip = address.to_string();
-            core.dial_tcp_via_routers(&[router], &ip, port).await
-        }
-        FlowDecision::Outside(OutsideRoute::Auto { .. }) => core.dial_tcp_to(address, port).await,
     }
 }
 
@@ -1728,15 +1697,10 @@ async fn dial_udp(
         FlowDecision::MappedRoute(routers, name) => {
             core.dial_udp_via_routers(&routers, &name, port).await
         }
-        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+        FlowDecision::Outside(route) => {
             let ip = address.to_string();
-            core.dial_udp_via_routers(&routers, &ip, port).await
+            core.dial_udp_via_routers(route.routers(), &ip, port).await
         }
-        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
-            let ip = address.to_string();
-            core.dial_udp_via_routers(&[router], &ip, port).await
-        }
-        FlowDecision::Outside(OutsideRoute::Auto { .. }) => core.dial_udp_to(address, port).await,
     }
 }
 
