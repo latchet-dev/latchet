@@ -7,7 +7,7 @@ This recipe adds one node to a Go HTTP service and publishes the port it serves.
 Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 
 ```sh
-go get latchet.dev/latchet@v0.2.6
+go get latchet.dev/latchet@v0.2.7
 ```
 
 The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. Releases after `v0.2.3` also build with `CGO_ENABLED=0`, without the library and without a C compiler. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
@@ -167,7 +167,7 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.6` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
+| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.7` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
 | `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](api-go.md#builds) |

@@ -55,6 +55,26 @@ hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
 
+## Upgrading from 0.2.6 to 0.2.7
+
+Nodes, servers and relays of 0.2.6 and 0.2.7 work together, so you can upgrade
+them in any order. Install 0.2.7 with the installer once more; after that,
+`latchet update` does it.
+
+- **`latchet update`.** It checks the signature of the new release before it
+  changes anything. `latchet status` says when a newer release is available. See
+  [Update](reference/cli.md#update).
+- **Windows system install.** The node's state moves from
+  `%ProgramFiles%\Latchet\state` to `%ProgramData%\Latchet\state` during the
+  upgrade. Change scripts and backups that use the old path.
+- **Exit node on Linux.** While a machine uses an exit node, its public IPv6
+  traffic is refused instead of leaving past the exit node. Latchet addresses
+  and incoming connections still work. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Go, Kotlin and Swift SDKs.** They now offer the node's events and routes. In
+  Kotlin and Swift, `status.code` says why a node failed, for example because an
+  administrator removed it.
+
 ## Upgrading from 0.2.5 to 0.2.6
 
 Nodes, servers and relays of 0.2.5 and 0.2.6 work together, so you can upgrade

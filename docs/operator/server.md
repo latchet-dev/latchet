@@ -41,9 +41,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.6 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.7 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.6
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.7
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named
@@ -158,11 +158,11 @@ Then [make a backup](#backup-and-restore) and start the new release on the same
 data directory. With the container image:
 
 ```sh
-docker pull ghcr.io/latchet-dev/latchet-server:0.2.6
+docker pull ghcr.io/latchet-dev/latchet-server:0.2.7
 docker stop latchet-server
 docker rm latchet-server
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.6
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.7
 ```
 
 Nodes reconnect on their own. Upgrade standalone relays at the same time; they
