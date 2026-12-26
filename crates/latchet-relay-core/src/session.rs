@@ -352,11 +352,6 @@ impl<O> SessionTable<O> {
         self.by_source.drain().map(|(_, s)| s).collect()
     }
 
-    /// Iterator over deduplicated networks with at least one active session.
-    pub fn networks_in_use(&self) -> impl Iterator<Item = &NetworkId> {
-        self.by_net_count.keys()
-    }
-
     /// Number of active sessions belonging to `net`.
     pub fn count_in_net(&self, net: NetworkId) -> usize {
         self.by_net_count.get(&net).copied().unwrap_or(0)
@@ -410,7 +405,7 @@ mod tests {
     }
 
     fn active_networks(table: &SessionTable<()>) -> Vec<NetworkId> {
-        table.networks_in_use().copied().collect()
+        table.by_net_count.keys().copied().collect()
     }
 
     #[test]
@@ -440,7 +435,7 @@ mod tests {
         assert_eq!(table.count_in_net(net_b), 1);
         assert_eq!(table.count_in_net(net_c), 0);
 
-        // networks_in_use yields each active network exactly once.
+        // by_net_count tracks only active networks with non-zero counts.
         let nets = active_networks(&table);
         assert_eq!(nets.len(), 2);
         assert_eq!(
@@ -521,7 +516,7 @@ mod tests {
         assert_eq!(table.count_in_net(net_b), 0);
         assert_eq!(active_networks(&table), vec![net_a]);
 
-        // Clear empties counts and networks_in_use.
+        // Clear empties counts and by_net_count.
         let cleared = table.clear();
         assert_eq!(cleared.len(), 1);
         assert_eq!(table.count_in_net(net_a), 0);
