@@ -118,14 +118,19 @@ int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, size_t len);
 
 /*
- * Sets or clears the pinned exit router for default-route traffic.
+ * Sets or clears the chosen exit router for default-route traffic.
  *
- * Pass a peer name to pin default-route (0.0.0.0/0) traffic to that router
- * only (failing if it is unreachable rather than failing over to a standby
- * router), or NULL (or an empty string) to clear the pin and return to
- * automatic router selection. Changing the choice closes existing
- * default-route connections; more-specific non-default routes are never
- * affected.
+ * Pass a router's 64-character lowercase hexadecimal node key to send
+ * default-route (0.0.0.0/0) traffic through that router only (failing if it
+ * is unreachable rather than failing over to a standby router), or NULL (or
+ * an empty string) to clear the choice and return to automatic router
+ * selection. Changing the choice closes existing default-route connections;
+ * narrower routes are not affected.
+ *
+ * A new attach starts with no chosen exit, so call this before the first
+ * packet and after every attach. An unknown key is accepted, but nothing then
+ * leaves through the default route until a valid online exit router is chosen
+ * or the choice is cleared.
  *
  * Safety:
  *

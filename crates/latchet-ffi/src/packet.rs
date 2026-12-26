@@ -106,7 +106,7 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{
-    check_host_icmp_dial, check_ip_icmp_dial, HostPattern, RouteOut, RouteTarget,
+    check_host_icmp_dial, check_ip_dial, check_ip_icmp_dial, HostPattern, RouteOut, RouteTarget,
 };
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
@@ -207,13 +207,9 @@ pub(crate) struct PacketState {
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
     dns: OnceLock<Arc<Mutex<LiveDns>>>,
-    /// Optional peer name of the user-pinned exit router for default-route
+    /// Optional node key of the user-chosen exit router for default-route
     /// (`0.0.0.0/0`) traffic. `None` means automatic router selection.
-    pinned_exit: watch::Sender<Option<String>>,
-    /// Receiver handed to `pump_flows` when the interface starts; held here
-    /// until then so `pinned_exit.is_closed()` only becomes true if the flow
-    /// pump stops.
-    exit_watch: Mutex<Option<watch::Receiver<Option<String>>>>,
+    pinned_exit: watch::Sender<Option<ProtoNodeId>>,
     /// The node is held so the interface keeps working even when the caller
     /// releases the node handle first.
     _node: Option<Arc<Node>>,
@@ -222,7 +218,7 @@ pub(crate) struct PacketState {
 impl PacketState {
     /// A reserved interface: the slot is taken, nothing runs yet.
     fn reserved(inbound: mpsc::Sender<Vec<u8>>, node_handle: u64, node: Option<Arc<Node>>) -> Self {
-        let (pinned_exit, exit_watch) = watch::channel(None);
+        let (pinned_exit, _) = watch::channel(None);
         Self {
             inbound,
             node_handle,
@@ -232,12 +228,11 @@ impl PacketState {
             addresses: Mutex::new(None),
             dns: OnceLock::new(),
             pinned_exit,
-            exit_watch: Mutex::new(Some(exit_watch)),
             _node: node,
         }
     }
 
-    fn set_pinned_exit(&self, router: Option<String>) -> Result<(), FfiError> {
+    fn set_pinned_exit(&self, router: Option<ProtoNodeId>) -> Result<(), FfiError> {
         if self.pinned_exit.is_closed() {
             return Err(FfiError::protocol(Error::new(
                 ErrorCode::Cancelled,
@@ -255,17 +250,9 @@ impl PacketState {
         Ok(())
     }
 
-    fn take_exit_watch(&self) -> watch::Receiver<Option<String>> {
-        self.exit_watch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .unwrap_or_else(|| self.pinned_exit.subscribe())
-    }
-
     #[cfg(test)]
-    fn pinned_exit(&self) -> Option<String> {
-        self.pinned_exit.borrow().clone()
+    fn pinned_exit(&self) -> Option<ProtoNodeId> {
+        *self.pinned_exit.borrow()
     }
 
     /// The node handle this interface was attached to.
@@ -361,10 +348,6 @@ impl PacketState {
                 }
             });
         });
-        *self
-            .exit_watch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.phase() = Phase::Detached;
         self.phase_changed.notify_all();
         waited
@@ -878,7 +861,7 @@ fn start_interface(
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
-        let exit_watch = state.take_exit_watch();
+        let exit_watch = state.pinned_exit.subscribe();
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
             updates,
@@ -1088,14 +1071,19 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
     i32::from(allowed)
 }
 
-/// Sets or clears the pinned exit router for default-route traffic.
+/// Sets or clears the chosen exit router for default-route traffic.
 ///
-/// Pass a peer name to pin default-route (`0.0.0.0/0`) traffic to that router
-/// only (failing if it is unreachable rather than failing over to a standby
-/// router), or `NULL` (or an empty string) to clear the pin and return to
-/// automatic router selection. Changing the choice closes existing
-/// default-route connections; more-specific non-default routes are never
-/// affected.
+/// Pass a router's 64-character lowercase hexadecimal node key to send
+/// default-route (`0.0.0.0/0`) traffic through that router only (failing if it
+/// is unreachable rather than failing over to a standby router), or `NULL` (or
+/// an empty string) to clear the choice and return to automatic router
+/// selection. Changing the choice closes existing default-route connections;
+/// narrower routes are not affected.
+///
+/// A new attach starts with no chosen exit, so call this before the first
+/// packet and after every attach. An unknown key is accepted, but nothing then
+/// leaves through the default route until a valid online exit router is chosen
+/// or the choice is cleared.
 ///
 /// # Safety
 ///
@@ -1114,8 +1102,16 @@ pub unsafe extern "C" fn latchet_packet_set_exit(
         }
         // SAFETY: the caller guarantees `router` is null or a readable
         // NUL-terminated UTF-8 string within the cap.
-        let pinned =
-            unsafe { optional_string_in(router, "router") }?.filter(|name| !name.is_empty());
+        let raw = unsafe { optional_string_in(router, "router") }?.filter(|text| !text.is_empty());
+        let pinned = match raw {
+            Some(text) => Some(ProtoNodeId::from_hex(&text).map_err(|_| {
+                FfiError::argument(
+                    "router must be a 64-character lowercase hexadecimal node key.",
+                    "Pass the router's node key, or NULL to clear the chosen exit.",
+                )
+            })?),
+            None => None,
+        };
         state.set_pinned_exit(pinned)?;
         Ok(())
     })
@@ -1259,7 +1255,7 @@ async fn pump_flows(
     node: Arc<Node>,
     names: Names,
     resolver: Arc<Mutex<Responder>>,
-    exit_watch: watch::Receiver<Option<String>>,
+    exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(Semaphore::new(PING_LIMIT));
@@ -1304,16 +1300,45 @@ async fn pump_flows(
     flows.shutdown().await;
 }
 
-/// True when any route covers `address` with a non-default IP or CIDR target,
-/// so a pinned exit router must not hijack that more-specific route.
-fn has_specific_ip_route(routes: &[RouteOut], address: Ipv4Addr) -> bool {
-    routes.iter().any(|route| {
-        route.targets.iter().any(|target| match target {
-            RouteTarget::Ip(ip) => *ip == address,
-            RouteTarget::Cidr(cidr) => cidr.prefix() > 0 && cidr.contains(address),
-            RouteTarget::Host(_) => false,
-        })
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlowKind {
+    Tcp(u16),
+    Udp(u16),
+    Icmp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutsideRoute {
+    /// Covered by a narrower (non-default) route that allows this flow's
+    /// protocol and port. Never uses the chosen exit, never closes on an exit
+    /// change, and never fails over to the default route's standbys.
+    Specific(Vec<ProtoNodeId>),
+    /// Default-route traffic using a user-chosen exit router (single router
+    /// only, no failover; closes on exit change).
+    ExitPinned(ProtoNodeId),
+    /// Default-route traffic using automatic router selection (closes on exit
+    /// change).
+    ExitAuto,
+}
+
+impl OutsideRoute {
+    fn is_exit(&self) -> bool {
+        matches!(self, Self::ExitPinned(_) | Self::ExitAuto)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlowDecision {
+    Node(String),
+    MappedCustom(String),
+    MappedRoute(ProtoNodeId, String),
+    Outside(OutsideRoute),
+}
+
+impl FlowDecision {
+    fn is_exit(&self) -> bool {
+        matches!(self, Self::Outside(route) if route.is_exit())
+    }
 }
 
 fn is_default_route(route: &RouteOut) -> bool {
@@ -1323,48 +1348,89 @@ fn is_default_route(route: &RouteOut) -> bool {
         .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
 }
 
-/// Resolves the pinned exit router for a default-route IPv4 destination.
+fn narrowed_route(route: &RouteOut) -> Option<RouteOut> {
+    let targets: Vec<RouteTarget> = route
+        .targets
+        .iter()
+        .filter(|target| !matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut narrowed = route.clone();
+    narrowed.targets = targets;
+    Some(narrowed)
+}
+
+fn route_allows(route: &RouteOut, router: ProtoNodeId, address: Ipv4Addr, kind: FlowKind) -> bool {
+    let one = std::slice::from_ref(route);
+    match kind {
+        FlowKind::Tcp(port) => check_ip_dial(one, router, address, Proto::Tcp, port).is_ok(),
+        FlowKind::Udp(port) => check_ip_dial(one, router, address, Proto::Udp, port).is_ok(),
+        FlowKind::Icmp => check_ip_icmp_dial(one, router, address).is_ok(),
+    }
+}
+
+/// Decides once per flow how an outside IPv4 destination is routed.
 ///
-/// Returns `Ok(None)` when no exit router is pinned or when `address` is
-/// covered by a more-specific non-default route. Returns `Ok(Some(router))`
-/// when the pinned router is offered on a default route and is online.
-/// Returns an error (fail-closed) when a router is pinned for default-route
-/// traffic but is missing, not an exit router, or offline.
-fn pinned_exit_router(
+/// A narrower (non-default) route takes precedence only when it allows the
+/// flow's protocol and port, and carries only its own routers so it never fails
+/// over to a default route's standbys. Otherwise the flow uses the default exit
+/// route: either the chosen exit router (failing closed if unavailable or
+/// disallowed) or automatic selection.
+fn decide_outside_route(
     map: Option<&Netmap>,
     routes: &[RouteOut],
     address: Ipv4Addr,
-    pinned: Option<&str>,
-) -> Result<Option<ProtoNodeId>, ErrorObject> {
-    let Some(pinned) = pinned else {
-        return Ok(None);
-    };
-    if has_specific_ip_route(routes, address) {
-        return Ok(None);
+    kind: FlowKind,
+    pinned: Option<ProtoNodeId>,
+) -> Option<OutsideRoute> {
+    let mut specific_primary: Option<ProtoNodeId> = None;
+    let mut specific_routers: Vec<ProtoNodeId> = Vec::new();
+    for route in routes {
+        let Some(narrowed) = narrowed_route(route) else {
+            continue;
+        };
+        if !route_allows(&narrowed, narrowed.via, address, kind) {
+            continue;
+        }
+        if specific_primary.is_some_and(|via| via != narrowed.via) {
+            return None;
+        }
+        specific_primary = Some(narrowed.via);
+        for router in narrowed.routers() {
+            if !specific_routers.contains(&router) {
+                specific_routers.push(router);
+            }
+        }
     }
-    let unavailable = || {
-        ErrorObject::new(
-            ErrorCode::PeerUnreachable,
-            format!("Pinned exit router {pinned} is unavailable."),
-        )
-        .with_hint("Choose another online exit router or switch to Auto or None.")
-    };
-    let Some(map) = map else {
-        return Err(unavailable());
-    };
-    let Some(peer) = map.peers.iter().find(|peer| peer.name.as_str() == pinned) else {
-        return Err(unavailable());
-    };
-    if !peer.online || peer.paused {
-        return Err(unavailable());
+    if specific_primary.is_some() {
+        if specific_routers.len() > 1 {
+            let (mut ready, waiting): (Vec<_>, Vec<_>) =
+                specific_routers.into_iter().partition(|router| {
+                    map.and_then(|map| map.peers.iter().find(|peer| peer.key == *router))
+                        .is_some_and(|peer| peer.online && !peer.paused)
+                });
+            ready.extend(waiting);
+            specific_routers = ready;
+        }
+        return Some(OutsideRoute::Specific(specific_routers));
     }
-    let offered = routes
-        .iter()
-        .any(|route| is_default_route(route) && route.routers().any(|router| router == peer.key));
-    if !offered {
-        return Err(unavailable());
+
+    let Some(key) = pinned else {
+        return Some(OutsideRoute::ExitAuto);
+    };
+    let online = map
+        .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
+        .is_some_and(|peer| peer.online && !peer.paused);
+    if !online {
+        return None;
     }
-    Ok(Some(peer.key))
+    let allowed = routes.iter().any(|route| {
+        is_default_route(route) && route.served_by(key) && route_allows(route, key, address, kind)
+    });
+    allowed.then_some(OutsideRoute::ExitPinned(key))
 }
 
 /// The one router whose routes allow ICMP to an address, or to the host name
@@ -1388,6 +1454,88 @@ fn icmp_router(routes: &[RouteOut], address: Ipv4Addr, host: Option<&str>) -> Op
     found
 }
 
+/// Decides once per flow where the flow goes and whether it uses the default
+/// exit route.
+fn decide_flow(
+    node: &Node,
+    names: &Names,
+    address: Ipv4Addr,
+    kind: FlowKind,
+    pinned: Option<ProtoNodeId>,
+) -> Option<FlowDecision> {
+    let destination = names.destination(address, latchet_tun::now_ms()).ok()?;
+    let core = node.runtime_unstable();
+    match destination {
+        Destination::Node(name) => Some(FlowDecision::Node(name)),
+        Destination::Mapped(name) => {
+            if is_custom_name(node, &name) {
+                return Some(FlowDecision::MappedCustom(name));
+            }
+            let routes = core.routes();
+            let router = match kind {
+                FlowKind::Tcp(port) => {
+                    route_for_hostname(&routes, &name, Proto::Tcp, port).map(router_of)?
+                }
+                FlowKind::Udp(port) => {
+                    route_for_hostname(&routes, &name, Proto::Udp, port).map(router_of)?
+                }
+                FlowKind::Icmp => icmp_router(&routes, address, Some(&name))?,
+            };
+            Some(FlowDecision::MappedRoute(router, name))
+        }
+        Destination::Outside => {
+            let routes = core.routes();
+            let map = core.netmap();
+            let route = decide_outside_route(map.as_deref(), &routes, address, kind, pinned)?;
+            Some(FlowDecision::Outside(route))
+        }
+    }
+}
+
+async fn send_ping(
+    node: &Node,
+    decision: FlowDecision,
+    address: Ipv4Addr,
+    id: u16,
+    sequence: u16,
+    payload: Vec<u8>,
+) -> Option<latchet_core::sys::IcmpEchoOutcome> {
+    let core = node.runtime_unstable();
+    match decision {
+        FlowDecision::MappedRoute(router, name) => core
+            .icmp_echo_via(router, &name, id, sequence, payload)
+            .await
+            .ok(),
+        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+            let target = address.to_string();
+            for router in routers {
+                if let Ok(outcome) = core
+                    .icmp_echo_via_only(router, &target, id, sequence, payload.clone())
+                    .await
+                {
+                    return Some(outcome);
+                }
+            }
+            None
+        }
+        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
+            let target = address.to_string();
+            core.icmp_echo_via_only(router, &target, id, sequence, payload)
+                .await
+                .ok()
+        }
+        FlowDecision::Outside(OutsideRoute::ExitAuto) => {
+            let routes = core.routes();
+            let router = icmp_router(&routes, address, None)?;
+            let target = address.to_string();
+            core.icmp_echo_via(router, &target, id, sequence, payload)
+                .await
+                .ok()
+        }
+        FlowDecision::Node(_) | FlowDecision::MappedCustom(_) => None,
+    }
+}
+
 /// Answers one deferred echo request when the target, reached through its
 /// router, answered.
 async fn serve_ping(
@@ -1396,76 +1544,35 @@ async fn serve_ping(
     node: &Node,
     names: &Names,
     updates: &mpsc::Sender<StackUpdate>,
-    mut exit_watch: watch::Receiver<Option<String>>,
+    mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
-    let host = match names.destination(address, latchet_tun::now_ms()) {
+    let pinned = *exit_watch.borrow_and_update();
+    let Some(decision) = decide_flow(node, names, address, FlowKind::Icmp, pinned) else {
+        return;
+    };
+    match decision {
         // A custom name stands for a node of this network, not a routed target.
-        Ok(Destination::Mapped(name)) if is_custom_name(node, &name) => {
-            let answered = true;
+        FlowDecision::MappedCustom(_) => {
             let _ = updates
-                .send(StackUpdate::IcmpReply { request, answered })
+                .send(StackUpdate::IcmpReply {
+                    request,
+                    answered: true,
+                })
                 .await;
             return;
         }
-        Ok(Destination::Mapped(name)) => Some(name),
-        Ok(Destination::Outside) => None,
-        Ok(Destination::Node(_)) | Err(_) => return,
-    };
-    let routes = node.runtime_unstable().routes();
-    let (router, pinned_only, is_exit) = if host.is_none() {
-        let pinned = exit_watch.borrow_and_update().clone();
-        let map = node.runtime_unstable().netmap();
-        let is_exit = !has_specific_ip_route(&routes, address);
-        match pinned_exit_router(map.as_deref(), &routes, address, pinned.as_deref()) {
-            Ok(Some(router)) => {
-                if check_ip_icmp_dial(&routes, router, address).is_ok() {
-                    (router, true, is_exit)
-                } else {
-                    return;
-                }
-            }
-            Ok(None) => match icmp_router(&routes, address, None) {
-                Some(router) => (router, false, is_exit),
-                None => return,
-            },
-            Err(_) => return,
-        }
-    } else {
-        match icmp_router(&routes, address, host.as_deref()) {
-            Some(router) => (router, false, false),
-            None => return,
-        }
-    };
+        FlowDecision::Node(_) => return,
+        _ => {}
+    }
     let Some((id, sequence, payload)) = echo_request(&request) else {
         return;
     };
-    let target = host.unwrap_or_else(|| address.to_string());
-    let outcome = if pinned_only {
-        let echo = node.runtime_unstable().icmp_echo_via_only(
-            router,
-            &target,
-            id,
-            sequence,
-            payload.to_vec(),
-        );
-        tokio::select! {
-            result = tokio::time::timeout(PING_TIMEOUT, echo) => result.ok().and_then(Result::ok),
-            changed = exit_watch.changed(), if is_exit => {
-                let _ = changed;
-                None
-            }
-        }
-    } else {
-        let echo =
-            node.runtime_unstable()
-                .icmp_echo_via(router, &target, id, sequence, payload.to_vec());
-        tokio::select! {
-            result = tokio::time::timeout(PING_TIMEOUT, echo) => result.ok().and_then(Result::ok),
-            changed = exit_watch.changed(), if is_exit => {
-                let _ = changed;
-                None
-            }
-        }
+    let is_exit = decision.is_exit();
+    let echo = send_ping(node, decision, address, id, sequence, payload.to_vec());
+    let outcome = tokio::select! {
+        biased;
+        _ = exit_watch.changed(), if is_exit => None,
+        result = tokio::time::timeout(PING_TIMEOUT, echo) => result.ok().flatten(),
     };
     if let Some(outcome) = outcome {
         if let Some(reply) = echo_reply_with_payload(&request, &outcome.payload) {
@@ -1488,15 +1595,6 @@ async fn watch_netmap(node: Arc<Node>, dns: Arc<Mutex<LiveDns>>) {
     }
 }
 
-/// The error a mapped address without a covering route produces.
-fn no_route(name: &str, port: u16) -> ErrorObject {
-    ErrorObject::new(
-        ErrorCode::PolicyDenied,
-        format!("No route allows a connection to {name} on port {port}."),
-    )
-    .with_hint("Ask an administrator for a route that covers this host name and port.")
-}
-
 /// The router a route names, as a dial target.
 fn router_of(route: &latchet_proto::routes::RouteOut) -> ProtoNodeId {
     route.via
@@ -1512,57 +1610,36 @@ fn is_custom_name(node: &Node, name: &str) -> bool {
     })
 }
 
-/// Classifies `address` and reports whether it uses the default exit route.
-fn classify_destination(
-    node: &Node,
-    names: &Names,
-    address: Ipv4Addr,
-) -> Result<(Destination, bool), Error> {
-    let destination = names.destination(address, latchet_tun::now_ms())?;
-    let is_exit = matches!(destination, Destination::Outside)
-        && !has_specific_ip_route(&node.runtime_unstable().routes(), address);
-    Ok((destination, is_exit))
-}
-
 /// Opens the network stream behind one terminated TCP connection.
-///
-/// A destination in the reserved host mapping range is not a real address: it
-/// stands for a host name that a route covers, so the request is routed through
-/// the router the route names and carries the name instead of the address.
 async fn dial(
     node: &Node,
-    destination: Destination,
+    decision: FlowDecision,
     address: Ipv4Addr,
     port: u16,
-    pinned: Option<&str>,
 ) -> Result<CoreTcpStream, ErrorObject> {
     let core = node.runtime_unstable();
-    match destination {
-        Destination::Mapped(name) => {
-            if is_custom_name(node, &name) {
-                return core
-                    .dial_tcp_target(&CoreTarget::from(name.as_str()), port)
-                    .await;
-            }
-            let routes = core.routes();
-            let route = route_for_hostname(&routes, &name, Proto::Tcp, port)
-                .ok_or_else(|| no_route(&name, port))?;
-            core.dial_tcp_via(router_of(route), &name, port).await
-        }
-        Destination::Node(name) => {
+    match decision {
+        FlowDecision::Node(name) | FlowDecision::MappedCustom(name) => {
             core.dial_tcp_target(&CoreTarget::from(name.as_str()), port)
                 .await
         }
-        Destination::Outside => {
-            let routes = core.routes();
-            let map = core.netmap();
-            if let Some(router) = pinned_exit_router(map.as_deref(), &routes, address, pinned)? {
-                let ip = address.to_string();
-                core.dial_tcp_via_only(router, &ip, port).await
-            } else {
-                core.dial_tcp_to(address, port).await
+        FlowDecision::MappedRoute(router, name) => core.dial_tcp_via(router, &name, port).await,
+        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+            let ip = address.to_string();
+            let mut last_error = ErrorObject::from_code(ErrorCode::PeerUnreachable);
+            for router in routers {
+                match core.dial_tcp_via_only(router, &ip, port).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last_error = error,
+                }
             }
+            Err(last_error)
         }
+        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
+            let ip = address.to_string();
+            core.dial_tcp_via_only(router, &ip, port).await
+        }
+        FlowDecision::Outside(OutsideRoute::ExitAuto) => core.dial_tcp_to(address, port).await,
     }
 }
 
@@ -1570,60 +1647,52 @@ async fn dial(
 /// rule as [dial].
 async fn dial_udp(
     node: &Node,
-    destination: Destination,
+    decision: FlowDecision,
     address: Ipv4Addr,
     port: u16,
-    pinned: Option<&str>,
 ) -> Result<CoreUdpSocket, ErrorObject> {
     let core = node.runtime_unstable();
-    match destination {
-        Destination::Mapped(name) => {
-            if is_custom_name(node, &name) {
-                return core
-                    .dial_udp_target(&CoreTarget::from(name.as_str()), port)
-                    .await;
-            }
-            let routes = core.routes();
-            let route = route_for_hostname(&routes, &name, Proto::Udp, port)
-                .ok_or_else(|| no_route(&name, port))?;
-            core.dial_udp_via(router_of(route), &name, port).await
-        }
-        Destination::Node(name) => {
+    match decision {
+        FlowDecision::Node(name) | FlowDecision::MappedCustom(name) => {
             core.dial_udp_target(&CoreTarget::from(name.as_str()), port)
                 .await
         }
-        Destination::Outside => {
-            let routes = core.routes();
-            let map = core.netmap();
-            if let Some(router) = pinned_exit_router(map.as_deref(), &routes, address, pinned)? {
-                let ip = address.to_string();
-                core.dial_udp_via_only(router, &ip, port).await
-            } else {
-                core.dial_udp_to(address, port).await
+        FlowDecision::MappedRoute(router, name) => core.dial_udp_via(router, &name, port).await,
+        FlowDecision::Outside(OutsideRoute::Specific(routers)) => {
+            let ip = address.to_string();
+            let mut last_error = ErrorObject::from_code(ErrorCode::PeerUnreachable);
+            for router in routers {
+                match core.dial_udp_via_only(router, &ip, port).await {
+                    Ok(socket) => return Ok(socket),
+                    Err(error) => last_error = error,
+                }
             }
+            Err(last_error)
         }
+        FlowDecision::Outside(OutsideRoute::ExitPinned(router)) => {
+            let ip = address.to_string();
+            core.dial_udp_via_only(router, &ip, port).await
+        }
+        FlowDecision::Outside(OutsideRoute::ExitAuto) => core.dial_udp_to(address, port).await,
     }
 }
 
-async fn bridge_tcp<S>(
+async fn bridge_tcp(
     mut flow: TcpFlow,
-    mut stream: S,
+    mut stream: CoreTcpStream,
     is_exit: bool,
-    mut exit_watch: watch::Receiver<Option<String>>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+    mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
+) {
     use tokio::io::AsyncWriteExt;
     if is_exit {
         tokio::select! {
+            biased;
+            _ = exit_watch.changed() => {
+                stream.reset();
+                flow.abort();
+            }
             _ = tokio::io::copy_bidirectional(&mut flow, &mut stream) => {
                 let _ = stream.shutdown().await;
-            }
-            changed = exit_watch.changed() => {
-                let _ = stream.shutdown().await;
-                if changed.is_ok() {
-                    flow.abort();
-                }
             }
         }
     } else {
@@ -1637,25 +1706,24 @@ async fn serve_tcp(
     flow: TcpFlow,
     node: Arc<Node>,
     names: Names,
-    mut exit_watch: watch::Receiver<Option<String>>,
+    mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         flow.abort();
         return;
     };
-    let pinned = exit_watch.borrow_and_update().clone();
-    let Ok((destination, is_exit)) = classify_destination(&node, &names, peer) else {
+    let pinned = *exit_watch.borrow_and_update();
+    let Some(decision) = decide_flow(&node, &names, peer, FlowKind::Tcp(remote.port()), pinned)
+    else {
         flow.abort();
         return;
     };
-    let dialed = if is_exit {
-        tokio::select! {
-            result = dial(&node, destination, peer, remote.port(), pinned.as_deref()) => Some(result),
-            _ = exit_watch.changed() => None,
-        }
-    } else {
-        Some(dial(&node, destination, peer, remote.port(), pinned.as_deref()).await)
+    let is_exit = decision.is_exit();
+    let dialed = tokio::select! {
+        biased;
+        _ = exit_watch.changed(), if is_exit => None,
+        result = dial(&node, decision, peer, remote.port()) => Some(result),
     };
     match dialed {
         Some(Ok(stream)) => {
@@ -1667,43 +1735,27 @@ async fn serve_tcp(
     }
 }
 
-trait UdpPeer {
-    fn send_datagram(&self, payload: &[u8]) -> bool;
-    fn recv_datagram(&self) -> impl std::future::Future<Output = Option<Vec<u8>>>;
-    fn close_peer(&self);
-}
-
-impl UdpPeer for CoreUdpSocket {
-    fn send_datagram(&self, payload: &[u8]) -> bool {
-        self.send(payload).is_ok()
-    }
-
-    async fn recv_datagram(&self) -> Option<Vec<u8>> {
-        self.recv().await
-    }
-
-    fn close_peer(&self) {
-        self.close();
-    }
-}
-
-async fn bridge_udp<P: UdpPeer>(
+async fn bridge_udp(
     mut flow: UdpFlow,
-    socket: P,
+    socket: CoreUdpSocket,
     is_exit: bool,
-    mut exit_watch: watch::Receiver<Option<String>>,
+    mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
     loop {
         tokio::select! {
+            biased;
+            _ = exit_watch.changed(), if is_exit => {
+                break;
+            }
             datagram = flow.recv() => match datagram {
                 Some(payload) => {
-                    if !socket.send_datagram(&payload) {
+                    if socket.send(&payload).is_err() {
                         break;
                     }
                 }
                 None => break,
             },
-            reply = socket.recv_datagram() => match reply {
+            reply = socket.recv() => match reply {
                 Some(payload) => {
                     if flow.send(payload).await.is_err() {
                         break;
@@ -1711,14 +1763,9 @@ async fn bridge_udp<P: UdpPeer>(
                 }
                 None => break,
             },
-            changed = exit_watch.changed(), if is_exit => {
-                if changed.is_ok() {
-                    break;
-                }
-            }
         }
     }
-    socket.close_peer();
+    socket.close();
 }
 
 /// Serves one UDP flow by pumping it through one network association.
@@ -1726,29 +1773,25 @@ async fn serve_udp(
     flow: UdpFlow,
     node: Arc<Node>,
     names: Names,
-    mut exit_watch: watch::Receiver<Option<String>>,
+    mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         return;
     };
-    let pinned = exit_watch.borrow_and_update().clone();
-    let Ok((destination, is_exit)) = classify_destination(&node, &names, peer) else {
+    let pinned = *exit_watch.borrow_and_update();
+    let Some(decision) = decide_flow(&node, &names, peer, FlowKind::Udp(remote.port()), pinned)
+    else {
         return;
     };
-    let socket = if is_exit {
-        tokio::select! {
-            result = dial_udp(&node, destination, peer, remote.port(), pinned.as_deref()) => match result {
-                Ok(socket) => socket,
-                Err(_) => return,
-            },
-            _ = exit_watch.changed() => return,
-        }
-    } else {
-        match dial_udp(&node, destination, peer, remote.port(), pinned.as_deref()).await {
+    let is_exit = decision.is_exit();
+    let socket = tokio::select! {
+        biased;
+        _ = exit_watch.changed(), if is_exit => return,
+        result = dial_udp(&node, decision, peer, remote.port()) => match result {
             Ok(socket) => socket,
             Err(_) => return,
-        }
+        },
     };
     bridge_udp(flow, socket, is_exit, exit_watch).await;
 }
@@ -2207,14 +2250,16 @@ mod tests {
     #[test]
     fn set_exit_updates_and_clears_pinned_router() {
         let (handle, state) = attached_with_node(u64::MAX - 10, || {});
+        let _keep_alive = state.pinned_exit.subscribe();
         assert_eq!(state.pinned_exit(), None);
 
-        let router = std::ffi::CString::new("eu-central-1").expect("cstr");
+        let key = ProtoNodeId::from_bytes([0xab; 32]);
+        let router = std::ffi::CString::new(key.to_hex()).expect("cstr");
         // SAFETY: handle is attached and router is a valid NUL-terminated string.
         let status =
             unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
         assert_eq!(status, crate::error::STATUS_OK);
-        assert_eq!(state.pinned_exit().as_deref(), Some("eu-central-1"));
+        assert_eq!(state.pinned_exit(), Some(key));
 
         // Empty string clears the pin back to automatic selection.
         let empty = std::ffi::CString::new("").expect("cstr");
@@ -2229,7 +2274,7 @@ mod tests {
         let status =
             unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
         assert_eq!(status, crate::error::STATUS_OK);
-        assert_eq!(state.pinned_exit().as_deref(), Some("eu-central-1"));
+        assert_eq!(state.pinned_exit(), Some(key));
         // SAFETY: handle is attached and NULL is explicitly allowed to clear the pin.
         let status =
             unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
@@ -2245,20 +2290,32 @@ mod tests {
     }
 
     #[test]
-    fn pinned_exit_router_pins_default_route_without_hijacking_specific_routes() {
+    fn decide_outside_route_matches_protocol_port_and_node_key() {
         let (_, mut map) = exit_map();
-        let standby = format!("{:02x}", 3u8).repeat(32);
-        let primary = format!("{:02x}", 2u8).repeat(32);
+        let primary_key = map
+            .peers
+            .iter()
+            .find(|p| p.name.as_str() == "db")
+            .expect("db")
+            .key;
+        let standby_key = map
+            .peers
+            .iter()
+            .find(|p| p.name.as_str() == "web")
+            .expect("web")
+            .key;
+        let primary = primary_key.to_hex();
+        let standby = standby_key.to_hex();
         let multi_exit: RouteOut = latchet_proto::json::from_slice(
             format!(
-                r#"{{"name":"out","via":"{primary}","standby":["{standby}"],"targets":["0.0.0.0/0"],"ports":["tcp:443","udp:53","icmp"]}}"#
+                r#"{{"name":"out","via":"{primary}","standby":["{standby}"],"targets":["0.0.0.0/0"],"ports":["tcp:80","tcp:443","udp:53","icmp"]}}"#
             )
             .as_bytes(),
         )
         .expect("exit route");
         let specific_host: RouteOut = latchet_proto::json::from_slice(
             format!(
-                r#"{{"name":"host","via":"{standby}","targets":["93.184.216.34"],"ports":["tcp:443"]}}"#
+                r#"{{"name":"host","via":"{primary}","targets":["93.184.216.34"],"ports":["tcp:443"]}}"#
             )
             .as_bytes(),
         )
@@ -2268,46 +2325,131 @@ mod tests {
         let public = Ipv4Addr::new(1, 1, 1, 1);
         let lan_ip = Ipv4Addr::new(10, 20, 0, 5);
         let host_ip = Ipv4Addr::new(93, 184, 216, 34);
-        let web_key = map
-            .peers
-            .iter()
-            .find(|p| p.name.as_str() == "web")
-            .expect("web")
-            .key;
 
-        // Auto mode (no pin) leaves routing to default selection.
+        // Auto mode (no pin) uses ExitAuto for default-route destinations.
         assert_eq!(
-            pinned_exit_router(Some(&map), &routes, public, None).expect("auto"),
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), None),
+            Some(OutsideRoute::ExitAuto)
+        );
+
+        // Pinning standby by node key selects it for default-route traffic.
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                public,
+                FlowKind::Tcp(443),
+                Some(standby_key)
+            ),
+            Some(OutsideRoute::ExitPinned(standby_key))
+        );
+
+        // Narrower host route matches tcp:443 ONLY and carries only its own router
+        // (never the default route's standby).
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                host_ip,
+                FlowKind::Tcp(443),
+                Some(standby_key)
+            ),
+            Some(OutsideRoute::Specific(vec![primary_key]))
+        );
+        // Same host on port 80, UDP 53, or ICMP is NOT allowed by the host route,
+        // so it uses the chosen exit router instead of falling back to automatic selection.
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                host_ip,
+                FlowKind::Tcp(80),
+                Some(standby_key)
+            ),
+            Some(OutsideRoute::ExitPinned(standby_key))
+        );
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                host_ip,
+                FlowKind::Udp(53),
+                Some(standby_key)
+            ),
+            Some(OutsideRoute::ExitPinned(standby_key))
+        );
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                host_ip,
+                FlowKind::Icmp,
+                Some(standby_key)
+            ),
+            Some(OutsideRoute::ExitPinned(standby_key))
+        );
+
+        // Narrower LAN route for tcp:22 skips the chosen exit; disallowed port on LAN fails closed.
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                lan_ip,
+                FlowKind::Tcp(22),
+                Some(primary_key)
+            ),
+            Some(OutsideRoute::Specific(vec![standby_key]))
+        );
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                lan_ip,
+                FlowKind::Tcp(443),
+                Some(primary_key)
+            ),
             None
         );
 
-        // Pinning standby exit router selects it for default-route traffic.
+        // Unknown node key blocks default-route traffic while narrower routes still work.
+        let unknown_key = ProtoNodeId::from_bytes([0xee; 32]);
         assert_eq!(
-            pinned_exit_router(Some(&map), &routes, public, Some("web")).expect("pinned"),
-            Some(web_key)
-        );
-
-        // More-specific subnet and host routes are never hijacked by a pinned exit.
-        assert_eq!(
-            pinned_exit_router(Some(&map), &routes, lan_ip, Some("db")).expect("lan"),
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                public,
+                FlowKind::Tcp(443),
+                Some(unknown_key)
+            ),
             None
         );
         assert_eq!(
-            pinned_exit_router(Some(&map), &routes, host_ip, Some("db")).expect("host"),
-            None
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                host_ip,
+                FlowKind::Tcp(443),
+                Some(unknown_key)
+            ),
+            Some(OutsideRoute::Specific(vec![primary_key]))
         );
 
-        // When the pinned router goes offline, default-route traffic fails closed
-        // even though another exit router is online.
+        // Offline chosen router fails closed even when another exit router is online.
         map.peers
             .iter_mut()
-            .find(|p| p.name.as_str() == "web")
+            .find(|p| p.key == standby_key)
             .expect("web")
             .online = false;
-        assert!(pinned_exit_router(Some(&map), &routes, public, Some("web")).is_err());
-
-        // Unknown router fails closed.
-        assert!(pinned_exit_router(Some(&map), &routes, public, Some("missing")).is_err());
+        assert_eq!(
+            decide_outside_route(
+                Some(&map),
+                &routes,
+                public,
+                FlowKind::Tcp(443),
+                Some(standby_key)
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2338,6 +2480,7 @@ mod tests {
 
         // Invalid UTF-8 reports STATUS_INVALID_ARGUMENT and populates out_error.
         let (handle, state) = attached_with_node(u64::MAX - 11, || {});
+        let keep_alive = state.pinned_exit.subscribe();
         let bad_utf8 = [0xffu8, 0xfe, 0x00];
         let mut err = std::ptr::null_mut();
         // SAFETY: handle is attached, bad_utf8 is NUL-terminated, err is writable.
@@ -2351,10 +2494,23 @@ mod tests {
             "unexpected error: {json}"
         );
 
+        // A peer name (not a 64-char lowercase hex node key) is rejected.
+        let name = std::ffi::CString::new("eu-central-1").expect("cstr");
+        let mut err = std::ptr::null_mut();
+        // SAFETY: handle is attached, name is NUL-terminated, err is writable.
+        let status = unsafe { latchet_packet_set_exit(handle, name.as_ptr(), &mut err) };
+        assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+        let json = take_error(err);
+        assert!(
+            json.contains("invalid_argument"),
+            "unexpected error: {json}"
+        );
+
         // When the flow pump has stopped (all exit receivers dropped), set_exit
         // fails and reports the error to the caller.
-        drop(state.take_exit_watch());
-        let router = std::ffi::CString::new("eu-central-1").expect("cstr");
+        drop(keep_alive);
+        let key = ProtoNodeId::from_bytes([0x11; 32]).to_hex();
+        let router = std::ffi::CString::new(key).expect("cstr");
         let mut err = std::ptr::null_mut();
         // SAFETY: handle is attached, router is NUL-terminated, err is writable.
         let status = unsafe { latchet_packet_set_exit(handle, router.as_ptr(), &mut err) };
@@ -2365,187 +2521,1230 @@ mod tests {
         assert_eq!(detach(handle), crate::error::STATUS_OK);
     }
 
-    #[tokio::test]
-    async fn changing_exit_closes_existing_exit_tcp_and_udp_flows_but_keeps_non_exit_flows() {
-        struct MockUdpPeer {
-            closed: Arc<AtomicBool>,
-        }
+    // --------------------------------------------------------- packet-path harness
 
-        impl UdpPeer for MockUdpPeer {
-            fn send_datagram(&self, _payload: &[u8]) -> bool {
-                true
-            }
-            async fn recv_datagram(&self) -> Option<Vec<u8>> {
-                std::future::pending().await
-            }
-            fn close_peer(&self) {
-                self.closed.store(true, Ordering::SeqCst);
-            }
-        }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RouterBehavior {
+        Echo,
+        Refuse,
+        Hold,
+    }
 
-        fn tcp_packet(
-            src: Ipv4Addr,
-            src_port: u16,
-            dst: Ipv4Addr,
-            dst_port: u16,
-            seq: u32,
-            ack: u32,
-            flags: u8,
-        ) -> Vec<u8> {
-            let mut tcp = vec![0u8; 20];
-            tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-            tcp[12] = 0x50; // data offset = 5 (20 bytes)
-            tcp[13] = flags;
-            tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
-            let mut pseudo = Vec::with_capacity(12 + tcp.len());
-            pseudo.extend_from_slice(&src.octets());
-            pseudo.extend_from_slice(&dst.octets());
-            pseudo.push(0);
-            pseudo.push(6);
-            pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
-            pseudo.extend_from_slice(&tcp);
-            let mut sum: u32 = pseudo
-                .chunks(2)
-                .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
-                .sum();
-            while sum > 0xffff {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-            ipv4(6, dst, src, &tcp)
-        }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedDial {
+        router: ProtoNodeId,
+        kind: &'static str,
+        target: String,
+        port: u16,
+    }
 
-        fn open_tcp_flow(
-            stack: &mut Stack,
-            src: Ipv4Addr,
-            src_port: u16,
-            dst: Ipv4Addr,
-            dst_port: u16,
-        ) -> TcpFlow {
-            let client_seq = 1u32;
-            stack.ingest(
-                &tcp_packet(src, src_port, dst, dst_port, client_seq, 0, 0x02),
-                0,
+    #[derive(Debug)]
+    struct AllowAnyPeer;
+
+    impl latchet_core::tls::PeerFilter for AllowAnyPeer {
+        fn allows(&self, _key: &latchet_core::tls::NodeKey) -> bool {
+            true
+        }
+    }
+
+    struct FakeRouter {
+        key: ProtoNodeId,
+        addr: std::net::SocketAddr,
+        behavior: Arc<Mutex<RouterBehavior>>,
+        release_hold: Arc<tokio::sync::Notify>,
+        dials: Arc<Mutex<Vec<RecordedDial>>>,
+        tcp_resets: Arc<AtomicUsize>,
+        tcp_fins: Arc<AtomicUsize>,
+        tcp_bytes: Arc<Mutex<Vec<u8>>>,
+        udp_datagrams: Arc<Mutex<Vec<Vec<u8>>>>,
+        endpoint: quinn::Endpoint,
+        proxy_task: JoinHandle<()>,
+        task: JoinHandle<()>,
+    }
+
+    impl FakeRouter {
+        async fn start(dials: Arc<Mutex<Vec<RecordedDial>>>) -> Self {
+            let identity = Arc::new(latchet_core::tls::Identity::generate().expect("identity"));
+            let key = ProtoNodeId::from_bytes(identity.node_key());
+            let signer = Arc::new(
+                ring::signature::Ed25519KeyPair::from_pkcs8(&identity.to_pkcs8()).expect("signer"),
             );
-            let mut syn_ack = None;
-            stack.poll(0, &mut |pkt| syn_ack = Some(pkt.to_vec()));
-            let syn_ack = syn_ack.expect("SYN-ACK from stack");
-            let server_seq = u32::from_be_bytes(syn_ack[24..28].try_into().expect("seq"));
+            let tls_cfg = latchet_core::tls::server_config(&identity, Arc::new(AllowAnyPeer))
+                .expect("tls server config");
+            let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).expect("quic tls"),
+            ));
+            let mut transport = quinn::TransportConfig::default();
+            transport.datagram_receive_buffer_size(Some(65536));
+            transport.datagram_send_buffer_size(65536);
+            server_config.transport_config(Arc::new(transport));
+
+            let mut ep_cfg = quinn::EndpointConfig::default();
+            ep_cfg.grease_quic_bit(false);
+            let quic_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind quic udp");
+            let quic_addr = quic_sock.local_addr().expect("quic addr");
+            let endpoint = quinn::Endpoint::new(
+                ep_cfg,
+                Some(server_config),
+                quic_sock,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .expect("quinn endpoint");
+
+            // Front UDP socket on a non-loopback host IPv4 (direct path ignores
+            // loopback candidates) that answers Latchet path PING probes with a
+            // signed PONG and forwards QUIC packets to/from the quinn endpoint.
+            let bind_ip = interface_addresses()
+                .into_iter()
+                .find(|(_, ip)| !ip.is_loopback() && !ip.is_link_local())
+                .map(|(_, ip)| ip)
+                .unwrap_or(Ipv4Addr::LOCALHOST);
+            let front = tokio::net::UdpSocket::bind((bind_ip, 0))
+                .await
+                .expect("bind front udp");
+            let addr = front.local_addr().expect("front addr");
+            let back = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind back udp");
+            let proxy_task = tokio::spawn(async move {
+                let mut fbuf = [0u8; 2048];
+                let mut bbuf = [0u8; 2048];
+                let mut peer_addr: Option<std::net::SocketAddr> = None;
+                loop {
+                    tokio::select! {
+                        res = front.recv_from(&mut fbuf) => {
+                            let Ok((n, from)) = res else { break };
+                            let pkt = &fbuf[..n];
+                            if let Ok(ping) = latchet_proto::path::Ping::decode(pkt) {
+                                let obs = latchet_proto::ip::EndpointAddr::parse(&from.to_string())
+                                    .expect("obs addr");
+                                let mut pong = latchet_proto::path::Pong::new(
+                                    ping.tx_id,
+                                    key,
+                                    ping.from,
+                                    obs,
+                                );
+                                let sig = signer.sign(&pong.signing_bytes());
+                                pong.sig.copy_from_slice(sig.as_ref());
+                                let _ = front.send_to(&pong.encode(), from).await;
+                            } else {
+                                peer_addr = Some(from);
+                                let _ = back.send_to(pkt, quic_addr).await;
+                            }
+                        }
+                        res = back.recv_from(&mut bbuf) => {
+                            let Ok((n, _)) = res else { break };
+                            if let Some(to) = peer_addr {
+                                let _ = front.send_to(&bbuf[..n], to).await;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let behavior = Arc::new(Mutex::new(RouterBehavior::Echo));
+            let release_hold = Arc::new(tokio::sync::Notify::new());
+            let tcp_resets = Arc::new(AtomicUsize::new(0));
+            let tcp_fins = Arc::new(AtomicUsize::new(0));
+            let tcp_bytes = Arc::new(Mutex::new(Vec::new()));
+            let udp_datagrams = Arc::new(Mutex::new(Vec::new()));
+
+            let ep = endpoint.clone();
+            let b = Arc::clone(&behavior);
+            let hold = Arc::clone(&release_hold);
+            let rec = Arc::clone(&dials);
+            let resets = Arc::clone(&tcp_resets);
+            let fins = Arc::clone(&tcp_fins);
+            let bytes = Arc::clone(&tcp_bytes);
+            let dgrams = Arc::clone(&udp_datagrams);
+            let task = tokio::spawn(async move {
+                while let Some(incoming) = ep.accept().await {
+                    let b = Arc::clone(&b);
+                    let hold = Arc::clone(&hold);
+                    let rec = Arc::clone(&rec);
+                    let resets = Arc::clone(&resets);
+                    let fins = Arc::clone(&fins);
+                    let bytes = Arc::clone(&bytes);
+                    let dgrams = Arc::clone(&dgrams);
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else {
+                            return;
+                        };
+                        let conn_d = conn.clone();
+                        let dgrams_rx = Arc::clone(&dgrams);
+                        tokio::spawn(async move {
+                            while let Ok(raw) = conn_d.read_datagram().await {
+                                if !raw.is_empty() {
+                                    dgrams_rx.lock().unwrap().push(raw.to_vec());
+                                    let _ = conn_d.send_datagram(raw);
+                                }
+                            }
+                        });
+                        let next_flow = Arc::new(AtomicUsize::new(1));
+                        loop {
+                            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                                break;
+                            };
+                            let b = Arc::clone(&b);
+                            let hold = Arc::clone(&hold);
+                            let rec = Arc::clone(&rec);
+                            let resets = Arc::clone(&resets);
+                            let fins = Arc::clone(&fins);
+                            let bytes = Arc::clone(&bytes);
+                            let next_flow = Arc::clone(&next_flow);
+                            tokio::spawn(async move {
+                                let mut hdr = [0u8; 300];
+                                if recv.read_exact(&mut hdr[..1]).await.is_err() {
+                                    return;
+                                }
+                                let used = match hdr[0] {
+                                    latchet_proto::session::STREAM_TCP_CONNECT_VIA
+                                    | latchet_proto::session::STREAM_UDP_ASSOC_VIA => {
+                                        if recv.read_exact(&mut hdr[1..4]).await.is_err() {
+                                            return;
+                                        }
+                                        let len = hdr[3] as usize;
+                                        if recv.read_exact(&mut hdr[4..4 + len]).await.is_err() {
+                                            return;
+                                        }
+                                        4 + len
+                                    }
+                                    latchet_proto::session::STREAM_ICMP_ECHO_VIA => {
+                                        if recv.read_exact(&mut hdr[1..2]).await.is_err() {
+                                            return;
+                                        }
+                                        let len = hdr[1] as usize;
+                                        if recv.read_exact(&mut hdr[2..2 + len]).await.is_err() {
+                                            return;
+                                        }
+                                        2 + len
+                                    }
+                                    latchet_proto::session::STREAM_PING => {
+                                        if recv.read_exact(&mut hdr[1..9]).await.is_err() {
+                                            return;
+                                        }
+                                        let _ = send.write_all(&hdr[1..9]).await;
+                                        let _ = send.finish();
+                                        return;
+                                    }
+                                    _ => return,
+                                };
+                                let Ok((parsed, _)) =
+                                    latchet_proto::session::StreamHeader::decode(&hdr[..used])
+                                else {
+                                    return;
+                                };
+                                let (kind, target, port) = match parsed {
+                                    latchet_proto::session::StreamHeader::TcpConnectVia {
+                                        port,
+                                        target,
+                                    } => ("tcp", target.to_string(), port),
+                                    latchet_proto::session::StreamHeader::UdpAssocVia {
+                                        port,
+                                        target,
+                                    } => ("udp", target.to_string(), port),
+                                    latchet_proto::session::StreamHeader::IcmpEchoVia {
+                                        target,
+                                    } => ("icmp", target.to_string(), 0),
+                                    _ => return,
+                                };
+                                rec.lock().unwrap().push(RecordedDial {
+                                    router: key,
+                                    kind,
+                                    target,
+                                    port,
+                                });
+                                let mode = *b.lock().unwrap();
+                                match mode {
+                                    RouterBehavior::Refuse => {
+                                        let _ = send
+                                            .write_all(&[
+                                                latchet_proto::session::StreamStatus::PortNotPublished
+                                                    as u8,
+                                            ])
+                                            .await;
+                                        let _ = send.finish();
+                                        return;
+                                    }
+                                    RouterBehavior::Hold => {
+                                        hold.notified().await;
+                                        return;
+                                    }
+                                    RouterBehavior::Echo => {}
+                                }
+                                match kind {
+                                    "tcp" => {
+                                        let _ = send
+                                            .write_all(&[
+                                                latchet_proto::session::StreamStatus::Success as u8,
+                                            ])
+                                            .await;
+                                        let mut buf = [0u8; 1024];
+                                        loop {
+                                            match recv.read(&mut buf).await {
+                                                Ok(Some(n)) => {
+                                                    bytes
+                                                        .lock()
+                                                        .unwrap()
+                                                        .extend_from_slice(&buf[..n]);
+                                                    let _ = send.write_all(&buf[..n]).await;
+                                                }
+                                                Ok(None) => {
+                                                    fins.fetch_add(1, Ordering::SeqCst);
+                                                    let _ = send.finish();
+                                                    break;
+                                                }
+                                                Err(quinn::ReadError::Reset(_)) => {
+                                                    resets.fetch_add(1, Ordering::SeqCst);
+                                                    break;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    }
+                                    "udp" => {
+                                        let flow_id =
+                                            next_flow.fetch_add(1, Ordering::SeqCst) as u64;
+                                        let reply =
+                                            latchet_proto::session::UdpAssocReply::Accepted {
+                                                flow_id,
+                                            }
+                                            .encode()
+                                            .expect("encode udp reply");
+                                        let _ = send.write_all(&reply).await;
+                                        let _ = recv.read_to_end(16).await;
+                                    }
+                                    "icmp" => {
+                                        let mut prefix = [0u8; 7];
+                                        if recv.read_exact(&mut prefix).await.is_err() {
+                                            return;
+                                        }
+                                        let plen =
+                                            u16::from_be_bytes([prefix[5], prefix[6]]) as usize;
+                                        let mut raw = vec![0u8; 7 + plen];
+                                        raw[..7].copy_from_slice(&prefix);
+                                        if plen > 0 && recv.read_exact(&mut raw[7..]).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                        let Ok(req) =
+                                            latchet_proto::session::IcmpEchoRequest::decode(&raw)
+                                        else {
+                                            return;
+                                        };
+                                        let reply = latchet_proto::session::IcmpEchoReply::Reply {
+                                            rtt_us: 100,
+                                            payload: req.payload,
+                                        }
+                                        .encode()
+                                        .expect("encode icmp reply");
+                                        let _ = send.write_all(&reply).await;
+                                        let _ = send.finish();
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+
+            Self {
+                key,
+                addr,
+                behavior,
+                release_hold,
+                dials,
+                tcp_resets,
+                tcp_fins,
+                tcp_bytes,
+                udp_datagrams,
+                endpoint,
+                proxy_task,
+                task,
+            }
+        }
+
+        fn set_behavior(&self, mode: RouterBehavior) {
+            *self.behavior.lock().unwrap() = mode;
+        }
+
+        fn clear_dials(&self) {
+            self.dials.lock().unwrap().clear();
+        }
+    }
+
+    impl Drop for FakeRouter {
+        fn drop(&mut self) {
+            self.release_hold.notify_waiters();
+            self.proxy_task.abort();
+            self.task.abort();
+            self.endpoint.close(0u32.into(), b"");
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestControlHandler {
+        network: latchet_proto::netmap::Network,
+        signer: Arc<ring::signature::Ed25519KeyPair>,
+        state: Arc<Mutex<TestControlState>>,
+        notify: watch::Sender<u64>,
+    }
+
+    struct TestControlState {
+        version: u64,
+        client_key: Option<ProtoNodeId>,
+        primary_key: ProtoNodeId,
+        primary_addr: std::net::SocketAddr,
+        primary_name: String,
+        standby_key: ProtoNodeId,
+        standby_addr: std::net::SocketAddr,
+        standby_name: String,
+    }
+
+    impl TestControlHandler {
+        fn new(
+            identity: &latchet_core::tls::Identity,
+            primary: &FakeRouter,
+            standby: &FakeRouter,
+        ) -> Self {
+            let (notify, _) = watch::channel(1u64);
+            let signer =
+                ring::signature::Ed25519KeyPair::from_pkcs8(&identity.to_pkcs8()).expect("ed25519");
+            Self {
+                network: latchet_proto::netmap::Network {
+                    id: latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw")
+                        .expect("net id"),
+                    suffix: "pkt-test.internal".to_owned(),
+                },
+                signer: Arc::new(signer),
+                state: Arc::new(Mutex::new(TestControlState {
+                    version: 1,
+                    client_key: None,
+                    primary_key: primary.key,
+                    primary_addr: primary.addr,
+                    primary_name: "exit-a".to_owned(),
+                    standby_key: standby.key,
+                    standby_addr: standby.addr,
+                    standby_name: "exit-b".to_owned(),
+                })),
+                notify,
+            }
+        }
+
+        fn swap_router_names(&self) -> u64 {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            std::mem::swap(&mut st.primary_name, &mut st.standby_name);
+            st.version += 1;
+            let v = st.version;
+            drop(guard);
+            let _ = self.notify.send(v);
+            v
+        }
+    }
+
+    impl latchet_control::Handler for TestControlHandler {
+        async fn register(
+            &self,
+            key: latchet_core::tls::NodeKey,
+            params: latchet_proto::control::RegisterParams,
+            _peer: std::net::SocketAddr,
+        ) -> Result<latchet_proto::control::RegisterResult, ErrorObject> {
+            let id = ProtoNodeId::from_bytes(key);
+            let name = params
+                .name
+                .unwrap_or_else(|| latchet_proto::identity::NodeName::parse("client").unwrap());
+            {
+                let mut st = self.state.lock().unwrap();
+                st.client_key = Some(id);
+                st.version += 1;
+                let _ = self.notify.send(st.version);
+            }
+            Ok(latchet_proto::control::RegisterResult {
+                name,
+                tags: Vec::new(),
+                network: self.network.clone(),
+                expires_at: None,
+                notice: None,
+                control_endpoints: None,
+                network_name: Some("pkt-test".to_owned()),
+                latest_version: None,
+            })
+        }
+
+        async fn set_endpoints(
+            &self,
+            _key: latchet_core::tls::NodeKey,
+            _params: latchet_proto::control::SetEndpointsParams,
+        ) -> Result<(), ErrorObject> {
+            Ok(())
+        }
+
+        async fn set_services(
+            &self,
+            _key: latchet_core::tls::NodeKey,
+            _params: latchet_proto::control::SetServicesParams,
+        ) -> Result<(), ErrorObject> {
+            Ok(())
+        }
+
+        async fn report_events(
+            &self,
+            _key: latchet_core::tls::NodeKey,
+            _params: latchet_proto::control::ReportEventsParams,
+        ) -> Result<(), ErrorObject> {
+            Ok(())
+        }
+
+        async fn logout(&self, _key: latchet_core::tls::NodeKey) -> Result<(), ErrorObject> {
+            Ok(())
+        }
+
+        async fn mint_child_key(
+            &self,
+            _key: latchet_core::tls::NodeKey,
+            _params: latchet_proto::control::MintChildKeyParams,
+        ) -> Result<latchet_proto::control::MintChildKeyResult, ErrorObject> {
+            Err(ErrorObject::from_code(ErrorCode::UnknownMethod))
+        }
+
+        fn subscribe(&self, _network: &latchet_proto::identity::NetworkId) -> watch::Receiver<u64> {
+            self.notify.subscribe()
+        }
+
+        async fn netmap_for(
+            &self,
+            _network: &latchet_proto::identity::NetworkId,
+            key: latchet_core::tls::NodeKey,
+            request: latchet_control::NetmapRequest,
+        ) -> Result<Option<latchet_control::NetmapPush>, ErrorObject> {
+            let self_id = ProtoNodeId::from_bytes(key);
+            let st = self.state.lock().unwrap();
+            if !request.force_full && request.last_version >= st.version {
+                return Ok(None);
+            }
+            let allow_all = latchet_proto::policy::AllowList::parse(vec![
+                latchet_proto::policy::PortSpec::parse("*").unwrap(),
+            ])
+            .unwrap();
+            let make_peer = |pkey: ProtoNodeId, pname: &str, addr: std::net::SocketAddr| {
+                latchet_proto::netmap::Peer {
+                    key: pkey,
+                    name: latchet_proto::identity::NodeName::parse(pname).unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&self.network.id, &pkey),
+                    tags: Vec::new(),
+                    online: true,
+                    endpoints: vec![latchet_proto::netmap::Endpoint {
+                        addr: latchet_proto::ip::EndpointAddr::parse(&addr.to_string())
+                            .expect("endpoint addr"),
+                        kind: latchet_proto::netmap::EndpointKind::Host,
+                    }],
+                    home_relay: None,
+                    services: Vec::new(),
+                    allow_in: allow_all.clone(),
+                    allow_out: allow_all.clone(),
+                    lock: None,
+                    offers: latchet_proto::netmap::Offers::with_router(true),
+                    paused: false,
+                    shared: false,
+                }
+            };
+            let host_route: RouteOut = latchet_proto::json::from_slice(
+                format!(
+                    r#"{{"name":"host","via":"{}","targets":["93.184.216.34"],"ports":["tcp:443"]}}"#,
+                    st.primary_key.to_hex()
+                )
+                .as_bytes(),
+            )
+            .expect("host route");
+            let exit_route: RouteOut = latchet_proto::json::from_slice(
+                format!(
+                    r#"{{"name":"exit","via":"{}","standby":["{}"],"targets":["0.0.0.0/0"],"ports":["tcp:80","tcp:443","udp:53","icmp"]}}"#,
+                    st.primary_key.to_hex(),
+                    st.standby_key.to_hex()
+                )
+                .as_bytes(),
+            )
+            .expect("exit route");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let payload = latchet_proto::netmap::RelayTicketPayload::new(
+                self_id,
+                self.network.id,
+                now + 3600,
+            )
+            .encode()
+            .expect("ticket");
+            let sig_in = latchet_proto::sign::relay_ticket_signing_input(&payload);
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(self.signer.sign(&sig_in).as_ref());
+            let mut peers = vec![
+                make_peer(st.primary_key, &st.primary_name, st.primary_addr),
+                make_peer(st.standby_key, &st.standby_name, st.standby_addr),
+            ];
+            peers.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+            let mut routes = vec![exit_route, host_route];
+            routes.sort_by(|a, b| a.name.cmp(&b.name));
+            let netmap = Netmap {
+                version: st.version,
+                network: self.network.clone(),
+                self_node: latchet_proto::netmap::SelfNode {
+                    key: self_id,
+                    name: latchet_proto::identity::NodeName::parse("client").unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&self.network.id, &self_id),
+                    tags: Vec::new(),
+                    expires_at: None,
+                    routes_out: Some(routes),
+                    routes_in: None,
+                },
+                peers,
+                relays: Vec::new(),
+                relay_ticket: latchet_proto::netmap::RelayTicket::from_raw(&payload, &sig),
+                endpoints: Vec::new(),
+                server_time: now,
+                server_key_next: None,
+                lock_policy: None,
+                names: None,
+                multihop_offers: None,
+            };
+            drop(st);
+            netmap.validate().expect("valid netmap");
+            let push = latchet_control::netmap::push_map(&netmap)?;
+            Ok(Some(push))
+        }
+
+        async fn disconnected(&self, _key: latchet_core::tls::NodeKey, _counted: bool) {}
+    }
+
+    fn tcp_packet_with_payload(
+        (src, src_port): (Ipv4Addr, u16),
+        (dst, dst_port): (Ipv4Addr, u16),
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = vec![0u8; 20 + payload.len()];
+        tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        tcp[20..].copy_from_slice(payload);
+        let mut pseudo = Vec::with_capacity(12 + tcp.len());
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+        pseudo.extend_from_slice(&tcp);
+        let mut sum: u32 = pseudo
+            .chunks(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        ipv4(6, dst, src, &tcp)
+    }
+
+    fn open_tcp_flow_with_data(
+        stack: &mut Stack,
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        data: &[u8],
+    ) -> TcpFlow {
+        let client_seq = 1u32;
+        stack.ingest(
+            &tcp_packet_with_payload((src, src_port), (dst, dst_port), client_seq, 0, 0x02, &[]),
+            0,
+        );
+        let mut syn_ack = None;
+        stack.poll(0, &mut |pkt| {
+            if pkt.len() >= 40
+                && pkt[9] == 6
+                && u16::from_be_bytes([pkt[20], pkt[21]]) == dst_port
+                && u16::from_be_bytes([pkt[22], pkt[23]]) == src_port
+                && (pkt[33] & 0x12) == 0x12
+            {
+                syn_ack = Some(pkt.to_vec());
+            }
+        });
+        let syn_ack = syn_ack.expect("SYN-ACK from stack");
+        let server_seq = u32::from_be_bytes(syn_ack[24..28].try_into().expect("seq"));
+        stack.ingest(
+            &tcp_packet_with_payload(
+                (src, src_port),
+                (dst, dst_port),
+                client_seq + 1,
+                server_seq.wrapping_add(1),
+                0x10,
+                &[],
+            ),
+            1,
+        );
+        stack.poll(1, &mut |_| {});
+        let flow = stack.take_tcp_flow().expect("established tcp flow");
+        if !data.is_empty() {
             stack.ingest(
-                &tcp_packet(
-                    src,
-                    src_port,
-                    dst,
-                    dst_port,
+                &tcp_packet_with_payload(
+                    (src, src_port),
+                    (dst, dst_port),
                     client_seq + 1,
                     server_seq.wrapping_add(1),
-                    0x10,
+                    0x18,
+                    data,
                 ),
-                1,
+                2,
             );
-            stack.poll(1, &mut |_| {});
-            stack.take_tcp_flow().expect("established tcp flow")
+            stack.poll(2, &mut |_| {});
+        }
+        flow
+    }
+
+    fn udp_packet(
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut udp = vec![0u8; 8 + payload.len()];
+        udp[0..2].copy_from_slice(&src_port.to_be_bytes());
+        udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        udp[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp[8..].copy_from_slice(payload);
+        ipv4(17, dst, src, &udp)
+    }
+
+    async fn start_packet_test_env() -> (
+        Arc<Node>,
+        Arc<TestControlHandler>,
+        FakeRouter,
+        FakeRouter,
+        Arc<Mutex<Vec<RecordedDial>>>,
+        watch::Sender<bool>,
+        JoinHandle<()>,
+    ) {
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let primary = FakeRouter::start(Arc::clone(&dials)).await;
+        let standby = FakeRouter::start(Arc::clone(&dials)).await;
+        let identity = Arc::new(latchet_core::tls::Identity::generate().expect("server identity"));
+        let server_key = ProtoNodeId::from_bytes(identity.node_key());
+        let handler = Arc::new(TestControlHandler::new(&identity, &primary, &standby));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control");
+        let control_addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = Arc::new(latchet_control::ControlServer::new(
+            move || Arc::clone(&identity),
+            Arc::clone(&handler),
+            latchet_control::Config::default(),
+        ));
+        let control_task = tokio::spawn(async move {
+            let _ = server.serve(listener, shutdown_rx).await;
+        });
+
+        let endpoint =
+            latchet_proto::identity::ControlEndpoint::parse(&control_addr.to_string()).unwrap();
+        let secret =
+            latchet_proto::identity::JoinSecret::parse("42424242424242424242424242424242").unwrap();
+        let token = latchet_proto::identity::JoinToken::new(endpoint, server_key, secret).encode();
+        let node = tokio::time::timeout(
+            Duration::from_secs(5),
+            Node::builder()
+                .join_token(&token)
+                .ephemeral()
+                .name("client")
+                .build(),
+        )
+        .await
+        .expect("node build timeout")
+        .expect("node build");
+        // Wait for the initial netmap with our routes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while node.runtime_unstable().routes().is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for routes");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (
+            Arc::new(node),
+            handler,
+            primary,
+            standby,
+            dials,
+            shutdown_tx,
+            control_task,
+        )
+    }
+
+    #[tokio::test]
+    async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_without_failover() {
+        let (node, handler, primary, standby, dials, shutdown_tx, control_task) =
+            start_packet_test_env().await;
+        let block = LocalBlock::candidates()[0];
+        let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+        stack.set_defer_routed_icmp(true);
+        let app = block.self_addr();
+        let names = names_for(block, &[]);
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(None);
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+
+        // 1. Choose standby by node key: TCP, UDP, and ICMP to default route all dial standby ONLY.
+        exit_tx.send_replace(Some(standby.key));
+        primary.clear_dials();
+
+        let tcp_flow = open_tcp_flow_with_data(&mut stack, app, 41001, public, 443, b"hi");
+        let tcp_task = tokio::spawn(serve_tcp(
+            tcp_flow,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|d| d.kind != "tcp" || d.target != "1.1.1.1")
+        {
+            assert!(Instant::now() < deadline, "TCP dial not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tcp_task.abort();
+
+        stack.ingest(&udp_packet(app, 41002, public, 53, b"dns"), 0);
+        let udp_flow = stack.take_udp_flow().expect("udp flow");
+        let udp_task = tokio::spawn(serve_udp(
+            udp_flow,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
+            assert!(Instant::now() < deadline, "UDP dial not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        udp_task.abort();
+
+        let echo = [8, 0, 0, 0, 0, 7, 0, 1, 0xaa, 0xbb];
+        let icmp_pkt = ipv4(1, public, app, &echo);
+        serve_ping(
+            public,
+            icmp_pkt.clone(),
+            &node,
+            &names,
+            &updates_tx,
+            exit_rx.clone(),
+        )
+        .await;
+        let reply = updates_rx.try_recv().expect("ICMP reply from chosen exit");
+        assert!(matches!(reply, StackUpdate::Packet(_)));
+
+        {
+            let recorded = dials.lock().unwrap();
+            assert!(
+                recorded.iter().all(|d| d.router == standby.key),
+                "expected all default-route dials to hit standby, got: {recorded:?}"
+            );
+            assert!(recorded.iter().any(|d| d.kind == "tcp"));
+            assert!(recorded.iter().any(|d| d.kind == "udp"));
+            assert!(recorded.iter().any(|d| d.kind == "icmp"));
         }
 
-        let (block, _) = exit_map();
+        // 2. Narrower host route allows ONLY tcp:443 (via primary).
+        //    - tcp:80 to host_ip must use chosen exit (standby).
+        //    - tcp:443 to host_ip must use narrower route (primary).
+        primary.clear_dials();
+        let host_80 = open_tcp_flow_with_data(&mut stack, app, 41003, host_ip, 80, b"x");
+        let t80 = tokio::spawn(serve_tcp(
+            host_80,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials.lock().unwrap().iter().all(|d| d.port != 80) {
+            assert!(Instant::now() < deadline, "host:80 dial not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        t80.abort();
+        assert_eq!(
+            dials.lock().unwrap().last().map(|d| d.router),
+            Some(standby.key),
+            "disallowed port on narrower host route must use chosen exit"
+        );
+
+        primary.clear_dials();
+        let host_443 = open_tcp_flow_with_data(&mut stack, app, 41004, host_ip, 443, b"y");
+        let t443 = tokio::spawn(serve_tcp(
+            host_443,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials.lock().unwrap().iter().all(|d| d.port != 443) {
+            assert!(Instant::now() < deadline, "host:443 dial not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        t443.abort();
+        assert_eq!(
+            dials.lock().unwrap().last().map(|d| d.router),
+            Some(primary.key),
+            "allowed port on narrower host route must use narrower route"
+        );
+
+        // 3. When primary refuses, narrower host route (tcp:443) MUST NOT fail over
+        //    to the default route's standby.
+        primary.set_behavior(RouterBehavior::Refuse);
+        primary.clear_dials();
+        let host_443_fail = open_tcp_flow_with_data(&mut stack, app, 41005, host_ip, 443, b"z");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_tcp(
+                host_443_fail,
+                Arc::clone(&node),
+                names.clone(),
+                exit_rx.clone(),
+            ),
+        )
+        .await
+        .expect("narrower host route must fail rather than failover to standby");
+        {
+            let recorded = dials.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "expected only primary dial: {recorded:?}"
+            );
+            assert_eq!(recorded[0].router, primary.key);
+        }
+
+        // 4. Pin primary while primary refuses and standby is healthy:
+        //    TCP, UDP, and ICMP MUST dial primary ONLY and fail without failing over to standby.
+        exit_tx.send_replace(Some(primary.key));
+        primary.clear_dials();
+        let fail_tcp = open_tcp_flow_with_data(&mut stack, app, 41006, public, 443, b"a");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_tcp(fail_tcp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+        )
+        .await
+        .expect("pinned TCP must fail rather than failover to standby");
+
+        stack.ingest(&udp_packet(app, 41007, public, 53, b"b"), 0);
+        stack.poll(0, &mut |_| {});
+        let fail_udp = stack.take_udp_flow().expect("fail udp");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_udp(fail_udp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+        )
+        .await
+        .expect("pinned UDP must fail rather than failover to standby");
+
+        serve_ping(
+            public,
+            icmp_pkt.clone(),
+            &node,
+            &names,
+            &updates_tx,
+            exit_rx.clone(),
+        )
+        .await;
+        assert!(
+            updates_rx.try_recv().is_err(),
+            "refused ping must not reply"
+        );
+        {
+            let recorded = dials.lock().unwrap();
+            assert!(
+                recorded.iter().all(|d| d.router == primary.key),
+                "pinned primary failed over to standby: {recorded:?}"
+            );
+            assert!(recorded.iter().any(|d| d.kind == "tcp"));
+            assert!(recorded.iter().any(|d| d.kind == "udp"));
+            assert!(recorded.iter().any(|d| d.kind == "icmp"));
+        }
+
+        // 5. Unknown valid key blocks all default-route dials.
+        exit_tx.send_replace(Some(ProtoNodeId::from_bytes([0xfe; 32])));
+        primary.clear_dials();
+        let blocked_tcp = open_tcp_flow_with_data(&mut stack, app, 41008, public, 443, b"c");
+        serve_tcp(
+            blocked_tcp,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        )
+        .await;
+        serve_ping(
+            public,
+            icmp_pkt,
+            &node,
+            &names,
+            &updates_tx,
+            exit_rx.clone(),
+        )
+        .await;
+        assert!(
+            dials.lock().unwrap().is_empty(),
+            "unknown key must not dial any router"
+        );
+
+        // 6. Renaming peers does not move a key-pinned exit to another device.
+        primary.set_behavior(RouterBehavior::Echo);
+        exit_tx.send_replace(Some(standby.key));
+        let target_ver = handler.swap_router_names();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while node.status().map_version < target_ver {
+            assert!(Instant::now() < deadline, "netmap rename not applied");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        primary.clear_dials();
+        let mut stack2 = Stack::new(StackConfig::for_block(block)).expect("stack2");
+        let renamed_tcp = open_tcp_flow_with_data(&mut stack2, app, 41009, public, 443, b"r");
+        let t_ren = tokio::spawn(serve_tcp(
+            renamed_tcp,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "renamed dial not observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        t_ren.abort();
+        assert_eq!(
+            dials.lock().unwrap()[0].router,
+            standby.key,
+            "rename moved key-pinned exit to another router"
+        );
+
+        let _ = shutdown_tx.send(true);
+        control_task.abort();
+        let _ = node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old_flows() {
+        let (node, _handler, primary, standby, dials, shutdown_tx, control_task) =
+            start_packet_test_env().await;
+        let block = LocalBlock::candidates()[0];
         let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+        stack.set_defer_routed_icmp(true);
         let app = block.self_addr();
+        let names = names_for(block, &[]);
         let public = Ipv4Addr::new(1, 1, 1, 1);
-        let lan = Ipv4Addr::new(10, 20, 0, 5);
+        let host_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let (exit_tx, exit_rx) = watch::channel::<Option<ProtoNodeId>>(Some(primary.key));
+        let (updates_tx, _updates_rx) = mpsc::channel(16);
 
-        // Open one exit TCP flow and one non-exit TCP flow.
-        let exit_tcp = open_tcp_flow(&mut stack, app, 40001, public, 443);
-        let lan_tcp = open_tcp_flow(&mut stack, app, 40002, lan, 22);
+        // 1. In-flight TCP, UDP, and ICMP dials are cancelled immediately on exit change.
+        primary.set_behavior(RouterBehavior::Hold);
+        primary.clear_dials();
 
-        // Open one exit UDP flow and one non-exit UDP flow.
-        let udp_public = [0x9c, 0x41, 0, 53, 0, 9, 0, 0, 1];
-        stack.ingest(&ipv4(17, public, app, &udp_public), 0);
-        let exit_udp = stack.take_udp_flow().expect("exit udp flow");
-        let udp_lan = [0x9c, 0x42, 0, 53, 0, 9, 0, 0, 1];
-        stack.ingest(&ipv4(17, lan, app, &udp_lan), 0);
-        let lan_udp = stack.take_udp_flow().expect("lan udp flow");
+        let inflight_tcp = open_tcp_flow_with_data(&mut stack, app, 42001, public, 443, b"");
+        let tcp_dial = tokio::spawn(serve_tcp(
+            inflight_tcp,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
 
-        let (handle, state) = attached_with_node(u64::MAX - 12, || {});
-        let mut exit_watch = state.take_exit_watch();
-        let _ = exit_watch.borrow_and_update();
+        stack.ingest(&udp_packet(app, 42002, public, 53, b"q"), 0);
+        let inflight_udp = stack.take_udp_flow().expect("inflight udp");
+        let udp_dial = tokio::spawn(serve_udp(
+            inflight_udp,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
 
-        let (exit_upstream, _exit_remote) = tokio::io::duplex(64);
-        let (lan_upstream, _lan_remote) = tokio::io::duplex(64);
-        let exit_udp_closed = Arc::new(AtomicBool::new(false));
-        let lan_udp_closed = Arc::new(AtomicBool::new(false));
+        let echo = [8, 0, 0, 0, 0, 9, 0, 1, 1, 2, 3];
+        let icmp_pkt = ipv4(1, public, app, &echo);
+        let node_ping = Arc::clone(&node);
+        let names_ping = names.clone();
+        let updates_ping = updates_tx.clone();
+        let rx_ping = exit_rx.clone();
+        let ping_dial = tokio::spawn(async move {
+            serve_ping(
+                public,
+                icmp_pkt,
+                &node_ping,
+                &names_ping,
+                &updates_ping,
+                rx_ping,
+            )
+            .await;
+        });
 
-        let exit_tcp_task = tokio::spawn(bridge_tcp(
+        // Wait until primary has received all 3 in-flight dials.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dials.lock().unwrap().len() < 3 {
+            assert!(Instant::now() < deadline, "in-flight dials did not arrive");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Change exit while dials are held: all 3 must cancel promptly.
+        exit_tx.send_replace(Some(standby.key));
+        tokio::time::timeout(Duration::from_millis(500), tcp_dial)
+            .await
+            .expect("TCP dial did not cancel on exit change")
+            .expect("tcp join");
+        tokio::time::timeout(Duration::from_millis(500), udp_dial)
+            .await
+            .expect("UDP dial did not cancel on exit change")
+            .expect("udp join");
+        tokio::time::timeout(Duration::from_millis(500), ping_dial)
+            .await
+            .expect("ICMP dial did not cancel on exit change")
+            .expect("ping join");
+        primary.release_hold.notify_waiters();
+        primary.set_behavior(RouterBehavior::Echo);
+
+        // 2. Active exit TCP stream is RESET (not FINished) on exit change, active exit UDP
+        //    closes, and a narrower-route TCP flow stays open.
+        let exit_tcp = open_tcp_flow_with_data(&mut stack, app, 42003, public, 443, b"upload");
+        let exit_tcp_task = tokio::spawn(serve_tcp(
             exit_tcp,
-            exit_upstream,
-            true,
-            exit_watch.clone(),
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
         ));
-        let lan_tcp_task =
-            tokio::spawn(bridge_tcp(lan_tcp, lan_upstream, false, exit_watch.clone()));
-        let exit_udp_task = tokio::spawn(bridge_udp(
+        let host_tcp = open_tcp_flow_with_data(&mut stack, app, 42004, host_ip, 443, b"keep");
+        let host_tcp_task = tokio::spawn(serve_tcp(
+            host_tcp,
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
+        ));
+        stack.ingest(&udp_packet(app, 42005, public, 53, b"u1"), 0);
+        stack.poll(0, &mut |_| {});
+        let exit_udp = stack.take_udp_flow().expect("active exit udp");
+        let exit_udp_task = tokio::spawn(serve_udp(
             exit_udp,
-            MockUdpPeer {
-                closed: Arc::clone(&exit_udp_closed),
-            },
-            true,
-            exit_watch.clone(),
-        ));
-        let lan_udp_task = tokio::spawn(bridge_udp(
-            lan_udp,
-            MockUdpPeer {
-                closed: Arc::clone(&lan_udp_closed),
-            },
-            false,
-            exit_watch.clone(),
+            Arc::clone(&node),
+            names.clone(),
+            exit_rx.clone(),
         ));
 
-        // Re-applying the same choice (None -> None) does not close active exit flows.
-        // SAFETY: handle is attached and NULL clears/keeps None.
-        let status =
-            unsafe { latchet_packet_set_exit(handle, std::ptr::null(), std::ptr::null_mut()) };
-        assert_eq!(status, crate::error::STATUS_OK);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            !exit_tcp_task.is_finished(),
-            "idempotent set_exit closed TCP"
-        );
-        assert!(
-            !exit_udp_task.is_finished(),
-            "idempotent set_exit closed UDP"
-        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while standby.tcp_bytes.lock().unwrap().is_empty()
+            || primary.tcp_bytes.lock().unwrap().is_empty()
+            || standby.udp_datagrams.lock().unwrap().is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "active flows did not establish (standby_tcp={}, primary_tcp={}, standby_udp={})",
+                standby.tcp_bytes.lock().unwrap().len(),
+                primary.tcp_bytes.lock().unwrap().len(),
+                standby.udp_datagrams.lock().unwrap().len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
-        // Changing the exit choice closes active exit TCP and UDP flows immediately.
-        let router = std::ffi::CString::new("web").expect("cstr");
-        // SAFETY: handle is attached and router is a valid NUL-terminated string.
-        let status =
-            unsafe { latchet_packet_set_exit(handle, router.as_ptr(), std::ptr::null_mut()) };
-        assert_eq!(status, crate::error::STATUS_OK);
-
+        // Change exit to Auto: exit TCP resets, exit UDP closes, narrower-route TCP stays open.
+        exit_tx.send_replace(None);
         tokio::time::timeout(Duration::from_secs(2), exit_tcp_task)
             .await
-            .expect("exit TCP task closes on exit change")
-            .expect("exit TCP task join");
+            .expect("exit TCP did not close")
+            .expect("exit tcp join");
         tokio::time::timeout(Duration::from_secs(2), exit_udp_task)
             .await
-            .expect("exit UDP task closes on exit change")
-            .expect("exit UDP task join");
-        assert!(exit_udp_closed.load(Ordering::SeqCst));
+            .expect("exit UDP did not close")
+            .expect("exit udp join");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while standby.tcp_resets.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "expected QUIC reset on cut exit TCP stream (fins={})",
+                standby.tcp_fins.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            standby.tcp_fins.load(Ordering::SeqCst),
+            0,
+            "cut exit TCP stream must be reset, not finished with FIN"
+        );
+        assert!(
+            !host_tcp_task.is_finished(),
+            "narrower-route TCP flow must stay open across exit change"
+        );
+        host_tcp_task.abort();
 
-        // Non-exit flows remain open across exit changes.
-        assert!(!lan_tcp_task.is_finished(), "non-exit TCP was closed");
-        assert!(!lan_udp_task.is_finished(), "non-exit UDP was closed");
-        assert!(!lan_udp_closed.load(Ordering::SeqCst));
+        // 3. Biased select: a ready UDP datagram or TCP payload MUST NOT be sent after an
+        //    exit change, and bridge_udp exits when the watch channel closes.
+        standby.udp_datagrams.lock().unwrap().clear();
+        let udp_sock = node
+            .runtime_unstable()
+            .dial_udp_via_only(standby.key, "1.1.1.1", 53)
+            .await
+            .expect("udp sock");
+        stack.ingest(&udp_packet(app, 42006, public, 53, b"stale"), 0);
+        stack.poll(0, &mut |_| {});
+        let stale_udp = stack.take_udp_flow().expect("stale udp");
+        let (stale_tx, mut stale_rx) = watch::channel(Some(standby.key));
+        let _ = stale_rx.borrow_and_update();
+        stale_tx.send_replace(None);
+        bridge_udp(stale_udp, udp_sock, true, stale_rx).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            standby.udp_datagrams.lock().unwrap().is_empty(),
+            "biased select must not send datagrams after exit change"
+        );
 
-        lan_tcp_task.abort();
-        lan_udp_task.abort();
-        drop(exit_watch);
-        // latchet_packet_detach refuses calls from a tokio runtime thread.
-        let status = std::thread::spawn(move || detach(handle))
-            .join()
-            .expect("detach thread");
-        assert_eq!(status, crate::error::STATUS_OK);
+        standby.tcp_bytes.lock().unwrap().clear();
+        let tcp_stream = node
+            .runtime_unstable()
+            .dial_tcp_via_only(standby.key, "1.1.1.1", 443)
+            .await
+            .expect("tcp stream");
+        let stale_tcp = open_tcp_flow_with_data(&mut stack, app, 42008, public, 443, b"stale-tcp");
+        let (stale_tcp_tx, mut stale_tcp_rx) = watch::channel(Some(standby.key));
+        let _ = stale_tcp_rx.borrow_and_update();
+        stale_tcp_tx.send_replace(None);
+        bridge_tcp(stale_tcp, tcp_stream, true, stale_tcp_rx).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            standby.tcp_bytes.lock().unwrap().is_empty(),
+            "biased select must not send TCP data after exit change"
+        );
+
+        let udp_sock2 = node
+            .runtime_unstable()
+            .dial_udp_via_only(standby.key, "1.1.1.1", 53)
+            .await
+            .expect("udp sock 2");
+        stack.ingest(&udp_packet(app, 42007, public, 53, b"w"), 0);
+        stack.poll(0, &mut |_| {});
+        let close_udp = stack.take_udp_flow().expect("close udp");
+        let (close_tx, mut close_rx) = watch::channel(Some(standby.key));
+        let _ = close_rx.borrow_and_update();
+        drop(close_tx);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge_udp(close_udp, udp_sock2, true, close_rx),
+        )
+        .await
+        .expect("bridge_udp must break when watch channel closes");
+
+        let _ = shutdown_tx.send(true);
+        control_task.abort();
+        let _ = node.shutdown().await;
     }
 }

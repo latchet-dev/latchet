@@ -5185,6 +5185,15 @@ impl TcpStream {
     pub fn error_code(&self) -> Option<ErrorCode> {
         self.shared.failure().map(|failure| failure.error().code())
     }
+
+    /// Resets both directions of the stream instead of sending a clean FIN.
+    ///
+    /// Used when tearing down an in-progress stream so the remote side sees an
+    /// abrupt cut rather than a completed write.
+    pub fn reset(&self) {
+        self.shared.write_closed.store(true, Ordering::Release);
+        self.shared.abort_tcp_halves(self.shared.reset_code());
+    }
 }
 
 impl Drop for TcpStream {

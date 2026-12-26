@@ -34,6 +34,7 @@ libc = { workspace = true }
 [dev-dependencies]
 latchet = { version = "0.2.7", path = "../latchet", features = ["router"] }
 latchet-control = { version = "0.2.7", path = "../latchet-control" }
+quinn = { workspace = true }
 ring = { workspace = true }
 
 [features]

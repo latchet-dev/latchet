@@ -497,6 +497,7 @@ dependencies = [
  "latchet-proto",
  "latchet-tun",
  "libc",
+ "quinn",
  "ring",
  "serde",
  "serde_json",
