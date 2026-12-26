@@ -130,10 +130,13 @@ int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, siz
  * (in the state directory when there is one). A peer that joins adds no route.
  * A route's catch-all target is never listed. When an approved route offers
  * one, exit is {"via": [router names, preferred first]}, otherwise null;
- * it says nothing about whether those routers are online. See the module
- * documentation for what a host must do before it routes 0.0.0.0/0 here. The
- * routed targets and exit come from the node's current network map, so the
- * host should call it again after the map changes.
+ * it says nothing about whether those routers are online. When the node's
+ * current network map carries an overlay IPv6 address, address_v6 is the
+ * node's /128 overlay IPv6 address and overlay_v6 is the /48 overlay
+ * IPv6 CIDR; both fields are omitted otherwise. See the module documentation
+ * for what a host must do before it routes 0.0.0.0/0 here. The routed
+ * targets, exit, address_v6, and overlay_v6 come from the node's current
+ * network map, so the host should call it again after the map changes.
  *
  * While an interface is attached the block is the one it runs on: the call
  * does not choose again and writes nothing, even when the device moved to a

@@ -1167,10 +1167,13 @@ fn packet_config(
 /// (in the state directory when there is one). A peer that joins adds no route.
 /// A route's catch-all target is never listed. When an approved route offers
 /// one, `exit` is `{"via": [router names, preferred first]}`, otherwise `null`;
-/// it says nothing about whether those routers are online. See the module
-/// documentation for what a host must do before it routes `0.0.0.0/0` here. The
-/// routed targets and `exit` come from the node's current network map, so the
-/// host should call it again after the map changes.
+/// it says nothing about whether those routers are online. When the node's
+/// current network map carries an overlay IPv6 address, `address_v6` is the
+/// node's `/128` overlay IPv6 address and `overlay_v6` is the `/48` overlay
+/// IPv6 CIDR; both fields are omitted otherwise. See the module documentation
+/// for what a host must do before it routes `0.0.0.0/0` here. The routed
+/// targets, `exit`, `address_v6`, and `overlay_v6` come from the node's current
+/// network map, so the host should call it again after the map changes.
 ///
 /// While an interface is attached the block is the one it runs on: the call
 /// does not choose again and writes nothing, even when the device moved to a
@@ -1400,50 +1403,31 @@ async fn dial_udp(
     }
 }
 
-/// Resolves an overlay IPv6 destination to the peer that owns it in the current
-/// network map.
-fn peer_for_v6(node: &Node, address: Ipv6Addr) -> Option<Target> {
-    let map = node.runtime_unstable().netmap()?;
-    map.peers
-        .iter()
-        .find(|peer| peer.ip6 == address)
-        .map(|peer| Target::from(latchet::NodeId::from_bytes(*peer.key.as_bytes())))
-}
-
-/// The error an unknown overlay IPv6 destination produces.
-fn unknown_v6_peer(address: Ipv6Addr) -> Error {
-    Error::new(
-        ErrorCode::NotFound,
-        format!("{address} is not the overlay IPv6 address of any peer in this network."),
-    )
-    .with_hint("Use the IPv6 address shown for a peer in your network.")
-}
-
-/// Opens the network stream behind one terminated IPv6 TCP connection.
-async fn dial_v6(node: &Node, address: Ipv6Addr, port: u16) -> Result<latchet::TcpStream, Error> {
-    let target = peer_for_v6(node, address).ok_or_else(|| unknown_v6_peer(address))?;
-    node.dial(target, port).await
-}
-
-/// Opens the network association behind one terminated IPv6 UDP flow.
-async fn dial_udp_v6(
-    node: &Node,
-    address: Ipv6Addr,
-    port: u16,
-) -> Result<latchet::UdpSocket, Error> {
-    let target = peer_for_v6(node, address).ok_or_else(|| unknown_v6_peer(address))?;
-    node.dial_udp(target, port).await
-}
-
 /// Serves one terminated TCP connection by copying it to a network stream.
 async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
     use tokio::io::AsyncWriteExt;
     let remote = flow.remote_addr();
-    let result = match remote.ip() {
-        std::net::IpAddr::V4(peer) => dial(&node, &names, peer, remote.port()).await,
-        std::net::IpAddr::V6(peer) => dial_v6(&node, peer, remote.port()).await,
+    if let std::net::IpAddr::V6(peer) = remote.ip() {
+        match node
+            .runtime_unstable()
+            .dial_tcp_to_v6(peer, remote.port())
+            .await
+        {
+            Ok(mut stream) => {
+                let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
+                let _ = stream.shutdown().await;
+            }
+            Err(_error) => {
+                flow.abort();
+            }
+        }
+        return;
+    }
+    let std::net::IpAddr::V4(peer) = remote.ip() else {
+        flow.abort();
+        return;
     };
-    match result {
+    match dial(&node, &names, peer, remote.port()).await {
         Ok(mut stream) => {
             let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
             let _ = stream.shutdown().await;
@@ -1457,11 +1441,41 @@ async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
 /// Serves one UDP flow by pumping it through one network association.
 async fn serve_udp(mut flow: UdpFlow, node: Arc<Node>, names: Names) {
     let remote = flow.remote_addr();
-    let result = match remote.ip() {
-        std::net::IpAddr::V4(peer) => dial_udp(&node, &names, peer, remote.port()).await,
-        std::net::IpAddr::V6(peer) => dial_udp_v6(&node, peer, remote.port()).await,
+    if let std::net::IpAddr::V6(peer) = remote.ip() {
+        let Ok(socket) = node
+            .runtime_unstable()
+            .dial_udp_to_v6(peer, remote.port())
+            .await
+        else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                datagram = flow.recv() => match datagram {
+                    Some(payload) => {
+                        if socket.send(&payload).is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                reply = socket.recv() => match reply {
+                    Some(payload) => {
+                        if flow.send(payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+        socket.close();
+        return;
+    }
+    let std::net::IpAddr::V4(peer) = remote.ip() else {
+        return;
     };
-    let socket = match result {
+    let socket = match dial_udp(&node, &names, peer, remote.port()).await {
         Ok(socket) => socket,
         Err(_error) => {
             return;
