@@ -8,7 +8,8 @@ wrappers in `latchet.sync` are written in Python and carry their own inline type
 from __future__ import annotations
 
 import os
-from typing import Any, Coroutine, Optional, Sequence, Union
+from collections.abc import Coroutine, Sequence
+from typing import Any, Optional, Union
 
 __version__: str
 __commit__: str
