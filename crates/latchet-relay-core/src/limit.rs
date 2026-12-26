@@ -451,10 +451,10 @@ impl NetworkTable {
     }
 
     /// Drops entries whose network has no live session and has been idle past the limit.
-    pub fn prune(&mut self, live: &[NetworkId], now_ms: u64) {
+    pub fn prune(&mut self, now_ms: u64, mut is_live: impl FnMut(NetworkId) -> bool) {
         let idle_before = now_ms.saturating_sub(NETWORK_IDLE_MS);
         self.entries
-            .retain(|net, entry| entry.last_seen_ms >= idle_before || live.contains(net));
+            .retain(|net, entry| entry.last_seen_ms >= idle_before || is_live(*net));
     }
 
     /// Number of tracked networks.
@@ -654,5 +654,36 @@ mod tests {
             assert!(limiter.entry(ip(text), 0).is_some());
         }
         assert_eq!(limiter.len(), 4);
+    }
+
+    #[test]
+    fn network_table_prune_checks_liveness_only_for_idle_entries() {
+        let mut table = NetworkTable::new(ForwardLimits::default());
+        let recent = NetworkId::from_bytes([0x11; 16]);
+        let idle_live = NetworkId::from_bytes([0x22; 16]);
+        let idle_dead = NetworkId::from_bytes([0x33; 16]);
+
+        assert!(table.allow_session(idle_live, 0, 100));
+        assert!(table.allow_session(idle_dead, 0, 100));
+        assert!(table.allow_session(recent, 0, NETWORK_IDLE_MS + 100));
+
+        let mut checked = Vec::new();
+        table.prune(NETWORK_IDLE_MS + 200, |net| {
+            checked.push(net);
+            net == idle_live
+        });
+
+        assert_eq!(table.len(), 2);
+        assert!(!checked.contains(&recent));
+        assert!(checked.contains(&idle_live));
+        assert!(checked.contains(&idle_dead));
+        assert_eq!(checked.len(), 2);
+
+        // Pruning again when idle_live is no longer live removes it while keeping recent.
+        table.prune(NETWORK_IDLE_MS + 200, |_| false);
+        assert_eq!(table.len(), 1);
+        let stats = table.stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].network, recent);
     }
 }

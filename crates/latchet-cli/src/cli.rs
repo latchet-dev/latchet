@@ -97,6 +97,31 @@ pub enum Switch {
     Off,
 }
 
+/// Target shell for `latchet completion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompletionShell {
+    /// Bourne Again SHell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive SHell.
+    Fish,
+    /// PowerShell.
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+impl CompletionShell {
+    fn into_clap_shell(self) -> clap_complete::Shell {
+        match self {
+            Self::Bash => clap_complete::Shell::Bash,
+            Self::Zsh => clap_complete::Shell::Zsh,
+            Self::Fish => clap_complete::Shell::Fish,
+            Self::PowerShell => clap_complete::Shell::PowerShell,
+        }
+    }
+}
+
 /// Whether the daemon offers to host peer relays (`--relay=on|off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RelayMode {
@@ -403,6 +428,12 @@ pub enum Command {
     },
     /// Print the Latchet version and build commit.
     Version,
+    /// Print shell completion script for bash, zsh, fish, or PowerShell.
+    Completion {
+        /// Target shell.
+        #[arg(value_enum, value_name = "SHELL")]
+        shell: CompletionShell,
+    },
     /// List the peers this node can see.
     Peers,
     /// Show published ports of this node and of its peers.
@@ -879,6 +910,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "admin",
             "update",
             "uninstall",
+            "completion",
             "version",
         ],
     ),
@@ -962,6 +994,59 @@ pub(crate) fn cli_command() -> clap::Command {
         .mut_subcommand("doctor", |sub| sub.arg(visible_join))
 }
 
+/// Copies a `clap::Command` tree without hidden arguments or subcommands so
+/// `clap_complete` does not emit internal flags or the hidden global `--join`.
+fn strip_hidden_args(cmd: &clap::Command) -> clap::Command {
+    let mut out = clap::Command::new(cmd.get_name().to_owned())
+        .visible_aliases(cmd.get_visible_aliases().map(str::to_owned));
+    if let Some(about) = cmd.get_about() {
+        out = out.about(about.to_string());
+    }
+    if let Some(version) = cmd.get_version() {
+        out = out.version(version.to_owned());
+    }
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
+        // Drop conflicts referencing stripped hidden args so clap's conflict
+        // lookup (used by zsh completion) does not panic on unknown ids.
+        let visible_conflicts: Vec<clap::Id> = cmd
+            .get_arg_conflicts_with(arg)
+            .into_iter()
+            .filter(|other| !other.is_hide_set())
+            .map(|other| other.get_id().clone())
+            .collect();
+        out = out.arg(
+            arg.clone()
+                .conflicts_with(clap::builder::Resettable::Reset)
+                .conflicts_with_all(visible_conflicts),
+        );
+    }
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        out = out.subcommand(strip_hidden_args(sub));
+    }
+    out
+}
+
+fn render_completion(shell: CompletionShell) -> Vec<u8> {
+    let mut cmd = strip_hidden_args(&cli_command());
+    let mut buf = Vec::new();
+    clap_complete::generate(
+        shell.into_clap_shell(),
+        &mut cmd,
+        naming::BINARY_NAME,
+        &mut buf,
+    );
+    buf
+}
+
+fn write_completion(shell: CompletionShell, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let bytes = render_completion(shell);
+    match out.write_all(&bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
     exit_on_panic();
@@ -1003,6 +1088,13 @@ pub fn main() -> ExitCode {
             print_json(&version_json());
         } else {
             println!("latchet {}", naming::VERSION_WITH_COMMIT);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Command::Completion { shell } = cli.command {
+        if let Err(err) = write_completion(shell, &mut std::io::stdout()) {
+            eprintln!("error: failed to write completion script: {err}");
+            return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
     }
@@ -1550,7 +1642,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
     match cli.command {
-        Command::Up { .. } | Command::Version => unreachable!("handled above"),
+        Command::Up { .. } | Command::Version | Command::Completion { .. } => {
+            unreachable!("handled above")
+        }
         Command::Login {
             server,
             no_browser,
@@ -6397,7 +6491,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 24);
+        assert_eq!(registered.len(), 25);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -6634,6 +6728,134 @@ mod tests {
         assert!(text.contains("  eu-west  reachable    84 ms\n"), "{text}");
         assert!(text.contains("  sa-east  unreachable\n"), "{text}");
         assert!(text.contains("Summary: 1 ok, 0 warn, 0 fail.\n"), "{text}");
+    }
+
+    #[test]
+    fn completion_subcommand_parses_supported_shells_only() {
+        for (arg, expected) in [
+            ("bash", CompletionShell::Bash),
+            ("zsh", CompletionShell::Zsh),
+            ("fish", CompletionShell::Fish),
+            ("powershell", CompletionShell::PowerShell),
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(["latchet", "completion", arg])
+                .unwrap_or_else(|err| panic!("completion {arg} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert!(
+                matches!(cli.command, Command::Completion { shell } if shell == expected),
+                "unexpected command for {arg}: {:?}",
+                cli.command
+            );
+        }
+
+        let err = cli_command()
+            .try_get_matches_from(["latchet", "completion", "elvish"])
+            .expect_err("elvish must not be accepted");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn completion_generates_non_empty_scripts_for_all_shells() {
+        for (shell, marker) in [
+            (CompletionShell::Bash, "_latchet()"),
+            (CompletionShell::Zsh, "#compdef latchet"),
+            (CompletionShell::Fish, "complete -c latchet"),
+            (CompletionShell::PowerShell, "Register-ArgumentCompleter"),
+        ] {
+            let mut buf = Vec::new();
+            write_completion(shell, &mut buf).expect("write_completion into Vec");
+            let script = String::from_utf8(buf)
+                .unwrap_or_else(|err| panic!("{shell:?} completion is not valid UTF-8: {err}"));
+            assert!(
+                !script.trim().is_empty(),
+                "{shell:?} completion script should not be empty"
+            );
+            assert!(
+                script.contains(naming::BINARY_NAME),
+                "{shell:?} completion script missing binary name"
+            );
+            assert!(
+                script.contains(marker),
+                "{shell:?} completion script missing expected marker {marker:?}"
+            );
+            assert!(
+                script.contains("completion") && script.contains("status") && script.contains("up"),
+                "{shell:?} completion script missing expected subcommands"
+            );
+            let join_flag = if shell == CompletionShell::Fish {
+                "-l join"
+            } else {
+                "--join"
+            };
+            assert!(
+                script.contains(join_flag),
+                "{shell:?} completion script should include {join_flag} on up/doctor"
+            );
+            for hidden in ["env-file", "kind", "restore-system-proxy", "summary"] {
+                let flag = if shell == CompletionShell::Fish {
+                    format!("-l {hidden}")
+                } else {
+                    format!("--{hidden}")
+                };
+                assert!(
+                    !script.contains(&flag),
+                    "{shell:?} completion script should omit hidden flag {flag}"
+                );
+            }
+        }
+
+        // Global `--join` is hidden on root and unrelated subcommands; only `up`
+        // and `doctor` expose it.
+        let stripped = strip_hidden_args(&cli_command());
+        assert!(
+            stripped.get_arguments().all(|arg| arg.get_id() != "join"),
+            "root completion command must omit hidden global --join"
+        );
+        for name in ["up", "doctor"] {
+            let sub = stripped
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing {name} subcommand"));
+            assert!(
+                sub.get_arguments().any(|arg| arg.get_id() == "join"),
+                "{name} completion subcommand must keep visible --join"
+            );
+        }
+        for name in ["status", "peers", "login", "completion"] {
+            let sub = stripped
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing {name} subcommand"));
+            assert!(
+                sub.get_arguments().all(|arg| arg.get_id() != "join"),
+                "{name} completion subcommand must not inherit hidden global --join"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_treats_broken_pipe_as_success_and_propagates_other_io_errors() {
+        struct FailingWriter(std::io::ErrorKind);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated write error"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        write_completion(
+            CompletionShell::Bash,
+            &mut FailingWriter(std::io::ErrorKind::BrokenPipe),
+        )
+        .expect("BrokenPipe should be treated as a normal end");
+
+        let err = write_completion(
+            CompletionShell::Bash,
+            &mut FailingWriter(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect_err("non-BrokenPipe write error should propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

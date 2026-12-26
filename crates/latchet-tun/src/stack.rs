@@ -153,6 +153,8 @@ pub struct Stack {
     connections_by_tuple: HashMap<(SocketAddr, SocketAddr), SocketHandle>,
     dirty: HashSet<SocketHandle>,
     dirty_batch: Vec<SocketHandle>,
+    dirty_udp: HashSet<SocketAddr>,
+    dirty_udp_batch: Vec<SocketAddr>,
     stream_scratch: Box<[u8; STREAM_SCRATCH_BYTES]>,
     udp: HashMap<SocketAddr, UdpAssociation>,
     udp_flow_count: usize,
@@ -248,6 +250,8 @@ impl Stack {
             connections_by_tuple: HashMap::new(),
             dirty: HashSet::new(),
             dirty_batch: Vec::new(),
+            dirty_udp: HashSet::new(),
+            dirty_udp_batch: Vec::new(),
             stream_scratch: Box::new([0u8; STREAM_SCRATCH_BYTES]),
             udp: HashMap::new(),
             udp_flow_count: 0,
@@ -604,6 +608,7 @@ impl Stack {
         self.service_dirty_batch(now_ms);
         self.dirty_batch.clear();
         self.promote_handshakes(now_ms);
+        self.wake.drain_udp_into(&mut self.dirty_udp);
         self.drain_udp(now_ms);
         while let Some(packet) = self.icmp_out.pop_front() {
             out(&packet);
@@ -621,7 +626,7 @@ impl Stack {
 
     /// When the caller should poll again, as an absolute millisecond timestamp.
     pub fn poll_at(&mut self, now_ms: u64) -> Option<u64> {
-        if !self.dirty.is_empty() {
+        if !self.dirty.is_empty() || !self.dirty_udp.is_empty() {
             return Some(now_ms);
         }
         let now = Instant::from_millis(now_ms as i64);
@@ -736,6 +741,7 @@ impl Stack {
 
     fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
         if let Some(association) = self.udp.get_mut(&remote) {
+            self.dirty_udp.insert(remote);
             if let Some(flow) = association.flows.get_mut(&local) {
                 flow.last_active_ms = now_ms;
                 return;
@@ -784,8 +790,14 @@ impl Stack {
             },
         );
         self.udp_flow_count += 1;
-        self.udp_flows
-            .push_back(UdpFlow::new(local, remote, from_app, to_app));
+        self.dirty_udp.insert(remote);
+        self.udp_flows.push_back(UdpFlow::new(
+            local,
+            remote,
+            from_app,
+            to_app,
+            Arc::clone(&self.wake),
+        ));
     }
 
     fn service_dirty_batch(&mut self, now_ms: u64) {
@@ -990,46 +1002,59 @@ impl Stack {
     }
 
     fn drain_udp(&mut self, now_ms: u64) {
-        if self.udp.is_empty() {
+        if self.dirty_udp.is_empty() {
             return;
         }
+        self.dirty_udp_batch.clear();
+        self.dirty_udp_batch.extend(self.dirty_udp.drain());
         let scratch = &mut *self.stream_scratch;
-        for association in self.udp.values_mut() {
-            // Network to application: payloads the daemon wrote back.
-            for (local, flow) in association.flows.iter_mut() {
-                while let Ok(payload) = flow.from_network.try_recv() {
-                    let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
-                    let Some(endpoint) = endpoint_of(*local) else {
-                        continue;
-                    };
-                    if socket.send_slice(&payload, endpoint).is_ok() {
-                        flow.last_active_ms = now_ms;
-                    }
-                }
-            }
-            // Application to network: datagrams the local application sent.
-            let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
-            while let Ok((n, meta)) = socket.recv_slice(scratch) {
-                let local = socket_addr(meta.endpoint);
-                let Some(flow) = association.flows.get_mut(&local) else {
+        for idx in 0..self.dirty_udp_batch.len() {
+            let remote = self.dirty_udp_batch[idx];
+            let empty_handle = {
+                let Some(association) = self.udp.get_mut(&remote) else {
                     continue;
                 };
-                flow.last_active_ms = now_ms;
-                // A queue that cannot take the datagram drops it: UDP is
-                // allowed to lose packets and the stack never grows a backlog
-                // for a stalled daemon.
-                if let Ok(permit) = flow.to_network.try_reserve() {
-                    permit.send(scratch[..n].to_vec());
+                // Network to application: payloads the daemon wrote back.
+                for (local, flow) in association.flows.iter_mut() {
+                    while let Ok(payload) = flow.from_network.try_recv() {
+                        let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                        let Some(endpoint) = endpoint_of(*local) else {
+                            continue;
+                        };
+                        if socket.send_slice(&payload, endpoint).is_ok() {
+                            flow.last_active_ms = now_ms;
+                        }
+                    }
                 }
+                // Application to network: datagrams the local application sent.
+                let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                while let Ok((n, meta)) = socket.recv_slice(scratch) {
+                    let local = socket_addr(meta.endpoint);
+                    let Some(flow) = association.flows.get_mut(&local) else {
+                        continue;
+                    };
+                    flow.last_active_ms = now_ms;
+                    // A queue that cannot take the datagram drops it: UDP is
+                    // allowed to lose packets and the stack never grows a backlog
+                    // for a stalled daemon.
+                    if let Ok(permit) = flow.to_network.try_reserve() {
+                        permit.send(scratch[..n].to_vec());
+                    }
+                }
+                // A flow the daemon stopped reading is finished.
+                let before = association.flows.len();
+                association
+                    .flows
+                    .retain(|_, flow| !flow.to_network.is_closed());
+                self.udp_flow_count -= before - association.flows.len();
+                association.flows.is_empty().then_some(association.handle)
+            };
+            if let Some(handle) = empty_handle {
+                self.udp.remove(&remote);
+                self.sockets.remove(handle);
             }
-            // A flow the daemon stopped reading is finished.
-            let before = association.flows.len();
-            association
-                .flows
-                .retain(|_, flow| !flow.to_network.is_closed());
-            self.udp_flow_count -= before - association.flows.len();
         }
-        self.drop_finished_udp();
+        self.dirty_udp_batch.clear();
     }
 
     /// Removes UDP sockets that no flow uses any more.
@@ -1041,6 +1066,7 @@ impl Stack {
             .map(|(remote, _)| *remote)
             .collect();
         for remote in unused {
+            self.dirty_udp.remove(&remote);
             if let Some(association) = self.udp.remove(&remote) {
                 self.sockets.remove(association.handle);
             }
@@ -1071,8 +1097,9 @@ impl Stack {
                     .flows
                     .iter()
                     .filter(|(_, flow)| {
-                        now_ms.saturating_sub(flow.last_active_ms)
-                            >= self.config.udp_idle_timeout_ms
+                        flow.to_network.is_closed()
+                            || now_ms.saturating_sub(flow.last_active_ms)
+                                >= self.config.udp_idle_timeout_ms
                     })
                     .map(|(local, _)| (*remote, *local))
             })
@@ -2799,5 +2826,246 @@ mod tests {
         assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
         assert_eq!(ip.payload()[0], 1);
         assert_eq!(ip.payload()[1], 1);
+    }
+
+    fn udp_datagram(
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let repr = Ipv4Repr {
+            src_addr: ipv4(src),
+            dst_addr: ipv4(dst),
+            next_header: IpProtocol::Udp,
+            payload_len: udp_len,
+            hop_limit: 64,
+        };
+        let mut buffer = vec![0u8; repr.buffer_len() + udp_len];
+        let checksums = ChecksumCapabilities::default();
+        {
+            let mut packet = Ipv4Packet::new_unchecked(&mut buffer[..]);
+            repr.emit(&mut packet, &checksums);
+            let representation = UdpRepr { src_port, dst_port };
+            let source = IpAddress::Ipv4(ipv4(src));
+            let destination = IpAddress::Ipv4(ipv4(dst));
+            let mut udp = UdpPacket::new_unchecked(packet.payload_mut());
+            representation.emit(
+                &mut udp,
+                &source,
+                &destination,
+                payload.len(),
+                |buf| buf.copy_from_slice(payload),
+                &checksums,
+            );
+        }
+        buffer
+    }
+
+    #[tokio::test]
+    async fn dirty_udp_delivers_inbound_and_outbound_datagrams_without_housekeep() {
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+        let remote = SocketAddr::from((peer_ip, 9000));
+
+        // First datagram creates the flow and marks its remote dirty.
+        let first = udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"ping-1");
+        stack.ingest(&first, 0);
+        assert!(stack.dirty_udp.contains(&remote));
+        assert_eq!(stack.poll_at(0), Some(0));
+        stack.poll(0, &mut |_| {});
+        assert!(stack.dirty_udp.is_empty());
+
+        let mut flow = stack.take_udp_flow().expect("udp flow");
+        assert_eq!(flow.try_recv(), Some(b"ping-1".to_vec()));
+
+        // Second datagram on the existing flow also marks remote dirty.
+        let second = udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"ping-2");
+        stack.ingest(&second, 1);
+        assert!(stack.dirty_udp.contains(&remote));
+        stack.poll(1, &mut |_| {});
+        assert_eq!(flow.try_recv(), Some(b"ping-2".to_vec()));
+
+        // Outbound reply via UdpFlow::send wakes the stack via DirtyWake.
+        flow.send(b"pong".to_vec()).await.expect("send reply");
+        let mut out = Vec::new();
+        stack.poll(2, &mut |pkt| out.push(pkt.to_vec()));
+        stack.poll(3, &mut |pkt| out.push(pkt.to_vec()));
+
+        assert_eq!(out.len(), 1, "expected one outbound UDP reply");
+        let ip = Ipv4Packet::new_checked(&out[0]).expect("ipv4");
+        assert_eq!(ip.src_addr(), ipv4(peer_ip));
+        assert_eq!(ip.dst_addr(), ipv4(LOCAL_APP));
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        let udp = UdpPacket::new_checked(ip.payload()).expect("udp");
+        assert_eq!(udp.src_port(), 9000);
+        assert_eq!(udp.dst_port(), 5000);
+        assert_eq!(udp.payload(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn dropping_udp_flow_marks_dirty_and_reaps_association_immediately() {
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        // Two local ports sharing one remote UDP association.
+        stack.ingest(&udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"a"), 0);
+        stack.ingest(&udp_datagram(LOCAL_APP, 5001, peer_ip, 9000, b"b"), 0);
+        stack.poll(0, &mut |_| {});
+        let flow_a = stack.take_udp_flow().expect("flow a");
+        let flow_b = stack.take_udp_flow().expect("flow b");
+        assert_eq!(stack.udp.len(), 1);
+        assert_eq!(stack.udp_flow_count, 2);
+
+        // Dropping one flow reaps only that flow before housekeeping runs.
+        drop(flow_a);
+        stack.poll(1, &mut |_| {});
+        assert_eq!(stack.udp.len(), 1);
+        assert_eq!(stack.udp_flow_count, 1);
+
+        // Dropping the last flow reaps the association and its smoltcp socket immediately.
+        drop(flow_b);
+        stack.poll(2, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+    }
+
+    #[tokio::test]
+    async fn pure_tcp_polls_skip_udp_scanning_with_idle_udp_flows_open() {
+        use tokio::io::AsyncReadExt;
+
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_udp_associations = 128;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        // Open 128 idle UDP associations.
+        let mut udp_flows = Vec::with_capacity(128);
+        for i in 0..128u16 {
+            let pkt = udp_datagram(LOCAL_APP, 5000 + i, peer_ip, 9000 + i, b"idle");
+            stack.ingest(&pkt, 0);
+            if i % 32 == 31 {
+                stack.poll(0, &mut |_| {});
+                while let Some(flow) = stack.take_udp_flow() {
+                    udp_flows.push(flow);
+                }
+            }
+        }
+        stack.poll(1, &mut |_| {});
+        assert_eq!(udp_flows.len(), 128);
+        assert_eq!(stack.udp.len(), 128);
+        assert!(stack.dirty_udp.is_empty());
+
+        // Establish a TCP flow and send data while the 128 UDP flows sit idle.
+        let (mut tcp_flow, local, remote, client_seq, peer_seq) =
+            establish_tcp(&mut stack, 45_000, 2);
+        let seg = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Psh,
+            client_seq,
+            Some(peer_seq),
+            b"tcp-only",
+        );
+        stack.ingest(&seg, 3);
+        assert!(
+            stack.dirty_udp.is_empty(),
+            "TCP ingest must not mark any UDP associations dirty"
+        );
+        stack.poll(3, &mut |_| {});
+        assert!(
+            stack.dirty_udp.is_empty() && stack.dirty_udp_batch.is_empty(),
+            "pure TCP poll must skip UDP scanning"
+        );
+        assert_eq!(stack.udp.len(), 128);
+
+        let mut got = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tcp_flow.read_exact(&mut got),
+        )
+        .await
+        .expect("TCP segment delivered")
+        .expect("read");
+        assert_eq!(&got, b"tcp-only");
+    }
+
+    #[tokio::test]
+    async fn stale_dirty_udp_remote_evicted_by_housekeep_is_ignored_safely() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.udp_idle_timeout_ms = 100;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        stack.ingest(&udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"hi"), 0);
+        stack.poll(0, &mut |_| {});
+        let flow = stack.take_udp_flow().expect("udp flow");
+        assert_eq!(stack.udp.len(), 1);
+
+        // Housekeep evicts the idle flow and removes its association.
+        stack.poll(2_000, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+
+        // Dropping the flow afterwards marks the evicted remote dirty; poll ignores it safely.
+        drop(flow);
+        stack.poll(2_001, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+        assert!(stack.dirty_udp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_udp_sources_mark_existing_association_dirty_and_do_not_starve_accepted_flow() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_udp_associations = 1;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+        let remote = SocketAddr::from((peer_ip, 9000));
+
+        // Fill the single allowed UDP flow slot with an accepted source.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-1"),
+            0,
+        );
+        stack.poll(0, &mut |_| {});
+        let mut accepted = stack.take_udp_flow().expect("accepted udp flow");
+        assert_eq!(accepted.try_recv(), Some(b"accepted-1".to_vec()));
+
+        // Send more than 8 datagrams from refused sources to the same known remote
+        // (the smoltcp UDP socket RX metadata ring holds 8 datagrams). Each must
+        // still mark the association dirty so drain_udp discards them instead of
+        // letting them fill the buffer.
+        for i in 0..10u16 {
+            let now_ms = 1 + u64::from(i);
+            stack.ingest(
+                &udp_datagram(LOCAL_APP, 5001 + i, peer_ip, 9000, b"refused"),
+                now_ms,
+            );
+            assert!(
+                stack.dirty_udp.contains(&remote),
+                "refused datagram to an existing association must mark remote dirty"
+            );
+            stack.poll(now_ms, &mut |_| {});
+            assert!(stack.dirty_udp.is_empty());
+        }
+        assert!(
+            stack.take_udp_flow().is_none(),
+            "refused sources must not open flows past max_udp_associations"
+        );
+
+        // The next datagram on the accepted flow must still be delivered.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-2"),
+            20,
+        );
+        stack.poll(20, &mut |_| {});
+        assert_eq!(
+            accepted.try_recv(),
+            Some(b"accepted-2".to_vec()),
+            "accepted flow datagram must not be lost behind undrained refused datagrams"
+        );
     }
 }

@@ -122,7 +122,7 @@ SITE_LOCALE_PREFIXES = ("zh/",)
 LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')
 SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")
 LATCHET_SUBCOMMANDS = {
-    "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set",
+    "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set", "policy",
     "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "update", "admin", "events", "doctor", "audit", "cross-org",
     "version", "help", "--version", "-V", "--help", "-h",
 }

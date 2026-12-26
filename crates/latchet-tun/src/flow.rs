@@ -11,10 +11,12 @@ use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, Notify};
 
-/// Shared wakeup queue recording which TCP sockets have application-side work.
+/// Shared wakeup queue recording which TCP sockets and UDP associations have
+/// application-side work.
 pub(crate) struct DirtyWake {
     wake: Notify,
     handles: Mutex<Vec<SocketHandle>>,
+    udp_remotes: Mutex<Vec<SocketAddr>>,
 }
 
 impl DirtyWake {
@@ -22,6 +24,7 @@ impl DirtyWake {
         Self {
             wake: Notify::new(),
             handles: Mutex::new(Vec::new()),
+            udp_remotes: Mutex::new(Vec::new()),
         }
     }
 
@@ -36,6 +39,22 @@ impl DirtyWake {
     pub(crate) fn drain_into(&self, dst: &mut HashSet<SocketHandle>) {
         let mut guard = self
             .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dst.extend(guard.drain(..));
+    }
+
+    pub(crate) fn mark_udp(&self, remote: SocketAddr) {
+        self.udp_remotes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(remote);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn drain_udp_into(&self, dst: &mut HashSet<SocketAddr>) {
+        let mut guard = self
+            .udp_remotes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         dst.extend(guard.drain(..));
@@ -153,6 +172,7 @@ pub struct UdpFlow {
     remote: SocketAddr,
     from_app: mpsc::Receiver<Vec<u8>>,
     to_app: mpsc::Sender<Vec<u8>>,
+    wake: Arc<DirtyWake>,
 }
 
 impl UdpFlow {
@@ -161,12 +181,14 @@ impl UdpFlow {
         remote: SocketAddr,
         from_app: mpsc::Receiver<Vec<u8>>,
         to_app: mpsc::Sender<Vec<u8>>,
+        wake: Arc<DirtyWake>,
     ) -> Self {
         Self {
             local,
             remote,
             from_app,
             to_app,
+            wake,
         }
     }
 
@@ -198,7 +220,18 @@ impl UdpFlow {
     /// Returns an error once the flow is gone. A full stack queue is not an
     /// error: the write waits for room.
     pub async fn send(&self, payload: Vec<u8>) -> Result<(), UdpClosed> {
-        self.to_app.send(payload).await.map_err(|_| UdpClosed)
+        self.to_app.send(payload).await.map_err(|_| UdpClosed)?;
+        self.wake.mark_udp(self.remote);
+        Ok(())
+    }
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        // Close the receiver before waking the stack so `to_network.is_closed()`
+        // is already true if another thread polls immediately.
+        self.from_app.close();
+        self.wake.mark_udp(self.remote);
     }
 }
 

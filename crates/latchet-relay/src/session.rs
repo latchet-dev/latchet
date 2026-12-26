@@ -356,11 +356,6 @@ impl SessionTable {
             .remove_expired(&address.into_key(), now_ms, expiry_ms, unix_secs)
     }
 
-    /// The networks that hold at least one live session.
-    pub fn networks_in_use(&self) -> impl Iterator<Item = &NetworkId> {
-        self.inner.networks_in_use()
-    }
-
     /// Sessions one network holds at once.
     pub fn count_in_net(&self, net: NetworkId) -> usize {
         self.inner.count_in_net(net)

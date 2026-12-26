@@ -1,4 +1,4 @@
-# Latchet: Operations, policy and security (part 2 of 3)
+# Latchet: Operations, policy and security (part 2 of 4)
 
 
 <!-- source: https://docs.latchet.dev/operator/install.md -->

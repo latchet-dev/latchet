@@ -1264,6 +1264,10 @@ latchet status --json --state-dir /tmp/state-api
 latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is healthy
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
 latchet version --json                              # print version and commit (same as --version --json)
+latchet completion bash                             # print bash completion script (eval "$(latchet completion bash)")
+latchet completion zsh                              # print zsh completion script (eval "$(latchet completion zsh)")
+latchet completion fish                             # print fish completion script (latchet completion fish | source)
+latchet completion powershell                       # print PowerShell completion script (latchet completion powershell | Out-String | Invoke-Expression)
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
