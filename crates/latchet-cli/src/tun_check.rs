@@ -10,6 +10,7 @@
 //! holds the other pure decisions. Reading the host lives in `sys::host_net` and
 //! the wiring in `tun_guard`, so everything here is testable without a kernel.
 
+use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -454,8 +455,17 @@ pub fn check_egress(
     peers: &[Ipv4Addr],
     route_get: &dyn Fn(Ipv4Addr) -> io::Result<Option<String>>,
 ) -> Egress {
+    check_egress_for(device, own, peers, route_get)
+}
+
+fn check_egress_for<T: Copy + Ord + fmt::Display>(
+    device: &str,
+    own: T,
+    peers: &[T],
+    route_get: &dyn Fn(T) -> io::Result<Option<String>>,
+) -> Egress {
     let total = peers.len() + 1;
-    let mut sample: Vec<Ipv4Addr> = peers.to_vec();
+    let mut sample: Vec<T> = peers.to_vec();
     sample.sort_unstable();
     sample.dedup();
     sample.truncate(MAX_EGRESS_PROBES - 1);
@@ -567,47 +577,7 @@ pub fn check_egress_v6(
     peers: &[Ipv6Addr],
     route_get: &dyn Fn(Ipv6Addr) -> io::Result<Option<String>>,
 ) -> Egress {
-    let total = peers.len() + 1;
-    let mut sample: Vec<Ipv6Addr> = peers.to_vec();
-    sample.sort_unstable();
-    sample.dedup();
-    sample.truncate(MAX_EGRESS_PROBES - 1);
-    let mut leaks = Vec::new();
-    let mut checked = 0;
-    let mut addresses = vec![own];
-    addresses.extend(sample);
-    for address in addresses {
-        let found = match route_get(address) {
-            Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                return Egress {
-                    state: EgressState::NotChecked,
-                    checked: 0,
-                    total,
-                    leaks: Vec::new(),
-                };
-            }
-            Err(_) => continue,
-        };
-        checked += 1;
-        let expected = if address == own {
-            is_loopback(found.as_deref()) || found.as_deref() == Some(device)
-        } else {
-            found.as_deref() == Some(device)
-        };
-        if !expected {
-            leaks.push(EgressLeak {
-                address: address.to_string(),
-                device: found.unwrap_or_else(|| String::from("none")),
-            });
-        }
-    }
-    Egress {
-        state: egress_state(&leaks, checked),
-        checked,
-        total,
-        leaks,
-    }
+    check_egress_for(device, own, peers, route_get)
 }
 
 #[cfg(test)]
@@ -1120,5 +1090,30 @@ mod tests {
             }))
         });
         assert_eq!(result.state, EgressState::Ok, "{result:?}");
+    }
+
+    #[test]
+    fn ipv6_egress_reports_unsupported_and_bounds_probe_sample() {
+        let own: Ipv6Addr = "fd88:833a:6602::1".parse().unwrap();
+        let base = u128::from("fd88:833a:6602::".parse::<Ipv6Addr>().unwrap());
+        let peers: Vec<Ipv6Addr> = (2..=200u128).map(|n| Ipv6Addr::from(base + n)).collect();
+
+        let unsupported = check_egress_v6("latchet0", own, &[peers[0]], &|_| {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        });
+        assert_eq!(unsupported.state, EgressState::NotChecked);
+        assert_eq!(unsupported.checked, 0);
+        assert_eq!(unsupported.total, 2);
+        assert!(unsupported.leaks.is_empty());
+
+        let asked = std::cell::Cell::new(0usize);
+        let bounded = check_egress_v6("latchet0", own, &peers, &|_| {
+            asked.set(asked.get() + 1);
+            Ok(Some(String::from("latchet0")))
+        });
+        assert_eq!(bounded.state, EgressState::Ok);
+        assert_eq!(asked.get(), MAX_EGRESS_PROBES);
+        assert_eq!(bounded.checked, MAX_EGRESS_PROBES);
+        assert_eq!(bounded.total, 200);
     }
 }
