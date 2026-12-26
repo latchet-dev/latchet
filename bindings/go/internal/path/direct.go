@@ -146,15 +146,15 @@ type peerState struct {
 	fallbackReason  string
 	directSendError bool
 	active          bool
-	flowing      bool
-	activeSince  time.Time
-	probingSince time.Time
-	nextCallme   time.Time
-	callmes      bucket
-	pingReplies  bucket
-	callmeTakes  bucket
-	suspectSince time.Time
-	dualUntil    time.Time
+	flowing         bool
+	activeSince     time.Time
+	probingSince    time.Time
+	nextCallme      time.Time
+	callmes         bucket
+	pingReplies     bucket
+	callmeTakes     bucket
+	suspectSince    time.Time
+	dualUntil       time.Time
 
 	tx, txSeen        uint64
 	firstTx, secondTx time.Time
@@ -869,7 +869,7 @@ func (d *direct) ping(p *peerState, index int, now time.Time, force, reactive bo
 	if len(p.pending) > maxCandidates*2 {
 		p.pending = slices.Delete(p.pending, 0, 1)
 	}
-	d.out = append(d.out, outbound{to: c.addr, peer: p.key, direct: true, data: message.Encode(d.sign)})
+	d.out = append(d.out, outbound{to: c.addr, direct: true, data: message.Encode(d.sign)})
 }
 
 func (d *direct) callme(p *peerState, now time.Time) bool {

@@ -675,3 +675,113 @@ func TestLayerNotifyPathChangesIncludesFallbackReason(t *testing.T) {
 		t.Fatalf("unexpected direct path event: %+v", events[1])
 	}
 }
+
+func TestLayerDirectSendErrorOnlyOnDataSend(t *testing.T) {
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp4: %v", err)
+	}
+	local, err := identity.New(newParty().key)
+	if err != nil {
+		t.Fatalf("new identity: %v", err)
+	}
+	remote := newParty()
+	var events []pathChange
+	ctx, stop := context.WithCancel(context.Background())
+	l := &Layer{
+		config: Config{
+			Identity: local,
+			PathChanged: func(peer wire.NodeID, kind string, rtt uint32, fallbackReason string) {
+				events = append(events, pathChange{
+					peer:           peer,
+					kind:           kind,
+					rtt:            rtt,
+					fallbackReason: fallbackReason,
+				})
+			},
+		},
+		udp:          udp,
+		port:         uint16(udp.LocalAddr().(*net.UDPAddr).Port),
+		ctx:          ctx,
+		stop:         stop,
+		wake:         make(chan struct{}, 1),
+		direct:       newDirect(local.ID, local.Sign),
+		peers:        map[wire.NodeID]*peer{},
+		byAddr:       map[netip.AddrPort]*peer{},
+		relays:       map[string]*relayClient{},
+		relaySources: map[netip.AddrPort]string{},
+		observed:     map[string]netip.AddrPort{},
+	}
+	l.socket.init(udp)
+	defer l.Close()
+
+	// An IPv6 candidate cannot be sent on an IPv4-only socket.
+	ipv6Cand := netip.MustParseAddrPort("[2001:db8::1]:51820")
+	l.Update(&wire.Netmap{
+		Peers: []wire.Peer{{
+			Key:       remote.id,
+			HomeRelay: "r1",
+			Endpoints: []wire.Candidate{{Addr: ipv6Cand, Kind: wire.KindHost}},
+		}},
+	})
+
+	// Probing via Opened -> dispatch fails writeUDP, which must NOT set
+	// directSendError (matching Rust: unreachable candidates time out as
+	// hole_punch_timeout rather than direct_send_error).
+	closed := l.Opened(remote.id)
+	defer closed()
+
+	l.mu.Lock()
+	p := l.direct.peers[remote.id]
+	probeErrSet := p.directSendError
+	reasonAfterTimeout := l.direct.fallbackReason(remote.id, p.probingSince.Add(callmeFastPeriod))
+	l.mu.Unlock()
+	if probeErrSet {
+		t.Fatal("probe send error in dispatch must not set directSendError")
+	}
+	if reasonAfterTimeout != FallbackHolePunchTimeout {
+		t.Fatalf("after unreachable probe timeout: got %q, want %q", reasonAfterTimeout, FallbackHolePunchTimeout)
+	}
+
+	// Select the unreachable candidate and send a QUIC data packet through
+	// PacketConn().WriteTo -> Layer.send -> socket.write.
+	now := time.Now()
+	l.mu.Lock()
+	p.candidates[0].status = statusVerified
+	p.candidates[0].verified = now
+	p.candidates[0].lastRx = now
+	p.selected = ipv6Cand
+	l.mu.Unlock()
+
+	l.notifyPathChanges()
+	if len(events) != 1 || events[0].kind != "direct" || events[0].fallbackReason != "" {
+		t.Fatalf("expected direct path event before send error, got %+v", events)
+	}
+
+	peerAddr := l.Addr(remote.id)
+	if peerAddr == nil {
+		t.Fatal("expected peer address")
+	}
+	if _, err := l.PacketConn().WriteTo([]byte{0x40, 0x01, 0x02, 0x03}, peerAddr); err != nil {
+		t.Fatalf("WriteTo returned unexpected error: %v", err)
+	}
+
+	l.mu.Lock()
+	dataErrSet := p.directSendError
+	// Once the selected direct path goes silent and falls back, the recorded
+	// data-send error surfaces as direct_send_error.
+	l.direct.checkSelected(p, now.Add(deadAfter))
+	l.mu.Unlock()
+	if !dataErrSet {
+		t.Fatal("direct data send failure did not set directSendError")
+	}
+
+	l.notifyPathChanges()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 path events, got %d (%+v)", len(events), events)
+	}
+	if events[1].kind != "relay:r1" || events[1].fallbackReason != FallbackDirectSendError {
+		t.Fatalf("after direct data send error fallback: got %+v, want kind=relay:r1 reason=%q",
+			events[1], FallbackDirectSendError)
+	}
+}

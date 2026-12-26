@@ -673,11 +673,7 @@ func (l *Layer) checkHost(reported bool) {
 func (l *Layer) dispatch(out []outbound) {
 	for _, m := range out {
 		if m.direct {
-			if err := l.writeUDP(m.data, m.to); err != nil && m.peer != (wire.NodeID{}) {
-				l.mu.Lock()
-				l.direct.noteSendError(m.peer)
-				l.mu.Unlock()
-			}
+			l.writeUDP(m.data, m.to)
 			continue
 		}
 		l.mu.Lock()
@@ -694,9 +690,8 @@ func (l *Layer) dispatch(out []outbound) {
 
 // writeUDP sends one datagram. A datagram the kernel does not take is a lost
 // packet; whoever sent it recovers like from any loss.
-func (l *Layer) writeUDP(data []byte, to netip.AddrPort) error {
-	_, err := l.udp.WriteToUDPAddrPort(data, to)
-	return err
+func (l *Layer) writeUDP(data []byte, to netip.AddrPort) {
+	_, _ = l.udp.WriteToUDPAddrPort(data, to)
 }
 
 func canonical(addr netip.AddrPort) netip.AddrPort {
