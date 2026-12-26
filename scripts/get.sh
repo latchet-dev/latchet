@@ -405,8 +405,15 @@ download() {
     cat "$work/curl.err" >&2
     fail "Could not download $download_base/$1." 'Check the network connection, then run the installer again.'
 }
-download "$archive"
+para 'Downloading Latchet...'
+# The list comes first, so an unknown version is reported before the bar starts.
 download SHA256SUMS
+if [ -t 2 ]; then
+    curl -fL --progress-bar "$download_base/$archive" -o "$work/$archive" ||
+        fail "Could not download $download_base/$archive." 'Check the network connection, then run the installer again.'
+else
+    download "$archive"
+fi
 # ssh-keygen 8.2 or newer can check the release signature; older ones do not
 # know `-Y verify` and answer with an option error.
 can_verify_signature() {
@@ -1184,6 +1191,7 @@ if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = fals
         esac
     fi
 fi
+if [ "$configured" = true ]; then para 'Starting Latchet...'; fi
 start_service
 
 if [ "$configured" = false ]; then
