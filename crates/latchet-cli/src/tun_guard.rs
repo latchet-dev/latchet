@@ -370,6 +370,17 @@ impl TunGuard {
     ///
     /// The host is read again only when the targets changed.
     pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], node: &Node) -> Vec<(Ipv4Addr, u8)> {
+        self.allow_routes_for_map(targets, node.netmap().as_deref())
+    }
+
+    /// Like [`allow_routes`](Self::allow_routes), using an already-captured
+    /// network map snapshot so background reconcilers stay decoupled from
+    /// [`Node`].
+    pub fn allow_routes_for_map(
+        &self,
+        targets: &[(Ipv4Addr, u8)],
+        map: Option<&Netmap>,
+    ) -> Vec<(Ipv4Addr, u8)> {
         if !self.facts_available {
             return targets.to_vec();
         }
@@ -392,10 +403,7 @@ impl TunGuard {
             return targets.to_vec();
         };
         facts.control = self.control_addresses();
-        let relays = node
-            .netmap()
-            .map(|map| relay_addresses(&map))
-            .unwrap_or_default();
+        let relays = map.map(relay_addresses).unwrap_or_default();
         let own = self.device_name();
         let (allowed, skipped) = partition_targets(
             targets,
@@ -435,6 +443,18 @@ impl TunGuard {
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
         addresses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bare_for_test() -> Arc<Self> {
+        Arc::new(tests::bare_guard())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_lost6(&self, reason: &str) {
+        self.ipv6_off
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.lost6.send_replace(Some(reason.to_owned()));
     }
 
     fn control_addresses(&self) -> Vec<Ipv4Addr> {
@@ -863,7 +883,7 @@ mod tests {
         LocalBlock::candidates()
     }
 
-    fn bare_guard() -> TunGuard {
+    pub(super) fn bare_guard() -> TunGuard {
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
         TunGuard {

@@ -11,19 +11,20 @@
 //! bridge. Windows does not start this mode (see `sys::tun::SYSTEM_STACK`).
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use latchet_core::node::{Node, NodeEvent};
+use latchet_core::node::{EventStream, Node, NodeEvent};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::names::network_prefix;
+use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_tun::dns::Responder;
 use latchet_tun::mapping::{
@@ -101,17 +102,252 @@ impl Drop for SystemBridge {
     }
 }
 
-/// Everything the packet loop owns and must remove when it stops.
-struct Resources {
+/// Desired state handed from the packet loop to the background control worker.
+///
+/// Rapid netmap updates overwrite `map` in place so a burst collapses into the
+/// latest snapshot while a blocking pass is running. `withdraw_v6` is sticky so
+/// a subsequent netmap update never drops a pending IPv6 withdrawal.
+#[derive(Clone, Default)]
+struct ControlDesired {
+    map: Option<Arc<Netmap>>,
+    withdraw_v6: bool,
+    v6_address: Option<Ipv6Addr>,
+}
+
+/// All OS routing and exit-node state owned exclusively by the serialized
+/// control reconciler. Moving this struct into and back out of `spawn_blocking`
+/// guarantees only one OS routing pass runs at a time.
+struct ControlState {
     /// Routes the bridge always needs.
     routes: Vec<RoutePlan>,
     /// Routes that follow the network map: the route targets.
     map_routes: Vec<RoutePlan>,
     exit: ExitNode,
+    runner: Arc<dyn CommandRunner>,
+    device: String,
+    guard: Arc<TunGuard>,
+    names: Arc<LocalNames>,
+    last_map: Option<Arc<Netmap>>,
+    ipv6_withdrawn: bool,
+}
+
+impl ControlState {
+    fn reconcile_desired(&mut self, desired: ControlDesired) {
+        if desired.withdraw_v6 && !self.ipv6_withdrawn {
+            self.withdraw_ipv6(
+                desired
+                    .v6_address
+                    .or_else(|| desired.map.as_ref().map(|map| map.self_node.ip6))
+                    .or_else(|| self.last_map.as_ref().map(|map| map.self_node.ip6)),
+            );
+        }
+        if let Some(map) = desired.map {
+            self.reconcile_map(map);
+        }
+    }
+
+    fn withdraw_ipv6(&mut self, address: Option<Ipv6Addr>) {
+        self.routes.retain(|plan| {
+            if plan.is_v6() {
+                if let Err(error) = plan.remove(self.runner.as_ref()) {
+                    warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(address) = address {
+            tun::remove_ipv6_address(
+                self.runner.as_ref(),
+                &self.device,
+                address,
+                tun::OVERLAY_V6_PREFIX,
+            );
+        }
+        self.ipv6_withdrawn = true;
+    }
+
+    fn reconcile_map(&mut self, map: Arc<Netmap>) {
+        let targets = crate::tun_guard::route_targets(&map);
+        let allowed = self.guard.allow_routes_for_map(&targets, Some(&map));
+        let desired: Vec<RoutePlan> = allowed
+            .into_iter()
+            .filter_map(|(address, prefix)| {
+                RoutePlan::new(address, prefix, self.device.clone()).ok()
+            })
+            .filter(|plan| !self.routes.contains(plan))
+            .collect();
+        tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
+        let guard = &self.guard;
+        self.exit.apply(
+            &map,
+            || guard.transport_addresses(&map),
+            self.runner.as_ref(),
+        );
+        self.guard.set_active(self.names.active());
+        self.guard.recheck();
+        self.last_map = Some(map);
+    }
+
+    fn check_exit(&mut self, map: &Netmap) {
+        let guard = &self.guard;
+        self.exit
+            .check(map, || guard.transport_addresses(map), self.runner.as_ref());
+    }
+
+    fn cleanup(&mut self) {
+        self.exit.stop(self.runner.as_ref());
+        for plan in self.map_routes.iter().chain(&self.routes) {
+            if let Err(error) = plan.remove(self.runner.as_ref()) {
+                warn!(route = %plan.cidr(), %error, "a system-stack route could not be removed");
+            }
+        }
+    }
+}
+
+/// Runs one blocking control step, moving `state` into `spawn_blocking` and
+/// returning it so no two OS routing passes can overlap.
+async fn run_control_step(
+    mut state: ControlState,
+    step: impl FnOnce(&mut ControlState) + Send + 'static,
+) -> Option<ControlState> {
+    match tokio::task::spawn_blocking(move || {
+        step(&mut state);
+        state
+    })
+    .await
+    {
+        Ok(state) => Some(state),
+        Err(error) => {
+            warn!(%error, "the system-stack control reconciliation step failed");
+            None
+        }
+    }
+}
+
+/// Serialized background reconciler for routes, IPv6 withdrawal and exit rules,
+/// modeled on [`NameSync`].
+struct ControlSync {
+    desired: watch::Sender<ControlDesired>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl ControlSync {
+    /// Runs the initial map reconciliation inside `spawn_blocking` so startup
+    /// readiness is preserved without blocking Tokio worker threads, then
+    /// spawns the coalescing background reconciler.
+    async fn start(state: ControlState, initial_map: Option<Arc<Netmap>>) -> Self {
+        let state = if let Some(map) = initial_map.clone() {
+            run_control_step(state, move |state| {
+                state.reconcile_map(map);
+            })
+            .await
+        } else {
+            Some(state)
+        };
+        let (desired, mut desired_rx) = watch::channel(ControlDesired {
+            map: initial_map,
+            withdraw_v6: false,
+            v6_address: None,
+        });
+        let (stop, mut stop_rx) = watch::channel(false);
+        // Subscribe to ExitSwitch before returning so a toggle immediately
+        // after startup cannot race ahead of the spawned reconciler task.
+        let exit_clock = state.as_ref().map(|state| state.exit.clock());
+        let task = tokio::spawn(async move {
+            let (Some(mut state), Some(mut exit_clock)) = (state, exit_clock) else {
+                return;
+            };
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    changed = desired_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let next = desired_rx.borrow_and_update().clone();
+                        let Some(updated) = run_control_step(state, move |state| {
+                            state.reconcile_desired(next);
+                        }).await else {
+                            return;
+                        };
+                        state = updated;
+                    }
+                    () = exit_clock.due() => {
+                        if let Some(map) = state.last_map.clone() {
+                            let Some(updated) = run_control_step(state, move |state| {
+                                state.check_exit(&map);
+                            }).await else {
+                                return;
+                            };
+                            state = updated;
+                        }
+                    }
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                state.cleanup();
+            })
+            .await;
+        });
+        Self {
+            desired,
+            stop,
+            task,
+        }
+    }
+
+    /// Queues a netmap reconciliation, coalescing with any pending snapshot.
+    fn update_map(&self, map: Arc<Netmap>) {
+        self.desired.send_modify(|desired| {
+            desired.map = Some(map);
+        });
+    }
+
+    /// Queues IPv6 route/address removal and a follow-up map reconciliation.
+    fn withdraw_ipv6(&self, address: Option<Ipv6Addr>, map: Option<Arc<Netmap>>) {
+        self.desired.send_modify(|desired| {
+            desired.withdraw_v6 = true;
+            if address.is_some() {
+                desired.v6_address = address;
+            }
+            if let Some(map) = map {
+                desired.map = Some(map);
+            }
+        });
+    }
+
+    /// Signals the reconciler to stop, waits for any in-flight blocking step to
+    /// finish, and waits for final exit and route cleanup to complete.
+    async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        let mut this = self;
+        let _ = (&mut this.task).await;
+    }
+}
+
+impl Drop for ControlSync {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// Everything the packet loop owns and must remove when it stops.
+struct Resources {
+    control: Option<ControlSync>,
     names: Arc<LocalNames>,
     files: Arc<Mutex<NameFiles>>,
     name_sync: NameSync,
-    runner: Arc<dyn CommandRunner>,
     device: String,
     guard: Arc<TunGuard>,
     monitor: JoinHandle<()>,
@@ -121,20 +357,27 @@ struct Resources {
 }
 
 impl Resources {
-    fn cleanup(&mut self) {
+    async fn cleanup(&mut self) {
         self.monitor.abort();
         self.name_sync.stop();
         for listener in &self.listeners {
             listener.abort();
         }
-        self.exit.stop(self.runner.as_ref());
-        for plan in self.map_routes.iter().chain(&self.routes) {
-            if let Err(error) = plan.remove(self.runner.as_ref()) {
-                warn!(route = %plan.cidr(), %error, "a system-stack route could not be removed");
-            }
+        if let Some(control) = self.control.take() {
+            control.shutdown().await;
         }
-        if let Err(error) = lock_files(&self.files).close() {
-            warn!(%error, "the managed host names or resolver configuration could not be removed");
+        let files = Arc::clone(&self.files);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = lock_files(&files).close() {
+                warn!(%error, "the managed host names or resolver configuration could not be removed");
+            }
+        })
+        .await;
+        // The answerer's sockets are closed only when the aborted tasks are
+        // gone; a bridge started next on the same address would otherwise find
+        // it taken.
+        for listener in std::mem::take(&mut self.listeners) {
+            let _ = listener.await;
         }
     }
 }
@@ -382,24 +625,63 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
-    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
+    let exit_device = device_name.clone();
+    let exit_runner = Arc::clone(&runner);
+    let exit = match tokio::task::spawn_blocking(move || {
+        ExitNode::new(exit, &exit_device, exit_runner.as_ref())
+    })
+    .await
+    {
+        Ok(exit) => exit,
+        Err(error) => {
+            monitor.abort();
+            for listener in listeners {
+                listener.abort();
+                let _ = listener.await;
+            }
+            let _ = lock_files(&files).close();
+            resources_cleanup(&routes, runner.as_ref());
+            return Err(ErrorObject::new(
+                ErrorCode::IoError,
+                format!("TUN exit routing could not be initialized: {error}."),
+            )
+            .into());
+        }
+    };
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
-    let mut resources = Resources {
-        routes,
-        map_routes: Vec::new(),
-        exit,
+    let initial_map = node.netmap();
+    if let Some(map) = &initial_map {
+        let (records, set) = names.apply(map);
+        lock_responder(&responder).set_records(records);
+        name_sync.update(set);
+    }
+    // The route targets are routed before the bridge counts as started.
+    let control = ControlSync::start(
+        ControlState {
+            routes,
+            map_routes: Vec::new(),
+            exit,
+            runner: Arc::clone(&runner),
+            device: device_name.clone(),
+            guard: Arc::clone(&guard),
+            names: Arc::clone(&names),
+            last_map: None,
+            ipv6_withdrawn: false,
+        },
+        initial_map,
+    )
+    .await;
+    let resources = Resources {
+        control: Some(control),
         names,
         files,
         name_sync,
-        runner: Arc::clone(&runner),
         device: device_name,
         guard,
         monitor,
         listeners,
     };
-    // The route targets are routed before the bridge counts as started.
-    apply_map(&node, &responder, &mut resources);
     resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
@@ -423,21 +705,74 @@ fn resources_cleanup(routes: &[RoutePlan], runner: &dyn CommandRunner) {
     }
 }
 
+/// Source of netmap events for the packet loop, abstracted so unit tests can
+/// drive the real packet loop without a live control server.
+trait MapEvents {
+    async fn next_event(&mut self) -> Option<NodeEvent>;
+    fn netmap(&self) -> Option<Arc<Netmap>>;
+}
+
+struct NodeMapEvents {
+    node: Node,
+    events: EventStream,
+}
+
+impl MapEvents for NodeMapEvents {
+    async fn next_event(&mut self) -> Option<NodeEvent> {
+        self.events.recv().await
+    }
+
+    fn netmap(&self) -> Option<Arc<Netmap>> {
+        self.node.netmap()
+    }
+}
+
 /// The packet loop: device in, engine, device out; map updates on the side.
 async fn run(
     node: Node,
     device: TunDevice,
+    engine: RewriteTerminator,
+    responder: Arc<Mutex<Responder>>,
+    resources: Resources,
+    shutdown: watch::Receiver<bool>,
+) {
+    let events = node.events();
+    let removed = super::device_removed(resources.device.clone());
+    run_loop(
+        NodeMapEvents { node, events },
+        device,
+        engine,
+        responder,
+        resources,
+        removed,
+        shutdown,
+    )
+    .await;
+}
+
+async fn run_loop<E, D, R>(
+    mut events: E,
+    device: D,
     mut engine: RewriteTerminator,
     responder: Arc<Mutex<Responder>>,
     mut resources: Resources,
+    removed: R,
     mut shutdown: watch::Receiver<bool>,
-) {
+) where
+    E: MapEvents,
+    D: AsyncRead + AsyncWrite + Unpin,
+    R: std::future::Future<Output = ()>,
+{
     let (mut reader, mut writer) = tokio::io::split(device);
-    let mut events = node.events();
     let mut lost6 = resources.guard.lost6();
-    let mut exit_clock = resources.exit.clock();
+    // Handle a leak detected by the guard monitor before the packet loop was
+    // first polled.
+    let initial_lost6 = lost6.borrow_and_update().clone();
+    if let Some(reason) = initial_lost6 {
+        withdraw_ipv6(events.netmap(), &responder, &resources, &reason);
+        pump(&mut engine, &mut writer).await;
+    }
     let mut buffer = vec![0u8; engine.mtu() + 4];
-    let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
     loop {
         let tick = if engine.has_pending_work() {
@@ -461,29 +796,21 @@ async fn run(
             _ = tokio::time::sleep(Duration::from_millis(tick)) => {
                 pump(&mut engine, &mut writer).await;
             }
-            event = events.recv() => match event {
+            event = events.next_event() => match event {
                 Some(NodeEvent::NetmapApplied { .. }) => {
-                    apply_map(&node, &responder, &mut resources);
+                    if let Some(map) = events.netmap() {
+                        apply_map(&map, &responder, &resources);
+                    }
                     pump(&mut engine, &mut writer).await;
                 }
                 Some(_) => {}
                 None => break,
             },
-            () = exit_clock.due() => {
-                if let Some(map) = node.netmap() {
-                    let guard = &resources.guard;
-                    resources.exit.check(
-                        &map,
-                        || guard.transport_addresses(&map),
-                        resources.runner.as_ref(),
-                    );
-                }
-            }
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();
                     if let Some(reason) = reason {
-                        withdraw_ipv6(&node, &responder, &mut resources, &reason);
+                        withdraw_ipv6(events.netmap(), &responder, &resources, &reason);
                         pump(&mut engine, &mut writer).await;
                     }
                 }
@@ -495,78 +822,41 @@ async fn run(
             }
         }
     }
-    resources.cleanup();
-    // The answerer's sockets are closed only when the aborted tasks are gone;
-    // a bridge started next on the same address would otherwise find it taken.
-    for listener in std::mem::take(&mut resources.listeners) {
-        let _ = listener.await;
-    }
+    resources.cleanup().await;
 }
 
 /// Takes IPv6 off the device after the guard found its overlay leaking: the
-/// address and the IPv6 routes go, and the names stop carrying IPv6 addresses.
+/// names drop IPv6 immediately on the packet loop and the control reconciler
+/// removes the OS address and IPv6 routes off the loop.
 fn withdraw_ipv6(
-    node: &Node,
+    map: Option<Arc<Netmap>>,
     responder: &Arc<Mutex<Responder>>,
-    resources: &mut Resources,
+    resources: &Resources,
     reason: &str,
 ) {
-    let address = node.netmap().map(|map| map.self_node.ip6);
-    resources.routes.retain(|plan| {
-        if plan.is_v6() {
-            if let Err(error) = plan.remove(resources.runner.as_ref()) {
-                warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
-            }
-            false
-        } else {
-            true
-        }
-    });
-    if let Some(address) = address {
-        tun::remove_ipv6_address(
-            resources.runner.as_ref(),
-            &resources.device,
-            address,
-            tun::OVERLAY_V6_PREFIX,
-        );
-    }
+    let address = map.as_ref().map(|map| map.self_node.ip6);
     resources.names.withdraw_ipv6();
     lock_files(&resources.files).withdraw_ipv6(reason);
-    apply_map(node, responder, resources);
+    if let Some(map) = &map {
+        let (records, set) = resources.names.apply(map);
+        lock_responder(responder).set_records(records);
+        resources.name_sync.update(set);
+    }
+    if let Some(control) = &resources.control {
+        control.withdraw_ipv6(address, map);
+    }
 }
 
-/// Applies a network map: the pinned table and the answerer records here, the
-/// hosts block and the resolver through the name task, the routed target
-/// routes and the exit rules.
-fn apply_map(node: &Node, responder: &Arc<Mutex<Responder>>, resources: &mut Resources) {
-    let Some(map) = node.netmap() else {
-        return;
-    };
-    let (records, set) = resources.names.apply(&map);
+/// Applies a network map: the pinned table and the answerer records immediately
+/// here, the hosts block and resolver through the name task, and the routed
+/// target routes and exit rules through the background control reconciler.
+fn apply_map(map: &Arc<Netmap>, responder: &Arc<Mutex<Responder>>, resources: &Resources) {
+    let (records, set) = resources.names.apply(map);
     lock_responder(responder).set_records(records);
     resources.name_sync.update(set);
-    let targets = crate::tun_guard::route_targets(&map);
-    let allowed = resources.guard.allow_routes(&targets, node);
-    let desired: Vec<RoutePlan> = allowed
-        .into_iter()
-        .filter_map(|(address, prefix)| {
-            RoutePlan::new(address, prefix, resources.device.clone()).ok()
-        })
-        .filter(|plan| !resources.routes.contains(plan))
-        .collect();
-    tun::sync_routes(
-        &mut resources.map_routes,
-        desired,
-        resources.runner.as_ref(),
-    );
-    let guard = &resources.guard;
-    resources.exit.apply(
-        &map,
-        || guard.transport_addresses(&map),
-        resources.runner.as_ref(),
-    );
-    resources.guard.set_active(resources.names.active());
-    resources.guard.recheck();
+    if let Some(control) = &resources.control {
+        control.update_map(Arc::clone(map));
+    }
 }
 
 /// Polls the engine and writes every packet it produced.
@@ -1104,5 +1394,738 @@ mod tests {
     fn other_route_failures_keep_their_cause() {
         let error = route_error("install the overlay route", io::Error::other("busy"));
         assert!(error.message.contains("busy"), "{}", error.message);
+    }
+
+    mod reconciler_tests {
+        use super::*;
+
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Condvar;
+
+        use latchet_core::state::StateLocation;
+        use latchet_proto::ip::Ipv4Cidr;
+        use latchet_proto::routes::RouteTarget;
+
+        use crate::sys::tun_bridge::exit::ExitSwitch;
+        use crate::tun::CommandOutput;
+        use crate::tun_names::Lookups;
+
+        /// A `CommandRunner` that records every command, asserts strict
+        /// single-threaded serialization, and optionally blocks on a gate when
+        /// a matching command runs.
+        struct GateRunner {
+            gate_pattern: Option<String>,
+            gate_open: Mutex<bool>,
+            gate_cv: Condvar,
+            entered: tokio::sync::Notify,
+            entered_once: AtomicBool,
+            active: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            commands: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl GateRunner {
+            fn recording() -> Arc<Self> {
+                Arc::new(Self {
+                    gate_pattern: None,
+                    gate_open: Mutex::new(true),
+                    gate_cv: Condvar::new(),
+                    entered: tokio::sync::Notify::new(),
+                    entered_once: AtomicBool::new(false),
+                    active: AtomicUsize::new(0),
+                    max_concurrent: AtomicUsize::new(0),
+                    commands: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn blocking_on(pattern: impl Into<String>) -> Arc<Self> {
+                Arc::new(Self {
+                    gate_pattern: Some(pattern.into()),
+                    gate_open: Mutex::new(false),
+                    gate_cv: Condvar::new(),
+                    entered: tokio::sync::Notify::new(),
+                    entered_once: AtomicBool::new(false),
+                    active: AtomicUsize::new(0),
+                    max_concurrent: AtomicUsize::new(0),
+                    commands: Mutex::new(Vec::new()),
+                })
+            }
+
+            async fn wait_entered(&self) {
+                if self.entered_once.load(Ordering::Acquire) {
+                    return;
+                }
+                let notified = self.entered.notified();
+                if self.entered_once.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+
+            fn release(&self) {
+                let mut open = self.gate_open.lock().expect("gate lock");
+                *open = true;
+                self.gate_cv.notify_all();
+            }
+
+            fn commands(&self) -> Vec<Vec<String>> {
+                self.commands.lock().expect("commands lock").clone()
+            }
+
+            fn max_concurrent(&self) -> usize {
+                self.max_concurrent.load(Ordering::Acquire)
+            }
+        }
+
+        impl CommandRunner for GateRunner {
+            fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+                let current = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_concurrent.fetch_max(current, Ordering::AcqRel);
+
+                let mut full = Vec::with_capacity(args.len() + 1);
+                full.push(program.to_owned());
+                full.extend(args.iter().cloned());
+                let joined = full.join(" ");
+                self.commands.lock().expect("commands lock").push(full);
+
+                if let Some(pattern) = &self.gate_pattern {
+                    if joined.contains(pattern) {
+                        self.entered_once.store(true, Ordering::Release);
+                        self.entered.notify_waiters();
+                        let mut open = self.gate_open.lock().expect("gate lock");
+                        while !*open {
+                            open = self.gate_cv.wait(open).expect("gate wait");
+                        }
+                    }
+                }
+
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                Ok(CommandOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        struct TestMapEvents {
+            current: Arc<Mutex<Option<Arc<Netmap>>>>,
+            rx: mpsc::Receiver<NodeEvent>,
+        }
+
+        impl MapEvents for TestMapEvents {
+            async fn next_event(&mut self) -> Option<NodeEvent> {
+                self.rx.recv().await
+            }
+
+            fn netmap(&self) -> Option<Arc<Netmap>> {
+                self.current.lock().expect("netmap lock").clone()
+            }
+        }
+
+        struct DnsOnlyHost {
+            responder: Arc<Mutex<Responder>>,
+        }
+
+        impl RewriteHost for DnsOnlyHost {
+            fn resolve(
+                &self,
+                _address: IpAddr,
+                _port: u16,
+                _proto: Proto,
+            ) -> Option<RewriteTarget> {
+                None
+            }
+
+            fn dial_tcp(
+                &self,
+                _target: RewriteTarget,
+                _port: u16,
+            ) -> PeerFuture<Box<dyn PeerStream>> {
+                Box::pin(async { Err(io::Error::other("unused")) })
+            }
+
+            fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+                Box::pin(async { Err(io::Error::other("unused")) })
+            }
+
+            fn serve_udp(&self, destination: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+                let responder = lock_responder(&self.responder);
+                if !is_dns_destination(responder.address(), destination) {
+                    return None;
+                }
+                responder.answer(payload, latchet_tun::now_ms())
+            }
+        }
+
+        fn map_with_cidrs(cidrs: &[(Ipv4Addr, u8)]) -> Arc<Netmap> {
+            let (_block, _pinned, mut map) = latchet_tun::dns::block_fixture();
+            let targets = cidrs
+                .iter()
+                .map(|&(net, prefix)| RouteTarget::Cidr(Ipv4Cidr::new(net, prefix)))
+                .collect();
+            if let Some(routes) = map.self_node.routes_out.as_mut() {
+                if let Some(route) = routes.first_mut() {
+                    route.targets = targets;
+                }
+            }
+            Arc::new(map)
+        }
+
+        fn dns_query_payload(name: &str) -> Vec<u8> {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&0x1234u16.to_be_bytes());
+            msg.extend_from_slice(&0x0100u16.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes());
+            msg.extend_from_slice(&[0u8; 6]);
+            for label in name.split('.') {
+                msg.push(label.len() as u8);
+                msg.extend_from_slice(label.as_bytes());
+            }
+            msg.push(0);
+            msg.extend_from_slice(&1u16.to_be_bytes()); // A
+            msg.extend_from_slice(&1u16.to_be_bytes()); // IN
+            msg
+        }
+
+        fn ipv4_udp_packet(
+            src: Ipv4Addr,
+            dst: Ipv4Addr,
+            src_port: u16,
+            dst_port: u16,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let udp_len = (8 + payload.len()) as u16;
+            let total_len = 20 + udp_len;
+            let mut pkt = vec![0u8; total_len as usize];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17; // UDP
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            let mut sum = 0u32;
+            for chunk in pkt[..20].chunks_exact(2) {
+                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            let checksum = !(sum as u16);
+            pkt[10..12].copy_from_slice(&checksum.to_be_bytes());
+            pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+            pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+            pkt[28..].copy_from_slice(payload);
+            pkt
+        }
+
+        fn test_engine(block: LocalBlock, responder: Arc<Mutex<Responder>>) -> RewriteTerminator {
+            let mut config = RewriteConfig::new(block.self_addr());
+            config.listen_address = Ipv4Addr::LOCALHOST;
+            config.flow_identity_base = block.flow_identities().network();
+            config.flow_identity_prefix = block.flow_identities().prefix();
+            config.relay_hop_block = Some(block);
+            RewriteTerminator::new(
+                config,
+                Arc::new(DnsOnlyHost { responder }),
+                tokio::runtime::Handle::current(),
+            )
+            .expect("rewrite engine")
+        }
+
+        fn test_name_sync(block: LocalBlock) -> (Arc<Mutex<NameFiles>>, NameSync) {
+            let files = Arc::new(Mutex::new(NameFiles::new(None, None, block.dns())));
+            let sync = NameSync::start_with(
+                Arc::clone(&files),
+                Default::default(),
+                Arc::new(Lookups {
+                    probe: Box::new(|_, _| crate::tun_names::Probe::Right),
+                    proxy: Box::new(Default::default),
+                }),
+            );
+            (files, sync)
+        }
+
+        fn spawn_test_bridge(
+            guard: Arc<TunGuard>,
+            names: Arc<LocalNames>,
+            responder: Arc<Mutex<Responder>>,
+            control: ControlSync,
+            current_map: Arc<Mutex<Option<Arc<Netmap>>>>,
+            event_rx: mpsc::Receiver<NodeEvent>,
+        ) -> (SystemBridge, tokio::io::DuplexStream) {
+            let block = guard.block();
+            let (files, name_sync) = test_name_sync(block);
+            let engine = test_engine(block, Arc::clone(&responder));
+            let (tun_end, app_end) = tokio::io::duplex(65536);
+            let attachment = Attachment::new(&guard, &names);
+            let checks = guard.checks();
+            let monitor = tokio::spawn(std::future::pending::<()>());
+            let resources = Resources {
+                control: Some(control),
+                names,
+                files,
+                name_sync,
+                device: String::from("latchet0"),
+                guard,
+                monitor,
+                listeners: Vec::new(),
+            };
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let (ended_tx, ended) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                run_loop(
+                    TestMapEvents {
+                        current: current_map,
+                        rx: event_rx,
+                    },
+                    tun_end,
+                    engine,
+                    responder,
+                    resources,
+                    std::future::pending::<()>(),
+                    shutdown_rx,
+                )
+                .await;
+                ended_tx.send_replace(true);
+            });
+            let view = TunView {
+                device: String::from("latchet0"),
+                local_block: block.to_string(),
+                dns_address: block.dns().to_string(),
+                ip6_prefix: None,
+                hosts_file: String::new(),
+                mode: String::from("system-stack"),
+                dns: String::from("off"),
+                dns_listen: None,
+                checks: TunChecks::default(),
+                moves: Vec::new(),
+            };
+            let bridge = SystemBridge {
+                shutdown,
+                task: Mutex::new(Some(task)),
+                ended,
+                view,
+                checks,
+                attachment,
+            };
+            (bridge, app_end)
+        }
+
+        /// Packet reads and writes on the TUN loop must continue uninterrupted
+        /// while a slow `CommandRunner` blocks inside route and exit
+        /// reconciliation. If reconciliation ran inline on the packet loop,
+        /// this test would deadlock and time out.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn packet_io_continues_while_route_and_exit_reconciliation_blocks() {
+            let guard = TunGuard::bare_for_test();
+            let block = guard.block();
+            let names = Arc::new(LocalNames::new(
+                block,
+                guard.seed(),
+                &StateLocation::Memory,
+                false,
+            ));
+            let responder = Arc::new(Mutex::new(Responder::for_block(
+                block,
+                DEFAULT_MAPPING_CAPACITY,
+                DEFAULT_MAPPING_TTL_MS,
+            )));
+            let runner = GateRunner::blocking_on("10.42.0.0/24");
+            let switch = Arc::new(ExitSwitch::new(false));
+            let exit = ExitNode::new(Arc::clone(&switch), "latchet0", runner.as_ref());
+            let control = ControlSync::start(
+                ControlState {
+                    routes: Vec::new(),
+                    map_routes: Vec::new(),
+                    exit,
+                    runner: Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                    device: String::from("latchet0"),
+                    guard: Arc::clone(&guard),
+                    names: Arc::clone(&names),
+                    last_map: None,
+                    ipv6_withdrawn: false,
+                },
+                None,
+            )
+            .await;
+
+            let current_map = Arc::new(Mutex::new(None));
+            let (event_tx, event_rx) = mpsc::channel(8);
+            let (bridge, mut app) = spawn_test_bridge(
+                guard,
+                names,
+                responder,
+                control,
+                Arc::clone(&current_map),
+                event_rx,
+            );
+
+            // Trigger a netmap update whose route add blocks inside GateRunner.
+            let map = map_with_cidrs(&[(Ipv4Addr::new(10, 42, 0, 0), 24)]);
+            let peer_fqdn = format!(
+                "{}.{}",
+                map.peers[0].name.as_str(),
+                map.network.suffix.as_str()
+            );
+            *current_map.lock().expect("map lock") = Some(map);
+            event_tx
+                .send(NodeEvent::NetmapApplied { version: 1 })
+                .await
+                .expect("send event");
+
+            tokio::time::timeout(Duration::from_secs(2), runner.wait_entered())
+                .await
+                .expect("reconciler entered slow route command");
+
+            // While the route command is blocked, send a DNS query over the
+            // TUN stream and verify the packet loop answers immediately using
+            // the freshly applied in-memory LocalNames/Responder state.
+            let query = ipv4_udp_packet(
+                block.self_addr(),
+                block.dns(),
+                43210,
+                latchet_tun::dns::PORT,
+                &dns_query_payload(&peer_fqdn),
+            );
+            app.write_all(&query).await.expect("write query");
+            let mut reply = vec![0u8; 1500];
+            let n = tokio::time::timeout(Duration::from_secs(1), app.read(&mut reply))
+                .await
+                .expect("packet loop did not stall during blocking route sync")
+                .expect("read reply");
+            assert!(n >= 28 + 12, "expected DNS reply packet, got {n} bytes");
+            assert_eq!(&reply[28..30], &0x1234u16.to_be_bytes());
+
+            runner.release();
+            bridge.shutdown().await;
+            assert_eq!(runner.max_concurrent(), 1);
+        }
+
+        /// Rapid netmap bursts arriving while a slow reconciliation pass is in
+        /// flight must coalesce into a single follow-up pass for the newest
+        /// netmap instead of executing intermediate route updates.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn rapid_netmap_updates_coalesce_to_latest_snapshot() {
+            let guard = TunGuard::bare_for_test();
+            let block = guard.block();
+            let names = Arc::new(LocalNames::new(
+                block,
+                guard.seed(),
+                &StateLocation::Memory,
+                false,
+            ));
+            let runner = GateRunner::blocking_on("10.1.0.0/24");
+            let switch = Arc::new(ExitSwitch::new(false));
+            let exit = ExitNode::new(switch, "latchet0", runner.as_ref());
+            let control = ControlSync::start(
+                ControlState {
+                    routes: Vec::new(),
+                    map_routes: Vec::new(),
+                    exit,
+                    runner: Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                    device: String::from("latchet0"),
+                    guard,
+                    names,
+                    last_map: None,
+                    ipv6_withdrawn: false,
+                },
+                None,
+            )
+            .await;
+
+            control.update_map(map_with_cidrs(&[(Ipv4Addr::new(10, 1, 0, 0), 24)]));
+            tokio::time::timeout(Duration::from_secs(2), runner.wait_entered())
+                .await
+                .expect("first pass entered");
+
+            // Queue three newer netmaps while pass #1 is blocked.
+            control.update_map(map_with_cidrs(&[(Ipv4Addr::new(10, 2, 0, 0), 24)]));
+            control.update_map(map_with_cidrs(&[(Ipv4Addr::new(10, 3, 0, 0), 24)]));
+            control.update_map(map_with_cidrs(&[(Ipv4Addr::new(10, 4, 0, 0), 24)]));
+
+            runner.release();
+
+            // Wait until the newest route appears in the recorded commands.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let seen = runner
+                    .commands()
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg.contains("10.4.0.0/24")));
+                if seen {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for coalesced route 10.4.0.0/24"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            control.shutdown().await;
+
+            let commands = runner.commands();
+            let has_cidr = |cidr: &str| {
+                commands
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg.contains(cidr)))
+            };
+            assert!(has_cidr("10.1.0.0/24"), "initial route should run");
+            assert!(
+                !has_cidr("10.2.0.0/24"),
+                "intermediate netmap 10.2.0.0/24 should have coalesced"
+            );
+            assert!(
+                !has_cidr("10.3.0.0/24"),
+                "intermediate netmap 10.3.0.0/24 should have coalesced"
+            );
+            assert!(has_cidr("10.4.0.0/24"), "latest netmap should reconcile");
+            assert_eq!(runner.max_concurrent(), 1);
+        }
+
+        /// Toggling `ExitSwitch::set` on a running bridge must still wake the
+        /// background reconciler and report the updated `ExitOutcome`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn exit_switch_set_observes_updated_outcome() {
+            let guard = TunGuard::bare_for_test();
+            let block = guard.block();
+            let names = Arc::new(LocalNames::new(
+                block,
+                guard.seed(),
+                &StateLocation::Memory,
+                false,
+            ));
+            let runner = GateRunner::recording();
+            let switch = Arc::new(ExitSwitch::new(false));
+            let exit = ExitNode::new(Arc::clone(&switch), "latchet0", runner.as_ref());
+            let map = map_with_cidrs(&[(Ipv4Addr::UNSPECIFIED, 0)]);
+            let control = ControlSync::start(
+                ControlState {
+                    routes: Vec::new(),
+                    map_routes: Vec::new(),
+                    exit,
+                    runner: Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                    device: String::from("latchet0"),
+                    guard,
+                    names,
+                    last_map: None,
+                    ipv6_withdrawn: false,
+                },
+                Some(map),
+            )
+            .await;
+
+            tokio::time::timeout(Duration::from_secs(2), switch.set(true, true))
+                .await
+                .expect("switch.set(true) should complete promptly");
+            assert!(switch.outcome().wanted);
+
+            tokio::time::timeout(Duration::from_secs(2), switch.set(false, true))
+                .await
+                .expect("switch.set(false) should complete promptly");
+            assert!(!switch.outcome().wanted);
+            assert!(!switch.outcome().installed);
+
+            control.shutdown().await;
+            assert_eq!(runner.max_concurrent(), 1);
+        }
+
+        /// `SystemBridge::shutdown` must wait for any in-flight blocking pass,
+        /// remove all managed routes and exit rules sequentially, and only
+        /// then signal `ended`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_waits_for_inflight_reconciliation_and_removes_routes() {
+            let guard = TunGuard::bare_for_test();
+            let block = guard.block();
+            let names = Arc::new(LocalNames::new(
+                block,
+                guard.seed(),
+                &StateLocation::Memory,
+                false,
+            ));
+            let responder = Arc::new(Mutex::new(Responder::for_block(
+                block,
+                DEFAULT_MAPPING_CAPACITY,
+                DEFAULT_MAPPING_TTL_MS,
+            )));
+            let runner = GateRunner::blocking_on("10.9.0.0/24");
+            let switch = Arc::new(ExitSwitch::new(false));
+            let exit = ExitNode::new(switch, "latchet0", runner.as_ref());
+            let base_route =
+                RoutePlan::block(block, String::from("latchet0")).expect("block route");
+            let base_cidr = base_route.cidr();
+            let control = ControlSync::start(
+                ControlState {
+                    routes: vec![base_route],
+                    map_routes: Vec::new(),
+                    exit,
+                    runner: Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                    device: String::from("latchet0"),
+                    guard: Arc::clone(&guard),
+                    names: Arc::clone(&names),
+                    last_map: None,
+                    ipv6_withdrawn: false,
+                },
+                None,
+            )
+            .await;
+
+            let current_map = Arc::new(Mutex::new(None));
+            let (event_tx, event_rx) = mpsc::channel(8);
+            let (bridge, _app) = spawn_test_bridge(
+                guard,
+                names,
+                responder,
+                control,
+                Arc::clone(&current_map),
+                event_rx,
+            );
+            let ended = bridge.ended();
+
+            *current_map.lock().expect("map lock") =
+                Some(map_with_cidrs(&[(Ipv4Addr::new(10, 9, 0, 0), 24)]));
+            event_tx
+                .send(NodeEvent::NetmapApplied { version: 1 })
+                .await
+                .expect("send event");
+
+            tokio::time::timeout(Duration::from_secs(2), runner.wait_entered())
+                .await
+                .expect("reconciler entered blocking pass");
+
+            let shutdown_task = tokio::spawn(async move {
+                bridge.shutdown().await;
+            });
+
+            // While the blocking pass is held at the gate, `ended` must stay false.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !*ended.borrow(),
+                "ended must not flip to true while blocking reconciliation is still in flight"
+            );
+
+            runner.release();
+            tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+                .await
+                .expect("shutdown completed")
+                .expect("shutdown task");
+
+            assert!(*ended.borrow(), "ended must be true after shutdown");
+            assert_eq!(
+                runner.max_concurrent(),
+                1,
+                "route/exit commands must never overlap concurrently"
+            );
+
+            let commands = runner.commands();
+            assert!(
+                commands
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg == &base_cidr)),
+                "base block route must be removed on cleanup: {commands:?}"
+            );
+            let route_10_9_count = commands
+                .iter()
+                .filter(|cmd| cmd.iter().any(|arg| arg.contains("10.9.0.0/24")))
+                .count();
+            assert!(
+                route_10_9_count >= 2,
+                "in-flight route 10.9.0.0/24 must be added and then removed on cleanup: {commands:?}"
+            );
+        }
+
+        /// IPv6 withdrawal must disable IPv6 in `LocalNames` immediately on the
+        /// packet loop while removing IPv6 OS routes and the device address off
+        /// the packet loop in `ControlSync`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn withdraw_ipv6_updates_memory_immediately_and_reconciles_off_loop() {
+            let guard = TunGuard::bare_for_test();
+            let block = guard.block();
+            let names = Arc::new(LocalNames::new(
+                block,
+                guard.seed(),
+                &StateLocation::Memory,
+                true,
+            ));
+            let responder = Arc::new(Mutex::new(Responder::for_block(
+                block,
+                DEFAULT_MAPPING_CAPACITY,
+                DEFAULT_MAPPING_TTL_MS,
+            )));
+            let runner = GateRunner::recording();
+            let switch = Arc::new(ExitSwitch::new(false));
+            let exit = ExitNode::new(switch, "latchet0", runner.as_ref());
+            let v6_route = RoutePlan::new_v6(
+                HOST_MAPPING_IPV6_NET,
+                HOST_MAPPING_IPV6_PREFIX,
+                String::from("latchet0"),
+            )
+            .expect("v6 route");
+            let v6_cidr = v6_route.cidr();
+            let map = map_with_cidrs(&[]);
+            let self_ip6 = map.self_node.ip6.to_string();
+            let control = ControlSync::start(
+                ControlState {
+                    routes: vec![v6_route],
+                    map_routes: Vec::new(),
+                    exit,
+                    runner: Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                    device: String::from("latchet0"),
+                    guard: Arc::clone(&guard),
+                    names: Arc::clone(&names),
+                    last_map: None,
+                    ipv6_withdrawn: false,
+                },
+                Some(Arc::clone(&map)),
+            )
+            .await;
+
+            let current_map = Arc::new(Mutex::new(Some(map)));
+            let (_event_tx, event_rx) = mpsc::channel(8);
+            let (bridge, _app) = spawn_test_bridge(
+                Arc::clone(&guard),
+                Arc::clone(&names),
+                responder,
+                control,
+                current_map,
+                event_rx,
+            );
+
+            assert!(names.has_ipv6());
+            guard.trigger_lost6("leaking ipv6");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while names.has_ipv6() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "names did not drop IPv6 promptly"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Wait for background reconciler to remove both the v6 route and address.
+            loop {
+                let commands = runner.commands();
+                let removed_route = commands
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg == &v6_cidr));
+                let removed_addr = commands
+                    .iter()
+                    .any(|cmd| cmd.iter().any(|arg| arg.contains(&self_ip6)));
+                if removed_route && removed_addr {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for background IPv6 removal: {commands:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            bridge.shutdown().await;
+            assert_eq!(runner.max_concurrent(), 1);
+        }
     }
 }
