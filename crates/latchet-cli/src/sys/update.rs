@@ -100,18 +100,31 @@ pub struct Running {
     pub folder: Option<PathBuf>,
 }
 
+/// Why the installer did not start.
+pub enum StartError {
+    /// The downloaded installer is not the one in the signed list.
+    Changed,
+    Failed(String),
+}
+
+impl From<String> for StartError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 /// Starts the shell installer so that it outlives this process and its
 /// terminal. Stopping the node ends an SSH session that runs through it, and
 /// an installer that died with the session would leave the node stopped.
 #[cfg(unix)]
-pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
+pub fn start_installer(installer: &Installer<'_>) -> Result<Running, StartError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
 
     let Installer { base, version, .. } = *installer;
     let script = fetch(&format!("{base}/{version}/{INSTALLER}"))?;
     if crate::release::sha256_hex(script.as_bytes()) != installer.sha256 {
-        return Err(String::from("the installer did not match its checksum"));
+        return Err(StartError::Changed);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -157,14 +170,14 @@ pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
     };
     start().map_err(|error| {
         let _ = std::fs::remove_dir_all(&folder);
-        error.to_string()
+        StartError::Failed(error.to_string())
     })
 }
 
 /// Starts the PowerShell installer in this console. For a system-wide install
 /// it asks for administrator rights itself.
 #[cfg(windows)]
-pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
+pub fn start_installer(installer: &Installer<'_>) -> Result<Running, StartError> {
     let Installer {
         base,
         version,
@@ -209,7 +222,7 @@ pub fn start_installer(installer: &Installer<'_>) -> Result<Running, String> {
             log: None,
             folder: None,
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| StartError::Failed(error.to_string()))
 }
 
 #[cfg(all(test, unix))]

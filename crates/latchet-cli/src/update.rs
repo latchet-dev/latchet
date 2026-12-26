@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::release::{sha256_hex, ReleaseList};
 use crate::sys::uninstall::{self as install, InstallScope};
-use crate::sys::update::{self as sys_update, Running};
+use crate::sys::update::{self as sys_update, Running, StartError};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -169,15 +169,9 @@ fn start_verified_installer(
     let installer = ReleaseList::verified(&list, &signature, version)
         .and_then(|release| release.sha256(sys_update::INSTALLER))
         .ok_or_else(|| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!(
-                    "The signature of Latchet {version} did not verify, so nothing was changed."
-                ),
-            )
-            .with_hint(
-                "Try again later. If it keeps failing, do not install this release another way.",
-            )
+            untrusted(format!(
+                "The signature of Latchet {version} did not verify, so nothing was changed."
+            ))
         })?;
     sys_update::start_installer(&sys_update::Installer {
         base,
@@ -187,7 +181,18 @@ fn start_verified_installer(
         user,
         quiet,
     })
-    .map_err(|reason| download_error(base, &reason))
+    .map_err(|error| match error {
+        StartError::Changed => untrusted(format!(
+            "The installer of Latchet {version} did not match its checksum, so nothing was changed."
+        )),
+        StartError::Failed(reason) => download_error(base, &reason),
+    })
+}
+
+/// A download that is not what the release keys signed.
+fn untrusted(message: String) -> ErrorObject {
+    ErrorObject::new(ErrorCode::IoError, message)
+        .with_hint("Try again later. If it keeps failing, do not install this release another way.")
 }
 
 /// Refuses an update that the installer would turn into something else: a node

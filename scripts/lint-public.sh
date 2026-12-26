@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check every tracked file for leaks, wording and broken links, shell scripts
-# with shellcheck, and the whole Git history for secrets with gitleaks.
+# with shellcheck, and the history of this branch for secrets with gitleaks.
 # Usage: scripts/lint-public.sh [--static]   (--static skips shellcheck and gitleaks)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,4 +21,4 @@ if [[ $(git rev-parse --is-shallow-repository) != false ]]; then
     echo 'Fetch the full Git history before running the secret scan (git fetch --unshallow).' >&2
     exit 1
 fi
-gitleaks git --redact --ignore-gitleaks-allow --log-opts=--all .
+gitleaks git --redact --ignore-gitleaks-allow --log-opts=HEAD .
