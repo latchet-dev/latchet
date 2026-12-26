@@ -450,13 +450,6 @@ impl TunGuard {
         Arc::new(tests::bare_guard())
     }
 
-    #[cfg(test)]
-    pub(crate) fn trigger_lost6(&self, reason: &str) {
-        self.ipv6_off
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.lost6.send_replace(Some(reason.to_owned()));
-    }
-
     fn control_addresses(&self) -> Vec<Ipv4Addr> {
         self.control
             .lock()
