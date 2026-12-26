@@ -2108,7 +2108,7 @@ impl SessionLayer {
 
     /// Open a TCP connection to an external target through an explicit list of
     /// routers in order, using `via_failover` when multiple routers are given.
-    pub async fn dial_tcp_via_routers(
+    pub(crate) async fn dial_tcp_via_routers(
         &self,
         routers: &[NodeId],
         target: ViaTarget,
@@ -2141,7 +2141,7 @@ impl SessionLayer {
 
     /// Open a UDP association to an external target through an explicit list of
     /// routers in order, using `via_failover` when multiple routers are given.
-    pub async fn associate_udp_via_routers(
+    pub(crate) async fn associate_udp_via_routers(
         &self,
         routers: &[NodeId],
         target: ViaTarget,
@@ -2189,7 +2189,7 @@ impl SessionLayer {
     /// explicit list of routers in order, using `via_failover` when multiple
     /// routers are given.
     #[cfg(feature = "routed-icmp")]
-    pub async fn icmp_echo_via_routers(
+    pub(crate) async fn icmp_echo_via_routers(
         &self,
         routers: &[NodeId],
         target: ViaTarget,
@@ -3579,15 +3579,6 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// The routers to try for one routed request, in order.
-    ///
-    /// The named router comes first, then the other routers of each route it
-    /// serves that covers the request, in the route's order. Only routers the
-    /// policy named for such a route are added, and a route is never left for
-    /// a direct connection. Routers that cannot serve now (offline, paused,
-    /// router role off, or failed recently) move behind the others but stay in
-    /// the list: when every router looks down, trying them is still the only
-    /// way to reach the target. `None` for the port means ICMP echo.
     fn order_routers(self: &Arc<Self>, mut order: Vec<NodeId>) -> Vec<NodeId> {
         if order.len() > 1 {
             let map = self.netmap.current();
@@ -3600,6 +3591,15 @@ impl Inner {
         order
     }
 
+    /// The routers to try for one routed request, in order.
+    ///
+    /// The named router comes first, then the other routers of each route it
+    /// serves that covers the request, in the route's order. Only routers the
+    /// policy named for such a route are added, and a route is never left for
+    /// a direct connection. Routers that cannot serve now (offline, paused,
+    /// router role off, or failed recently) move behind the others but stay in
+    /// the list: when every router looks down, trying them is still the only
+    /// way to reach the target. `None` for the port means ICMP echo.
     fn router_order(
         self: &Arc<Self>,
         named: NodeId,
@@ -6784,5 +6784,115 @@ mod tests {
         );
         assert!(pair_layer.router_failed(primary));
         assert!(pair_layer.router_failed(standby));
+    }
+
+    #[tokio::test]
+    async fn via_routers_denies_disallowed_router_and_ports_without_dialing() {
+        #[derive(Debug, Default)]
+        struct CountingTransport {
+            dials: AtomicUsize,
+        }
+
+        impl PeerTransport for CountingTransport {
+            fn connect(
+                &self,
+                _peer: NodeKey,
+            ) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
+                self.dials.fetch_add(1, Ordering::Relaxed);
+                Box::pin(std::future::ready(Err(TransportError::Io(
+                    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "should not dial"),
+                ))))
+            }
+            fn accept(&self) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
+                Box::pin(std::future::pending())
+            }
+            fn path_info(&self, _peer: NodeKey) -> Option<PathInfo> {
+                None
+            }
+            fn update_netmap(&self, _netmap: &Netmap) {}
+            fn close(&self) {}
+            fn wait_idle(&self) -> TransportFuture<'_, ()> {
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        let allowed_router = NodeId::from_bytes([2; 32]);
+        let disallowed_router = NodeId::from_bytes([4; 32]);
+        let net_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+        let make_router = |key: NodeId, name: &str| latchet_proto::netmap::Peer {
+            key,
+            name: NodeName::parse(name).expect("name"),
+            ip6: latchet_proto::names::node_ip6(&net_id, &key),
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            endpoints: Vec::new(),
+            home_relay: None,
+            services: Vec::new(),
+            allow_in: Default::default(),
+            allow_out: Default::default(),
+            lock: None,
+            offers: latchet_proto::netmap::Offers::with_router(true),
+            shared: false,
+        };
+
+        let mut map = Netmap::clone(&valid_map(1));
+        map.peers.push(make_router(allowed_router, "exit-a"));
+        map.peers
+            .push(make_router(disallowed_router, "other-router"));
+        map.self_node.routes_out = Some(vec![RouteOut {
+            name: "exit".to_owned(),
+            via: allowed_router,
+            targets: vec![
+                latchet_proto::routes::RouteTarget::parse("0.0.0.0/0").expect("default cidr")
+            ],
+            ports: latchet_proto::policy::AllowList::parse(vec![
+                latchet_proto::policy::PortSpec::tcp(443),
+                latchet_proto::policy::PortSpec::udp(53),
+                latchet_proto::policy::PortSpec::parse("icmp").expect("icmp"),
+            ])
+            .expect("ports"),
+            standby: Vec::new(),
+        }]);
+
+        let transport = Arc::new(CountingTransport::default());
+        let (_tx, rx) = watch::channel(Arc::new(map));
+        let layer = SessionLayer::with_transport([1; 32], transport.clone(), rx).expect("layer");
+        let target = ViaTarget::Ip(Ipv4Addr::new(1, 1, 1, 1));
+
+        assert!(matches!(
+            layer
+                .dial_tcp_via_routers(&[disallowed_router], target.clone(), 443)
+                .await,
+            Err(SessionError::Denied)
+        ));
+        assert!(matches!(
+            layer
+                .associate_udp_via_routers(&[disallowed_router], target.clone(), 53)
+                .await,
+            Err(SessionError::Denied)
+        ));
+        #[cfg(feature = "routed-icmp")]
+        assert!(matches!(
+            layer
+                .icmp_echo_via_routers(&[disallowed_router], target.clone(), 7, 1, vec![1, 2, 3])
+                .await,
+            Err(SessionError::Denied)
+        ));
+
+        assert!(matches!(
+            layer
+                .dial_tcp_via_routers(&[allowed_router], target.clone(), 80)
+                .await,
+            Err(SessionError::Denied)
+        ));
+        assert!(matches!(
+            layer
+                .associate_udp_via_routers(&[allowed_router], target.clone(), 443)
+                .await,
+            Err(SessionError::Denied)
+        ));
+
+        assert_eq!(transport.dials.load(Ordering::Relaxed), 0);
     }
 }

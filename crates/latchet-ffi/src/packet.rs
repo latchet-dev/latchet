@@ -1396,23 +1396,13 @@ fn hostname_route_routers(
     kind: FlowKind,
 ) -> Option<Vec<ProtoNodeId>> {
     match kind {
-        FlowKind::Tcp(port) => {
-            let primary = route_for_hostname(routes, host, Proto::Tcp, port)?.via;
-            let mut routers = Vec::new();
-            for route in routes
-                .iter()
-                .filter(|r| r.via == primary && route_matches_hostname(r, host, kind))
-            {
-                for router in route.routers() {
-                    if !routers.contains(&router) {
-                        routers.push(router);
-                    }
-                }
-            }
-            Some(routers)
-        }
-        FlowKind::Udp(port) => {
-            let primary = route_for_hostname(routes, host, Proto::Udp, port)?.via;
+        FlowKind::Tcp(port) | FlowKind::Udp(port) => {
+            let proto = match kind {
+                FlowKind::Tcp(_) => Proto::Tcp,
+                FlowKind::Udp(_) => Proto::Udp,
+                FlowKind::Icmp => unreachable!(),
+            };
+            let primary = route_for_hostname(routes, host, proto, port)?.via;
             let mut routers = Vec::new();
             for route in routes
                 .iter()
