@@ -152,9 +152,8 @@ pub fn system_start_command() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        String::from(
-            "sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist",
-        )
+        // `latchet down` leaves the job loaded, and bootstrapping it again fails.
+        String::from("sudo launchctl kickstart system/com.latchet.daemon")
     }
     #[cfg(windows)]
     {
@@ -289,9 +288,7 @@ pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
         if service_installed {
-            return String::from(
-                "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.latchet.agent.plist",
-            );
+            return String::from("launchctl kickstart gui/$(id -u)/com.latchet.agent");
         }
         format!("latchet up --state-dir {}", state_dir.display())
     }
