@@ -8,7 +8,7 @@
 //! and feeds it in an order the fuzz bytes choose, so both rejection and
 //! completion run.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use latchet_core::netmap_view::{MapView, ViewOutcome};
@@ -117,9 +117,13 @@ fuzz_target!(|data: &[u8]| {
     // Phase 2: a real map event, split the way the server splits it and reordered
     // by the fuzz bytes.
     if data.len() >= 2 {
-        let version = 11;
-        static MAP_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
-        let payload = MAP_PAYLOAD.get_or_init(|| map_event_payload(self_id, version));
+        const VERSION: u64 = 11;
+        static MAP_PAYLOAD: LazyLock<Vec<u8>> = LazyLock::new(|| {
+            let self_id = NodeId::from_slice(&[1u8; 32]).expect("self id");
+            map_event_payload(self_id, VERSION)
+        });
+        let version = VERSION;
+        let payload = &*MAP_PAYLOAD;
         let count = 1 + usize::from(data[0]) % 8;
         let mut parts = split(version, payload, count);
         let total = parts.len();
@@ -158,18 +162,18 @@ fuzz_target!(|data: &[u8]| {
     // incremental map exactly like a whole one. The view starts on the base the
     // delta names.
     if data.len() >= 3 {
-        let delta = NetmapDelta {
-            base: 7,
-            version: 8,
-            upsert: Vec::new(),
-            remove: Vec::new(),
-        };
-        static DELTA_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
-        let payload = DELTA_PAYLOAD.get_or_init(|| {
+        static DELTA_PAYLOAD: LazyLock<Vec<u8>> = LazyLock::new(|| {
+            let delta = NetmapDelta {
+                base: 7,
+                version: 8,
+                upsert: Vec::new(),
+                remove: Vec::new(),
+            };
             PushEvent::Delta(Box::new(delta))
                 .encode()
                 .expect("the delta event encodes")
         });
+        let payload = &*DELTA_PAYLOAD;
         let mut view = MapView::new(self_id);
         // The base the delta names is the empty map at its version.
         let Ok(ServerMessage::Event(PushEvent::Netmap(base))) =
@@ -193,12 +197,12 @@ fuzz_target!(|data: &[u8]| {
     // The part payload bound is what makes one part fit a control frame. It does
     // not depend on the input and costs a 700 kB encode and decode, so it runs
     // once per process instead of once per input.
-    static BOUND_CHECKED: OnceLock<()> = OnceLock::new();
-    BOUND_CHECKED.get_or_init(|| {
+    static BOUND_CHECKED: LazyLock<()> = LazyLock::new(|| {
         let bytes = vec![0u8; MAX_NETMAP_PART_PAYLOAD];
         let largest = NetmapPart::new(1, 0, 1, &bytes);
         assert!(largest.validate().is_ok());
         assert!(largest.data.len() < MAX_CONTROL_FRAME);
         assert!(b64::decode(&largest.data, MAX_NETMAP_PART_PAYLOAD).is_ok());
     });
+    LazyLock::force(&BOUND_CHECKED);
 });
