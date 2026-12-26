@@ -1312,16 +1312,21 @@ async fn run(
                         }
                     }
                 }
-                match server.reap_async().await {
-                    Ok(0) => {}
-                    Ok(changes) => info!(changes, "reaped nodes"),
-                    Err(error) => warn!(code = %error.code, "reaping failed"),
+                let reap_server = Arc::clone(&server);
+                match tokio::task::spawn_blocking(move || reap_server.reap()).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(changes)) => info!(changes, "reaped nodes"),
+                    Ok(Err(error)) => warn!(code = %error.code, "reaping failed"),
+                    Err(error) => warn!(%error, "reaping task failed"),
                 }
             }
             _ = peer_refresh.tick() => server.reconcile_peer_relays(true),
             _ = ticket_refresh.tick() => {
-                if let Err(error) = server.refresh_maps_async().await {
-                    warn!(code = %error.code, "relay ticket refresh failed");
+                let refresh_server = Arc::clone(&server);
+                match tokio::task::spawn_blocking(move || refresh_server.refresh_maps()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!(code = %error.code, "relay ticket refresh failed"),
+                    Err(error) => warn!(%error, "relay ticket refresh task failed"),
                 }
             }
             _ = interrupt.recv() => {

@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -1151,36 +1151,12 @@ impl Drop for CommittedRegistration {
     }
 }
 
-struct DurableOutcome {
-    value: Box<dyn std::any::Any + Send>,
-    changed: bool,
-    bump_maps: bool,
-    force_full: bool,
-}
-
-type DurableAction =
-    Box<dyn FnOnce(&Server, &mut ServerState) -> Result<DurableOutcome, ErrorObject> + Send>;
-type DurableReply = oneshot::Sender<Result<Box<dyn std::any::Any + Send>, ErrorObject>>;
-type DurableReplyRx = oneshot::Receiver<Result<Box<dyn std::any::Any + Send>, ErrorObject>>;
-
-struct PendingDurable {
-    action: DurableAction,
-    reply: DurableReply,
-}
-
-#[derive(Default)]
-struct RegistrationQueue {
-    closed: bool,
-    pending: Vec<(Registration, RegistrationReply)>,
-    durable: Vec<PendingDurable>,
-}
-
-/// Runtime-only in-memory update recorded while a durable commit is writing to disk,
-/// so publishing the committed candidate never drops concurrent batched mutations.
+/// Runtime state mutations that can run while a durable commit releases
+/// `Server::state` during disk I/O and are replayed when the candidate publishes.
 enum BatchedOp {
     SetEndpoints {
         node_id: NodeId,
-        candidates: Vec<Endpoint>,
+        endpoints: Vec<Endpoint>,
         home_relay: Option<RelayId>,
         now: u64,
     },
@@ -1214,33 +1190,33 @@ enum BatchedOp {
     },
 }
 
-thread_local! {
-    /// Set on `spawn_blocking` threads that dispatch blocking admin or timer work,
-    /// allowing synchronous durable mutations to wait on the group-commit worker
-    /// without blocking a Tokio runtime worker thread.
-    static IN_BLOCKING_DISPATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Disarms `durable_in_flight` and clears any recorded batched operations if a
+/// durable commit returns early or panics before publishing.
+struct InFlightGuard<'a> {
+    server: &'a Server,
+    active: bool,
 }
 
-/// Runs `f` on the current blocking thread with permission to wait on the
-/// background group-commit persistence worker.
-pub(crate) fn run_blocking_dispatch<R>(f: impl FnOnce() -> R) -> R {
-    struct Guard(bool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            IN_BLOCKING_DISPATCH.with(|flag| flag.set(self.0));
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _state = self.server.lock();
+            self.server
+                .durable_in_flight
+                .store(false, Ordering::Release);
+            self.server
+                .in_flight_batched
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         }
     }
-    let previous = IN_BLOCKING_DISPATCH.with(|flag| flag.replace(true));
-    let _guard = Guard(previous);
-    f()
 }
 
-struct PersistenceRunningGuard(Arc<Server>);
-
-impl Drop for PersistenceRunningGuard {
-    fn drop(&mut self) {
-        self.0.persistence_running.store(false, Ordering::Release);
-    }
+#[derive(Default)]
+struct RegistrationQueue {
+    closed: bool,
+    pending: Vec<(Registration, RegistrationReply)>,
 }
 
 /// The running control plane.
@@ -1269,19 +1245,18 @@ pub struct Server {
     #[cfg(test)]
     compile_threshold_nanos: AtomicU64,
     registrations: Mutex<RegistrationQueue>,
-    /// Wakes the writer as soon as a registration or durable mutation is queued;
-    /// the one-second tick is a fallback, not the latency of every commit.
+    /// Wakes the writer as soon as a registration is queued; the one-second
+    /// tick is a fallback, not the latency of every join.
     registration_wake: tokio::sync::Notify,
-    /// Whether the background persistence task is currently running.
-    persistence_running: std::sync::atomic::AtomicBool,
-    /// Serialises durable commit batches, `flush_dirty`, `flush`, and backups so
-    /// only one durable state snapshot is in flight at a time.
+    /// Serialises every durable commit (check, write, publish and approval-log
+    /// append) so `state` can be released during disk I/O without racing two
+    /// durable writers or interleaving policy commits with approval-log entries.
     commit_gate: Mutex<()>,
-    /// True while a durable commit has cloned `ServerState` and is writing to disk.
-    durable_in_flight: std::sync::atomic::AtomicBool,
-    /// Batched in-memory updates that arrived while a durable commit was writing;
-    /// only ever locked while holding `self.state`.
-    in_flight_batched: Mutex<Option<Vec<BatchedOp>>>,
+    /// True while a durable commit has cloned `state` and released the lock for
+    /// validation and disk I/O; batched updates record themselves for replay.
+    durable_in_flight: AtomicBool,
+    /// Batched runtime mutations recorded under `state` while `durable_in_flight`.
+    in_flight_batched: Mutex<Vec<BatchedOp>>,
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
@@ -1300,6 +1275,10 @@ pub struct Server {
     /// Test-only switch that makes the next state write fail.
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
+    /// Test-only callback invoked inside `write_state` before writing to disk.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_write_state: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The verifiable approval log of this data directory.
     audit: Mutex<crate::audit::AuditLog>,
     /// Reused buffer for encoding the state file.
@@ -1497,10 +1476,9 @@ impl Server {
             compile_threshold_nanos: AtomicU64::new(POLICY_COMPILE_THRESHOLD.as_nanos() as u64),
             registrations: Mutex::default(),
             registration_wake: tokio::sync::Notify::new(),
-            persistence_running: std::sync::atomic::AtomicBool::new(false),
             commit_gate: Mutex::new(()),
-            durable_in_flight: std::sync::atomic::AtomicBool::new(false),
-            in_flight_batched: Mutex::new(None),
+            durable_in_flight: AtomicBool::new(false),
+            in_flight_batched: Mutex::new(Vec::new()),
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1510,6 +1488,8 @@ impl Server {
             candidate_clones: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_write_state: Mutex::new(None),
             persist_buffer: Mutex::new(Vec::new()),
             netmap_snapshot: Mutex::new(None),
             snapshot_gate: Mutex::new(()),
@@ -1541,10 +1521,11 @@ impl Server {
                 .reap_locked(&mut guard, now)
                 .map_err(|error| StartupError::Corrupt(error.message))?;
             server.publish_node_counts(&guard);
+            drop(guard);
+            server
+                .flush()
+                .map_err(|error| StartupError::Corrupt(error.message))?;
         }
-        server
-            .flush()
-            .map_err(|error| StartupError::Corrupt(error.message))?;
         Ok(server)
     }
 
@@ -1599,7 +1580,7 @@ impl Server {
         })?;
         let next_id = next.node_id();
         self.keys.set_next(next, at);
-        self.update_durable(true, |_, _| Ok(()))?;
+        self.update(true, true, |_| Ok(()))?;
         Ok(serde_json::json!({
             "next_server_key": next_id.to_hex(),
             "switch_at": at,
@@ -1656,28 +1637,210 @@ impl Server {
         guard
     }
 
+    fn lock_commit_gate(&self) -> MutexGuard<'_, ()> {
+        self.commit_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records a batched runtime update while `Server::state` is held so an
+    /// in-flight durable commit replays it before publishing.
     fn record_batched_op(&self, op: BatchedOp) {
         if self.durable_in_flight.load(Ordering::Acquire) {
-            if let Some(ops) = self
-                .in_flight_batched
+            self.in_flight_batched
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_mut()
-            {
-                ops.push(op);
-            }
+                .push(op);
         }
     }
 
-    fn can_wait_for_persistence_worker(&self) -> bool {
-        if !self.persistence_running.load(Ordering::Acquire) {
-            return false;
+    /// Clones `Server::state` under the state lock and arms batched-op recording
+    /// so validation and disk I/O can run without holding `Server::state`.
+    fn begin_durable_commit(&self) -> (ServerState, u64, InFlightGuard<'_>) {
+        let guard = self.lock();
+        #[cfg(test)]
+        self.candidate_clones.fetch_add(1, Ordering::Relaxed);
+        let base_generation = self.write_generation.load(Ordering::Acquire);
+        let candidate = guard.clone();
+        self.in_flight_batched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.durable_in_flight.store(true, Ordering::Release);
+        drop(guard);
+        (
+            candidate,
+            base_generation,
+            InFlightGuard {
+                server: self,
+                active: true,
+            },
+        )
+    }
+
+    /// Publishes a persisted candidate into `Server::state`, preserving
+    /// concurrent `events` and replaying any batched updates recorded during I/O.
+    fn finish_durable_commit(
+        &self,
+        mut candidate: ServerState,
+        mut in_flight: InFlightGuard<'_>,
+        bump_maps: bool,
+        force_full: bool,
+    ) {
+        let mut state = self.lock();
+        in_flight.active = false;
+        self.durable_in_flight.store(false, Ordering::Release);
+        let ops = std::mem::take(
+            &mut *self
+                .in_flight_batched
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        candidate.events = std::mem::take(&mut state.events);
+        let (ops_changed_nodes, ops_bumped_maps) = Self::replay_batched_ops(&mut candidate, ops);
+        let min_version = if bump_maps {
+            state.netmap_version.saturating_add(1)
+        } else {
+            state.netmap_version
+        };
+        if candidate.netmap_version < min_version {
+            candidate.netmap_version = min_version;
         }
-        // Only block-wait for the Tokio persistence task from a non-Tokio thread
-        // or an explicit `spawn_blocking` dispatch thread so a single-threaded
-        // Tokio worker never deadlocks waiting for its own spawned task.
-        IN_BLOCKING_DISPATCH.with(|flag| flag.get())
-            || tokio::runtime::Handle::try_current().is_err()
+        if force_full {
+            self.force_full
+                .fetch_max(candidate.netmap_version, Ordering::Relaxed);
+        }
+        self.mark_changed();
+        *state = candidate;
+        if bump_maps || ops_changed_nodes {
+            self.publish_node_counts(&state);
+        }
+        if bump_maps || ops_bumped_maps {
+            self.publish_netmap_version(&state);
+        }
+    }
+
+    fn replay_batched_ops(candidate: &mut ServerState, ops: Vec<BatchedOp>) -> (bool, bool) {
+        let mut changed_nodes = false;
+        let mut bumped_maps = false;
+        for op in ops {
+            match op {
+                BatchedOp::SetEndpoints {
+                    node_id,
+                    endpoints,
+                    home_relay,
+                    now,
+                } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        node.endpoints = endpoints;
+                        node.home_relay =
+                            home_relay.filter(|id| candidate.relays.iter().any(|r| &r.id == id));
+                        node.last_seen = node.last_seen.max(now);
+                        bumped_maps = true;
+                    }
+                }
+                BatchedOp::SetServices {
+                    node_id,
+                    services,
+                    offers,
+                    now,
+                } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        node.services = services;
+                        node.offers = offers;
+                        node.last_seen = node.last_seen.max(now);
+                        bumped_maps = true;
+                    }
+                }
+                BatchedOp::Touch { node_id, now } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        let was_online = node.online;
+                        let was_paused = node.paused;
+                        node.last_seen = node.last_seen.max(now);
+                        node.online = true;
+                        node.paused = false;
+                        node.offline_since = None;
+                        if !was_online || was_paused {
+                            changed_nodes = true;
+                        }
+                        if was_paused {
+                            bumped_maps = true;
+                        }
+                    }
+                }
+                BatchedOp::Pause { node_id, now } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        node.paused = true;
+                        node.online = false;
+                        node.offline_since = None;
+                        node.endpoints.clear();
+                        node.home_relay = None;
+                        node.last_seen = node.last_seen.max(now);
+                        changed_nodes = true;
+                        bumped_maps = true;
+                    }
+                }
+                BatchedOp::Offline { node_id, now } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        if node.online && !node.paused {
+                            node.online = false;
+                            node.offline_since = Some(now);
+                            changed_nodes = true;
+                            bumped_maps = true;
+                        }
+                    }
+                }
+                BatchedOp::SetNodePeerRelay { node_id, excluded } => {
+                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) {
+                        node.peer_relay_excluded = excluded;
+                        bumped_maps = true;
+                    }
+                }
+                BatchedOp::SetNetworkPeerRelay { enabled } => {
+                    candidate.config.peer_relay_enabled = enabled;
+                    bumped_maps = true;
+                }
+                BatchedOp::SetLastRunAddress { address } => {
+                    candidate.config.last_run_address = address;
+                }
+            }
+        }
+        (changed_nodes, bumped_maps)
+    }
+
+    /// Runs a durable mutation under the caller's `commit_gate`, releasing
+    /// `Server::state` during validation, JSON encoding and disk writes.
+    fn commit_durable_if<T>(
+        &self,
+        _commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        let (mut candidate, base_generation, in_flight) = self.begin_durable_commit();
+        let (result, should_commit) = change(&mut candidate)?;
+        if !should_commit {
+            return Ok(result);
+        }
+        if bump_maps {
+            candidate.netmap_version = candidate.netmap_version.saturating_add(1);
+        }
+        let bytes = self.encode_state(&candidate)?;
+        self.write_state(base_generation + 1, &bytes)?;
+        self.finish_durable_commit(candidate, in_flight, bump_maps, force_full);
+        Ok(result)
+    }
+
+    fn commit_durable<T>(
+        &self,
+        commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        self.commit_durable_if(commit, bump_maps, force_full, |state| {
+            Ok((change(state)?, true))
+        })
     }
 
     /// Applies one change, optionally persists it and bumps the map generation.
@@ -1688,9 +1851,8 @@ impl Server {
         change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
     ) -> Result<T, ErrorObject> {
         if persist {
-            return self.commit_durable_direct(bump_maps, false, |_, state| {
-                change(state).map(|value| (value, true))
-            });
+            let commit = self.lock_commit_gate();
+            return self.commit_durable(&commit, bump_maps, false, change);
         }
         let mut guard = self.lock();
         let result = change(&mut guard)?;
@@ -1702,286 +1864,25 @@ impl Server {
         Ok(result)
     }
 
-    /// Applies one durable change, routing through the group-commit persistence
-    /// worker when running on a thread that may wait for it, or committing
-    /// directly without holding `self.state` across disk I/O otherwise.
-    pub(crate) fn update_durable<T: Send + 'static>(
+    /// Publishes a candidate only after its generation has reached disk.
+    fn commit_candidate(
         &self,
+        state: &mut ServerState,
+        mut candidate: ServerState,
         bump_maps: bool,
-        change: impl FnOnce(&Server, &mut ServerState) -> Result<T, ErrorObject> + Send + 'static,
-    ) -> Result<T, ErrorObject> {
-        self.commit_durable_sync(move |server, state| {
-            let value = change(server, state)?;
-            Ok(DurableOutcome {
-                value: Box::new(value),
-                changed: true,
-                bump_maps,
-                force_full: false,
-            })
-        })
-    }
-
-    /// Applies one durable change asynchronously via the group-commit
-    /// persistence worker, avoiding blocking disk I/O on Tokio worker threads.
-    pub(crate) async fn update_durable_async<T: Send + 'static>(
-        &self,
-        bump_maps: bool,
-        change: impl FnOnce(&Server, &mut ServerState) -> Result<T, ErrorObject> + Send + 'static,
-    ) -> Result<T, ErrorObject> {
-        self.commit_durable_async(move |server, state| {
-            let value = change(server, state)?;
-            Ok(DurableOutcome {
-                value: Box::new(value),
-                changed: true,
-                bump_maps,
-                force_full: false,
-            })
-        })
-        .await
-    }
-
-    fn commit_durable_sync<T: Send + 'static>(
-        &self,
-        action: impl FnOnce(&Server, &mut ServerState) -> Result<DurableOutcome, ErrorObject>
-            + Send
-            + 'static,
-    ) -> Result<T, ErrorObject> {
-        if self.can_wait_for_persistence_worker() {
-            let receiver = self.enqueue_durable(Box::new(action))?;
-            let boxed = receiver
-                .blocking_recv()
-                .map_err(|_| registration_unavailable())??;
-            return Ok(*boxed.downcast::<T>().expect("durable result type"));
-        }
-        let (reply, mut result) = oneshot::channel();
-        self.commit_batch(
-            Vec::new(),
-            vec![PendingDurable {
-                action: Box::new(action),
-                reply,
-            }],
-        )?;
-        let boxed = result.try_recv().expect("durable commit completed")?;
-        Ok(*boxed.downcast::<T>().expect("durable result type"))
-    }
-
-    async fn commit_durable_async<T: Send + 'static>(
-        &self,
-        action: impl FnOnce(&Server, &mut ServerState) -> Result<DurableOutcome, ErrorObject>
-            + Send
-            + 'static,
-    ) -> Result<T, ErrorObject> {
-        if self.persistence_running.load(Ordering::Acquire) {
-            let receiver = self.enqueue_durable(Box::new(action))?;
-            let boxed = receiver.await.map_err(|_| registration_unavailable())??;
-            return Ok(*boxed.downcast::<T>().expect("durable result type"));
-        }
-        if let Some(server) = self.self_ref.upgrade() {
-            let boxed = tokio::task::spawn_blocking(move || {
-                let (reply, mut result) = oneshot::channel();
-                server.commit_batch(
-                    Vec::new(),
-                    vec![PendingDurable {
-                        action: Box::new(action),
-                        reply,
-                    }],
-                )?;
-                result.try_recv().expect("durable commit completed")
-            })
-            .await
-            .map_err(|_| registration_unavailable())??;
-            return Ok(*boxed.downcast::<T>().expect("durable result type"));
-        }
-        let (reply, mut result) = oneshot::channel();
-        self.commit_batch(
-            Vec::new(),
-            vec![PendingDurable {
-                action: Box::new(action),
-                reply,
-            }],
-        )?;
-        let boxed = result.try_recv().expect("durable commit completed")?;
-        Ok(*boxed.downcast::<T>().expect("durable result type"))
-    }
-
-    fn commit_durable_direct<T>(
-        &self,
-        bump_maps: bool,
-        force_full: bool,
-        change: impl FnOnce(&Server, &mut ServerState) -> Result<(T, bool), ErrorObject>,
-    ) -> Result<T, ErrorObject> {
-        let _commit = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (mut candidate, base_netmap_version, base_generation) = {
-            let guard = self.lock();
-            #[cfg(test)]
-            self.candidate_clones.fetch_add(1, Ordering::Relaxed);
-            let snapshot = guard.clone();
-            let base_netmap_version = guard.netmap_version;
-            let base_generation = self.write_generation.load(Ordering::Acquire);
-            self.arm_batched_journal();
-            (snapshot, base_netmap_version, base_generation)
-        };
-        let outcome = change(self, &mut candidate);
-        let (result, changed) = match outcome {
-            Ok(ok) => ok,
-            Err(error) => {
-                self.discard_batched_journal();
-                return Err(error);
-            }
-        };
-        if !changed {
-            self.discard_batched_journal();
-            return Ok(result);
-        }
+    ) -> Result<(), ErrorObject> {
         if bump_maps {
             candidate.netmap_version = candidate.netmap_version.saturating_add(1);
         }
-        let commit_generation =
-            base_generation.max(self.persisted_generation.load(Ordering::Acquire)) + 1;
-        let bytes = match self.encode_state(&candidate) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.discard_batched_journal();
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.write_state(commit_generation, &bytes) {
-            self.discard_batched_journal();
-            return Err(error);
-        }
-        let live = self
-            .live_connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut state = self.lock();
-        let batched_ops = self.take_batched_journal();
-        candidate.events = std::mem::take(&mut state.events);
-        Self::replay_batched_ops(&mut candidate, &batched_ops, &live);
-        candidate.netmap_version = if bump_maps {
-            state
-                .netmap_version
-                .max(base_netmap_version)
-                .saturating_add(1)
-        } else {
-            state.netmap_version.max(candidate.netmap_version)
-        };
-        if force_full {
-            self.force_full
-                .fetch_max(candidate.netmap_version, Ordering::Relaxed);
-        }
+        let generation = self.write_generation.load(Ordering::Acquire) + 1;
+        self.persist(&candidate, generation)?;
         self.mark_changed();
         *state = candidate;
-        if bump_maps || !batched_ops.is_empty() {
-            self.publish_node_counts(&state);
-            self.publish_netmap_version(&state);
+        if bump_maps {
+            self.publish_node_counts(state);
+            self.publish_netmap_version(state);
         }
-        Ok(result)
-    }
-
-    fn arm_batched_journal(&self) {
-        *self
-            .in_flight_batched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
-        self.durable_in_flight.store(true, Ordering::Release);
-    }
-
-    fn take_batched_journal(&self) -> Vec<BatchedOp> {
-        self.durable_in_flight.store(false, Ordering::Release);
-        self.in_flight_batched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .unwrap_or_default()
-    }
-
-    fn discard_batched_journal(&self) {
-        let _guard = self.lock();
-        let _ = self.take_batched_journal();
-    }
-
-    fn replay_batched_ops(
-        candidate: &mut ServerState,
-        ops: &[BatchedOp],
-        live: &HashMap<NodeId, u32>,
-    ) {
-        for op in ops {
-            match op {
-                BatchedOp::SetEndpoints {
-                    node_id,
-                    candidates,
-                    home_relay,
-                    now,
-                } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        let valid_relay = home_relay.as_ref().and_then(|relay| {
-                            candidate
-                                .relays
-                                .iter()
-                                .any(|entry| &entry.id == relay)
-                                .then(|| relay.clone())
-                        });
-                        node.endpoints = candidates.clone();
-                        node.home_relay = valid_relay;
-                        node.last_seen = node.last_seen.max(*now);
-                    }
-                }
-                BatchedOp::SetServices {
-                    node_id,
-                    services,
-                    offers,
-                    now,
-                } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        node.services = services.clone();
-                        node.offers = offers.clone();
-                        node.last_seen = node.last_seen.max(*now);
-                    }
-                }
-                BatchedOp::Touch { node_id, now } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        node.last_seen = node.last_seen.max(*now);
-                        node.online = true;
-                        node.paused = false;
-                        node.offline_since = None;
-                    }
-                }
-                BatchedOp::Pause { node_id, now } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        node.paused = true;
-                        node.online = false;
-                        node.offline_since = None;
-                        node.endpoints.clear();
-                        node.home_relay = None;
-                        node.last_seen = node.last_seen.max(*now);
-                    }
-                }
-                BatchedOp::Offline { node_id, now } => {
-                    if live.get(node_id).copied().unwrap_or(0) == 0 {
-                        if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                            if node.online && !node.paused {
-                                node.online = false;
-                                node.offline_since = Some(*now);
-                            }
-                        }
-                    }
-                }
-                BatchedOp::SetNodePeerRelay { node_id, excluded } => {
-                    if let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == *node_id) {
-                        node.peer_relay_excluded = *excluded;
-                    }
-                }
-                BatchedOp::SetNetworkPeerRelay { enabled } => {
-                    candidate.config.peer_relay_enabled = *enabled;
-                }
-                BatchedOp::SetLastRunAddress { address } => {
-                    candidate.config.last_run_address = address.clone();
-                }
-            }
-        }
+        Ok(())
     }
 
     fn update_batched<T>(
@@ -1999,11 +1900,8 @@ impl Server {
 
     /// Writes runtime changes not already included in a committed generation.
     pub fn flush_dirty(&self) -> Result<(), ErrorObject> {
-        let _commit = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (generation, snapshot) = {
+        let _commit = self.lock_commit_gate();
+        let (generation, candidate) = {
             let guard = self.lock();
             let generation = self.write_generation.load(Ordering::Acquire);
             if generation <= self.persisted_generation.load(Ordering::Acquire) {
@@ -2011,7 +1909,7 @@ impl Server {
             }
             (generation, guard.clone())
         };
-        let bytes = self.encode_state(&snapshot)?;
+        let bytes = self.encode_state(&candidate)?;
         let result = self.write_state(generation, &bytes);
         if result.is_err() {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
@@ -2024,9 +1922,7 @@ impl Server {
     /// Runs the flusher until the task is aborted.
     pub fn start_persistence(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let server = Arc::clone(self);
-        server.persistence_running.store(true, Ordering::Release);
         tokio::spawn(async move {
-            let _running = PersistenceRunningGuard(Arc::clone(&server));
             let mut ticks = tokio::time::interval_at(
                 tokio::time::Instant::now() + DIRTY_FLUSH_INTERVAL,
                 DIRTY_FLUSH_INTERVAL,
@@ -2048,7 +1944,7 @@ impl Server {
         })
     }
 
-    /// Encodes the state without holding the state lock.
+    /// Encodes the state under the caller's lock.
     fn encode_state(&self, state: &ServerState) -> Result<Vec<u8>, ErrorObject> {
         let mut bytes = self.persist_buffer.lock().expect("persist buffer");
         bytes.clear();
@@ -2064,14 +1960,24 @@ impl Server {
     /// Writes encoded state atomically, skipping an older snapshot.
     fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), ErrorObject> {
         #[cfg(test)]
-        if self
-            .fail_next_write
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Err(ErrorObject::new(
-                ErrorCode::IoError,
-                "a test made this write fail".to_owned(),
-            ));
+            let hook = self
+                .on_write_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self
+                .fail_next_write
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::IoError,
+                    "a test made this write fail".to_owned(),
+                ));
+            }
         }
         let _gate = self.write_gate.lock().expect("write gate");
         if generation
@@ -2092,18 +1998,26 @@ impl Server {
         Ok(())
     }
 
+    /// Writes the state file atomically.
+    fn persist(&self, state: &ServerState, generation: u64) -> Result<(), ErrorObject> {
+        let bytes = self.encode_state(state)?;
+        self.write_state(generation, &bytes)
+    }
+
+    fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
+        let (generation, candidate) = {
+            let guard = self.lock();
+            let generation = self.mark_changed();
+            (generation, guard.clone())
+        };
+        let bytes = self.encode_state(&candidate)?;
+        self.write_state(generation, &bytes)
+    }
+
     /// Flushes the state file on shutdown.
     pub fn flush(&self) -> Result<(), ErrorObject> {
-        let _commit = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (generation, snapshot) = {
-            let guard = self.lock();
-            (self.mark_changed(), guard.clone())
-        };
-        let bytes = self.encode_state(&snapshot)?;
-        self.write_state(generation, &bytes)
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)
     }
 
     /// Records this run's control address in the state.
@@ -2825,67 +2739,44 @@ impl Server {
         Ok(result)
     }
 
-    fn enqueue_durable(&self, action: DurableAction) -> Result<DurableReplyRx, ErrorObject> {
-        let mut queue = self.registrations.lock().expect("registration queue");
-        if queue.closed {
-            return Err(registration_unavailable());
-        }
-        let (reply, result) = oneshot::channel();
-        queue.durable.push(PendingDurable { action, reply });
-        drop(queue);
-        self.registration_wake.notify_one();
-        Ok(result)
-    }
-
-    /// Discards registrations and durable mutations that the writer has not yet taken.
+    /// Discards registrations that the writer has not yet taken.
     pub fn stop_registrations(&self) {
-        let (pending, durable) = {
+        let pending = {
             let mut queue = self.registrations.lock().expect("registration queue");
             queue.closed = true;
-            (
-                std::mem::take(&mut queue.pending),
-                std::mem::take(&mut queue.durable),
-            )
+            std::mem::take(&mut queue.pending)
         };
         for (_, reply) in pending {
             let _ = reply.send(Err(registration_unavailable()));
-        }
-        for item in durable {
-            let _ = item.reply.send(Err(registration_unavailable()));
         }
     }
 
     fn persistence_tick(&self) {
         let started = std::time::Instant::now();
-        let (pending, durable) = {
+        let pending = {
             let mut queue = self.registrations.lock().expect("registration queue");
-            (
-                std::mem::take(&mut queue.pending),
-                std::mem::take(&mut queue.durable),
-            )
+            std::mem::take(&mut queue.pending)
         };
-        let reg_count = pending.len();
-        let durable_count = durable.len();
-        let committed = self.commit_batch(pending, durable);
+        let count = pending.len();
+        let committed = self.commit_registrations(pending);
         let committed_at = started.elapsed();
         let flushed = if committed.is_ok() {
             self.flush_dirty()
         } else {
             Ok(())
         };
-        if reg_count > 0 || durable_count > 0 {
+        if count > 0 {
             tracing::debug!(
-                registrations = reg_count,
-                durable = durable_count,
+                count,
                 commit_ms = committed_at.as_secs_f64() * 1000.0,
                 total_ms = started.elapsed().as_secs_f64() * 1000.0,
-                "persistence batch"
+                "registration batch"
             );
         }
         match (committed, flushed) {
             (Err(error), _) => {
                 self.write_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%error, "the persistence batch could not be committed");
+                tracing::warn!(%error, "the registration batch could not be committed");
             }
             (Ok(()), Err(error)) => {
                 tracing::warn!(%error, "the state file could not be written");
@@ -2896,147 +2787,58 @@ impl Server {
 
     fn commit_registrations(
         &self,
-        pending: Vec<(Registration, RegistrationReply)>,
+        mut pending: Vec<(Registration, RegistrationReply)>,
     ) -> Result<(), ErrorObject> {
-        self.commit_batch(pending, Vec::new())
-    }
-
-    fn commit_batch(
-        &self,
-        mut pending_regs: Vec<(Registration, RegistrationReply)>,
-        mut pending_durable: Vec<PendingDurable>,
-    ) -> Result<(), ErrorObject> {
-        pending_regs.retain(|(_, reply)| !reply.is_closed());
-        pending_durable.retain(|item| !item.reply.is_closed());
-        if pending_regs.is_empty() && pending_durable.is_empty() {
+        if pending.is_empty() {
             return Ok(());
         }
-        let _commit = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // Phase 1: Clone state under `self.state` and arm the batched-op journal,
-        // then release `self.state` before staging, encoding, and disk I/O.
-        let (mut candidate, base_netmap_version, base_generation) = {
-            let guard = self.lock();
-            #[cfg(test)]
-            self.candidate_clones.fetch_add(1, Ordering::Relaxed);
-            let snapshot = guard.clone();
-            let base_netmap_version = guard.netmap_version;
-            let base_generation = self.write_generation.load(Ordering::Acquire);
-            self.arm_batched_journal();
-            (snapshot, base_netmap_version, base_generation)
-        };
-
-        // Phase 2: Stage registrations and durable mutations on `candidate`,
-        // encode, and write to disk without holding `self.state` or `live_connections`.
+        let _commit = self.lock_commit_gate();
+        // Match the disconnect path's lock order. The committed online state
+        // and its connection count must move together.
+        let mut live = self.live_connections.lock().expect("live connections");
+        let mut state = self.lock();
+        pending.retain(|(_, reply)| !reply.is_closed());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = state.clone();
         let now = unix_now();
-        let reg_results: Vec<_> = pending_regs
+        let results: Vec<_> = pending
             .iter()
             .map(|(request, _)| self.stage_registration(&mut candidate, request, now))
             .collect();
-        let mut durable_results = Vec::with_capacity(pending_durable.len());
-        let mut durable_replies = Vec::with_capacity(pending_durable.len());
-        let mut any_committed = reg_results.iter().any(Result::is_ok);
-        let mut bump_maps = any_committed;
-        let mut force_full = false;
-        for item in pending_durable {
-            let outcome = (item.action)(self, &mut candidate);
-            if let Ok(ref ok) = outcome {
-                if ok.changed {
-                    any_committed = true;
-                }
-                if ok.bump_maps {
-                    bump_maps = true;
-                }
-                if ok.force_full {
-                    force_full = true;
-                }
-            }
-            durable_results.push(outcome.map(|ok| ok.value));
-            durable_replies.push(item.reply);
-        }
-
-        if any_committed {
-            if bump_maps {
-                candidate.netmap_version = candidate.netmap_version.saturating_add(1);
-            }
-            let commit_generation =
-                base_generation.max(self.persisted_generation.load(Ordering::Acquire)) + 1;
-            let persisted = self
-                .encode_state(&candidate)
-                .and_then(|bytes| self.write_state(commit_generation, &bytes));
-            if let Err(error) = persisted {
-                self.discard_batched_journal();
-                for (_, reply) in pending_regs {
-                    let _ = reply.send(Err(error.clone()));
-                }
-                for reply in durable_replies {
+        if results.iter().any(Result::is_ok) {
+            if let Err(error) = self.commit_candidate(&mut state, candidate, true) {
+                for (_, reply) in pending {
                     let _ = reply.send(Err(error.clone()));
                 }
                 return Err(error);
             }
             self.write_failures.store(0, Ordering::Relaxed);
-
-            // Phase 3: Publish committed state under `live_connections` -> `state`,
-            // preserving any concurrent batched updates that arrived during disk I/O.
-            let mut live = self
-                .live_connections
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut state = self.lock();
-            let batched_ops = self.take_batched_journal();
-            for ((request, _), result) in pending_regs.iter().zip(&reg_results) {
-                if result.is_ok() {
-                    *live.entry(NodeId::from_bytes(request.key)).or_insert(0) += 1;
-                    self.connection_count.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(feature = "lab-counters")]
-                    {
-                        let counter = if request.params.join_secret.is_some() {
-                            &self.lab_counters.registrations
-                        } else {
-                            &self.lab_counters.reconnects
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
+        }
+        for ((request, _), result) in pending.iter().zip(&results) {
+            if result.is_ok() {
+                *live.entry(NodeId::from_bytes(request.key)).or_insert(0) += 1;
+                self.connection_count.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "lab-counters")]
+                {
+                    let counter = if request.params.join_secret.is_some() {
+                        &self.lab_counters.registrations
+                    } else {
+                        &self.lab_counters.reconnects
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            candidate.events = std::mem::take(&mut state.events);
-            Self::replay_batched_ops(&mut candidate, &batched_ops, &live);
-            candidate.netmap_version = if bump_maps {
-                state
-                    .netmap_version
-                    .max(base_netmap_version)
-                    .saturating_add(1)
-            } else {
-                state.netmap_version.max(candidate.netmap_version)
-            };
-            if force_full {
-                self.force_full
-                    .fetch_max(candidate.netmap_version, Ordering::Relaxed);
-            }
-            self.mark_changed();
-            *state = candidate;
-            if bump_maps || !batched_ops.is_empty() {
-                self.publish_node_counts(&state);
-                self.publish_netmap_version(&state);
-            }
-            drop(state);
-            drop(live);
-        } else {
-            self.discard_batched_journal();
         }
-
-        for ((request, reply), result) in pending_regs.into_iter().zip(reg_results) {
+        drop(state);
+        drop(live);
+        for ((request, reply), result) in pending.into_iter().zip(results) {
             let _ = reply.send(result.map(|result| CommittedRegistration {
                 result: Some(result),
                 server: self.self_ref.clone(),
                 key: request.key,
             }));
-        }
-        for (reply, result) in durable_replies.into_iter().zip(durable_results) {
-            let _ = reply.send(result);
         }
         Ok(())
     }
@@ -3505,7 +3307,7 @@ impl Server {
             node.last_seen = now;
             self.record_batched_op(BatchedOp::SetEndpoints {
                 node_id,
-                candidates: params.candidates.clone(),
+                endpoints: params.candidates.clone(),
                 home_relay: params.home_relay.clone(),
                 now,
             });
@@ -3645,6 +3447,7 @@ impl Server {
                 node.endpoints.clear();
                 node.home_relay = None;
                 node.last_seen = now;
+                self.record_batched_op(BatchedOp::Pause { node_id, now });
                 changed = true;
             }
         }
@@ -3652,7 +3455,6 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
         }
         if changed {
-            self.record_batched_op(BatchedOp::Pause { node_id, now });
             self.publish_node_counts(&guard);
             guard.netmap_version = guard.netmap_version.saturating_add(1);
             self.publish_netmap_version(&guard);
@@ -3675,13 +3477,12 @@ impl Server {
         if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
             if node.online && !node.paused {
                 node.online = false;
-                node.online = false;
                 node.offline_since = Some(now);
+                self.record_batched_op(BatchedOp::Offline { node_id, now });
                 changed = true;
             }
         }
         if changed {
-            self.record_batched_op(BatchedOp::Offline { node_id, now });
             self.publish_node_counts(&guard);
             guard.netmap_version = guard.netmap_version.saturating_add(1);
             self.publish_netmap_version(&guard);
@@ -3689,42 +3490,27 @@ impl Server {
         }
     }
 
-    fn apply_logout(state: &mut ServerState, node_id: NodeId, now: u64) -> Result<(), ErrorObject> {
-        let Some(index) = state.nodes.iter().position(|node| node.id == node_id) else {
-            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
-        };
-        if state.nodes[index].ephemeral {
-            let removed = state.nodes[index].id;
-            remove_node_and_children(state, removed, TombstoneReason::Expired, now);
-        } else {
-            let node = &mut state.nodes[index];
-            node.online = false;
-            node.paused = false;
-            node.offline_since = Some(now);
-            node.last_seen = now;
-        }
-        Ok(())
-    }
-
     /// Handles a logout: an ephemeral node is deleted, a permanent one is
     /// marked offline.
     pub fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
         let now = unix_now();
-        self.update_durable(true, move |_, state| {
-            Self::apply_logout(state, node_id, now)
+        self.update(true, true, |state| {
+            let Some(index) = state.nodes.iter().position(|node| node.id == node_id) else {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            };
+            if state.nodes[index].ephemeral {
+                let removed = state.nodes[index].id;
+                remove_node_and_children(state, removed, TombstoneReason::Expired, now);
+            } else {
+                let node = &mut state.nodes[index];
+                node.online = false;
+                node.paused = false;
+                node.offline_since = Some(now);
+                node.last_seen = now;
+            }
+            Ok(())
         })
-    }
-
-    /// Async variant of [`Self::logout`] that awaits the group-commit
-    /// persistence worker instead of blocking a Tokio worker thread.
-    pub async fn logout_async(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
-        let node_id = NodeId::from_bytes(key);
-        let now = unix_now();
-        self.update_durable_async(true, move |_, state| {
-            Self::apply_logout(state, node_id, now)
-        })
-        .await
     }
 
     /// Removes a node by name.
@@ -3734,7 +3520,7 @@ impl Server {
     pub fn remove_node(&self, name: &NodeName) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -3837,7 +3623,7 @@ impl Server {
         // entry was written, and then the entry only records a change that
         // found nothing to change.
         let applied = after.clone();
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, move |state| {
             let node = state
                 .nodes
                 .iter_mut()
@@ -3857,7 +3643,7 @@ impl Server {
     pub fn expire_node(&self, name: &NodeName) -> Result<(), ErrorObject> {
         let now = unix_now();
         let name = name.clone();
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -3868,15 +3654,41 @@ impl Server {
         })
     }
 
+    /// Removes expired nodes and ephemeral nodes that stayed offline too long.
+    ///
+    /// Returns the number of changes, so the caller can log one line per pass
+    /// instead of one per node.
+    pub fn reap(&self) -> Result<usize, ErrorObject> {
+        let now = unix_now();
+        let needs_reap = {
+            let guard = self.lock();
+            Self::needs_reap(&guard, now)
+        };
+        let changes = if needs_reap {
+            let commit = self.lock_commit_gate();
+            self.commit_durable_if(&commit, true, false, |state| {
+                let changes = self.reap_locked(state, now)?;
+                Ok((changes, changes > 0))
+            })?
+        } else {
+            0
+        };
+        self.retry_lagging_builds();
+        self.retry_peer_relays();
+        Ok(changes)
+    }
+
     fn needs_reap(state: &ServerState, now: u64) -> bool {
-        if state.nodes.iter().any(|node| {
-            node.expires_at.is_some_and(|expires_at| now >= expires_at)
-                || (node.ephemeral
-                    && !node.paused
-                    && node
-                        .offline_since
-                        .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS)))
-        }) {
+        let has_gone_node = state.nodes.iter().any(|node| {
+            let expired = node.expires_at.is_some_and(|expires_at| now >= expires_at);
+            let ephemeral_gone = node.ephemeral
+                && !node.paused
+                && node
+                    .offline_since
+                    .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
+            expired || ephemeral_gone
+        });
+        if has_gone_node {
             return true;
         }
         let expired_child_keys = state
@@ -3896,53 +3708,6 @@ impl Server {
             .tombstones
             .iter()
             .any(|tombstone| now.saturating_sub(tombstone.at) >= TOMBSTONE_RETENTION_SECS)
-    }
-
-    /// Removes expired nodes and ephemeral nodes that stayed offline too long.
-    ///
-    /// Returns the number of changes, so the caller can log one line per pass
-    /// instead of one per node.
-    pub fn reap(&self) -> Result<usize, ErrorObject> {
-        let now = unix_now();
-        let changes = if Self::needs_reap(&self.lock(), now) {
-            self.commit_durable_sync::<usize>(move |server, state| {
-                let changes = server.reap_locked(state, now)?;
-                Ok(DurableOutcome {
-                    value: Box::new(changes),
-                    changed: changes > 0,
-                    bump_maps: changes > 0,
-                    force_full: false,
-                })
-            })?
-        } else {
-            0
-        };
-        self.retry_lagging_builds();
-        self.retry_peer_relays();
-        Ok(changes)
-    }
-
-    /// Async variant of [`Self::reap`] that awaits the group-commit persistence
-    /// worker when changes need to be persisted.
-    pub async fn reap_async(&self) -> Result<usize, ErrorObject> {
-        let now = unix_now();
-        let changes = if Self::needs_reap(&self.lock(), now) {
-            self.commit_durable_async::<usize>(move |server, state| {
-                let changes = server.reap_locked(state, now)?;
-                Ok(DurableOutcome {
-                    value: Box::new(changes),
-                    changed: changes > 0,
-                    bump_maps: changes > 0,
-                    force_full: false,
-                })
-            })
-            .await?
-        } else {
-            0
-        };
-        self.retry_lagging_builds();
-        self.retry_peer_relays();
-        Ok(changes)
     }
 
     /// Raises the map generation once a deferred build may run again.
@@ -4065,7 +3830,7 @@ impl Server {
         replace_name: Option<NodeName>,
     ) -> Result<(JoinKeyRecord, latchet_proto::identity::JoinSecret), ErrorObject> {
         let now = unix_now();
-        self.update_durable(false, move |_, state| {
+        self.update(true, false, move |state| {
             if replace_name.is_some() {
                 if state.lock.is_some() {
                     return Err(ErrorObject::new(
@@ -4105,7 +3870,7 @@ impl Server {
         secret: latchet_proto::identity::JoinSecret,
     ) -> Result<(JoinKeyRecord, latchet_proto::identity::JoinSecret), ErrorObject> {
         let now = unix_now();
-        self.update_durable(false, move |_, state| {
+        self.update(true, false, move |state| {
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_join_key_with_secret(id, request, now, secret)?;
             state.next_join_key_id = id.saturating_add(1);
@@ -4183,7 +3948,7 @@ impl Server {
         request.reusable = grant.max_members > 1;
         request.max_uses = Some(u32::from(grant.max_members));
         let admit_until = grant.admit_until;
-        self.update_durable(false, move |_, state| {
+        self.update(true, false, move |state| {
             let id = state.next_join_key_id;
             let (mut record, secret) = keys::create_join_key(id, request, now)?;
             // The key stops admitting when its grant does: the grant carries an
@@ -4227,7 +3992,7 @@ impl Server {
         // Asked first: a persisted change copies the whole state, which a node
         // that may not mint must not be able to cause.
         check_delegation(&self.lock(), parent_id, &params, now)?;
-        let (record, secret) = self.update_durable(false, move |_, state| {
+        let (record, secret) = self.update(true, false, |state| {
             let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_child_key(
@@ -4245,51 +4010,6 @@ impl Server {
             state.join_keys.push(record.clone());
             Ok((record, secret))
         })?;
-        self.finish_mint_child_key(record, secret)
-    }
-
-    /// Async variant of [`Self::mint_child_key`] that awaits the group-commit
-    /// persistence worker instead of blocking a Tokio worker thread.
-    pub async fn mint_child_key_async(
-        &self,
-        key: [u8; 32],
-        params: MintChildKeyParams,
-    ) -> Result<MintChildKeyResult, ErrorObject> {
-        params.validate()?;
-        if self.lock().lock.is_some() {
-            return Err(locked_unsupported("mint_child_key"));
-        }
-        let parent_id = NodeId::from_bytes(key);
-        let now = unix_now();
-        check_delegation(&self.lock(), parent_id, &params, now)?;
-        let (record, secret) = self
-            .update_durable_async(false, move |_, state| {
-                let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
-                let id = state.next_join_key_id;
-                let (record, secret) = keys::create_child_key(
-                    id,
-                    parent_id,
-                    ChildKeyRequest {
-                        tags: params.tags.clone(),
-                        ttl_secs: params.ttl,
-                        max_uses: params.max_uses,
-                    },
-                    now,
-                    parent_expires_at,
-                )?;
-                state.next_join_key_id = id.saturating_add(1);
-                state.join_keys.push(record.clone());
-                Ok((record, secret))
-            })
-            .await?;
-        self.finish_mint_child_key(record, secret)
-    }
-
-    fn finish_mint_child_key(
-        &self,
-        record: JoinKeyRecord,
-        secret: latchet_proto::identity::JoinSecret,
-    ) -> Result<MintChildKeyResult, ErrorObject> {
         let config = self.config();
         let endpoints = control_endpoints(&config)
             .map_err(|message| ErrorObject::new(ErrorCode::Internal, message))?;
@@ -4302,7 +4022,7 @@ impl Server {
 
     /// Revokes a join key. Nodes that already joined keep their access.
     pub fn revoke_join_key(&self, id: u64) -> Result<JoinKeyRecord, ErrorObject> {
-        self.update_durable(false, move |_, state| {
+        self.update(true, false, |state| {
             let record = state
                 .join_keys
                 .iter_mut()
@@ -4352,10 +4072,8 @@ impl Server {
                 "A name needs at least one --node or --tag target.",
             ));
         }
-        let nodes = nodes.to_vec();
-        let tags = tags.to_vec();
-        self.update_durable(true, move |_, state| {
-            let mut warnings = Vec::new();
+        let mut warnings = Vec::new();
+        self.update(true, true, |state| {
             let suffix = state.network.suffix.clone();
             if state.lock.is_some() && !latchet_proto::names::outside_suffix(&name,&suffix) {
                 return Err(ErrorObject::new(
@@ -4400,7 +4118,7 @@ impl Server {
                 }
             }
             let mut targets: Vec<NameSource> = Vec::new();
-            for node in &nodes {
+            for node in nodes {
                 let record = state
                     .nodes
                     .iter()
@@ -4428,15 +4146,16 @@ impl Server {
                 targets,
             });
             state.names.sort_by(|left, right| left.name.cmp(&right.name));
-            Ok(warnings)
-        })
+            Ok(())
+        })?;
+        Ok(warnings)
     }
 
     /// Removes a custom name.
     pub fn name_remove(&self, name: &str) -> Result<(), ErrorObject> {
         let name = latchet_proto::names::parse_name(name)
             .map_err(|error| ErrorObject::new(ErrorCode::InvalidArgument, format!("{error}.")))?;
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             let before = state.names.len();
             state.names.retain(|entry| entry.name != name);
             if state.names.len() == before {
@@ -4493,7 +4212,7 @@ impl Server {
             ErrorObject::new(ErrorCode::InvalidArgument, format!("{error}."))
                 .with_hint("Use a name you control, for example int.example.com.")
         })?;
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             if state.names.iter().any(|entry| {
                 entry.name == suffix
                     || entry.name == format!("*.{suffix}")
@@ -4542,7 +4261,7 @@ impl Server {
     /// Adds a relay to the network map.
     pub fn add_relay(&self, relay: Relay) -> Result<(), ErrorObject> {
         validate_relay_entry(&relay)?;
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             if state.relays.iter().any(|entry| entry.id == relay.id) {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
@@ -4564,7 +4283,7 @@ impl Server {
     /// Updates the map entry for an existing relay.
     pub fn replace_relay(&self, relay: Relay) -> Result<(), ErrorObject> {
         validate_relay_entry(&relay)?;
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             let entry = state
                 .relays
                 .iter_mut()
@@ -4583,10 +4302,9 @@ impl Server {
     /// Removes a relay from the network map and clears any pinned home relay
     /// pointing to it.
     pub fn remove_relay(&self, id: &RelayId) -> Result<(), ErrorObject> {
-        let id = id.clone();
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             let before = state.relays.len();
-            state.relays.retain(|entry| entry.id != id);
+            state.relays.retain(|entry| &entry.id != id);
             if state.relays.len() == before {
                 return Err(
                     ErrorObject::new(ErrorCode::NotFound, "No relay has this identifier.")
@@ -4594,7 +4312,7 @@ impl Server {
                 );
             }
             for node in &mut state.nodes {
-                if node.home_relay.as_ref() == Some(&id) {
+                if node.home_relay.as_ref() == Some(id) {
                     node.home_relay = None;
                 }
             }
@@ -4609,7 +4327,7 @@ impl Server {
     /// second relay nobody can reach.
     pub fn register_embedded_relay(&self, relay: Relay) -> Result<(), ErrorObject> {
         validate_relay_entry(&relay)?;
-        self.update_durable(true, move |_, state| {
+        self.update(true, true, |state| {
             match state.relays.iter_mut().find(|entry| entry.id == relay.id) {
                 Some(entry) => *entry = relay.clone(),
                 None => {
@@ -4743,9 +4461,8 @@ impl Server {
     /// Creates a pending proposal from a draft policy.
     pub fn propose(&self, bytes: &[u8]) -> Result<ProposalSummary, ErrorObject> {
         let now = unix_now();
-        let bytes = bytes.to_vec();
-        self.update_durable(false, move |server, state| {
-            let prepared = server.prepare_policy(state, &bytes, now)?;
+        self.update(true, false, |state| {
+            let prepared = self.prepare_policy(state, bytes, now)?;
             let pending = state
                 .proposals
                 .iter()
@@ -5019,17 +4736,17 @@ impl Server {
         signed: Option<(String, latchet_proto::lock::SignedPolicy)>,
         operator_uid: u32,
     ) -> Result<ProposalSummary, ErrorObject> {
+        let commit = self.lock_commit_gate();
         {
             let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
             Self::reconcile_approval(&guard, &mut audit)?;
             audit.reserve_policy_entry()?;
         }
-        let expected_sha256 = expected_sha256.map(str::to_owned);
-        let (summary, compiled) = self.update_durable(true, move |server, state| {
+        let (summary, compiled) = self.commit_durable(&commit, true, false, |state| {
             let index = pending_proposal(state, id)?;
             let proposal = state.proposals[index].clone();
-            if let Some(expected) = expected_sha256.as_deref() {
+            if let Some(expected) = expected_sha256 {
                 if proposal.policy_sha256 != expected {
                     return Err(ErrorObject::new(
                         ErrorCode::InvalidRequest,
@@ -5138,7 +4855,7 @@ impl Server {
                 &proposal.document,
                 signed.as_ref().map(|(encoded, _)| encoded.as_str()),
                 &compiled,
-                server.keys(),
+                self.keys(),
                 now,
             )?;
             state.policy_sha256 = proposal.policy_sha256.clone();
@@ -5196,12 +4913,14 @@ impl Server {
             };
             Ok((summary, compiled))
         })?;
-        let guard = self.lock();
-        let mut audit = self.audit.lock().expect("audit log");
-        let approval = Self::reconcile_approval(&guard, &mut audit);
-        drop(audit);
+        let approval = {
+            let guard = self.lock();
+            let mut audit = self.audit.lock().expect("audit log");
+            Self::reconcile_approval(&guard, &mut audit)
+        };
+        drop(commit);
         // The policy is already active even if publishing its approval failed.
-        self.rebuild_peer_relays(guard, Arc::new(compiled), false, false);
+        self.rebuild_peer_relays(self.lock(), Arc::new(compiled), false, false);
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -5217,7 +4936,7 @@ impl Server {
 
     /// Rejects a pending proposal without touching the effective policy.
     pub fn reject_proposal(&self, id: u64, now: u64) -> Result<(), ErrorObject> {
-        self.update_durable(false, move |_, state| {
+        self.update(true, false, |state| {
             let proposal = state
                 .proposals
                 .iter_mut()
@@ -6064,28 +5783,8 @@ impl Server {
     /// only be sent as a whole map: a refresh that arrived as a delta would
     /// leave every node with the ticket it was refreshing.
     pub fn refresh_maps(&self) -> Result<(), ErrorObject> {
-        self.commit_durable_sync::<()>(|_, _| {
-            Ok(DurableOutcome {
-                value: Box::new(()),
-                changed: true,
-                bump_maps: true,
-                force_full: true,
-            })
-        })
-    }
-
-    /// Async variant of [`Self::refresh_maps`] that awaits the group-commit
-    /// persistence worker instead of blocking a Tokio worker thread.
-    pub async fn refresh_maps_async(&self) -> Result<(), ErrorObject> {
-        self.commit_durable_async::<()>(|_, _| {
-            Ok(DurableOutcome {
-                value: Box::new(()),
-                changed: true,
-                bump_maps: true,
-                force_full: true,
-            })
-        })
-        .await
+        let commit = self.lock_commit_gate();
+        self.commit_durable(&commit, true, true, |_| Ok(()))
     }
 
     /// Saves the current state to disk, for a graceful shutdown.
@@ -6101,32 +5800,33 @@ impl Server {
 
     /// Takes a snapshot of every file a restore needs, at one instant.
     ///
-    /// `commit_gate` serializes this snapshot with durable commits while
-    /// `self.state` is released before encoding and disk I/O. The audit lock is
-    /// held while the leaves and the checkpoint are read, so the two cannot
-    /// come from either side of an append.
+    /// The commit lock serialises every persistence write and approval-log
+    /// append, and the first step writes the current state through it without
+    /// holding `state` during the disk write, so the file the bundle carries is
+    /// exactly what a restart would read. The audit lock is held while the
+    /// leaves and the checkpoint are read, so the two cannot come from either
+    /// side of an append.
     fn backup_snapshot(&self) -> Result<crate::backup::Snapshot, ErrorObject> {
-        let _commit = self
-            .commit_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (generation, state_snapshot) = {
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)?;
+        let (policy_json, network_id, schema_version) = {
             let guard = self.lock();
-            (self.mark_changed(), guard.clone())
+            (
+                guard.policy_json.as_bytes().to_vec(),
+                guard.network.id.to_text(),
+                guard.schema_version,
+            )
         };
-        let state_bytes = self.encode_state(&state_snapshot)?;
-        self.write_state(generation, &state_bytes)?;
-        let mut files = vec![(
-            latchet_proto::naming::POLICY_FILE.to_owned(),
-            state_snapshot.policy_json.as_bytes().to_vec(),
-        )];
+        let mut files = vec![(latchet_proto::naming::POLICY_FILE.to_owned(), policy_json)];
         for name in [SERVER_STATE_FILE, keys::SERVER_KEY_FILE] {
             let bytes = read_data_file(&self.data_dir, name, true)?.expect("required file");
             files.push((name.to_owned(), bytes));
         }
         {
+            let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
-            Self::reconcile_approval(&state_snapshot, &mut audit)?;
+            Self::reconcile_approval(&guard, &mut audit)?;
+            drop(guard);
             for name in [
                 latchet_proto::naming::AUDIT_KEY_FILE,
                 latchet_proto::naming::AUDIT_LEAVES_FILE,
@@ -6142,8 +5842,8 @@ impl Server {
             }
         }
         Ok(crate::backup::Snapshot {
-            network_id: state_snapshot.network.id.to_text(),
-            schema_version: state_snapshot.schema_version,
+            network_id,
+            schema_version,
             files,
         })
     }
@@ -6640,11 +6340,11 @@ impl Server {
             let excluded = !allowed;
             if node.peer_relay_excluded != excluded {
                 node.peer_relay_excluded = excluded;
-                changed = true;
                 self.record_batched_op(BatchedOp::SetNodePeerRelay {
                     node_id: node.id,
                     excluded,
                 });
+                changed = true;
             }
             node_id = Some(node.id);
             Ok(())
@@ -6659,8 +6359,8 @@ impl Server {
         self.update(false, true, |state| {
             if state.config.peer_relay_enabled != enabled {
                 state.config.peer_relay_enabled = enabled;
-                changed = true;
                 self.record_batched_op(BatchedOp::SetNetworkPeerRelay { enabled });
+                changed = true;
             }
             Ok(())
         })?;
@@ -6781,7 +6481,13 @@ impl crate::control::Handler for Server {
     }
 
     async fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
-        Server::logout_async(self, key).await
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::logout(&server, key))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::logout(self, key)
+        }
     }
 
     async fn mint_child_key(
@@ -6789,7 +6495,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: MintChildKeyParams,
     ) -> Result<MintChildKeyResult, ErrorObject> {
-        Server::mint_child_key_async(self, key, params).await
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::mint_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::mint_child_key(self, key, params)
+        }
     }
 
     async fn request_access(
@@ -6797,7 +6509,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: RequestAccessParams,
     ) -> Result<RequestAccessResult, ErrorObject> {
-        Server::request_access_async(self, key, params).await
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::request_access(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::request_access(self, key, params)
+        }
     }
 
     async fn list_access_requests(
@@ -12232,407 +11950,6 @@ mod tests {
     }
 
     #[test]
-    fn group_commit_coalesces_durable_mutations_and_registrations() {
-        let (directory, report) = initialized("group-commit-coalesce");
-        let server = Server::open(&directory).expect("open");
-        let secret = secret_from_token(&report.token);
-
-        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
-        let mut reg_rx = server
-            .enqueue_registration(Registration {
-                key: key(1),
-                params: registration(None, Some(secret.as_str()), "alpha"),
-            })
-            .expect("enqueue registration");
-        let mut key_rx = server
-            .enqueue_durable(Box::new(|_, state| {
-                let id = state.next_join_key_id;
-                let (record, secret) = keys::create_join_key(
-                    id,
-                    JoinKeyRequest {
-                        tags: vec![],
-                        ephemeral: false,
-                        reusable: true,
-                        ttl_secs: None,
-                        max_uses: None,
-                        delegable: None,
-                    },
-                    unix_now(),
-                )?;
-                state.next_join_key_id = id.saturating_add(1);
-                state.join_keys.push(record.clone());
-                Ok(DurableOutcome {
-                    value: Box::new((record, secret)),
-                    changed: true,
-                    bump_maps: false,
-                    force_full: false,
-                })
-            }))
-            .expect("enqueue key create");
-        let mut suffix_rx = server
-            .enqueue_durable(Box::new(|_, state| {
-                state.network.suffix = "mesh.example".to_owned();
-                Ok(DurableOutcome {
-                    value: Box::new(()),
-                    changed: true,
-                    bump_maps: true,
-                    force_full: false,
-                })
-            }))
-            .expect("enqueue suffix");
-
-        server.persistence_tick();
-
-        assert_eq!(
-            server.candidate_clones.load(Ordering::Relaxed),
-            clones_before + 1,
-            "all queued registrations and durable mutations share one state clone and write"
-        );
-        reg_rx
-            .try_recv()
-            .expect("registration reply")
-            .expect("registration committed")
-            .accept();
-        let created_key = key_rx
-            .try_recv()
-            .expect("key reply")
-            .expect("key committed")
-            .downcast::<(JoinKeyRecord, latchet_proto::identity::JoinSecret)>()
-            .expect("key type");
-        suffix_rx
-            .try_recv()
-            .expect("suffix reply")
-            .expect("suffix committed");
-
-        drop(server);
-        let reopened = Server::open(&directory).expect("reopen");
-        let snap = reopened.snapshot();
-        assert_eq!(snap.nodes.len(), 1);
-        assert_eq!(snap.nodes[0].id, NodeId::from_bytes(key(1)));
-        assert!(snap.join_keys.iter().any(|k| k.id == created_key.0.id));
-        assert_eq!(snap.network.suffix, "mesh.example");
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn group_commit_durable_mutations_roll_back_on_write_failure() {
-        let (directory, report) = initialized("group-commit-rollback");
-        let server = Server::open(&directory).expect("open");
-        let secret = secret_from_token(&report.token);
-        let network = server.lock().network.id;
-        let version = server.subscribe_netmap(&network);
-        let before = server.snapshot();
-
-        let mut reg_rx = server
-            .enqueue_registration(Registration {
-                key: key(1),
-                params: registration(None, Some(secret.as_str()), "alpha"),
-            })
-            .expect("enqueue registration");
-        let mut durable_rx = server
-            .enqueue_durable(Box::new(|_, state| {
-                state.network.suffix = "rolled-back.example".to_owned();
-                Ok(DurableOutcome {
-                    value: Box::new(()),
-                    changed: true,
-                    bump_maps: true,
-                    force_full: false,
-                })
-            }))
-            .expect("enqueue durable");
-
-        server.fail_next_write.store(true, Ordering::Release);
-        server.persistence_tick();
-
-        assert!(matches!(reg_rx.try_recv(), Ok(Err(error)) if error.code == ErrorCode::IoError));
-        assert!(
-            matches!(durable_rx.try_recv(), Ok(Err(error)) if error.code == ErrorCode::IoError)
-        );
-        assert!(!version.has_changed().expect("watch open"));
-        let after = server.snapshot();
-        assert_eq!(after.nodes.len(), before.nodes.len());
-        assert_eq!(after.network.suffix, before.network.suffix);
-        assert_eq!(after.netmap_version, before.netmap_version);
-        assert!(server.live_connections.lock().unwrap().is_empty());
-
-        // Shutdown rejects queued durable mutations cleanly as well.
-        let mut shutdown_rx = server
-            .enqueue_durable(Box::new(|_, _| {
-                Ok(DurableOutcome {
-                    value: Box::new(()),
-                    changed: true,
-                    bump_maps: false,
-                    force_full: false,
-                })
-            }))
-            .expect("enqueue before shutdown");
-        server.stop_registrations();
-        assert!(
-            matches!(shutdown_rx.try_recv(), Ok(Err(error)) if error.code == ErrorCode::IoError)
-        );
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn state_and_live_connections_are_not_held_during_disk_write() {
-        let (directory, report) = initialized("lock-free-disk-write");
-        let server = Server::open(&directory).expect("open");
-        let secret = secret_from_token(&report.token);
-        server
-            .register(
-                key(1),
-                registration(None, Some(secret.as_str()), "alpha"),
-                "127.0.0.1:1".parse().unwrap(),
-            )
-            .expect("register alpha");
-        server
-            .register(
-                key(2),
-                registration(None, Some(secret.as_str()), "beta"),
-                "127.0.0.1:2".parse().unwrap(),
-            )
-            .expect("register beta");
-
-        let (entered_write, wait_entered) = std::sync::mpsc::channel();
-        let (release_write, wait_release) = std::sync::mpsc::channel();
-
-        // Hold `write_gate` so the durable commit blocks at `write_state`,
-        // proving `state` and `live_connections` are released before disk I/O
-        // and concurrent batched updates are preserved when the commit publishes.
-        std::thread::scope(|scope| {
-            let gate_server = Arc::clone(&server);
-            let gate_holder = scope.spawn(move || {
-                let _gate = gate_server.write_gate.lock().unwrap();
-                entered_write.send(()).unwrap();
-                wait_release.recv().unwrap();
-            });
-            wait_entered.recv().unwrap();
-
-            let writer = scope.spawn(|| {
-                server
-                    .create_join_key(JoinKeyRequest {
-                        tags: vec![],
-                        ephemeral: false,
-                        reusable: true,
-                        ttl_secs: None,
-                        max_uses: None,
-                        delegable: None,
-                    })
-                    .expect("create join key")
-            });
-
-            // Wait until the durable commit has cloned state and armed the journal,
-            // meaning it has released `self.state` and is blocked on `write_gate`.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !server.durable_in_flight.load(Ordering::Acquire) {
-                assert!(
-                    Instant::now() < deadline,
-                    "durable commit did not enter write phase"
-                );
-                std::thread::yield_now();
-            }
-
-            // Both `live_connections` and `state` must be immediately acquirable
-            // while `write_state` is blocked.
-            {
-                let _live = server.live_connections.lock().unwrap();
-                let _state = server.lock();
-            }
-
-            // Perform concurrent batched updates while the durable write is in flight.
-            let endpoint = Endpoint {
-                addr: latchet_proto::ip::EndpointAddr::parse("198.51.100.10:51820").unwrap(),
-                kind: latchet_proto::netmap::EndpointKind::Host,
-            };
-            server
-                .set_endpoints(
-                    key(1),
-                    &SetEndpointsParams {
-                        candidates: vec![endpoint.clone()],
-                        home_relay: None,
-                    },
-                )
-                .expect("set_endpoints while write in flight");
-            let service = Service {
-                proto: latchet_proto::policy::Proto::Tcp,
-                port: 8443,
-                available: Some(true),
-            };
-            server
-                .set_services(
-                    key(1),
-                    &SetServicesParams {
-                        services: vec![service.clone()],
-                        offers: Offers::default(),
-                    },
-                )
-                .expect("set_services while write in flight");
-            server
-                .report_events(
-                    key(1),
-                    ReportEventsParams {
-                        events: vec![latchet_proto::control::ConnectionEvent {
-                            peer: NodeId::from_bytes(key(2)),
-                            proto: latchet_proto::policy::Proto::Tcp,
-                            port: 8443,
-                            dir: EventDirection::Outbound,
-                            result: EventResult::Allowed,
-                            ts: unix_now(),
-                        }],
-                    },
-                )
-                .expect("report_events while write in flight");
-            server.pause(key(2)).expect("pause while write in flight");
-
-            // Allow `write_state` to complete and publish the durable commit.
-            release_write.send(()).unwrap();
-            gate_holder.join().unwrap();
-            let (created, _) = writer.join().unwrap();
-
-            // Verify both the durable commit AND all concurrent batched updates survived.
-            let snap = server.snapshot();
-            assert!(snap.join_keys.iter().any(|k| k.id == created.id));
-            let alpha = snap
-                .nodes
-                .iter()
-                .find(|n| n.id == NodeId::from_bytes(key(1)))
-                .expect("alpha");
-            assert_eq!(alpha.endpoints, vec![endpoint]);
-            assert_eq!(alpha.services, vec![service]);
-            assert_eq!(snap.events.len(), 1);
-            assert_eq!(snap.events[0].port, 8443);
-            let beta = snap
-                .nodes
-                .iter()
-                .find(|n| n.id == NodeId::from_bytes(key(2)))
-                .expect("beta");
-            assert!(beta.paused);
-            assert!(!beta.online);
-        });
-
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn group_commit_stress_preserves_batched_updates_and_bounds_lock_wait() {
-        let (directory, report) = initialized("group-commit-stress");
-        let server = Server::open(&directory).expect("open");
-        let persistence = server.start_persistence();
-        let secret = secret_from_token(&report.token);
-
-        let node_count: u8 = 12;
-        for idx in 1..=node_count {
-            let rx = server
-                .enqueue_registration(Registration {
-                    key: key(idx),
-                    params: registration(None, Some(secret.as_str()), &format!("node-{idx}")),
-                })
-                .expect("enqueue");
-            rx.await.expect("reply").expect("committed").accept();
-        }
-
-        // Run concurrent durable mutations, batched updates, and readers.
-        let mut handles = Vec::new();
-        for round in 0..10u32 {
-            let s = Arc::clone(&server);
-            handles.push(tokio::spawn(async move {
-                let key_res = tokio::task::spawn_blocking(move || {
-                    run_blocking_dispatch(|| {
-                        s.create_join_key(JoinKeyRequest {
-                            tags: vec![],
-                            ephemeral: false,
-                            reusable: true,
-                            ttl_secs: None,
-                            max_uses: None,
-                            delegable: None,
-                        })
-                    })
-                })
-                .await
-                .unwrap();
-                assert!(key_res.is_ok(), "round {round} create_join_key failed");
-            }));
-        }
-
-        for idx in 1..=node_count {
-            let s = Arc::clone(&server);
-            handles.push(tokio::spawn(async move {
-                for step in 0..5u16 {
-                    let ep = Endpoint {
-                        addr: latchet_proto::ip::EndpointAddr::parse(&format!(
-                            "198.51.100.{idx}:{}",
-                            40_000 + step
-                        ))
-                        .unwrap(),
-                        kind: latchet_proto::netmap::EndpointKind::Host,
-                    };
-                    s.set_endpoints(
-                        key(idx),
-                        &SetEndpointsParams {
-                            candidates: vec![ep],
-                            home_relay: None,
-                        },
-                    )
-                    .expect("set_endpoints");
-                    s.set_services(
-                        key(idx),
-                        &SetServicesParams {
-                            services: vec![Service {
-                                proto: latchet_proto::policy::Proto::Tcp,
-                                port: 9000 + u16::from(idx) * 10 + step,
-                                available: Some(true),
-                            }],
-                            offers: Offers::default(),
-                        },
-                    )
-                    .expect("set_services");
-                    s.touch(key(idx));
-                    let _ = s.status_summary();
-                }
-            }));
-        }
-
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        // Verify every node's final batched endpoint and service survived all durable commits.
-        let snap = server.snapshot();
-        for idx in 1..=node_count {
-            let node = snap
-                .nodes
-                .iter()
-                .find(|n| n.id == NodeId::from_bytes(key(idx)))
-                .expect("node present");
-            let expected_ep =
-                latchet_proto::ip::EndpointAddr::parse(&format!("198.51.100.{idx}:40004")).unwrap();
-            assert_eq!(node.endpoints.len(), 1);
-            assert_eq!(node.endpoints[0].addr, expected_ep);
-            assert_eq!(node.services.len(), 1);
-            assert_eq!(node.services[0].port, 9000 + u16::from(idx) * 10 + 4);
-        }
-
-        #[cfg(feature = "lab-counters")]
-        {
-            let max_wait_ns = server
-                .lab_counters
-                .state_lock_wait_max_ns
-                .load(Ordering::Relaxed);
-            // In debug builds we allow generous headroom while still proving
-            // disk fsyncs (tens of ms) never happen under `self.state`.
-            assert!(
-                max_wait_ns < 10_000_000,
-                "state_lock_wait_max_ns was {max_wait_ns} ns"
-            );
-        }
-
-        server.stop_registrations();
-        persistence.abort();
-        server.flush().expect("flush");
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
     fn pause_marks_node_paused_clears_reachability_and_preserves_identity() {
         let (directory, report) = initialized("pause-node");
         let secret = secret_from_token(&report.token);
@@ -13481,6 +12798,281 @@ mod tests {
             reopened.netmap_for(key(3)).expect("other map").peers.len(),
             2
         );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_policy_apply_keeps_approval_log_atomic_across_restart() {
+        let (directory, _) = initialized("concurrent-policy-apply-restart");
+        let server = Server::open(&directory).expect("open");
+
+        let policy_a = serde_json::json!({
+            "rules": [
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:8080"] }
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+        let policy_b = serde_json::json!({
+            "rules": [
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:9090"] }
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+
+        let first = server.propose(policy_a.as_bytes()).expect("propose first");
+        let second = server.propose(policy_b.as_bytes()).expect("propose second");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let now = unix_now();
+        let (r1, r2) = std::thread::scope(|scope| {
+            let s1 = Arc::clone(&server);
+            let b1 = Arc::clone(&barrier);
+            let sha1 = first.policy_sha256.clone();
+            let h1 = scope.spawn(move || {
+                b1.wait();
+                s1.apply_proposal(first.id, &sha1, now, 1000)
+            });
+
+            let s2 = Arc::clone(&server);
+            let b2 = Arc::clone(&barrier);
+            let sha2 = second.policy_sha256.clone();
+            let h2 = scope.spawn(move || {
+                b2.wait();
+                s2.apply_proposal(second.id, &sha2, now + 1, 1000)
+            });
+
+            (h1.join().expect("thread 1"), h2.join().expect("thread 2"))
+        });
+
+        r1.expect("first concurrent apply");
+        r2.expect("second concurrent apply");
+
+        let export_path = directory.join("audit-export.json");
+        let exported = server.audit_export(&export_path).expect("audit export");
+        assert!(
+            exported.leaves >= 2,
+            "both policy applications must be recorded in the approval log"
+        );
+        let active_version = server.lock().policy_version;
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen after concurrent policy apply");
+        assert_eq!(reopened.lock().policy_version, active_version);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn state_lock_is_not_held_during_durable_disk_write() {
+        let (directory, _) = initialized("state-unlocked-during-write");
+        let server = Server::open(&directory).expect("open");
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let state_unlocked = Arc::new(AtomicBool::new(false));
+
+        {
+            let hook_server = Arc::clone(&server);
+            let hook_ran = Arc::clone(&hook_ran);
+            let state_unlocked = Arc::clone(&state_unlocked);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                hook_ran.store(true, Ordering::SeqCst);
+                if hook_server.state.try_lock().is_ok() {
+                    state_unlocked.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("web").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(hook_ran.load(Ordering::SeqCst));
+        assert!(
+            state_unlocked.load(Ordering::SeqCst),
+            "Server::state must not be held during write_state"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn durable_commit_preserves_concurrent_batched_updates() {
+        let (directory, report) = initialized("durable-preserves-batched");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret.as_str()), "host-alpha"),
+                "127.0.0.1:4101".parse().expect("address"),
+            )
+            .expect("register alpha");
+
+        let injected = Arc::new(AtomicBool::new(false));
+        {
+            let hook_server = Arc::clone(&server);
+            let injected = Arc::clone(&injected);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                if injected.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                hook_server
+                    .set_endpoints(
+                        key(1),
+                        &SetEndpointsParams {
+                            candidates: vec![Endpoint {
+                                addr: latchet_proto::ip::EndpointAddr::parse("198.51.100.10:51820")
+                                    .expect("ep"),
+                                kind: latchet_proto::netmap::EndpointKind::Host,
+                            }],
+                            home_relay: None,
+                        },
+                    )
+                    .expect("set_endpoints during write_state");
+                hook_server
+                    .set_services(
+                        key(1),
+                        &SetServicesParams {
+                            services: vec![Service {
+                                proto: latchet_proto::policy::Proto::Tcp,
+                                port: 8080,
+                                available: None,
+                            }],
+                            offers: Offers::default(),
+                        },
+                    )
+                    .expect("set_services during write_state");
+                hook_server
+                    .set_last_run_address("10.0.0.1:7443")
+                    .expect("set_last_run_address during write_state");
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("worker").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(injected.load(Ordering::SeqCst));
+        {
+            let guard = server.lock();
+            let node = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(1)))
+                .expect("alpha node");
+            assert_eq!(node.endpoints.len(), 1);
+            assert_eq!(node.services.len(), 1);
+            assert_eq!(node.services[0].port, 8080);
+            assert_eq!(guard.config.last_run_address, "10.0.0.1:7443");
+        }
+        assert!(
+            server.write_generation.load(Ordering::Acquire)
+                > server.persisted_generation.load(Ordering::Acquire),
+            "replayed batched updates must remain dirty until flushed"
+        );
+        server.flush_dirty().expect("flush replayed updates");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_durable_action_leaves_no_changes_in_state() {
+        let (directory, _) = initialized("failed-durable-no-leak");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let err = server
+            .update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-error".to_owned();
+                Err::<(), _>(ErrorObject::from_code(ErrorCode::InvalidArgument))
+            })
+            .expect_err("expected error");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(server.lock().config.last_run_address, before);
+        assert!(!server.durable_in_flight.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn panic_in_durable_action_does_not_stop_subsequent_commits() {
+        let (directory, _) = initialized("panic-durable-recovery");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = server.update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-panic".to_owned();
+                panic!("simulated durable action panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(server.lock().config.last_run_address, before);
+        assert!(!server.durable_in_flight.load(Ordering::Acquire));
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("after-panic").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("subsequent durable commit must succeed after panic");
+        server.flush_dirty().expect("flush_dirty after panic");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn logout_works_after_stop_registrations() {
+        let (directory, report) = initialized("logout-after-stop-registrations");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret.as_str()), "host-alpha"),
+                "127.0.0.1:4201".parse().expect("address"),
+            )
+            .expect("register alpha");
+
+        server.stop_registrations();
+        server
+            .logout(key(1))
+            .expect("logout must keep working after stop_registrations");
+        let guard = server.lock();
+        let node = guard
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId::from_bytes(key(1)))
+            .expect("persistent node remains registered");
+        assert!(!node.online, "logged out node must be offline");
+        assert!(node.offline_since.is_some());
+        drop(guard);
 
         let _ = fs::remove_dir_all(&directory);
     }

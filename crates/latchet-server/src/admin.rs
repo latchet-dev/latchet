@@ -196,7 +196,7 @@ where
     F: FnOnce(&Server) -> Result<Value, ErrorObject> + Send + 'static,
 {
     let server = Arc::clone(server);
-    tokio::task::spawn_blocking(move || crate::state::run_blocking_dispatch(|| work(&server)))
+    tokio::task::spawn_blocking(move || work(&server))
         .await
         .map_err(|_| internal())?
 }

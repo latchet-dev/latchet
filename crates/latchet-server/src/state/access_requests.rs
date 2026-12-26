@@ -34,12 +34,6 @@ use super::{
     trim_proposals, unix_now, ProposalRecord, ProposalStatus, ProposalSummary, Server, ServerState,
 };
 
-type RequestAccessOutcome = (
-    RequestAccessResult,
-    Vec<(NodeId, AccessRequestUpdate)>,
-    Option<AccessRequestAuditRecord>,
-);
-
 /// File in the data directory where access request audit records are appended.
 pub const ACCESS_REQUEST_AUDIT_FILE: &str = "access-requests-audit.jsonl";
 
@@ -440,22 +434,12 @@ impl Server {
         self.request_access_at(key, params, unix_now())
     }
 
-    /// Async variant of [`Self::request_access`] that awaits the group-commit
-    /// persistence worker and offloads the audit append off Tokio worker threads.
-    pub async fn request_access_async(
+    pub(crate) fn request_access_at(
         &self,
         key: [u8; 32],
         params: RequestAccessParams,
-    ) -> Result<RequestAccessResult, ErrorObject> {
-        self.request_access_at_async(key, params, unix_now()).await
-    }
-
-    fn validate_and_rate_limit_request_access(
-        &self,
-        key: [u8; 32],
-        params: &RequestAccessParams,
         now: u64,
-    ) -> Result<NodeId, ErrorObject> {
+    ) -> Result<RequestAccessResult, ErrorObject> {
         params.validate()?;
         let requester_id = NodeId::from_bytes(key);
 
@@ -486,174 +470,120 @@ impl Server {
                 .with_hint("Wait before submitting another access request."));
             }
         }
-        Ok(requester_id)
-    }
 
-    fn apply_request_access(
-        state: &mut ServerState,
-        requester_id: NodeId,
-        params: &RequestAccessParams,
-        now: u64,
-    ) -> Result<RequestAccessOutcome, ErrorObject> {
-        let node = state
-            .nodes
-            .iter()
-            .find(|node| node.id == requester_id)
-            .ok_or_else(|| ErrorObject::from_code(ErrorCode::NodeRemoved))?;
-        if node.expires_at.is_some_and(|exp| now >= exp) {
-            return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
-        }
-        let requester_name = node.name.as_str().to_owned();
+        let mut expired_to_notify = Vec::new();
+        let mut audit_to_append: Option<AccessRequestAuditRecord> = None;
+        let result = self.update(true, false, |state| {
+            let node = state
+                .nodes
+                .iter()
+                .find(|node| node.id == requester_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NodeRemoved))?;
+            if node.expires_at.is_some_and(|exp| now >= exp) {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let requester_name = node.name.as_str().to_owned();
 
-        let expired_to_notify = expire_pending(state, now);
+            expired_to_notify = expire_pending(state, now);
 
-        // Deduplicate strictly on the verbatim wire target string (never resolved NodeId).
-        if let Some(existing) = state.access_requests.iter().find(|req| {
-            req.requester_id == requester_id
-                && req.status == AccessRequestStatus::Pending
-                && req.target == params.target
-                && req.proto == params.proto
-                && req.port == params.port
-        }) {
-            return Ok((
-                RequestAccessResult {
+            // Deduplicate strictly on the verbatim wire target string (never resolved NodeId).
+            if let Some(existing) = state.access_requests.iter().find(|req| {
+                req.requester_id == requester_id
+                    && req.status == AccessRequestStatus::Pending
+                    && req.target == params.target
+                    && req.proto == params.proto
+                    && req.port == params.port
+            }) {
+                return Ok(RequestAccessResult {
                     id: existing.id.clone(),
                     status: AccessRequestStatus::Pending,
                     deduplicated: true,
                     created_at: existing.created_at,
                     expires_at: existing.expires_at,
-                },
-                expired_to_notify,
-                None,
-            ));
-        }
+                });
+            }
 
-        let node_pending = state
-            .access_requests
-            .iter()
-            .filter(|req| {
-                req.requester_id == requester_id && req.status == AccessRequestStatus::Pending
-            })
-            .count();
-        if node_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NODE {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "This node has reached its pending access request limit.",
-            )
-            .with_hint(
-                "Wait for an administrator to decide an existing request before submitting another.",
-            ));
-        }
+            let node_pending = state
+                .access_requests
+                .iter()
+                .filter(|req| {
+                    req.requester_id == requester_id && req.status == AccessRequestStatus::Pending
+                })
+                .count();
+            if node_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NODE {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "This node has reached its pending access request limit.",
+                )
+                .with_hint(
+                    "Wait for an administrator to decide an existing request before submitting another.",
+                ));
+            }
 
-        let network_pending = state
-            .access_requests
-            .iter()
-            .filter(|req| req.status == AccessRequestStatus::Pending)
-            .count();
-        if network_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "This network has reached its pending access request limit.",
-            )
-            .with_hint("Ask an administrator to clear pending access requests."));
-        }
+            let network_pending = state
+                .access_requests
+                .iter()
+                .filter(|req| req.status == AccessRequestStatus::Pending)
+                .count();
+            if network_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "This network has reached its pending access request limit.",
+                )
+                .with_hint("Ask an administrator to clear pending access requests."));
+            }
 
-        let seq = state.next_access_request_id.max(1);
-        state.next_access_request_id = seq.saturating_add(1);
-        let id = format!("ar_{seq}");
-        let expires_at = now.saturating_add(ACCESS_REQUEST_EXPIRY_SECS);
-        let stored = AccessRequestStored {
-            id: id.clone(),
-            requester_id,
-            requester_name,
-            target: params.target.clone(),
-            proto: params.proto,
-            port: params.port,
-            reason: params.reason.clone(),
-            status: AccessRequestStatus::Pending,
-            note: None,
-            proposal_id: None,
-            created_at: now,
-            expires_at,
-            decided_at: None,
-        };
-        state.access_requests.push(stored);
-        trim_access_requests(state);
+            let seq = state.next_access_request_id.max(1);
+            state.next_access_request_id = seq.saturating_add(1);
+            let id = format!("ar_{seq}");
+            let expires_at = now.saturating_add(ACCESS_REQUEST_EXPIRY_SECS);
+            let stored = AccessRequestStored {
+                id: id.clone(),
+                requester_id,
+                requester_name,
+                target: params.target.clone(),
+                proto: params.proto,
+                port: params.port,
+                reason: params.reason.clone(),
+                status: AccessRequestStatus::Pending,
+                note: None,
+                proposal_id: None,
+                created_at: now,
+                expires_at,
+                decided_at: None,
+            };
+            state.access_requests.push(stored);
+            trim_access_requests(state);
 
-        let audit_to_append = Some(AccessRequestAuditRecord {
-            ts: now,
-            action: String::from("requested"),
-            id: id.clone(),
-            requester_id: requester_id.to_hex(),
-            target: params.target.clone(),
-            proto: params.proto.as_str().to_owned(),
-            port: params.port,
-            reason: params.reason.clone(),
-            outcome: String::from("pending"),
-            proposal_id: None,
-            note: None,
-            operator_uid: None,
-        });
+            audit_to_append = Some(AccessRequestAuditRecord {
+                ts: now,
+                action: String::from("requested"),
+                id: id.clone(),
+                requester_id: requester_id.to_hex(),
+                target: params.target.clone(),
+                proto: params.proto.as_str().to_owned(),
+                port: params.port,
+                reason: params.reason.clone(),
+                outcome: String::from("pending"),
+                proposal_id: None,
+                note: None,
+                operator_uid: None,
+            });
 
-        Ok((
-            RequestAccessResult {
+            Ok(RequestAccessResult {
                 id,
                 status: AccessRequestStatus::Pending,
                 deduplicated: false,
                 created_at: now,
                 expires_at,
-            },
-            expired_to_notify,
-            audit_to_append,
-        ))
-    }
-
-    pub(crate) fn request_access_at(
-        &self,
-        key: [u8; 32],
-        params: RequestAccessParams,
-        now: u64,
-    ) -> Result<RequestAccessResult, ErrorObject> {
-        let requester_id = self.validate_and_rate_limit_request_access(key, &params, now)?;
-        let (result, expired_to_notify, audit_to_append) = self
-            .update_durable(false, move |_, state| {
-                Self::apply_request_access(state, requester_id, &params, now)
-            })?;
+            })
+        })?;
 
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
         }
         if let Some(record) = audit_to_append {
             self.append_access_request_audit(&record);
-        }
-        Ok(result)
-    }
-
-    async fn request_access_at_async(
-        &self,
-        key: [u8; 32],
-        params: RequestAccessParams,
-        now: u64,
-    ) -> Result<RequestAccessResult, ErrorObject> {
-        let requester_id = self.validate_and_rate_limit_request_access(key, &params, now)?;
-        let (result, expired_to_notify, audit_to_append) = self
-            .update_durable_async(false, move |_, state| {
-                Self::apply_request_access(state, requester_id, &params, now)
-            })
-            .await?;
-
-        for (node_id, update) in expired_to_notify {
-            self.notify_access_request_update(node_id, update);
-        }
-        if let Some(record) = audit_to_append {
-            if let Some(server) = self.self_ref.upgrade() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    server.append_access_request_audit(&record);
-                })
-                .await;
-            } else {
-                self.append_access_request_audit(&record);
-            }
         }
         Ok(result)
     }
@@ -775,155 +705,152 @@ impl Server {
             )?;
         }
 
-        let id = id.to_owned();
-        let (outcome, expired_to_notify, approved_notify, audit_record) =
-            self.update_durable(false, move |server, state| {
-                let expired_to_notify = expire_pending(state, now);
+        let mut expired_to_notify = Vec::new();
+        let mut approved_notify: Option<(NodeId, AccessRequestUpdate)> = None;
+        let mut audit_record: Option<AccessRequestAuditRecord> = None;
 
-                let idx = state
-                    .access_requests
-                    .iter()
-                    .position(|req| req.id == id)
-                    .ok_or_else(|| {
-                        ErrorObject::new(
-                            ErrorCode::NotFound,
-                            format!("There is no access request named {id}."),
-                        )
-                        .with_hint(
-                            "Run `latchet-server admin requests list` to see available requests.",
-                        )
-                    })?;
+        let outcome = self.update(true, false, |state| {
+            expired_to_notify = expire_pending(state, now);
 
-                let req = state.access_requests[idx].clone();
-                if req.status != AccessRequestStatus::Pending {
-                    return Err(ErrorObject::new(
-                        ErrorCode::InvalidArgument,
-                        format!("Access request {id} is already {}.", req.status.as_str()),
-                    )
-                    .with_hint("Only pending access requests can be approved."));
-                }
-
-                let requester = state
-                    .nodes
-                    .iter()
-                    .find(|node| {
-                        node.id == req.requester_id && node.expires_at.is_none_or(|exp| now < exp)
-                    })
-                    .ok_or_else(|| {
-                        ErrorObject::new(
-                            ErrorCode::NotFound,
-                            format!(
-                                "The requesting node ({}) is no longer active in this network.",
-                                req.requester_name
-                            ),
-                        )
-                        .with_hint("Deny this request instead.")
-                    })?;
-                let src_selector = Selector::Node(requester.name.clone());
-
-                let dst_selectors = resolve_target_selectors(state, &req.target, now);
-                if dst_selectors.is_empty() {
-                    return Err(ErrorObject::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "No active node or custom name matches target {:?} in this network.",
-                            req.target
-                        ),
-                    )
-                    .with_hint("Wait for the target node to join, or deny this request."));
-                }
-
-                let pending_proposals = state
-                    .proposals
-                    .iter()
-                    .filter(|proposal| proposal.status == ProposalStatus::Pending)
-                    .count();
-                if pending_proposals >= MAX_PENDING_PROPOSALS {
-                    return Err(ErrorObject::new(
-                        ErrorCode::ResourceLimit,
-                        "There are too many pending proposals; apply or reject one first.",
-                    ));
-                }
-
-                let mut candidate_doc = state.policy_document.clone();
-                let new_rule = Rule {
-                    src: vec![src_selector],
-                    dst: dst_selectors,
-                    ports: vec![port_spec_for(req.proto, req.port)],
-                };
-                if !candidate_doc.rules.contains(&new_rule) {
-                    candidate_doc.rules.push(new_rule);
-                }
-                let policy_bytes = serde_json::to_vec_pretty(&candidate_doc).map_err(|_| {
+            let idx = state
+                .access_requests
+                .iter()
+                .position(|req| req.id == id)
+                .ok_or_else(|| {
                     ErrorObject::new(
-                        ErrorCode::Internal,
-                        "The generated policy proposal could not be encoded.",
+                        ErrorCode::NotFound,
+                        format!("There is no access request named {id}."),
+                    )
+                    .with_hint(
+                        "Run `latchet-server admin requests list` to see available requests.",
                     )
                 })?;
-                let prepared = server.prepare_policy(state, &policy_bytes, now)?;
 
-                let proposal_id = state.next_proposal_id;
-                state.next_proposal_id = proposal_id.saturating_add(1);
-                let proposal_summary = ProposalSummary {
-                    id: proposal_id,
-                    created_at: now,
-                    widening: prepared.diff.widening,
-                    warnings: prepared.warnings.len(),
-                    added: prepared.diff.added.len(),
-                    removed: prepared.diff.removed.len(),
-                    status: ProposalStatus::Pending,
-                    policy_sha256: prepared.policy_sha256.clone(),
-                };
-                state.proposals.push(ProposalRecord {
-                    id: proposal_id,
-                    created_at: now,
-                    document: prepared.document,
-                    policy_json: prepared.policy_json,
-                    policy_sha256: prepared.policy_sha256,
-                    diff: prepared.diff,
-                    widening: proposal_summary.widening,
-                    warnings: prepared.warnings,
-                    status: ProposalStatus::Pending,
-                    decided_at: None,
-                });
-                trim_proposals(state);
+            let req = state.access_requests[idx].clone();
+            if req.status != AccessRequestStatus::Pending {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Access request {id} is already {}.", req.status.as_str()),
+                )
+                .with_hint("Only pending access requests can be approved."));
+            }
 
-                let stored = &mut state.access_requests[idx];
-                stored.status = AccessRequestStatus::Approved;
-                stored.decided_at = Some(now);
-                stored.proposal_id = Some(proposal_id);
-                stored.note = note.clone();
+            let requester = state
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.id == req.requester_id && node.expires_at.is_none_or(|exp| now < exp)
+                })
+                .ok_or_else(|| {
+                    ErrorObject::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "The requesting node ({}) is no longer active in this network.",
+                            req.requester_name
+                        ),
+                    )
+                    .with_hint("Deny this request instead.")
+                })?;
+            let src_selector = Selector::Node(requester.name.clone());
 
-                let update = stored.to_update();
-                let stored_clone = stored.clone();
-                let view = admin_view(state, &stored_clone, now);
+            let dst_selectors = resolve_target_selectors(state, &req.target, now);
+            if dst_selectors.is_empty() {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "No active node or custom name matches target {:?} in this network.",
+                        req.target
+                    ),
+                )
+                .with_hint("Wait for the target node to join, or deny this request."));
+            }
 
-                let approved_notify = Some((stored_clone.requester_id, update));
-                let audit_record = Some(AccessRequestAuditRecord {
-                    ts: now,
-                    action: String::from("approved"),
-                    id: stored_clone.id.clone(),
-                    requester_id: stored_clone.requester_id.to_hex(),
-                    target: stored_clone.target.clone(),
-                    proto: stored_clone.proto.as_str().to_owned(),
-                    port: stored_clone.port,
-                    reason: stored_clone.reason.clone(),
-                    outcome: String::from("approved"),
-                    proposal_id: Some(proposal_id),
-                    note: stored_clone.note.clone(),
-                    operator_uid: Some(operator_uid),
-                });
+            let pending_proposals = state
+                .proposals
+                .iter()
+                .filter(|proposal| proposal.status == ProposalStatus::Pending)
+                .count();
+            if pending_proposals >= MAX_PENDING_PROPOSALS {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "There are too many pending proposals; apply or reject one first.",
+                ));
+            }
 
-                Ok((
-                    ApproveAccessRequestOutcome {
-                        request: view,
-                        proposal: proposal_summary,
-                    },
-                    expired_to_notify,
-                    approved_notify,
-                    audit_record,
-                ))
+            let mut candidate_doc = state.policy_document.clone();
+            let new_rule = Rule {
+                src: vec![src_selector],
+                dst: dst_selectors,
+                ports: vec![port_spec_for(req.proto, req.port)],
+            };
+            if !candidate_doc.rules.contains(&new_rule) {
+                candidate_doc.rules.push(new_rule);
+            }
+            let policy_bytes = serde_json::to_vec_pretty(&candidate_doc).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::Internal,
+                    "The generated policy proposal could not be encoded.",
+                )
             })?;
+            let prepared = self.prepare_policy(state, &policy_bytes, now)?;
+
+            let proposal_id = state.next_proposal_id;
+            state.next_proposal_id = proposal_id.saturating_add(1);
+            let proposal_summary = ProposalSummary {
+                id: proposal_id,
+                created_at: now,
+                widening: prepared.diff.widening,
+                warnings: prepared.warnings.len(),
+                added: prepared.diff.added.len(),
+                removed: prepared.diff.removed.len(),
+                status: ProposalStatus::Pending,
+                policy_sha256: prepared.policy_sha256.clone(),
+            };
+            state.proposals.push(ProposalRecord {
+                id: proposal_id,
+                created_at: now,
+                document: prepared.document,
+                policy_json: prepared.policy_json,
+                policy_sha256: prepared.policy_sha256,
+                diff: prepared.diff,
+                widening: proposal_summary.widening,
+                warnings: prepared.warnings,
+                status: ProposalStatus::Pending,
+                decided_at: None,
+            });
+            trim_proposals(state);
+
+            let stored = &mut state.access_requests[idx];
+            stored.status = AccessRequestStatus::Approved;
+            stored.decided_at = Some(now);
+            stored.proposal_id = Some(proposal_id);
+            stored.note = note.clone();
+
+            let update = stored.to_update();
+            let stored_clone = stored.clone();
+            let view = admin_view(state, &stored_clone, now);
+
+            approved_notify = Some((stored_clone.requester_id, update));
+            audit_record = Some(AccessRequestAuditRecord {
+                ts: now,
+                action: String::from("approved"),
+                id: stored_clone.id.clone(),
+                requester_id: stored_clone.requester_id.to_hex(),
+                target: stored_clone.target.clone(),
+                proto: stored_clone.proto.as_str().to_owned(),
+                port: stored_clone.port,
+                reason: stored_clone.reason.clone(),
+                outcome: String::from("approved"),
+                proposal_id: Some(proposal_id),
+                note: stored_clone.note.clone(),
+                operator_uid: Some(operator_uid),
+            });
+
+            Ok(ApproveAccessRequestOutcome {
+                request: view,
+                proposal: proposal_summary,
+            })
+        })?;
 
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
@@ -966,61 +893,63 @@ impl Server {
             )?;
         }
 
-        let id = id.to_owned();
-        let (view, expired_to_notify, denied_notify, audit_record) =
-            self.update_durable(false, move |_, state| {
-                let expired_to_notify = expire_pending(state, now);
+        let mut expired_to_notify = Vec::new();
+        let mut denied_notify: Option<(NodeId, AccessRequestUpdate)> = None;
+        let mut audit_record: Option<AccessRequestAuditRecord> = None;
 
-                let idx = state
-                    .access_requests
-                    .iter()
-                    .position(|req| req.id == id)
-                    .ok_or_else(|| {
-                        ErrorObject::new(
-                            ErrorCode::NotFound,
-                            format!("There is no access request named {id}."),
-                        )
-                        .with_hint(
-                            "Run `latchet-server admin requests list` to see available requests.",
-                        )
-                    })?;
+        let view = self.update(true, false, |state| {
+            expired_to_notify = expire_pending(state, now);
 
-                if state.access_requests[idx].status != AccessRequestStatus::Pending {
-                    let current = state.access_requests[idx].status.as_str();
-                    return Err(ErrorObject::new(
-                        ErrorCode::InvalidArgument,
-                        format!("Access request {id} is already {current}."),
+            let idx = state
+                .access_requests
+                .iter()
+                .position(|req| req.id == id)
+                .ok_or_else(|| {
+                    ErrorObject::new(
+                        ErrorCode::NotFound,
+                        format!("There is no access request named {id}."),
                     )
-                    .with_hint("Only pending access requests can be denied."));
-                }
+                    .with_hint(
+                        "Run `latchet-server admin requests list` to see available requests.",
+                    )
+                })?;
 
-                let stored = &mut state.access_requests[idx];
-                stored.status = AccessRequestStatus::Denied;
-                stored.decided_at = Some(now);
-                stored.note = note.clone();
+            if state.access_requests[idx].status != AccessRequestStatus::Pending {
+                let current = state.access_requests[idx].status.as_str();
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Access request {id} is already {current}."),
+                )
+                .with_hint("Only pending access requests can be denied."));
+            }
 
-                let update = stored.to_update();
-                let stored_clone = stored.clone();
-                let view = admin_view(state, &stored_clone, now);
+            let stored = &mut state.access_requests[idx];
+            stored.status = AccessRequestStatus::Denied;
+            stored.decided_at = Some(now);
+            stored.note = note.clone();
 
-                let denied_notify = Some((stored_clone.requester_id, update));
-                let audit_record = Some(AccessRequestAuditRecord {
-                    ts: now,
-                    action: String::from("denied"),
-                    id: stored_clone.id.clone(),
-                    requester_id: stored_clone.requester_id.to_hex(),
-                    target: stored_clone.target.clone(),
-                    proto: stored_clone.proto.as_str().to_owned(),
-                    port: stored_clone.port,
-                    reason: stored_clone.reason.clone(),
-                    outcome: String::from("denied"),
-                    proposal_id: None,
-                    note: stored_clone.note.clone(),
-                    operator_uid: Some(operator_uid),
-                });
+            let update = stored.to_update();
+            let stored_clone = stored.clone();
+            let view = admin_view(state, &stored_clone, now);
 
-                Ok((view, expired_to_notify, denied_notify, audit_record))
-            })?;
+            denied_notify = Some((stored_clone.requester_id, update));
+            audit_record = Some(AccessRequestAuditRecord {
+                ts: now,
+                action: String::from("denied"),
+                id: stored_clone.id.clone(),
+                requester_id: stored_clone.requester_id.to_hex(),
+                target: stored_clone.target.clone(),
+                proto: stored_clone.proto.as_str().to_owned(),
+                port: stored_clone.port,
+                reason: stored_clone.reason.clone(),
+                outcome: String::from("denied"),
+                proposal_id: None,
+                note: stored_clone.note.clone(),
+                operator_uid: Some(operator_uid),
+            });
+
+            Ok(view)
+        })?;
 
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
