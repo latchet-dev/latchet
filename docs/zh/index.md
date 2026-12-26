@@ -1,4 +1,4 @@
-<!-- source-sha256: 9f4919cc1b1b9d47b68d4c8e44c261524f5cfa2be092566455e9dde32b407b56 -->
+<!-- source-sha256: afb8c2a15c9f02e82847ca46fc262c9b002a4318a1d33467b8df8ddb5b766865 -->
 # Latchet
 
 给程序和机器用的私有网络，不在公网开任何端口。
@@ -18,6 +18,8 @@
 - [通过双签授权跨组织访问客户私网服务](reference/recipe-cross-org.md)
 - [在 Kubernetes 里运行](operator/kubernetes.md)
 - [接入 AWS VPC](operator/aws-vpc.md)
+- [从 Tailscale 迁移](operator/migrate-from-tailscale.md)
+- [从 WireGuard 迁移](operator/migrate-from-wireguard.md)
 - [排查问题](troubleshooting.md)
 - [不用托管服务，自己运行服务端](operator/server.md#run-a-server)
 

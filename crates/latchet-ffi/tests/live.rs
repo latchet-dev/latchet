@@ -24,7 +24,7 @@ use latchet_ffi::{
 #[cfg(feature = "packet")]
 use latchet_ffi::{
     latchet_packet_attach, latchet_packet_config_json, latchet_packet_detach, latchet_packet_input,
-    latchet_packet_wait, LatchetPacket,
+    latchet_packet_set_exit, latchet_packet_wait, LatchetPacket,
 };
 use latchet_proto::control::{
     MintChildKeyParams, MintChildKeyResult, RegisterParams, RegisterResult, ReportEventsParams,
@@ -860,12 +860,17 @@ mod packet_ipv6_tests {
                     while let Ok((mut stream, _)) = tcp_listener.accept().await {
                         tokio::spawn(async move {
                             let mut buf = [0u8; 1024];
-                            if let Ok(n) = stream.read(&mut buf).await {
-                                if n > 0 {
-                                    let _ = stream.write_all(&buf[..n]).await;
-                                    let _ = stream.shutdown().await;
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if stream.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+                            let _ = stream.shutdown().await;
                         });
                     }
                 });
@@ -997,6 +1002,128 @@ mod packet_ipv6_tests {
         });
         let data_offset = ((tcp_reply[52] >> 4) as usize) * 4;
         assert_eq!(&tcp_reply[40 + data_offset..], tcp_payload);
+
+        // 3b. Choosing an unknown exit key must not disturb existing or new IPv6 peer flows.
+        let unknown_exit = CString::new("ff".repeat(32)).unwrap();
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { latchet_packet_set_exit(packet_handle, unknown_exit.as_ptr(), &mut err) },
+            STATUS_OK,
+            "latchet_packet_set_exit failed: {:?}",
+            take_opt_error(err)
+        );
+
+        // Existing IPv6 UDP flow still echoes.
+        let udp_after_exit = b"existing-ipv6-udp-after-exit";
+        let udp_pkt_after = ipv6_udp_packet(client_ip6, peer_ip6, 40001, udp_port, udp_after_exit);
+        feed_packet(packet_handle, &udp_pkt_after);
+        let udp_reply_after = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() >= 48
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 17
+                && pkt[8..24] == peer_ip6.octets()
+                && pkt[24..40] == client_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == udp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == 40001
+                && &pkt[48..] == udp_after_exit
+        });
+        assert_eq!(&udp_reply_after[48..], udp_after_exit);
+
+        // Existing IPv6 TCP flow still echoes.
+        let tcp_after_exit = b"existing-ipv6-tcp-after-exit";
+        let ack_data_after = ipv6_tcp_packet(
+            client_ip6,
+            peer_ip6,
+            tcp_src_port,
+            tcp_port,
+            client_isn + 1 + tcp_payload.len() as u32,
+            server_isn + 1 + tcp_payload.len() as u32,
+            0x18, // PSH+ACK
+            tcp_after_exit,
+        );
+        feed_packet(packet_handle, &ack_data_after);
+        let tcp_reply_after = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            if pkt.len() <= 60
+                || (pkt[0] >> 4) != 6
+                || pkt[6] != 6
+                || pkt[8..24] != peer_ip6.octets()
+                || u16::from_be_bytes([pkt[40], pkt[41]]) != tcp_port
+                || u16::from_be_bytes([pkt[42], pkt[43]]) != tcp_src_port
+            {
+                return false;
+            }
+            let offset = ((pkt[52] >> 4) as usize) * 4;
+            pkt.len() >= 40 + offset && &pkt[40 + offset..] == tcp_after_exit
+        });
+        let data_offset_after = ((tcp_reply_after[52] >> 4) as usize) * 4;
+        assert_eq!(&tcp_reply_after[40 + data_offset_after..], tcp_after_exit);
+
+        // New IPv6 UDP flow still echoes.
+        let new_udp_payload = b"new-ipv6-udp-after-exit";
+        let new_udp_pkt = ipv6_udp_packet(client_ip6, peer_ip6, 40006, udp_port, new_udp_payload);
+        feed_packet(packet_handle, &new_udp_pkt);
+        let new_udp_reply = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() >= 48
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 17
+                && pkt[8..24] == peer_ip6.octets()
+                && pkt[24..40] == client_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == udp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == 40006
+        });
+        assert_eq!(&new_udp_reply[48..], new_udp_payload);
+
+        // New IPv6 TCP flow still connects and echoes.
+        let new_client_isn = 3000u32;
+        let new_tcp_src_port = 40007u16;
+        let new_syn = ipv6_tcp_packet(
+            client_ip6,
+            peer_ip6,
+            new_tcp_src_port,
+            tcp_port,
+            new_client_isn,
+            0,
+            0x02, // SYN
+            &[],
+        );
+        feed_packet(packet_handle, &new_syn);
+        let new_syn_ack = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() >= 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == peer_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == tcp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == new_tcp_src_port
+                && (pkt[53] & 0x12) == 0x12 // SYN+ACK
+        });
+        let new_server_isn = u32::from_be_bytes([
+            new_syn_ack[44],
+            new_syn_ack[45],
+            new_syn_ack[46],
+            new_syn_ack[47],
+        ]);
+        let new_tcp_payload = b"new-ipv6-tcp-after-exit";
+        let new_ack_data = ipv6_tcp_packet(
+            client_ip6,
+            peer_ip6,
+            new_tcp_src_port,
+            tcp_port,
+            new_client_isn + 1,
+            new_server_isn + 1,
+            0x18, // PSH+ACK
+            new_tcp_payload,
+        );
+        feed_packet(packet_handle, &new_ack_data);
+        let new_tcp_reply = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() > 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == peer_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == tcp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == new_tcp_src_port
+        });
+        let new_data_offset = ((new_tcp_reply[52] >> 4) as usize) * 4;
+        assert_eq!(&new_tcp_reply[40 + new_data_offset..], new_tcp_payload);
 
         // 4. Unknown fd... address in the same /48 fails cleanly (TCP RST, no panic).
         let mut unknown_octets = peer_ip6.octets();

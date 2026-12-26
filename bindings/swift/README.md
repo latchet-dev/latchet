@@ -93,7 +93,8 @@ lives by the same rules.
 ## Building
 
 On Linux you need the Rust toolchain, a C compiler and Swift 6.0 or newer. On a
-Mac you also need Xcode.
+Mac you also need Xcode. `Package.swift` stays on `swift-tools-version:5.9` to
+keep Swift 5 language mode, while Linux builds require Swift 6.0 or newer.
 
 ```sh
 # Linux, or a Mac without the XCFramework: the static library and the header
