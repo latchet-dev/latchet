@@ -184,6 +184,7 @@ refuses() { # [OPTION...]: the update is refused and changes nothing
     local answer
     answer=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update "$@" 2>&1) && return 1
     [ "$(field '["code"]' <<<"$answer")" = io_error ]
+    grep -Fq 'so nothing was changed' <<<"$answer"
     [ "$(installed)" = "$old" ]
 }
 on_site() { lab_compose exec -T node_wan sh -c "cd '$fixture/http/real' && $1"; }
