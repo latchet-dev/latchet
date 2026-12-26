@@ -145,47 +145,7 @@ case $url in
     http://get.test/provenance.json)
         body="{\"version\": \"$FAKE_VER\"}" ;;
     http://get.test/SHA256SUMS|http://get.test/*/SHA256SUMS)
-        body="$FAKE_SBOM_SHA  latchet-$FAKE_VER.cdx.json
-1111111111111111111111111111111111111111111111111111111111111111  latchet-darwin-arm64.tar.gz
-2222222222222222222222222222222222222222222222222222222222222222  latchet-darwin-amd64.tar.gz
-3333333333333333333333333333333333333333333333333333333333333333  latchet-windows-amd64.zip
-4444444444444444444444444444444444444444444444444444444444444444  latchet-windows-arm64.zip" ;;
-    http://brew.test/Formula/latchet.rb)
-        arm_sha="${FAKE_BREW_ARM64_SHA:-1111111111111111111111111111111111111111111111111111111111111111}"
-        body="class Latchet < Formula
-  version \"$FAKE_VER\"
-  on_macos do
-    on_arm do
-      url \"http://get.test/$FAKE_VER/latchet-darwin-arm64.tar.gz\"
-      sha256 \"$arm_sha\"
-    end
-    on_intel do
-      url \"http://get.test/$FAKE_VER/latchet-darwin-amd64.tar.gz\"
-      sha256 \"2222222222222222222222222222222222222222222222222222222222222222\"
-    end
-  end
-end" ;;
-    http://winget.test/*/Latchet.Latchet.yaml)
-        body="PackageIdentifier: Latchet.Latchet
-PackageVersion: $FAKE_VER
-DefaultLocale: en-US
-ManifestType: version
-ManifestVersion: 1.6.0" ;;
-    http://winget.test/*/Latchet.Latchet.installer.yaml)
-        win_sha="${FAKE_WINGET_AMD64_SHA:-3333333333333333333333333333333333333333333333333333333333333333}"
-        body="PackageIdentifier: Latchet.Latchet
-PackageVersion: $FAKE_VER
-InstallerType: zip
-NestedInstallerType: portable
-Installers:
-- Architecture: x64
-  InstallerUrl: http://get.test/$FAKE_VER/latchet-windows-amd64.zip
-  InstallerSha256: $win_sha
-- Architecture: arm64
-  InstallerUrl: http://get.test/$FAKE_VER/latchet-windows-arm64.zip
-  InstallerSha256: 4444444444444444444444444444444444444444444444444444444444444444
-ManifestType: installer
-ManifestVersion: 1.6.0" ;;
+        body="$FAKE_SBOM_SHA  latchet-$FAKE_VER.cdx.json" ;;
     http://get.test/*/latchet-*.cdx.json)
         body="$FAKE_SBOM_BODY" ;;
     http://get.test/get.sh)
@@ -229,45 +189,12 @@ chmod +x "$work/stub/curl" "$work/stub/docker" "$work/stub/gh"
 rm -f "$work/docker-args" "$work/crates-queried"
 if out=$(env PATH="$work/stub:$PATH" \
     LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
-    LATCHET_HOMEBREW_FORMULA_URL=http://brew.test/Formula/latchet.rb \
-    LATCHET_WINGET_MANIFEST_BASE=http://winget.test \
     FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
     CRATES_LOG_FILE="$work/crates-queried" DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
     bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1); then
     pass 'verify-release accepts valid 0.2.6 with SKIP_SITES=0'
 else
     fail "verify-release accepts valid 0.2.6 with SKIP_SITES=0: $out"
-fi
-
-# Package manager drift checks: Homebrew and WinGet checksum mismatches must fail.
-rc=0
-out=$(env PATH="$work/stub:$PATH" \
-    LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
-    LATCHET_HOMEBREW_FORMULA_URL=http://brew.test/Formula/latchet.rb \
-    LATCHET_WINGET_MANIFEST_BASE=http://winget.test \
-    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
-    FAKE_BREW_ARM64_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-    DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
-    bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1) || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Fq 'FAIL  Homebrew tap formula matches 0.2.6 SHA256SUMS'; then
-    pass 'verify-release fails when Homebrew formula checksum drifts'
-else
-    fail "verify-release did not fail on Homebrew drift: rc=$rc out=$out"
-fi
-
-rc=0
-out=$(env PATH="$work/stub:$PATH" \
-    LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
-    LATCHET_HOMEBREW_FORMULA_URL=http://brew.test/Formula/latchet.rb \
-    LATCHET_WINGET_MANIFEST_BASE=http://winget.test \
-    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
-    FAKE_WINGET_AMD64_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-    DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
-    bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1) || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Fq 'FAIL  WinGet manifest matches 0.2.6 SHA256SUMS'; then
-    pass 'verify-release fails when WinGet manifest checksum drifts'
-else
-    fail "verify-release did not fail on WinGet drift: rc=$rc out=$out"
 fi
 
 # Confirm crates.io checks cover every crate in scripts/publish-crates.sh in order.
@@ -307,8 +234,6 @@ fi
 # Literal period check: 0X2X6 must NOT match 0.2.6 in $GET/VERSION.
 if env PATH="$work/stub:$PATH" \
     LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
-    LATCHET_HOMEBREW_FORMULA_URL=http://brew.test/Formula/latchet.rb \
-    LATCHET_WINGET_MANIFEST_BASE=http://winget.test \
     FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
     FAKE_VERSION_LINE='version 0X2X6' DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
     bash "$here/verify-release.sh" 0.2.6 0.2.6 >/dev/null 2>&1; then

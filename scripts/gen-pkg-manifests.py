@@ -27,9 +27,8 @@ import sys
 import tempfile
 
 NAMESPACE = "latchet-release"
-DEFAULT_DOWNLOAD_BASE = "https://get.latchet.dev"
+PRINCIPAL = "release@latchet.dev"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
-URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 REQUIRED_ARCHIVES = (
@@ -48,51 +47,17 @@ def repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent.parent
 
 
-def parse_signers_principal(signers_path: pathlib.Path) -> str:
-    """Validate an allowed_signers file and return its single signer principal."""
-    if not signers_path.is_file():
-        raise ManifestError(f"signers file not found: {signers_path}")
-    text = signers_path.read_text(encoding="utf-8")
-    principals: set[str] = set()
-    count = 0
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 3:
-            raise ManifestError(f"malformed signers line in {signers_path}")
-        principal = parts[0]
-        if any(ch in principal for ch in ",*?!"):
-            raise ManifestError(f"signer principal must be a plain identity: {principal}")
-        rest = parts[1:]
-        if rest[0].startswith("namespaces="):
-            if rest[0] != f'namespaces="{NAMESPACE}"':
-                raise ManifestError(f'unexpected namespaces option in {signers_path}: {rest[0]}')
-            rest = rest[1:]
-        if len(rest) != 2:
-            raise ManifestError(f"unexpected fields in {signers_path}")
-        principals.add(principal)
-        count += 1
-    if count == 0:
-        raise ManifestError(f"no release signers found in {signers_path}")
-    if len(principals) != 1:
-        raise ManifestError(f"signers file must use a single principal: {signers_path}")
-    return next(iter(principals))
-
-
-def verify_signature(
-    sums_path: pathlib.Path,
-    sig_path: pathlib.Path,
-    signers_path: pathlib.Path,
-) -> bytes:
+def verify_signature(sums_path: pathlib.Path, sig_path: pathlib.Path) -> bytes:
     """Verify SHA256SUMS against SHA256SUMS.sig using ssh-keygen -Y verify."""
     if not sums_path.is_file():
         raise ManifestError(f"SHA256SUMS not found: {sums_path}")
     if not sig_path.is_file():
         raise ManifestError(f"SHA256SUMS.sig not found: {sig_path}")
 
-    principal = parse_signers_principal(signers_path)
+    signers_path = repo_root() / "crates" / "latchet-cli" / "src" / "release-signers"
+    if not signers_path.is_file():
+        raise ManifestError(f"signers file not found: {signers_path}")
+
     keygen = shutil.which("ssh-keygen")
     if not keygen:
         raise ManifestError(
@@ -108,7 +73,7 @@ def verify_signature(
             "-f",
             str(signers_path),
             "-I",
-            principal,
+            PRINCIPAL,
             "-n",
             NAMESPACE,
             "-s",
@@ -185,8 +150,6 @@ def generate_manifests(
     sums_path: pathlib.Path,
     sig_path: pathlib.Path,
     out_dir: pathlib.Path,
-    signers_path: pathlib.Path,
-    download_base: str = DEFAULT_DOWNLOAD_BASE,
     packaging_dir: pathlib.Path | None = None,
 ) -> list[pathlib.Path]:
     """Verify SHA256SUMS and write Homebrew and WinGet manifests under out_dir."""
@@ -194,19 +157,13 @@ def generate_manifests(
         raise ManifestError(
             f"invalid version {version!r} (expected semantic version such as 0.2.7)"
         )
-    base = download_base.rstrip("/")
-    if not URL_RE.fullmatch(base):
-        raise ManifestError(
-            f"invalid download base URL {download_base!r} (expected plain http(s) URL)"
-        )
 
-    sums_bytes = verify_signature(sums_path, sig_path, signers_path)
+    sums_bytes = verify_signature(sums_path, sig_path)
     entries = parse_sha256sums(sums_bytes, version)
 
     pkg_dir = packaging_dir or (repo_root() / "packaging")
     replacements = {
         "@VERSION@": version,
-        "@DOWNLOAD_BASE@": base,
         "@DARWIN_ARM64_SHA256@": entries["latchet-darwin-arm64.tar.gz"],
         "@DARWIN_AMD64_SHA256@": entries["latchet-darwin-amd64.tar.gz"],
         "@WINDOWS_AMD64_SHA256@": entries["latchet-windows-amd64.zip"].upper(),
@@ -264,9 +221,6 @@ def generate_manifests(
 
 def run_self_test() -> int:
     """Offline self-test using the real YubiKey-signed 0.2.6 SHA256SUMS vector."""
-    root = repo_root()
-    signers_path = root / "crates" / "latchet-cli" / "src" / "release-signers"
-
     # Real YubiKey-signed SHA256SUMS and signature from release 0.2.6.
     signed_sums = (
         "6ead04a509fa1618fc4a4813bfae3520ed1a405dcbfb8c334f4c81741b61e1aa  latchet-linux-amd64.tar.gz\n"
@@ -300,8 +254,8 @@ def run_self_test() -> int:
 
         out1 = work / "out1"
         out2 = work / "out2"
-        files1 = generate_manifests("0.2.6", sums_path, sig_path, out1, signers_path)
-        files2 = generate_manifests("0.2.6", sums_path, sig_path, out2, signers_path)
+        files1 = generate_manifests("0.2.6", sums_path, sig_path, out1)
+        files2 = generate_manifests("0.2.6", sums_path, sig_path, out2)
         assert len(files1) == 4, f"expected 4 files, got {len(files1)}"
 
         # Determinism: two runs must produce byte-for-byte identical outputs.
@@ -311,6 +265,7 @@ def run_self_test() -> int:
         # Validate Homebrew formula content and security guardrails.
         formula = (out1 / "homebrew" / "Formula" / "latchet.rb").read_text(encoding="utf-8")
         assert 'version "0.2.6"' in formula
+        assert "depends_on :macos\n" in formula
         assert 'url "https://get.latchet.dev/0.2.6/latchet-darwin-arm64.tar.gz"' in formula
         assert 'sha256 "f531c99c77e1ac15b8f6dd40991ed7f4375787c5c3b4a13017e1ebf7c6ce2005"' in formula
         assert 'url "https://get.latchet.dev/0.2.6/latchet-darwin-amd64.tar.gz"' in formula
@@ -338,6 +293,8 @@ def run_self_test() -> int:
 
         assert "PackageIdentifier: Latchet.Latchet\n" in version_yaml
         assert "PackageVersion: 0.2.6\n" in version_yaml
+        assert "ManifestVersion: 1.28.0\n" in version_yaml
+        assert "winget-manifest.version.1.28.0.schema.json" in version_yaml
         assert "InstallerType: zip\n" in installer_yaml
         assert "NestedInstallerType: portable\n" in installer_yaml
         assert "RelativeFilePath: latchet.exe\n" in installer_yaml
@@ -352,15 +309,19 @@ def run_self_test() -> int:
             "InstallerSha256: 47F107C5357385D86F51B1A01A2BBFC73D880014C963AB84DF2A5054E9C5455A\n"
             in installer_yaml
         )
+        assert "ManifestVersion: 1.28.0\n" in installer_yaml
+        assert "winget-manifest.installer.1.28.0.schema.json" in installer_yaml
         assert "wintun" not in installer_yaml.lower()
         assert "License: Apache-2.0\n" in locale_yaml
+        assert "ManifestVersion: 1.28.0\n" in locale_yaml
+        assert "winget-manifest.defaultLocale.1.28.0.schema.json" in locale_yaml
 
         # Tampered SHA256SUMS must fail before generating any files.
         tampered_sums = work / "SHA256SUMS.tampered"
         tampered_sums.write_text(signed_sums.replace("f531c99c", "00000000", 1), encoding="utf-8")
         tampered_out = work / "tampered_out"
         try:
-            generate_manifests("0.2.6", tampered_sums, sig_path, tampered_out, signers_path)
+            generate_manifests("0.2.6", tampered_sums, sig_path, tampered_out)
             raise AssertionError("expected tampered SHA256SUMS to fail")
         except ManifestError:
             pass
@@ -369,7 +330,7 @@ def run_self_test() -> int:
         # Mismatched version must fail.
         mismatch_out = work / "mismatch_out"
         try:
-            generate_manifests("0.2.7", sums_path, sig_path, mismatch_out, signers_path)
+            generate_manifests("0.2.7", sums_path, sig_path, mismatch_out)
             raise AssertionError("expected mismatched version to fail")
         except ManifestError:
             pass
@@ -388,17 +349,6 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--sums", type=pathlib.Path, help="Path to signed SHA256SUMS")
     parser.add_argument("--sig", type=pathlib.Path, help="Path to SHA256SUMS.sig")
     parser.add_argument("--out-dir", type=pathlib.Path, help="Output directory for manifests")
-    parser.add_argument(
-        "--signers",
-        type=pathlib.Path,
-        default=repo_root() / "crates" / "latchet-cli" / "src" / "release-signers",
-        help="Path to allowed_signers file (defaults to crates/latchet-cli/src/release-signers)",
-    )
-    parser.add_argument(
-        "--download-base",
-        default=DEFAULT_DOWNLOAD_BASE,
-        help=f"Release download base URL (default: {DEFAULT_DOWNLOAD_BASE})",
-    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -423,8 +373,6 @@ def main(argv: list[str]) -> int:
             sums_path=args.sums,
             sig_path=args.sig,
             out_dir=args.out_dir,
-            signers_path=args.signers,
-            download_base=args.download_base,
         )
     except ManifestError as exc:
         print(f"gen-pkg-manifests: {exc}", file=sys.stderr)

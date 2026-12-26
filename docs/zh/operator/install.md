@@ -1,4 +1,4 @@
-<!-- source-sha256: 1b6ffed93467181119a9f8bd20902ab693a933d41cee5d16e8b5ef2ea9b4e1c4 -->
+<!-- source-sha256: 18242f42352370cd8e8b1f58d6f736fb3becb749a9d85e18abbc4cb1929b408e -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -36,24 +36,6 @@ sudo latchet status
 支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行，重启机器后不会自己再启动；安装脚本会打印启动它的命令。
 
 RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这些系统上，本页写 `sudo latchet` 的地方要写成 `sudo /usr/local/bin/latchet`。
-
-### Homebrew（macOS）
-
-在禁用管道执行脚本的 macOS 工作站上，可以通过 Homebrew tap 安装 CLI：
-
-```sh
-brew install latchet-dev/tap/latchet
-```
-
-通过 Homebrew 安装后请使用 Homebrew 升级（`latchet update` 不会覆盖包管理器安装的二进制文件）：
-
-```sh
-brew upgrade latchet-dev/tap/latchet
-```
-
-Homebrew formula 只安装 `latchet` CLI 二进制文件，不会注册 LaunchDaemon 或 LaunchAgent。客户端命令、前台节点以及用户态用法（端口转发和 `--local-proxy`）都可以直接使用。
-
-如果需要整机范围的 TUN 模式和开机后台服务，请改用上面的安装脚本。安装脚本会把 root 属主的守护进程二进制放到 `/Library/Latchet`，避免 `launchd` 执行用户可写的 Homebrew 目录下的文件。
 
 ### 选项
 
@@ -159,24 +141,6 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 安装脚本把这个账户记在 `%ProgramData%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
 
 除非指定 `-Ephemeral`，安装脚本会把安装目录加入 `PATH`。
-
-### WinGet
-
-在限制 PowerShell 下载脚本的 Windows 工作站上，可以用 WinGet 安装或升级便携版 CLI（支持 x64 和 ARM64）：
-
-```powershell
-winget install Latchet.Latchet
-```
-
-通过 WinGet 安装后请使用 WinGet 升级（`latchet update` 不会覆盖包管理器安装的二进制文件）：
-
-```powershell
-winget upgrade Latchet.Latchet
-```
-
-WinGet 包只安装便携版 `latchet.exe` CLI，不注册 Windows 计划任务，也不打包 `wintun.dll`。客户端命令、前台节点以及用户态用法（端口转发和 `--local-proxy`）都可以直接使用。
-
-如果需要整机范围的 TUN 模式和开机后台服务，请改用上面的 PowerShell 安装脚本，由脚本单独下载并校验 `wintun.dll`。
 
 ### Windows 选项
 

@@ -59,31 +59,6 @@ installer prints the command that starts it.
 RHEL and related systems leave `/usr/local/bin` out of the `sudo` search path.
 There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 
-### Homebrew (macOS)
-
-On macOS workstations where pipe-to-shell scripts are blocked, install the CLI
-from the Homebrew tap:
-
-```sh
-brew install latchet-dev/tap/latchet
-```
-
-To upgrade a Homebrew installation, use Homebrew (`latchet update` refuses to
-overwrite package-managed binaries):
-
-```sh
-brew upgrade latchet-dev/tap/latchet
-```
-
-The Homebrew formula installs only the `latchet` CLI binary and does not
-register a LaunchDaemon or LaunchAgent. Client commands, foreground nodes, and
-user-mode workflows (port forwarding and `--local-proxy`) work immediately.
-
-For system-wide TUN mode and a boot-time background service, use the script
-installer above instead. The script installer places the root-owned daemon
-binary under `/Library/Latchet` so `launchd` never executes a binary from a
-user-writable Homebrew prefix.
-
 ### Options
 
 | Option | What it does |
@@ -247,30 +222,6 @@ change. To hand control to another account, run the installer again from that
 account. `latchet uninstall` removes the record.
 
 Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH`.
-
-### WinGet
-
-On Windows workstations where PowerShell download scripts are restricted,
-install or upgrade the portable CLI with WinGet (x64 and ARM64):
-
-```powershell
-winget install Latchet.Latchet
-```
-
-To upgrade a WinGet installation, use WinGet (`latchet update` refuses to
-overwrite package-managed binaries):
-
-```powershell
-winget upgrade Latchet.Latchet
-```
-
-The WinGet package installs only the portable `latchet.exe` CLI. It does not
-register a Windows scheduled task or bundle `wintun.dll`. Client commands,
-foreground nodes, and user-mode workflows (port forwarding and `--local-proxy`)
-work immediately.
-
-For system-wide TUN mode and a boot-time background service, use the PowerShell
-installer above instead, which downloads and verifies `wintun.dll` separately.
 
 ### Windows options
 

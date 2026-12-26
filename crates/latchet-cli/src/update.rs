@@ -3,7 +3,7 @@
 //! this program decide which installer that can be.
 
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -71,16 +71,6 @@ fn detect_package_manager_for_exe(exe: &Path) -> Option<PackageManager> {
             return Some(pm);
         }
     }
-    if let Ok(target) = std::fs::read_link(exe) {
-        if let Some(pm) = classify_package_manager_path(&target) {
-            return Some(pm);
-        }
-        if let Some(parent) = exe.parent() {
-            if let Some(pm) = classify_package_manager_path(&parent.join(&target)) {
-                return Some(pm);
-            }
-        }
-    }
     None
 }
 
@@ -100,6 +90,20 @@ fn package_manager_update_error(pm: PackageManager) -> ErrorObject {
     .with_hint(format!("Run: {}", pm.upgrade_command()))
 }
 
+fn installed_scope_for<F>(exe: &Path, layout_binary: F) -> Option<InstallScope>
+where
+    F: Fn(InstallScope) -> Option<PathBuf>,
+{
+    // Check package managers before matching installer paths so an Intel Mac
+    // Homebrew symlink at /usr/local/bin/latchet is never treated as a system install.
+    if detect_package_manager_for_exe(exe).is_some() {
+        return None;
+    }
+    [InstallScope::System, InstallScope::User]
+        .into_iter()
+        .find(|scope| layout_binary(*scope).is_some_and(|binary| install::same_file(exe, &binary)))
+}
+
 /// Which installer-made install this program is. None for a container, a
 /// package or a build of one's own, which cannot update themselves.
 pub fn installed_scope() -> Option<InstallScope> {
@@ -108,16 +112,9 @@ pub fn installed_scope() -> Option<InstallScope> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    // Check package managers before matching installer paths so an Intel Mac
-    // Homebrew symlink at /usr/local/bin/latchet is never treated as a system install.
-    if detect_package_manager_for_exe(&exe).is_some() {
-        return None;
-    }
-    [InstallScope::System, InstallScope::User]
-        .into_iter()
-        .find(|scope| {
-            install::layout_for(*scope).is_ok_and(|layout| install::same_file(&exe, &layout.binary))
-        })
+    installed_scope_for(&exe, |scope| {
+        install::layout_for(scope).ok().map(|layout| layout.binary)
+    })
 }
 
 /// Runs `latchet update`.
@@ -483,6 +480,21 @@ mod tests {
         assert_eq!(
             detect_package_manager_for_exe(&link),
             Some(PackageManager::Homebrew)
+        );
+        // Even when the symlink sits at the system installer's binary path,
+        // installed_scope must reject it rather than classifying it as System.
+        assert_eq!(
+            installed_scope_for(&link, |scope| (scope == InstallScope::System)
+                .then(|| link.clone())),
+            None
+        );
+        // A regular binary at the same layout path is still recognized as System.
+        let plain = usr_local_bin.join("latchet-plain");
+        std::fs::write(&plain, b"binary").unwrap();
+        assert_eq!(
+            installed_scope_for(&plain, |scope| (scope == InstallScope::System)
+                .then(|| plain.clone())),
+            Some(InstallScope::System)
         );
         let _ = std::fs::remove_dir_all(&root);
     }
