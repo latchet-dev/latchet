@@ -23,8 +23,8 @@ use latchet_proto::control::{
     encode_request_frame, AccessRequestUpdate, ConnectionEvent, DirectPeerPath, EmptyParams,
     FrameDecoder, ListAccessRequestsResult, Method, MintChildKeyParams, MintChildKeyResult,
     PeerRelayPunchEvent, PeerRelaysEvent, PushEvent, RegisterLock, RegisterParams, RegisterResult,
-    ReportEventsParams, RequestAccessParams, RequestAccessResult, ServerFrame, SetEndpointsParams,
-    SetServicesParams,
+    ReportEventsParams, RequestAccessParams, RequestAccessResult, RevokeChildKeyParams,
+    ServerFrame, SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
@@ -744,6 +744,15 @@ impl ControlHandle {
                 "The control server returned an invalid child key response.",
             )
         })
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    pub async fn revoke_child_key(&self, key_id: String) -> Result<(), ErrorObject> {
+        let params = RevokeChildKeyParams { key_id };
+        params.validate()?;
+        self.request(Method::RevokeChildKey, &params)
+            .await
+            .map(|_| ())
     }
 
     /// Submits an access request to the control plane for administrator review.

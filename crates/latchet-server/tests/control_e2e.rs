@@ -418,6 +418,70 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegating_node_can_revoke_its_child_key_over_control() {
+    let harness = Harness::start("revoke-child-key-e2e").await;
+    let created = harness.admin(
+        "key.create",
+        json!({
+            "tags": ["orchestrator"],
+            "reusable": true,
+            "delegable": {"tags": ["agent"], "max_ttl": 600, "max_children": 1},
+        }),
+    );
+    let parent_token = created["token"].as_str().expect("token").to_owned();
+    let (parent, _) = Node::start(harness.config(&parent_token, node_identity())).await;
+    let (other, _) = Node::start(harness.config(harness.token(), node_identity())).await;
+
+    let minted = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .await
+        .expect("mint child key");
+    let key_id = minted.key_id.clone().expect("key_id");
+    assert!(key_id.starts_with('k'), "{key_id}");
+
+    // Another node cannot revoke this parent's child key.
+    let err = other
+        .handle
+        .revoke_child_key(key_id.clone())
+        .await
+        .expect_err("non-parent must not revoke");
+    assert_eq!(err.code, latchet_proto::errors::ErrorCode::NotFound);
+
+    // Slot is full while the unused child key is live.
+    let full = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .await
+        .expect_err("slot full");
+    assert_eq!(full.code, latchet_proto::errors::ErrorCode::DelegationLimit);
+
+    // Parent revokes its child key (idempotent on repeat) and frees the slot.
+    parent
+        .handle
+        .revoke_child_key(key_id.clone())
+        .await
+        .expect("revoke child key");
+    parent
+        .handle
+        .revoke_child_key(key_id)
+        .await
+        .expect("idempotent revoke");
+
+    // Replacement key mints cleanly now that the slot is free.
+    let replacement = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .await
+        .expect("mint replacement");
+    assert_ne!(replacement.key_id, minted.key_id);
+
+    other.shutdown().await;
+    parent.shutdown().await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_node_asking_for_a_taken_name_gets_a_suffix() {
     let harness = Harness::start("name-conflict").await;
     let first = harness.config(harness.token(), node_identity());

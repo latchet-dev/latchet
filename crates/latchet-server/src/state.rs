@@ -24,7 +24,7 @@ use latchet_proto::control::{
     AccessRequestUpdate, EventDirection, EventResult, ListAccessRequestsResult, MintChildKeyParams,
     MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult,
     ReportEventsParams, ReportPathsParams, RequestAccessParams, RequestAccessResult,
-    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    RevokeChildKeyParams, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -76,8 +76,9 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
-/// Expired child join keys kept so that their holder is told the key expired,
-/// not that it is wrong. The newest are kept, for the whole network.
+/// Expired or revoked child join keys kept so that their holder is told the
+/// key expired or was revoked, not that it is wrong. The newest are kept, for
+/// the whole network.
 const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
@@ -3419,28 +3420,30 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
-        // A delegated key can only admit a node before it expires, and a node
-        // may mint any number of them, so only a bounded number of expired ones
-        // is kept. Operator keys are kept until the operator revokes them.
-        let mut expired: Vec<u64> = state
+        // A delegated key can only admit a node before it expires or is
+        // revoked, and a node may mint and revoke any number of them, so only
+        // a bounded number of expired or revoked ones is kept. Operator keys
+        // are kept until the operator revokes them.
+        let mut inactive: Vec<u64> = state
             .join_keys
             .iter()
             .filter(|record| {
                 record.parent.is_some()
-                    && record
-                        .expires_at
-                        .is_some_and(|expires_at| now >= expires_at)
+                    && (record.revoked
+                        || record
+                            .expires_at
+                            .is_some_and(|expires_at| now >= expires_at))
             })
             .map(|record| record.id)
             .collect();
-        if expired.len() > MAX_EXPIRED_CHILD_KEYS {
+        if inactive.len() > MAX_EXPIRED_CHILD_KEYS {
             // Key ids only grow, so the smallest are the oldest.
-            expired.sort_unstable();
-            expired.truncate(expired.len() - MAX_EXPIRED_CHILD_KEYS);
+            inactive.sort_unstable();
+            inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
             state
                 .join_keys
-                .retain(|record| expired.binary_search(&record.id).is_err());
-            changes += expired.len();
+                .retain(|record| inactive.binary_search(&record.id).is_err());
+            changes += inactive.len();
         }
         let before = state.tombstones.len();
         state
@@ -3664,6 +3667,69 @@ impl Server {
         Ok(MintChildKeyResult {
             token: token.encode(),
             expires_at: record.node_expiry_at,
+            key_id: Some(format!("k{}", record.id)),
+        })
+    }
+
+    /// Revokes a child join key previously minted by the calling parent node.
+    ///
+    /// Strictly parent-scoped: a node may only revoke child keys whose `parent`
+    /// matches its own `NodeId`. Already-joined live nodes are unaffected; only
+    /// further uses of the key are blocked and its unused child slot is freed.
+    pub fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        let id = params.parse_id()?;
+        if self.lock().lock.is_some() {
+            return Err(locked_unsupported("revoke_child_key"));
+        }
+        let parent_id = NodeId::from_bytes(key);
+        let now = unix_now();
+        // Pre-check under read lock so unauthorized or idempotent calls do not
+        // persist a full state snapshot.
+        {
+            let guard = self.lock();
+            let parent = guard
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let record = guard
+                .join_keys
+                .iter()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            if record.revoked {
+                return Ok(());
+            }
+        }
+        self.update(true, false, |state| {
+            let parent = state
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let record = state
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            record.revoked = true;
+            Ok(())
         })
     }
 
@@ -6127,6 +6193,14 @@ impl crate::control::Handler for Server {
         Server::mint_child_key(self, key, params)
     }
 
+    async fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        Server::revoke_child_key(self, key, params)
+    }
+
     async fn request_access(
         &self,
         key: [u8; 32],
@@ -8082,6 +8156,227 @@ mod tests {
     }
 
     #[test]
+    fn parent_can_revoke_its_own_child_key_and_free_the_slot() {
+        let (directory, report) = initialized("revoke-child-key");
+        let root_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+        register_node(&server, 2, "other-node", root_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.clone().expect("key_id");
+        assert!(key_id.starts_with('k'), "{key_id}");
+
+        // Slot is full (max_children == 1).
+        assert_eq!(
+            server
+                .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+                .expect_err("slot full")
+                .code,
+            ErrorCode::DelegationLimit
+        );
+
+        // Another node cannot revoke a sibling's child key or an admin key.
+        for target in [key_id.clone(), "k1".to_owned()] {
+            assert_eq!(
+                server
+                    .revoke_child_key(key(2), RevokeChildKeyParams { key_id: target })
+                    .expect_err("non-parent must not revoke")
+                    .code,
+                ErrorCode::NotFound
+            );
+        }
+        // Parent cannot revoke an admin key (k1) either.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(1),
+                    RevokeChildKeyParams {
+                        key_id: "k1".to_owned(),
+                    }
+                )
+                .expect_err("parent must not revoke admin key")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Unknown/unregistered caller is rejected with Unauthorized.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(99),
+                    RevokeChildKeyParams {
+                        key_id: key_id.clone(),
+                    }
+                )
+                .expect_err("unknown caller must be unauthorized")
+                .code,
+            ErrorCode::Unauthorized
+        );
+
+        // Parent revokes its own unused child key.
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: key_id.clone(),
+                },
+            )
+            .expect("revoke");
+        // Idempotent second revoke succeeds without error.
+        server
+            .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
+            .expect("idempotent revoke");
+
+        // Reopen the server from disk to verify the revocation is persisted.
+        drop(server);
+        let server = Server::open(&directory).expect("reopen");
+
+        // Revoked child key can no longer admit a node after reopen.
+        let child_secret = secret_from_token(&minted.token);
+        assert_eq!(
+            server
+                .register(
+                    key(3),
+                    registration(Some("svc-a"), Some(child_secret.as_str()), "k8s-svc:a"),
+                    "127.0.0.1:1003".parse().unwrap(),
+                )
+                .expect_err("revoked child key")
+                .code,
+            ErrorCode::JoinSecretRevoked
+        );
+
+        // Slot is now free again for a fresh child key.
+        let replacement = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint after revoke");
+        assert_ne!(replacement.key_id, minted.key_id);
+
+        // Revoking a child key after a child has already joined keeps the live
+        // child node intact.
+        let repl_secret = secret_from_token(&replacement.token);
+        server
+            .register(
+                key(4),
+                registration(Some("svc-b"), Some(repl_secret.as_str()), "k8s-svc:b"),
+                "127.0.0.1:1004".parse().unwrap(),
+            )
+            .expect("register svc-b");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: replacement.key_id.expect("replacement key_id"),
+                },
+            )
+            .expect("revoke used child key");
+        assert!(
+            server
+                .snapshot()
+                .nodes
+                .iter()
+                .any(|node| node.id == NodeId::from_bytes(key(4))),
+            "revoking a child key must not remove already-joined live nodes"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn revoked_child_keys_count_toward_the_expired_child_key_bound() {
+        let (directory, _report) = initialized("child-revoked-bound");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+
+        let first = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint first");
+        let first_secret = secret_from_token(&first.token);
+        let first_key_id = first.key_id.expect("first key_id");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: first_key_id,
+                },
+            )
+            .expect("revoke first");
+
+        // Keep one live (unrevoked, unexpired) child key to ensure reaping
+        // leaves active child keys untouched.
+        let live = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint live");
+        let live_id = RevokeChildKeyParams {
+            key_id: live.key_id.expect("live key_id"),
+        }
+        .parse_id()
+        .expect("live id");
+
+        {
+            let mut guard = server.lock();
+            let template = guard
+                .join_keys
+                .iter()
+                .find(|record| record.parent.is_some() && record.revoked)
+                .expect("the revoked child key")
+                .clone();
+            let base_id = guard
+                .join_keys
+                .iter()
+                .map(|record| record.id)
+                .max()
+                .unwrap_or(0);
+            // Fill the bound with a mix of unexpired revoked child keys and
+            // expired child keys so both are counted together.
+            let half = MAX_EXPIRED_CHILD_KEYS as u64 / 2;
+            for extra in 1..=MAX_EXPIRED_CHILD_KEYS as u64 {
+                let mut newer = template.clone();
+                newer.id = base_id + extra;
+                newer.secret_sha256 = format!("{extra:064x}");
+                if extra <= half {
+                    newer.revoked = true;
+                } else {
+                    newer.revoked = false;
+                    newer.expires_at = Some(1);
+                }
+                guard.join_keys.push(newer);
+            }
+        }
+
+        let register_first = |server: &Server| {
+            server
+                .register(
+                    key(2),
+                    registration(None, Some(first_secret.as_str()), "host"),
+                    "127.0.0.1:1001".parse().expect("address"),
+                )
+                .expect_err("revoked")
+                .code
+        };
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretRevoked);
+
+        // One more inactive (revoked or expired) child key than the 256 bound:
+        // the oldest revoked key is pruned while the live child key remains.
+        server.reap().expect("reap");
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
+            .iter()
+            .filter(|record| record.parent.is_some())
+            .collect();
+        assert_eq!(child_keys.len(), MAX_EXPIRED_CHILD_KEYS + 1);
+        assert!(
+            child_keys.iter().any(|record| record.id == live_id),
+            "live child key must not be pruned"
+        );
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretInvalid);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn delegation_scope_limits_are_enforced() {
         let (directory, report) = initialized("mint-limits");
         let _root_secret = secret_from_token(&report.token);
@@ -8750,7 +9045,7 @@ mod tests {
                 .expect("version"),
             3
         );
-        // Minting is not offered by a locked network.
+        // Minting and child-key revocation are not offered by a locked network.
         let minted = server.mint_child_key(
             key(1),
             latchet_proto::control::MintChildKeyParams {
@@ -8760,6 +9055,13 @@ mod tests {
             },
         );
         assert_eq!(minted.expect_err("mint").code, ErrorCode::Unsupported);
+        let revoked = server.revoke_child_key(
+            key(1),
+            RevokeChildKeyParams {
+                key_id: "k1".to_owned(),
+            },
+        );
+        assert_eq!(revoked.expect_err("revoke").code, ErrorCode::Unsupported);
         cleanup_locked(&directory, &key_file);
     }
 
