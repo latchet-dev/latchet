@@ -67,6 +67,9 @@ interface:
 - `exit`: `{"via": ["name"]}` when an approved exit route is available to this
   node, with its routers preferred first, else `null`. It does not say whether
   they are online.
+- `address_v6` and `overlay_v6` (when the node has a network map with an
+  overlay IPv6 address): the node's `/128` overlay IPv6 address and the `/48`
+  overlay IPv6 CIDR; omitted otherwise.
 
 An approved exit route captures nothing by itself. A host that wants it adds
 `0.0.0.0/0` to its interface, normally after asking the user, and then:

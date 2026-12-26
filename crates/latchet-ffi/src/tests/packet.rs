@@ -1652,3 +1652,46 @@ fn latchet_packet_set_exit_drives_running_flow_pump() {
     drop(registry().take_node(node_id));
     rt.block_on(env.shutdown());
 }
+
+#[test]
+fn packet_config_and_stack_config_enable_overlay_v6() {
+    let (block, _, map) = latchet_tun::dns::block_fixture();
+    let expected_addr = map.self_node.ip6;
+    let expected_net = overlay_v6_network(expected_addr).expect("overlay /48 network");
+
+    let stack_cfg = stack_config(block, Some(&map));
+    assert_eq!(
+        stack_cfg.overlay_v6,
+        Some((expected_net, OVERLAY_V6_PREFIX))
+    );
+    assert!(Stack::new(stack_cfg).is_ok());
+
+    let config_json: serde_json::Value =
+        serde_json::from_str(&packet_config(block, Some(&map), None).expect("config"))
+            .expect("json");
+    assert_eq!(config_json["address"], block.self_addr().to_string());
+    assert_eq!(
+        config_json["routes"],
+        serde_json::json!([block.cidr().to_string()])
+    );
+    assert_eq!(config_json["address_v6"], expected_addr.to_string());
+    assert_eq!(
+        config_json["overlay_v6"],
+        format!("{expected_net}/{OVERLAY_V6_PREFIX}")
+    );
+
+    // Without a netmap, optional IPv6 fields are omitted and StackConfig stays IPv4-only.
+    let no_map_stack = stack_config(block, None);
+    assert_eq!(no_map_stack.overlay_v6, None);
+    let no_map_json: serde_json::Value =
+        serde_json::from_str(&packet_config(block, None, None).expect("config")).expect("json");
+    assert!(no_map_json.get("address_v6").is_none());
+    assert!(no_map_json.get("overlay_v6").is_none());
+
+    // Non-0xfd addresses never become an overlay_v6 prefix.
+    assert_eq!(
+        overlay_v6_network("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+        None
+    );
+    assert_eq!(overlay_v6_network(Ipv6Addr::UNSPECIFIED), None);
+}
