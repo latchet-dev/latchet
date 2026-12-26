@@ -12,7 +12,11 @@ const isHome = source === '/llms.txt';
 ---
 
 <Default {...Astro.props} />
-<div class="doc-actions" data-copied={ui.copied}>
+<div
+  class="doc-actions"
+  data-copied={ui.copied}
+  data-copy-failed={ui.copy_failed}
+>
   <button type="button" data-copy-md={source} hidden>{ui.copy_md}</button>
   <span class="sr-only" role="status" aria-live="polite"></span>
   <a href={source}>{isHome ? ui.view_txt : ui.view_md}</a>
@@ -24,31 +28,59 @@ const isHome = source === '/llms.txt';
   const status = box?.querySelector<HTMLElement>('[role="status"]');
   if (box && button && 'clipboard' in navigator) {
     const defaultLabel = button.textContent ?? '';
+    const copiedLabel = box.dataset.copied ?? '';
+    const copyFailedLabel = box.dataset.copyFailed ?? '';
+    let inFlight = false;
     let resetTimer: number | undefined;
     let announceFrame: number | undefined;
+
+    const announce = (message: string) => {
+      if (!status) return;
+      if (announceFrame !== undefined) window.cancelAnimationFrame(announceFrame);
+      status.textContent = '';
+      announceFrame = window.requestAnimationFrame(() => {
+        status.textContent = message;
+        announceFrame = undefined;
+      });
+    };
+
     button.hidden = false;
     button.addEventListener('click', async () => {
+      if (inFlight) return;
+      window.clearTimeout(resetTimer);
+      resetTimer = undefined;
+      if (announceFrame !== undefined) {
+        window.cancelAnimationFrame(announceFrame);
+        announceFrame = undefined;
+      }
+
+      inFlight = true;
+      button.setAttribute('aria-busy', 'true');
+      delete button.dataset.state;
+      if (button.textContent !== defaultLabel) button.textContent = defaultLabel;
+
+      let succeeded = false;
       try {
         const response = await fetch(button.dataset.copyMd!);
-        if (!response.ok) return;
+        if (!response.ok) throw new Error('HTTP ' + response.status);
         const text = await response.text();
         await navigator.clipboard.writeText(text);
+        succeeded = true;
       } catch {
-        return;
+        succeeded = false;
+      } finally {
+        inFlight = false;
+        button.removeAttribute('aria-busy');
       }
-      const copied = box.dataset.copied ?? '';
-      window.clearTimeout(resetTimer);
-      if (announceFrame !== undefined) window.cancelAnimationFrame(announceFrame);
-      button.textContent = copied;
-      if (status) {
-        status.textContent = '';
-        announceFrame = window.requestAnimationFrame(() => {
-          status.textContent = copied;
-          announceFrame = undefined;
-        });
-      }
+
+      const label = succeeded ? copiedLabel : copyFailedLabel;
+      button.dataset.state = succeeded ? 'copied' : 'error';
+      button.textContent = label;
+      announce(label);
+
       resetTimer = window.setTimeout(() => {
         button.textContent = defaultLabel;
+        delete button.dataset.state;
         if (status) status.textContent = '';
         resetTimer = undefined;
       }, 2000);
@@ -73,6 +105,15 @@ const isHome = source === '/llms.txt';
     padding: 0.15rem 0.7rem;
     cursor: pointer;
   }
+  .doc-actions button[aria-busy='true'] {
+    cursor: progress;
+    opacity: 0.7;
+  }
+  .doc-actions button[data-state='error'] {
+    color: var(--bad);
+    background: var(--bad-soft);
+    border-color: var(--bad);
+  }
   .doc-actions a {
     color: var(--sl-color-text-accent);
     text-decoration: none;
@@ -80,7 +121,7 @@ const isHome = source === '/llms.txt';
   .doc-actions a:hover {
     text-decoration: underline;
   }
-  .doc-actions button:hover {
+  .doc-actions button:hover:not([aria-busy='true']) {
     border-color: var(--sl-color-accent);
   }
 </style>

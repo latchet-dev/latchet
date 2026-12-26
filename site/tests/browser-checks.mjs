@@ -185,6 +185,198 @@ await check('copy action announces status and restores button label', async () =
   await c.close();
 });
 
+await check('search shows localized loading state before Pagefind renders and focuses input', async () => {
+  const cases = [
+    ['/', 'Loading search...'],
+    ['/zh/quickstart', '\u6b63\u5728\u52a0\u8f7d\u641c\u7d22\u2026'],
+  ];
+  for (const [path, loadingText] of cases) {
+    const c = await context({ locale: 'en-US' });
+    const page = await c.newPage();
+    let releaseChunk;
+    const chunkPaused = new Promise((resolve) => {
+      releaseChunk = resolve;
+    });
+    await page.route('**/*ui-core*.js', async (route) => {
+      await chunkPaused;
+      await route.continue();
+    });
+    await page.goto(base + path, { waitUntil: 'networkidle' });
+    await page.locator('button[data-open-modal]').first().click();
+    const container = page.locator('dialog[open] .search-container');
+    const status = page.locator('dialog[open] [data-search-status]');
+    assert.equal(await container.getAttribute('data-search-state'), 'loading', path);
+    assert.equal(await container.getAttribute('aria-busy'), null, path);
+    assert.equal(await status.getAttribute('aria-busy'), null, path);
+    assert.equal(await status.getAttribute('role'), 'status', path);
+    assert.equal(await status.isVisible(), true, path);
+    assert.equal(await page.locator('dialog[open] [data-search-message]').textContent(), loadingText, path);
+    releaseChunk();
+    await page.waitForSelector('dialog[open] #starlight__search input', { timeout: 8000 });
+    assert.equal(await container.getAttribute('data-search-state'), 'ready', path);
+    assert.equal(await container.getAttribute('aria-busy'), null, path);
+    assert.equal(await status.isVisible(), false, path);
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.matches('#starlight__search input') ?? false),
+      true,
+      path + ': search input should be focused after load'
+    );
+    await c.close();
+  }
+});
+
+await check('search recovers from chunk load failure via Retry button and modal reopen', async () => {
+  const cases = [
+    ['/', 'Search failed to load. Check your connection and try again.', 'Retry'],
+    ['/zh/quickstart', '\u641c\u7d22\u52a0\u8f7d\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u540e\u91cd\u8bd5\u3002', '\u91cd\u8bd5'],
+  ];
+  for (const [path, errorText, retryText] of cases) {
+    // Recovery via Retry button
+    const c1 = await context({ locale: 'en-US' });
+    const p1 = await c1.newPage();
+    let failChunk = true;
+    await p1.route('**/*ui-core*.js', async (route) => {
+      if (failChunk) return route.abort('failed');
+      return route.continue();
+    });
+    await p1.goto(base + path, { waitUntil: 'networkidle' });
+    await p1.locator('button[data-open-modal]').first().click();
+    const retryBtn = p1.locator('dialog[open] [data-search-retry]');
+    await retryBtn.waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await p1.locator('dialog[open] .search-container').getAttribute('data-search-state'), 'error', path);
+    assert.equal(await p1.locator('dialog[open] [data-search-message]').textContent(), errorText, path);
+    assert.equal((await retryBtn.textContent())?.trim(), retryText, path);
+    assert.equal(
+      await p1.evaluate(() => document.activeElement?.matches('[data-search-retry]') ?? false),
+      true,
+      path + ': retry button should be focused on error'
+    );
+    failChunk = false;
+    await retryBtn.click();
+    await p1.waitForSelector('dialog[open] #starlight__search input', { timeout: 8000 });
+    assert.equal(await p1.locator('dialog[open] .search-container').getAttribute('data-search-state'), 'ready', path);
+    assert.equal(
+      await p1.evaluate(() => document.activeElement?.matches('#starlight__search input') ?? false),
+      true,
+      path + ': search input should be focused after retry'
+    );
+    await c1.close();
+
+    // Recovery via closing and reopening the modal
+    const c2 = await context({ locale: 'en-US' });
+    const p2 = await c2.newPage();
+    failChunk = true;
+    await p2.route('**/*ui-core*.js', async (route) => {
+      if (failChunk) return route.abort('failed');
+      return route.continue();
+    });
+    await p2.goto(base + path, { waitUntil: 'networkidle' });
+    await p2.locator('button[data-open-modal]').first().click();
+    await p2.locator('dialog[open] [data-search-retry]').waitFor({ state: 'visible', timeout: 5000 });
+    await p2.keyboard.press('Escape');
+    await p2.waitForFunction(() => !document.querySelector('site-search dialog')?.open);
+    failChunk = false;
+    await p2.locator('button[data-open-modal]').first().click();
+    await p2.waitForSelector('dialog[open] #starlight__search input', { timeout: 8000 });
+    assert.equal(await p2.locator('dialog[open] .search-container').getAttribute('data-search-state'), 'ready', path);
+    await c2.close();
+  }
+
+  // On narrow screens, Cancel button must sit above the error box without overlapping it
+  const cNarrow = await context({ viewport: { width: 375, height: 812 }, locale: 'en-US' });
+  const pNarrow = await cNarrow.newPage();
+  await pNarrow.route('**/*ui-core*.js', (route) => route.abort('failed'));
+  await pNarrow.goto(base + '/', { waitUntil: 'networkidle' });
+  await pNarrow.locator('button[data-open-modal]').first().click();
+  const narrowStatus = pNarrow.locator('dialog[open] [data-search-status]');
+  const narrowCancel = pNarrow.locator('dialog[open] button[data-close-modal]');
+  await narrowStatus.waitFor({ state: 'visible', timeout: 5000 });
+  const cancelBox = await narrowCancel.boundingBox();
+  const statusBox = await narrowStatus.boundingBox();
+  assert.ok(cancelBox && statusBox, 'narrow-screen cancel and error boxes should be visible');
+  assert.ok(
+    cancelBox.y + cancelBox.height <= statusBox.y,
+    `Cancel button overlaps error box on narrow screen: cancel bottom ${cancelBox.y + cancelBox.height} > status top ${statusBox.y}`
+  );
+  await cNarrow.close();
+});
+
+await check('copy action prevents concurrent fetches and surfaces HTTP and clipboard errors', async () => {
+  // Busy state + deduplication + HTTP 500 error in English
+  const c1 = await context({ permissions: ['clipboard-read', 'clipboard-write'] });
+  const p1 = await c1.newPage();
+  let fetchCount = 0;
+  let releaseFetch;
+  const fetchPaused = new Promise((resolve) => {
+    releaseFetch = resolve;
+  });
+  await p1.route('**/spec/relay.md', async (route) => {
+    fetchCount += 1;
+    await fetchPaused;
+    await route.fulfill({ status: 500, body: 'server error' });
+  });
+  await p1.goto(base + '/spec/relay', { waitUntil: 'networkidle' });
+  const btn1 = p1.locator('.doc-actions button[data-copy-md]');
+  const status1 = p1.locator('.doc-actions [role="status"]');
+  await btn1.focus();
+  await p1.keyboard.press('Enter');
+  await p1.waitForFunction(
+    () => document.querySelector('.doc-actions button[data-copy-md]')?.getAttribute('aria-busy') === 'true',
+    undefined,
+    { timeout: 2000 }
+  );
+  assert.equal(await btn1.isDisabled(), false);
+  assert.equal(await btn1.getAttribute('aria-busy'), 'true');
+  assert.equal(await btn1.textContent(), 'Copy as Markdown');
+  assert.equal(
+    await p1.evaluate(() => document.activeElement?.matches('.doc-actions button[data-copy-md]') ?? false),
+    true,
+    'copy button should keep keyboard focus while busy'
+  );
+  // Second click while busy must be ignored
+  await btn1.click();
+  assert.equal(fetchCount, 1);
+  releaseFetch();
+  await p1.waitForFunction(
+    () => document.querySelector('.doc-actions [role="status"]')?.textContent === 'Copy failed',
+    undefined,
+    { timeout: 2000 }
+  );
+  assert.equal(await btn1.textContent(), 'Copy failed');
+  assert.equal(await btn1.getAttribute('data-state'), 'error');
+  assert.equal(await btn1.getAttribute('aria-busy'), null);
+  assert.equal(await btn1.isDisabled(), false);
+  await p1.waitForFunction(
+    () => document.querySelector('.doc-actions button[data-copy-md]')?.textContent === 'Copy as Markdown',
+    undefined,
+    { timeout: 4000 }
+  );
+  assert.equal(await btn1.getAttribute('data-state'), null);
+  assert.equal(await status1.textContent(), '');
+  await c1.close();
+
+  // Clipboard writeText rejection in Chinese
+  const c2 = await context({ locale: 'en-US' });
+  await c2.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error('blocked')) },
+    });
+  });
+  const p2 = await c2.newPage();
+  await p2.goto(base + '/zh/quickstart', { waitUntil: 'networkidle' });
+  const btn2 = p2.locator('.doc-actions button[data-copy-md]');
+  await btn2.click();
+  await p2.waitForFunction(
+    () => document.querySelector('.doc-actions [role="status"]')?.textContent === '\u590d\u5236\u5931\u8d25',
+    undefined,
+    { timeout: 2000 }
+  );
+  assert.equal(await btn2.textContent(), '\u590d\u5236\u5931\u8d25');
+  assert.equal(await btn2.getAttribute('data-state'), 'error');
+  await c2.close();
+});
+
 await check('no request leaves the site on a sample of pages', async () => {
   for (const p of ['/', '/spec/relay', '/reference/api-rust', '/quickstart', '/troubleshooting', '/cloud/ingress', '/zh', '/zh/quickstart', '/zh/reference/api-rust']) {
     const c = await context({ locale: 'en-US' });
