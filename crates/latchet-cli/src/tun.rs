@@ -25,7 +25,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -2416,21 +2416,18 @@ pub fn route_targets(routes: &[RouteOut]) -> Vec<(Ipv4Addr, u8)> {
 /// The shared ping limits of one TUN bridge.
 ///
 /// Wraps [`latchet_tun::ProbeSlots`] behind a mutex so async probe tasks can
-/// share slot accounting across the bridge while exposing an atomic drop counter.
+/// share slot accounting across the bridge.
 #[derive(Default)]
 struct PingSlots {
     slots: std::sync::Mutex<latchet_tun::ProbeSlots>,
-    dropped: Arc<AtomicU64>,
 }
 
 impl PingSlots {
     fn admit(&self, destination: IpAddr, tag: u8) -> bool {
-        let mut slots = self.slots.lock().expect("ping slots");
-        let admitted = slots.admit((destination, tag));
-        if !admitted {
-            self.dropped.store(slots.dropped(), Ordering::Relaxed);
-        }
-        admitted
+        self.slots
+            .lock()
+            .expect("ping slots")
+            .admit((destination, tag))
     }
 
     fn release(&self, destination: IpAddr, tag: u8) {
@@ -2438,6 +2435,11 @@ impl PingSlots {
             .lock()
             .expect("ping slots")
             .release((destination, tag));
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.slots.lock().expect("ping slots").dropped()
     }
 }
 
@@ -5032,7 +5034,7 @@ options edns0
             assert!(slots.admit(destination, 0));
         }
         assert!(!slots.admit(destination, 0));
-        assert_eq!(slots.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(slots.dropped(), 1);
         // Distinct traceroute TTL tags to the same destination share the total cap
         // without being blocked by another tag's per-slot limit.
         assert!(slots.admit(destination, 1));
@@ -5048,7 +5050,7 @@ options edns0
             assert!(slots.admit(address, 0), "address {address} should fit");
         }
         assert!(!slots.admit(IpAddr::V4(Ipv4Addr::new(100, 64, 2, 1)), 0));
-        assert_eq!(slots.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(slots.dropped(), 2);
     }
 
     #[test]

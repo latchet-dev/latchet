@@ -85,7 +85,7 @@ pub fn classify_routed_probe(routed: &RoutedIcmpPath, ttl: u8) -> RoutedProbeDec
         }
     } else {
         RoutedProbeDecision::PastExit {
-            remaining_ttl: routed.remaining_ttl(ttl).unwrap_or(ttl - hops),
+            remaining_ttl: ttl - hops,
         }
     }
 }

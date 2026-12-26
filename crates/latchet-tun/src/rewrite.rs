@@ -1481,36 +1481,36 @@ impl RewriteTerminator {
         });
     }
 
-    fn ingest_probe(&mut self, header: &Ipv4Header, payload: &[u8], route: PeerRoute) {
-        let echo = match header.protocol {
-            IPPROTO_ICMP => match IcmpEcho::parse(payload) {
-                Some(echo) => Some(echo),
-                None => {
-                    self.dropped = self.dropped.saturating_add(1);
-                    return;
-                }
-            },
-            IPPROTO_UDP | IPPROTO_TCP => None,
-            _ => {
-                self.dropped = self.dropped.saturating_add(1);
-                return;
-            }
-        };
-        match classify_peer_probe(&route, header.ttl) {
+    fn peer_probe_arrived(
+        &mut self,
+        header: &Ipv4Header,
+        payload: &[u8],
+        route: &PeerRoute,
+    ) -> bool {
+        match classify_peer_probe(route, header.ttl) {
             PeerProbeDecision::RelayHop(relay) => {
                 let source = self.config.relay_hop(relay);
                 if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                     self.queue(error);
                 }
-                return;
+                false
             }
-            PeerProbeDecision::ExpiredSilent => return,
-            PeerProbeDecision::Arrived => {}
+            PeerProbeDecision::ExpiredSilent => false,
+            PeerProbeDecision::Arrived => true,
         }
+    }
+
+    fn ingest_probe(&mut self, header: &Ipv4Header, payload: &[u8], route: PeerRoute) {
         let dest = IpAddr::V4(header.destination);
         match header.protocol {
             IPPROTO_ICMP => {
-                let echo = echo.expect("echo validated above");
+                let Some(echo) = IcmpEcho::parse(payload) else {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return;
+                };
+                if !self.peer_probe_arrived(header, payload, &route) {
+                    return;
+                }
                 let Some(ping) = self.host.ping(dest) else {
                     return;
                 };
@@ -1521,6 +1521,9 @@ impl RewriteTerminator {
                 self.start_ping(dest, ping, reply);
             }
             IPPROTO_UDP => {
+                if !self.peer_probe_arrived(header, payload, &route) {
+                    return;
+                }
                 let Some(ping) = self.host.ping(dest) else {
                     return;
                 };
@@ -1529,6 +1532,9 @@ impl RewriteTerminator {
                 }
             }
             IPPROTO_TCP => {
+                if !self.peer_probe_arrived(header, payload, &route) {
+                    return;
+                }
                 let Some(tcp) = TcpHeader::parse(payload) else {
                     self.dropped = self.dropped.saturating_add(1);
                     return;
@@ -1542,7 +1548,9 @@ impl RewriteTerminator {
                     self.start_ping(dest, ping, reply);
                 }
             }
-            _ => unreachable!("protocol validated above"),
+            _ => {
+                self.dropped = self.dropped.saturating_add(1);
+            }
         }
     }
 

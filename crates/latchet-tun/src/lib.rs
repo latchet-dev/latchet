@@ -31,7 +31,7 @@ mod flow;
 pub mod mapping;
 mod packet;
 pub mod pinned;
-pub mod probe;
+mod probe;
 pub mod rewrite;
 pub mod stack;
 
