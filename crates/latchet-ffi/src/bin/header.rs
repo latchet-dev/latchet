@@ -584,7 +584,8 @@ const PACKET_PREAMBLE: &str = r#"/*
  * interface. It must then keep the library's own sockets outside the tunnel:
  * there is no protect hook, so an Android app excludes itself with
  * addDisallowedApplication, and on iOS the node runs in the packet tunnel
- * provider (not verified on a device). The interface carries IPv4 only.
+ * provider (not verified on a device). The interface carries IPv4 and, when
+ * configured, the /48 overlay IPv6 prefix; exit routes are IPv4 only.
  *
  * The write callback runs on a library thread, one packet at a time; it must not
  * block and must not call latchet_packet_detach(). One node has at most one

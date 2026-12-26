@@ -14,14 +14,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_control::{Config as ControlConfig, ControlServer, Handler, NetmapPush, NetmapRequest};
 use latchet_core::tls::{Identity, NodeKey};
-#[cfg(feature = "packet")]
-use latchet_ffi::latchet_packet_wait;
 use latchet_ffi::{
     latchet_dial_udp_via, latchet_events_free, latchet_events_next, latchet_events_subscribe,
     latchet_listen, latchet_listener_free, latchet_node_free, latchet_routes_json,
     latchet_shutdown, latchet_string_free, latchet_udp_recv, latchet_udp_send,
     latchet_udp_socket_free, latchet_up, LatchetEventStream, LatchetListener, LatchetNode,
     LatchetOptions, LatchetUdpSocket,
+};
+#[cfg(feature = "packet")]
+use latchet_ffi::{
+    latchet_packet_attach, latchet_packet_config_json, latchet_packet_detach, latchet_packet_input,
+    latchet_packet_wait, LatchetPacket,
 };
 use latchet_proto::control::{
     MintChildKeyParams, MintChildKeyResult, RegisterParams, RegisterResult, ReportEventsParams,
@@ -665,4 +668,431 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
         let _ = tokio::time::timeout(Duration::from_secs(5), control_task).await;
         echo_task.abort();
     });
+}
+
+#[cfg(feature = "packet")]
+mod packet_ipv6_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::net::Ipv6Addr;
+    use std::sync::mpsc as sync_mpsc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn ipv6_transport_checksum(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_header: u8,
+        payload: &[u8],
+    ) -> [u8; 2] {
+        let mut sum: u32 = 0;
+        let add_bytes = |sum: &mut u32, bytes: &[u8]| {
+            for chunk in bytes.chunks(2) {
+                let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
+                *sum += u32::from(word);
+            }
+        };
+        add_bytes(&mut sum, &src.octets());
+        add_bytes(&mut sum, &dst.octets());
+        add_bytes(&mut sum, &(payload.len() as u32).to_be_bytes());
+        add_bytes(&mut sum, &[0, 0, 0, next_header]);
+        add_bytes(&mut sum, payload);
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let mut result = !(sum as u16);
+        if next_header == 17 && result == 0 {
+            result = 0xffff;
+        }
+        result.to_be_bytes()
+    }
+
+    fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(40 + payload.len());
+        packet.extend_from_slice(&[0x60, 0, 0, 0]);
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.push(next_header);
+        packet.push(64);
+        packet.extend_from_slice(&src.octets());
+        packet.extend_from_slice(&dst.octets());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn ipv6_udp_packet(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let len = (8 + body.len()) as u16;
+        let mut udp = Vec::with_capacity(len as usize);
+        udp.extend_from_slice(&src_port.to_be_bytes());
+        udp.extend_from_slice(&dst_port.to_be_bytes());
+        udp.extend_from_slice(&len.to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(body);
+        let csum = ipv6_transport_checksum(src, dst, 17, &udp);
+        udp[6..8].copy_from_slice(&csum);
+        ipv6_packet(src, dst, 17, &udp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ipv6_tcp_packet(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = Vec::with_capacity(20 + body.len());
+        tcp.extend_from_slice(&src_port.to_be_bytes());
+        tcp.extend_from_slice(&dst_port.to_be_bytes());
+        tcp.extend_from_slice(&seq.to_be_bytes());
+        tcp.extend_from_slice(&ack.to_be_bytes());
+        tcp.push(0x50); // data offset = 5 (20 bytes)
+        tcp.push(flags);
+        tcp.extend_from_slice(&65535u16.to_be_bytes()); // window
+        tcp.extend_from_slice(&[0, 0]); // checksum
+        tcp.extend_from_slice(&[0, 0]); // urgent pointer
+        tcp.extend_from_slice(body);
+        let csum = ipv6_transport_checksum(src, dst, 6, &tcp);
+        tcp[16..18].copy_from_slice(&csum);
+        ipv6_packet(src, dst, 6, &tcp)
+    }
+
+    unsafe extern "C" fn capture_write(context: *mut c_void, packet: *const u8, len: usize) -> i32 {
+        let sender = &*(context as *const sync_mpsc::Sender<Vec<u8>>);
+        let bytes = std::slice::from_raw_parts(packet, len).to_vec();
+        let _ = sender.send(bytes);
+        0
+    }
+
+    fn feed_packet(handle: LatchetPacket, packet: &[u8]) {
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        let status =
+            unsafe { latchet_packet_input(handle, packet.as_ptr(), packet.len(), &mut err) };
+        assert_eq!(
+            status,
+            STATUS_OK,
+            "latchet_packet_input failed: {:?}",
+            take_opt_error(err)
+        );
+    }
+
+    fn recv_matching(
+        rx: &sync_mpsc::Receiver<Vec<u8>>,
+        timeout: Duration,
+        predicate: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for expected outbound IPv6 packet"
+            );
+            let packet = rx
+                .recv_timeout(remaining)
+                .expect("timed out waiting for outbound IPv6 packet");
+            if predicate(&packet) {
+                return packet;
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_packet_mode_routes_overlay_ipv6_tcp_and_udp() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let tcp_port = 18080u16;
+        let udp_port = 18081u16;
+
+        let (join_token, shutdown_tx, control_task, peer_node, peer_ip6, tcp_task, udp_task) = rt
+            .block_on(async {
+                let identity = Arc::new(Identity::generate().expect("server identity"));
+                let server_key = NodeId::from_bytes(identity.node_key());
+                let handler = Arc::new(MiniControlHandler::new(udp_port, &identity));
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind control");
+                let control_addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let server = Arc::new(ControlServer::new(
+                    move || Arc::clone(&identity),
+                    handler,
+                    ControlConfig::default(),
+                ));
+                let control_task = tokio::spawn(async move {
+                    let _ = server.serve(listener, shutdown_rx).await;
+                });
+
+                let endpoint = ControlEndpoint::parse(&control_addr.to_string()).unwrap();
+                let secret = JoinSecret::parse("42424242424242424242424242424242").unwrap();
+                let token = JoinToken::new(endpoint, server_key, secret).encode();
+
+                let peer = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    latchet::Node::builder()
+                        .join_token(&token)
+                        .ephemeral()
+                        .name("v6peer")
+                        .build(),
+                )
+                .await
+                .expect("peer build timed out")
+                .expect("start peer node");
+
+                let peer_ip6 = loop {
+                    if let Some(ip6) = peer.status().ip6 {
+                        break ip6;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                let mut tcp_listener = peer.listen(tcp_port).await.expect("listen tcp");
+                let tcp_task = tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = tcp_listener.accept().await {
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 1024];
+                            if let Ok(n) = stream.read(&mut buf).await {
+                                if n > 0 {
+                                    let _ = stream.write_all(&buf[..n]).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let udp_listener = peer.bind_udp(udp_port).await.expect("bind udp");
+                let udp_task = tokio::spawn(async move {
+                    while let Ok(datagram) = udp_listener.recv_from().await {
+                        let _ = udp_listener.send_to(datagram.peer.key, &datagram.data);
+                    }
+                });
+
+                (
+                    token,
+                    shutdown_tx,
+                    control_task,
+                    peer,
+                    peer_ip6,
+                    tcp_task,
+                    udp_task,
+                )
+            });
+
+        let client = ffi_up(&join_token, "v6client");
+
+        let (tx, rx) = sync_mpsc::channel::<Vec<u8>>();
+        let tx_box = Box::new(tx);
+        let tx_ptr = Box::into_raw(tx_box);
+
+        let mut packet_handle = LatchetPacket::from_raw(0);
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                latchet_packet_attach(
+                    client,
+                    Some(capture_write),
+                    tx_ptr as *mut c_void,
+                    &mut packet_handle,
+                    &mut err,
+                )
+            },
+            STATUS_OK,
+            "latchet_packet_attach failed: {:?}",
+            take_opt_error(err)
+        );
+
+        // 1. Verify packet config JSON exposes address_v6 and overlay_v6.
+        let mut json_ptr: *mut std::ffi::c_char = ptr::null_mut();
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { latchet_packet_config_json(client, &mut json_ptr, &mut err) },
+            STATUS_OK,
+            "latchet_packet_config_json failed: {:?}",
+            take_opt_error(err)
+        );
+        let config_json: serde_json::Value =
+            serde_json::from_str(&take_c_string(json_ptr)).expect("valid packet config json");
+        let client_ip6: Ipv6Addr = config_json["address_v6"]
+            .as_str()
+            .expect("address_v6 present")
+            .parse()
+            .expect("valid ipv6 address");
+        let overlay_v6 = config_json["overlay_v6"]
+            .as_str()
+            .expect("overlay_v6 present");
+        assert!(
+            overlay_v6.ends_with("/48"),
+            "expected /48 overlay_v6, got {overlay_v6}"
+        );
+        assert_eq!(client_ip6.octets()[..6], peer_ip6.octets()[..6]);
+
+        // 2. UDP flow to known peer IPv6 address echoes payload.
+        let udp_payload = b"hello-over-ipv6-udp";
+        let udp_pkt = ipv6_udp_packet(client_ip6, peer_ip6, 40001, udp_port, udp_payload);
+        feed_packet(packet_handle, &udp_pkt);
+        let udp_reply = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() >= 48
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 17
+                && pkt[8..24] == peer_ip6.octets()
+                && pkt[24..40] == client_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == udp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == 40001
+        });
+        assert_eq!(&udp_reply[48..], udp_payload);
+
+        // 3. TCP flow to known peer IPv6 address performs handshake and echoes payload.
+        let client_isn = 1000u32;
+        let tcp_src_port = 40002u16;
+        let syn = ipv6_tcp_packet(
+            client_ip6,
+            peer_ip6,
+            tcp_src_port,
+            tcp_port,
+            client_isn,
+            0,
+            0x02, // SYN
+            &[],
+        );
+        feed_packet(packet_handle, &syn);
+        let syn_ack = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() >= 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == peer_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == tcp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == tcp_src_port
+                && (pkt[53] & 0x12) == 0x12 // SYN+ACK
+        });
+        let server_isn = u32::from_be_bytes([syn_ack[44], syn_ack[45], syn_ack[46], syn_ack[47]]);
+        let tcp_payload = b"hello-over-ipv6-tcp";
+        let ack_data = ipv6_tcp_packet(
+            client_ip6,
+            peer_ip6,
+            tcp_src_port,
+            tcp_port,
+            client_isn + 1,
+            server_isn + 1,
+            0x18, // PSH+ACK
+            tcp_payload,
+        );
+        feed_packet(packet_handle, &ack_data);
+        let tcp_reply = recv_matching(&rx, Duration::from_secs(10), |pkt| {
+            pkt.len() > 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == peer_ip6.octets()
+                && u16::from_be_bytes([pkt[40], pkt[41]]) == tcp_port
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == tcp_src_port
+        });
+        let data_offset = ((tcp_reply[52] >> 4) as usize) * 4;
+        assert_eq!(&tcp_reply[40 + data_offset..], tcp_payload);
+
+        // 4. Unknown fd... address in the same /48 fails cleanly (TCP RST, no panic).
+        let mut unknown_octets = peer_ip6.octets();
+        unknown_octets[15] ^= 0xff;
+        let unknown_ip6 = Ipv6Addr::from(unknown_octets);
+        assert_ne!(unknown_ip6, peer_ip6);
+        assert_ne!(unknown_ip6, client_ip6);
+
+        // UDP to unknown fd... is dropped cleanly without panic.
+        let unknown_udp = ipv6_udp_packet(client_ip6, unknown_ip6, 40003, udp_port, b"drop-me");
+        feed_packet(packet_handle, &unknown_udp);
+
+        // TCP to unknown fd... completes local SYN-ACK then aborts with RST when peer lookup fails.
+        let unknown_syn = ipv6_tcp_packet(
+            client_ip6,
+            unknown_ip6,
+            40004,
+            tcp_port,
+            2000,
+            0,
+            0x02, // SYN
+            &[],
+        );
+        feed_packet(packet_handle, &unknown_syn);
+        let unknown_syn_ack = recv_matching(&rx, Duration::from_secs(5), |pkt| {
+            pkt.len() >= 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == unknown_ip6.octets()
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == 40004
+                && (pkt[53] & 0x12) == 0x12
+        });
+        let unknown_server_isn = u32::from_be_bytes([
+            unknown_syn_ack[44],
+            unknown_syn_ack[45],
+            unknown_syn_ack[46],
+            unknown_syn_ack[47],
+        ]);
+        let unknown_ack = ipv6_tcp_packet(
+            client_ip6,
+            unknown_ip6,
+            40004,
+            tcp_port,
+            2001,
+            unknown_server_isn + 1,
+            0x10, // ACK
+            &[],
+        );
+        feed_packet(packet_handle, &unknown_ack);
+        let _rst = recv_matching(&rx, Duration::from_secs(5), |pkt| {
+            pkt.len() >= 60
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 6
+                && pkt[8..24] == unknown_ip6.octets()
+                && u16::from_be_bytes([pkt[42], pkt[43]]) == 40004
+                && (pkt[53] & 0x04) != 0 // RST
+        });
+
+        // 5. Public non-0xfd IPv6 packet receives immediate ICMPv6 administratively prohibited (type 1, code 1).
+        let public_ip6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let public_udp = ipv6_udp_packet(client_ip6, public_ip6, 40005, 443, b"no-leak");
+        feed_packet(packet_handle, &public_udp);
+        let icmpv6 = recv_matching(&rx, Duration::from_secs(5), |pkt| {
+            pkt.len() >= 48
+                && (pkt[0] >> 4) == 6
+                && pkt[6] == 58 // ICMPv6
+                && pkt[40] == 1 // Destination Unreachable
+                && pkt[41] == 1 // Administratively Prohibited
+        });
+        assert_eq!(icmpv6[24..40], client_ip6.octets());
+
+        // Detach before freeing callback context.
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { latchet_packet_detach(packet_handle, &mut err) },
+            STATUS_OK,
+            "latchet_packet_detach failed: {:?}",
+            take_opt_error(err)
+        );
+        unsafe { drop(Box::from_raw(tx_ptr)) };
+
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { latchet_shutdown(client, 5_000, &mut err) },
+            STATUS_OK,
+            "latchet_shutdown failed: {:?}",
+            take_opt_error(err)
+        );
+        unsafe { latchet_node_free(client) };
+
+        rt.block_on(async {
+            tcp_task.abort();
+            udp_task.abort();
+            let _ = peer_node.shutdown().await;
+            let _ = shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), control_task).await;
+        });
+    }
 }
