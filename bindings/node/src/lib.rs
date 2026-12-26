@@ -207,6 +207,8 @@ pub struct EventObject {
     /// "peer-relay:<id>" or "peer-relay-chained:<id>".
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
+    /// Why traffic is using a relay instead of a direct UDP path, for path_changed.
+    pub fallback_reason: Option<String>,
     /// "tcp" or "udp", for connection.
     pub proto: Option<String>,
     pub port: Option<u16>,
@@ -305,12 +307,17 @@ fn event_object(event: NodeEvent) -> EventObject {
             },
         },
         NodeEvent::PathChanged {
-            peer, path, rtt_ms, ..
+            peer,
+            path,
+            rtt_ms,
+            fallback_reason,
+            ..
         } => EventObject {
             kind: "path_changed".to_owned(),
             peer: Some(peer.to_hex()),
             path: path.map(|path| path.to_string()),
             rtt_ms,
+            fallback_reason: fallback_reason.map(|reason| reason.as_str().to_owned()),
             ..empty_event()
         },
         NodeEvent::Ingress(connection) => EventObject {
@@ -383,6 +390,7 @@ fn empty_event() -> EventObject {
         peer: None,
         path: None,
         rtt_ms: None,
+        fallback_reason: None,
         proto: None,
         port: None,
         reason: None,

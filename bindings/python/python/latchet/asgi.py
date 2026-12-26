@@ -8,7 +8,8 @@ application can read it: `scope["state"]["latchet_peer"]`.
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, MutableMapping, Optional
+from collections.abc import Awaitable, Callable, MutableMapping
+from typing import Any, Optional
 
 from ._latchet import LatchetError
 

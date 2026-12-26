@@ -204,6 +204,7 @@ data class NativeEvent(
     val streams: Int? = null,
     val missed: Long? = null,
     val rawJson: String = "",
+    val fallbackReason: String? = null,
 ) {
     internal companion object {
         fun parse(json: ByteArray): NativeEvent {
@@ -233,6 +234,7 @@ data class NativeEvent(
                 streams = (obj["streams"] as? Number)?.toInt(),
                 missed = (obj["missed"] as? Number)?.toLong(),
                 rawJson = raw,
+                fallbackReason = obj["fallback_reason"] as? String,
             )
         }
     }

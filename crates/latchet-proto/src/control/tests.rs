@@ -242,10 +242,53 @@ fn a_minted_token_is_not_printable_through_debug() {
     let result = MintChildKeyResult {
         token: format!("latchet1.{}", "a1".repeat(16)),
         expires_at: Some(1_760_000_600),
+        key_id: Some("k42".to_owned()),
     };
     let debug = format!("{result:?}");
     assert!(!debug.contains("latchet1."), "{debug}");
     assert!(debug.contains("1760000600"));
+    assert!(debug.contains("k42"));
+    // Older responses without key_id still decode cleanly.
+    let legacy: MintChildKeyResult =
+        serde_json::from_str(r#"{"token":"latchet1.abc","expires_at":1760000600}"#).unwrap();
+    assert_eq!(legacy.key_id, None);
+}
+
+#[test]
+fn revoke_child_key_is_a_method_with_a_strict_parameter_schema() {
+    assert_eq!(
+        Method::parse("revoke_child_key"),
+        Some(Method::RevokeChildKey)
+    );
+    assert_eq!(Method::RevokeChildKey.as_str(), "revoke_child_key");
+    let request =
+        Request::decode(br#"{"id":4,"method":"revoke_child_key","params":{"key_id":"k42"}}"#)
+            .unwrap();
+    assert_eq!(request.method, Method::RevokeChildKey);
+    let params = request.decode_params::<RevokeChildKeyParams>().unwrap();
+    assert_eq!(params.parse_id().unwrap(), 42);
+    params.validate().unwrap();
+    for bad in ["", "42", "k", "k-1", "kabc", "k9999999999999999999999999"] {
+        let params = RevokeChildKeyParams {
+            key_id: bad.to_owned(),
+        };
+        assert_eq!(
+            params.validate().unwrap_err().code,
+            ErrorCode::InvalidParams,
+            "bad key_id {bad:?}"
+        );
+    }
+    let unknown = Request::decode(
+        br#"{"id":4,"method":"revoke_child_key","params":{"key_id":"k42","extra":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        unknown
+            .decode_params::<RevokeChildKeyParams>()
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParams
+    );
 }
 
 #[test]

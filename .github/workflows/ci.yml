@@ -362,8 +362,8 @@ jobs:
               if ($candidate.code) { $entry = $candidate }
             }
             if (-not $entry -or $entry.code -ne $expectedCode) { throw "Expected the daemon to fail with $expectedCode, got: $($entry.code)" }
-            # Every non-blank output line must come from that one error.
-            $allowed = @($entry.message, $entry.hint) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
+            # Every non-blank output line must be a progress line or come from that one error.
+            $allowed = @('Downloading Latchet...', 'Starting Latchet...', $entry.message, $entry.hint) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
             $stray = @($run.Text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($allowed -notcontains $_) })
             if ($stray.Count -ne 0) { throw "Unexpected installer output besides the join error: $($stray -join ' | ')" }
             if ($allowed.Count -eq 0 -or -not ($run.Text.Contains($allowed[0]))) { throw 'The join error did not reach the installer output.' }

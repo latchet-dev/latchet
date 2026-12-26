@@ -95,7 +95,8 @@ Additive client-to-server methods and server push events added within version 2
 (see `request_access`, `list_access_requests`, and `access_request_update` in
 [Control channel](control.md) section 7.5, `accept_route_standby` in [Control
 channel](control.md) section 6.14, `accept_shared_peers` in [Control
-channel](control.md) section 6.15, and `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
+channel](control.md) section 6.15, `revoke_child_key` in [Control
+channel](control.md) section 6.16, and `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
 and `peer_relay_punch` in [Peer relay](peer-relay.md) section 5 and section 11)
 degrade without breaking the connection: an older server answers an unknown
 method with `unknown_method` and keeps the connection open, and an older node

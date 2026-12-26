@@ -369,7 +369,7 @@ impl TunGuard {
     /// clash with the host; those are recorded.
     ///
     /// The host is read again only when the targets changed.
-    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], node: &Node) -> Vec<(Ipv4Addr, u8)> {
+    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
         if !self.facts_available {
             return targets.to_vec();
         }
@@ -392,10 +392,7 @@ impl TunGuard {
             return targets.to_vec();
         };
         facts.control = self.control_addresses();
-        let relays = node
-            .netmap()
-            .map(|map| relay_addresses(&map))
-            .unwrap_or_default();
+        let relays = relay_addresses(map);
         let own = self.device_name();
         let (allowed, skipped) = partition_targets(
             targets,
@@ -435,6 +432,11 @@ impl TunGuard {
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
         addresses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bare_for_test() -> Arc<Self> {
+        Arc::new(tests::bare_guard())
     }
 
     fn control_addresses(&self) -> Vec<Ipv4Addr> {
@@ -863,7 +865,7 @@ mod tests {
         LocalBlock::candidates()
     }
 
-    fn bare_guard() -> TunGuard {
+    pub(super) fn bare_guard() -> TunGuard {
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
         TunGuard {

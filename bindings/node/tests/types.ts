@@ -3,6 +3,7 @@
 
 import { maxUdpPayload, up, version } from '../index.js'
 import type {
+  FallbackReason,
   Node,
   NodeEvent,
   NodeStatus,
@@ -147,7 +148,23 @@ async function useApi(): Promise<void> {
       }
       case 'path_changed': {
         const path: string | null = event.path
+        const fallbackReason: FallbackReason | undefined = event.fallbackReason
         void path
+        void fallbackReason
+        break
+      }
+      case 'udp_drop': {
+        const dropPeer: string | null = event.peer
+        const dropPort: number | null = event.port
+        void dropPeer
+        void dropPort
+        break
+      }
+      case 'shutdown_incomplete': {
+        const undelivered: number = event.undeliveredBytes
+        const streams: number = event.streams
+        void undelivered
+        void streams
         break
       }
       case 'control': {

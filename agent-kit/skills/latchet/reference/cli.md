@@ -111,6 +111,10 @@ latchet status --json --state-dir /tmp/state-api
 latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is healthy
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
 latchet version --json                              # print version and commit (same as --version --json)
+latchet completion bash                             # print bash completion script (eval "$(latchet completion bash)")
+latchet completion zsh                              # print zsh completion script (eval "$(latchet completion zsh)")
+latchet completion fish                             # print fish completion script (latchet completion fish | source)
+latchet completion powershell                       # print PowerShell completion script (latchet completion powershell | Out-String | Invoke-Expression)
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
@@ -708,12 +712,21 @@ file (see
 `doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
 `services`, and optional `connect:<node>:<port>` checks, plus `routes`/`router`,
 `exit-node`, `tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
-(exit status 1 on failure; see [The checks](<DOCS_URL>/troubleshooting.md#the-checks-latchet-doctor---json-runs)):
+(exit status 1 on failure; see [The checks](<DOCS_URL>/troubleshooting.md#the-checks-latchet-doctor---json-runs)).
+When relays are configured in the network map, `doctor` probes every relay
+concurrently and prints a `Relays:` list (one line per relay with reachability
+and round trip, fastest reachable first) alongside the `relays` array in
+`--json` and `--report` (each entry has `id`, `reachable`, and `rtt_ms` when
+reachable; omitted when no relays were probed):
 
 ```json
 {
   "ok": true,
   "mode": "daemon",
+  "relays": [
+    {"id": "r1", "reachable": true, "rtt_ms": 14},
+    {"id": "r2", "reachable": false}
+  ],
   "checks": [
     {"name": "token", "verdict": "ok", "message": "...", "hint": ""},
     {"name": "control", "verdict": "ok", "message": "...", "hint": ""}

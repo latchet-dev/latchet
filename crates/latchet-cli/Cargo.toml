@@ -29,7 +29,8 @@ latchet-audit = { version = "0.2.7", path = "../latchet-audit" }
 latchet-core = { version = "0.2.7", path = "../latchet-core", features = ["cross-org", "daemon"] }
 latchet-proto = { version = "0.2.7", path = "../latchet-proto", features = ["cross-org", "daemon"] }
 latchet-relay-core = { version = "0.2.7", path = "../latchet-relay-core" }
-clap = { workspace = true }
+clap = { workspace = true, features = ["string"] }
+clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }

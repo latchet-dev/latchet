@@ -1,7 +1,7 @@
 # Swift SDK quick reference
 
 Package: `Latchet` (Apache-2.0), a Swift Package for iOS 15+, macOS 12+, and
-Linux x86_64 (Swift 5.9+). Install per [Installing an SDK](install-sdk.md).
+Linux x86_64 (Swift 6.0+). Install per [Installing an SDK](install-sdk.md).
 
 Network calls are `async`; connections use `DispatchIO` (`AsyncSequence` reads,
 `async` writes). Timeouts are in seconds (`TimeInterval`).

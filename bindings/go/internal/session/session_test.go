@@ -968,7 +968,7 @@ func TestShutdownDeliversWhatWasWritten(t *testing.T) {
 		data, _ := io.ReadAll(in.Stream)
 		got <- len(data)
 	}()
-	if lost := client.Shutdown(5 * time.Second); lost != 0 {
+	if lost, _ := client.Shutdown(5 * time.Second); lost != 0 {
 		t.Fatalf("%d streams were cut off", lost)
 	}
 	if n := <-got; n != len(payload) {
@@ -1045,11 +1045,17 @@ func FuzzReassembler(f *testing.F) {
 func TestExpireDatagramsReportsReassemblyTimeout(t *testing.T) {
 	s := &Session{}
 	var reasons []Drop
-	s.SetOnDrop(func(reason Drop) {
+	var gotPeer *wire.NodeID
+	var gotPort *uint16
+	s.SetOnDrop(func(reason Drop, peer *wire.NodeID, port *uint16) {
 		reasons = append(reasons, reason)
+		gotPeer = peer
+		gotPort = port
 	})
-	a := &Association{}
-	c := &conn{session: s}
+	var peerID wire.NodeID
+	peerID[0] = 0x42
+	a := &Association{flow: &flow{peer: peerID, port: 5353}}
+	c := &conn{session: s, peer: peerID}
 	c.udp.flows = map[bool]map[uint64]*Association{
 		true:  {1: a},
 		false: {},
@@ -1072,5 +1078,76 @@ func TestExpireDatagramsReportsReassemblyTimeout(t *testing.T) {
 	}
 	if len(reasons) != 1 || reasons[0] != DropReassemblyTimeout || reasons[0].String() != "udp_reassembly_timeout" {
 		t.Fatalf("OnDrop reasons = %v, want [udp_reassembly_timeout]", reasons)
+	}
+	if gotPeer == nil || *gotPeer != peerID {
+		t.Fatalf("OnDrop peer = %v, want %v", gotPeer, peerID)
+	}
+	if gotPort == nil || *gotPort != 5353 {
+		t.Fatalf("OnDrop port = %v, want 5353", gotPort)
+	}
+}
+
+func TestShutdownIncompleteReportsUndeliveredBytes(t *testing.T) {
+	service, client := pair(t)
+	listener, _ := service.ListenTCP(80, nil)
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := listener.Accept(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Stream.Close()
+
+	payload := bytes.Repeat([]byte("a"), 8192)
+	if _, err := stream.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	// Finish write side while holding the peer from reading, and freeze progress
+	// acknowledgement by using an immediate shutdown deadline after blocking delivery.
+	// Simulate an unacknowledged finishing stream directly via a zero deadline when
+	// the peer has not acknowledged the FIN yet, or via a blackholed stream.
+	_ = stream.CloseWrite()
+	// Ensure stream is still pending acknowledgement by checking with a fresh synthetic
+	// unacknowledged stream if loopback already ACKed the small payload.
+	unack, undelivered := client.Shutdown(0)
+	if unack > 0 {
+		if undelivered < uint64(len(payload)) {
+			t.Fatalf("undeliveredBytes = %d, want >= %d", undelivered, len(payload))
+		}
+		return
+	}
+
+	// Deterministic check when loopback ACKed before Shutdown(0): construct a
+	// finishing stream whose progress channel never closes and verify Shutdown
+	// returns its written byte count as the upper bound.
+	service2, client2 := pair(t)
+	l2, _ := service2.ListenTCP(81, nil)
+	s2, err := client2.DialTCP(context.Background(), service2.id.ID, 81, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2, err := l2.Accept(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in2.Stream.Close()
+	if _, err := s2.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	// Replace progress with an unclosed channel to deterministically simulate
+	// an unacknowledged FIN when the shutdown deadline expires.
+	s2.progress = &progress{done: make(chan struct{})}
+	client2.mu.Lock()
+	client2.finishing[s2] = true
+	client2.mu.Unlock()
+
+	unack, undelivered = client2.Shutdown(20 * time.Millisecond)
+	if unack != 1 {
+		t.Fatalf("unacknowledged = %d, want 1", unack)
+	}
+	if undelivered != uint64(len(payload)) {
+		t.Fatalf("undeliveredBytes = %d, want %d", undelivered, len(payload))
 	}
 }

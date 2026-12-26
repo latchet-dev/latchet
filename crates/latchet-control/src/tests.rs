@@ -2713,3 +2713,28 @@ async fn mint_child_key_is_rate_limited_after_a_burst() {
     }
     panic!("never limited");
 }
+
+#[tokio::test]
+async fn revoke_child_key_is_rate_limited_after_a_burst() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    let params = serde_json::json!({"key_id": "k1"});
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+    for n in 0..burst + 100 {
+        client
+            .send(100 + n, Method::RevokeChildKey, params.clone())
+            .await;
+        match client.next().await {
+            Message::Response(Response::Err { error, .. })
+                if error.code == ErrorCode::UnknownMethod => {}
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(error.code, ErrorCode::RateLimited);
+                assert!(n >= burst, "limited after {n}");
+                return;
+            }
+            other => panic!("unexpected {}", describe(other)),
+        }
+    }
+    panic!("never limited");
+}

@@ -1685,7 +1685,7 @@ fn echo_reply(packet: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
+fn build_echo_reply_v4(packet: &[u8], payload_override: Option<&[u8]>) -> Option<Vec<u8>> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Icmp {
         return None;
@@ -1704,7 +1704,7 @@ fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
     let reply = Icmpv4Repr::EchoReply {
         ident,
         seq_no,
-        data,
+        data: payload_override.unwrap_or(data),
     };
     let ipv4 = Ipv4Repr {
         src_addr: ip.dst_addr(),
@@ -1723,23 +1723,8 @@ fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// Extracts `(id, seq, payload)` from an IPv4 ICMP echo request packet.
-pub fn parse_ipv4_echo(packet: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Icmp {
-        return None;
-    }
-    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
-    let request = Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).ok()?;
-    let Icmpv4Repr::EchoRequest {
-        ident,
-        seq_no,
-        data,
-    } = request
-    else {
-        return None;
-    };
-    Some((ident, seq_no, data.to_vec()))
+fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
+    build_echo_reply_v4(packet, None)
 }
 
 /// The identifier, sequence number and data of an IPv4 echo request.
@@ -1762,36 +1747,7 @@ pub fn echo_request(packet: &[u8]) -> Option<(u16, u16, &[u8])> {
 /// Builds an IPv4 ICMP echo reply matching `packet`'s addresses, id and sequence,
 /// carrying `payload` from the remote target.
 pub fn echo_reply_with_payload(packet: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Icmp {
-        return None;
-    }
-    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
-    let checksums = ChecksumCapabilities::default();
-    let request = Icmpv4Repr::parse(&icmp, &checksums).ok()?;
-    let Icmpv4Repr::EchoRequest { ident, seq_no, .. } = request else {
-        return None;
-    };
-    let reply = Icmpv4Repr::EchoReply {
-        ident,
-        seq_no,
-        data: payload,
-    };
-    let ipv4 = Ipv4Repr {
-        src_addr: ip.dst_addr(),
-        dst_addr: ip.src_addr(),
-        next_header: IpProtocol::Icmp,
-        payload_len: reply.buffer_len(),
-        hop_limit: 64,
-    };
-    let mut buffer = vec![0u8; ipv4.buffer_len() + reply.buffer_len()];
-    {
-        let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut buffer[..]);
-        ipv4.emit(&mut ipv4_packet, &checksums);
-        let mut icmp_packet = Icmpv4Packet::new_unchecked(ipv4_packet.payload_mut());
-        reply.emit(&mut icmp_packet, &checksums);
-    }
-    Some(buffer)
+    build_echo_reply_v4(packet, Some(payload))
 }
 
 fn echo_reply_v6(packet: &[u8]) -> Option<Vec<u8>> {

@@ -86,6 +86,9 @@ An approved exit route captures nothing by itself. A host that wants it adds
   needs `udp:53` and `tcp:53` in the route; queries forwarded from a socket
   outside the tunnel do not.
 
+With several exit routers and none chosen with `latchet_packet_set_exit`, each new
+connection tries them in the order `exit` lists, starting with those that are online.
+
 TCP to an address and port no route allows is accepted and then reset, and UDP
 is dropped. An echo request to an address outside the network is answered only
 when the target answered through a router whose route allows `icmp`.
@@ -167,4 +170,5 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_detach`
 - `latchet_packet_wait`
 - `latchet_packet_can_forward`
+- `latchet_packet_set_exit`
 - `latchet_packet_config_json`

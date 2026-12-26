@@ -64,6 +64,8 @@ pub(super) struct Session {
     set_services_limit: RateLimiter,
     /// Bounds `mint_child_key` requests from this connection.
     mint_child_key_limit: RateLimiter,
+    /// Bounds `revoke_child_key` requests from this connection.
+    revoke_child_key_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -169,6 +171,10 @@ impl Session {
                 super::limits::SET_PUBLICATION_INTERVAL,
             ),
             mint_child_key_limit: RateLimiter::new(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+            ),
+            revoke_child_key_limit: RateLimiter::new(
                 super::limits::MINT_CHILD_KEY_BURST,
                 super::limits::MINT_CHILD_KEY_INTERVAL,
             ),
@@ -942,6 +948,28 @@ impl<H: Handler> ControlServer<H> {
                                     .map_err(|_| ConnectionError::Encoding)?;
                                 session.respond(response).await?;
                             }
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::RevokeChildKey => {
+                match request.decode_params::<latchet_proto::control::RevokeChildKeyParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        if !session.revoke_child_key_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
+                            return Ok(());
+                        }
+                        match self.handler.revoke_child_key(session.key, params).await {
+                            Ok(()) => session.respond(Response::ok(id)).await?,
                             Err(error) => session.respond_error(id, error).await?,
                         }
                     }

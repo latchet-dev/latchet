@@ -1,7 +1,8 @@
 # Latchet: Operations, policy and security
 
-This topic is split into 3 files:
+This topic is split into 4 files:
 
 - https://docs.latchet.dev/llms-full-operations-1.txt
 - https://docs.latchet.dev/llms-full-operations-2.txt
 - https://docs.latchet.dev/llms-full-operations-3.txt
+- https://docs.latchet.dev/llms-full-operations-4.txt
