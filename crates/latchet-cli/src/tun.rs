@@ -25,7 +25,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -2415,44 +2415,29 @@ pub fn route_targets(routes: &[RouteOut]) -> Vec<(Ipv4Addr, u8)> {
 
 /// The shared ping limits of one TUN bridge.
 ///
-/// Four requests per `(destination, ttl_tag)` slot and 64 in total may be in
-/// flight. Ordinary ping uses `ttl_tag == 0`; traceroute probes use their IPv4
-/// TTL (`1..=30`). A request over either bound is dropped and added to the
-/// bridge's drop counter.
+/// Wraps [`latchet_tun::ProbeSlots`] behind a mutex so async probe tasks can
+/// share slot accounting across the bridge while exposing an atomic drop counter.
 #[derive(Default)]
 struct PingSlots {
-    per_destination: std::sync::Mutex<HashMap<(IpAddr, u8), u8>>,
-    total: AtomicU32,
+    slots: std::sync::Mutex<latchet_tun::ProbeSlots>,
     dropped: Arc<AtomicU64>,
 }
 
 impl PingSlots {
     fn admit(&self, destination: IpAddr, tag: u8) -> bool {
-        let mut per = self.per_destination.lock().expect("ping slots");
-        let in_flight = per.get(&(destination, tag)).copied().unwrap_or(0);
-        let total = self.total.load(Ordering::Relaxed);
-        if in_flight >= 4 || total >= 64 {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
+        let mut slots = self.slots.lock().expect("ping slots");
+        let admitted = slots.admit((destination, tag));
+        if !admitted {
+            self.dropped.store(slots.dropped(), Ordering::Relaxed);
         }
-        *per.entry((destination, tag)).or_insert(0) += 1;
-        self.total.fetch_add(1, Ordering::Relaxed);
-        true
+        admitted
     }
 
     fn release(&self, destination: IpAddr, tag: u8) {
-        let mut per = self.per_destination.lock().expect("ping slots");
-        if let Some(count) = per.get_mut(&(destination, tag)) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                per.remove(&(destination, tag));
-            }
-        }
-        let _ = self
-            .total
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            });
+        self.slots
+            .lock()
+            .expect("ping slots")
+            .release((destination, tag));
     }
 }
 
@@ -2461,6 +2446,142 @@ fn relay_hop_source(block: LocalBlock, destination: IpAddr, relay: &str) -> IpAd
         IpAddr::V4(_) => IpAddr::V4(block.relay_hop(relay)),
         IpAddr::V6(_) => IpAddr::V6(relay_representative_ipv6(relay)),
     }
+}
+
+enum RoutedProbeKind {
+    Icmp { id: u16, seq: u16, payload: Vec<u8> },
+    Transport { protocol: u8 },
+}
+
+struct ProbeContext<'a> {
+    network: &'a Arc<dyn PeerNetwork>,
+    pings: &'a Arc<PingSlots>,
+    flows: &'a mut JoinSet<()>,
+    updates: &'a mpsc::Sender<StackUpdate>,
+    block: LocalBlock,
+}
+
+/// Checks whether a probe toward a visible peer expires at a relay hop (or with
+/// TTL 0) before reaching the peer. Returns `true` when the probe was handled
+/// and the caller should skip further dispatch.
+async fn handle_peer_relay_expiration(
+    route: Option<&latchet_tun::PeerRoute>,
+    destination: IpAddr,
+    ttl: u8,
+    packet: &[u8],
+    block: LocalBlock,
+    updates: &mpsc::Sender<StackUpdate>,
+) -> bool {
+    let Some(route) = route else {
+        return false;
+    };
+    match latchet_tun::classify_peer_probe(route, ttl) {
+        latchet_tun::PeerProbeDecision::RelayHop(relay) => {
+            let source = relay_hop_source(block, destination, relay);
+            if let Some(error) = latchet_tun::stack::time_exceeded(packet, source) {
+                let _ = updates.send(StackUpdate::Packet(error)).await;
+            }
+            true
+        }
+        latchet_tun::PeerProbeDecision::ExpiredSilent => true,
+        latchet_tun::PeerProbeDecision::Arrived => false,
+    }
+}
+
+/// Dispatches an IPv4 traceroute probe (ICMP, UDP, or TCP SYN) toward a routed
+/// off-network destination using the shared 3-case probe policy.
+async fn dispatch_routed_traceroute(
+    ctx: &mut ProbeContext<'_>,
+    dest_v4: Ipv4Addr,
+    host: Option<&str>,
+    ttl: u8,
+    packet: Vec<u8>,
+    kind: RoutedProbeKind,
+) {
+    let destination = IpAddr::V4(dest_v4);
+    let Some(routed) = ctx.network.routed_icmp_path(dest_v4, host) else {
+        return;
+    };
+    let remaining_ttl = match latchet_tun::classify_routed_probe(&routed, ttl) {
+        latchet_tun::RoutedProbeDecision::RelayHop(relay) => {
+            let source = relay_hop_source(ctx.block, destination, relay);
+            if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
+                let _ = ctx.updates.send(StackUpdate::Packet(error)).await;
+            }
+            return;
+        }
+        latchet_tun::RoutedProbeDecision::ExpiredSilent => return,
+        latchet_tun::RoutedProbeDecision::ExitRouter { router_ip } => {
+            let Some(ping) = ctx.network.ping_exit(dest_v4, host) else {
+                return;
+            };
+            let Some(reply) = router_ip.and_then(|router_ip| {
+                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+            }) else {
+                return;
+            };
+            if !ctx.pings.admit(destination, ttl) {
+                return;
+            }
+            let updates = ctx.updates.clone();
+            let pings = Arc::clone(ctx.pings);
+            ctx.flows.spawn(async move {
+                let answered = tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+                pings.release(destination, ttl);
+                if answered {
+                    let _ = updates.send(StackUpdate::Packet(reply)).await;
+                }
+            });
+            return;
+        }
+        latchet_tun::RoutedProbeDecision::PastExit { remaining_ttl } => remaining_ttl,
+    };
+
+    let (id, seq, probe_payload, transport_protocol) = match kind {
+        RoutedProbeKind::Icmp { id, seq, payload } => (id, seq, payload, None),
+        RoutedProbeKind::Transport { protocol } => {
+            let Some((id, seq)) = latchet_tun::stack::parse_ipv4_probe_id_seq(&packet) else {
+                return;
+            };
+            (id, seq, Vec::new(), Some(protocol))
+        }
+    };
+    let Some(probe) =
+        ctx.network
+            .probe_routed(dest_v4, host, id, seq, remaining_ttl, probe_payload)
+    else {
+        return;
+    };
+    if !ctx.pings.admit(destination, ttl) {
+        return;
+    }
+    let updates = ctx.updates.clone();
+    let pings = Arc::clone(ctx.pings);
+    ctx.flows.spawn(async move {
+        let outcome = tokio::time::timeout(latchet_tun::ROUTED_PROBE_TIMEOUT, probe)
+            .await
+            .ok()
+            .and_then(|result| result.ok());
+        pings.release(destination, ttl);
+        let reply = match outcome {
+            Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
+                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
+            }
+            Some(latchet_tun::RoutedProbeReply::Reached {
+                payload: reply_payload,
+            }) => match transport_protocol {
+                None => latchet_tun::stack::echo_reply_with_payload(&packet, &reply_payload),
+                Some(17) => latchet_tun::stack::port_unreachable(&packet, destination),
+                Some(_) => latchet_tun::stack::tcp_probe_reset(&packet),
+            },
+            None => None,
+        };
+        if let Some(reply) = reply {
+            let _ = updates.send(StackUpdate::Packet(reply)).await;
+        }
+    });
 }
 
 /// Turns new flows into network streams and associations until shutdown.
@@ -2545,17 +2666,17 @@ async fn supervise_flows(
                     packet,
                 }) => {
                     let route = network.peer_route(destination);
-                    if let Some(route) = route.as_ref() {
-                        let hops = if route.relay.is_some() { 2 } else { 1 };
-                        if u16::from(ttl) < hops {
-                            if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
+                    if handle_peer_relay_expiration(
+                        route.as_ref(),
+                        destination,
+                        ttl,
+                        &packet,
+                        block,
+                        &updates,
+                    )
+                    .await
+                    {
+                        continue;
                     }
                     if let Some(ping) = network.ping(destination) {
                         if route.is_none() && ttl <= 2 {
@@ -2567,12 +2688,10 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let answered = tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                ping,
-                            )
-                            .await
-                            .is_ok_and(|result| result.is_ok());
+                            let answered =
+                                tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                                    .await
+                                    .is_ok_and(|result| result.is_ok());
                             pings.release(destination, 0);
                             let _ = updates
                                 .send(StackUpdate::IcmpReply {
@@ -2582,99 +2701,29 @@ async fn supervise_flows(
                                 .await;
                         });
                     } else if let IpAddr::V4(dest_v4) = destination {
-                        let Some((id, seq, payload)) = latchet_tun::stack::parse_ipv4_echo(&packet)
+                        let Some((id, seq, payload)) = latchet_tun::stack::echo_request(&packet)
                         else {
                             continue;
                         };
+                        let payload = payload.to_vec();
                         let host = mapped_host(&mapping, destination);
                         if ttl > 0 && ttl <= latchet_tun::MAX_TRACEROUTE_TTL {
-                            let Some(routed) = network.routed_icmp_path(dest_v4, host.as_deref())
-                            else {
-                                continue;
+                            let mut ctx = ProbeContext {
+                                network: &network,
+                                pings: &pings,
+                                flows: &mut flows,
+                                updates: &updates,
+                                block,
                             };
-                            let hops = routed.latchet_hops();
-                            if ttl < hops {
-                                if let Some(relay) = routed.relay.as_ref() {
-                                    let source = relay_hop_source(block, destination, relay.as_str());
-                                    if let Some(error) =
-                                        latchet_tun::stack::time_exceeded(&packet, source)
-                                    {
-                                        let _ = updates.send(StackUpdate::Packet(error)).await;
-                                    }
-                                }
-                                continue;
-                            }
-                            if ttl == hops {
-                                let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
-                                    continue;
-                                };
-                                let Some(reply) = routed.router_ip.and_then(|router_ip| {
-                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
-                                }) else {
-                                    continue;
-                                };
-                                if !pings.admit(destination, ttl) {
-                                    continue;
-                                }
-                                let updates = updates.clone();
-                                let pings = Arc::clone(&pings);
-                                flows.spawn(async move {
-                                    let answered = tokio::time::timeout(
-                                        std::time::Duration::from_secs(1),
-                                        ping,
-                                    )
-                                    .await
-                                    .is_ok_and(|result| result.is_ok());
-                                    pings.release(destination, ttl);
-                                    if answered {
-                                        let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                    }
-                                });
-                                continue;
-                            }
-                            let Some(remaining_ttl) = routed.remaining_ttl(ttl) else {
-                                continue;
-                            };
-                            let Some(probe) = network.probe_routed(
+                            dispatch_routed_traceroute(
+                                &mut ctx,
                                 dest_v4,
                                 host.as_deref(),
-                                id,
-                                seq,
-                                remaining_ttl,
-                                payload,
-                            ) else {
-                                continue;
-                            };
-                            if !pings.admit(destination, ttl) {
-                                continue;
-                            }
-                            let updates = updates.clone();
-                            let pings = Arc::clone(&pings);
-                            flows.spawn(async move {
-                                let outcome = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    probe,
-                                )
-                                .await
-                                .ok()
-                                .and_then(|result| result.ok());
-                                pings.release(destination, ttl);
-                                let reply = match outcome {
-                                    Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
-                                        latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
-                                    }
-                                    Some(latchet_tun::RoutedProbeReply::Reached {
-                                        payload: reply_payload,
-                                    }) => latchet_tun::stack::echo_reply_with_payload(
-                                        &packet,
-                                        &reply_payload,
-                                    ),
-                                    None => None,
-                                };
-                                if let Some(reply) = reply {
-                                    let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                }
-                            });
+                                ttl,
+                                packet,
+                                RoutedProbeKind::Icmp { id, seq, payload },
+                            )
+                            .await;
                             continue;
                         }
                         let Some(ping) =
@@ -2688,13 +2737,11 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let reply_payload = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                ping,
-                            )
-                            .await
-                            .ok()
-                            .and_then(|result| result.ok());
+                            let reply_payload =
+                                tokio::time::timeout(latchet_tun::ROUTED_PROBE_TIMEOUT, ping)
+                                    .await
+                                    .ok()
+                                    .and_then(|result| result.ok());
                             pings.release(destination, 0);
                             if let Some(reply_payload) = reply_payload {
                                 if let Some(reply) = latchet_tun::stack::echo_reply_with_payload(
@@ -2714,17 +2761,19 @@ async fn supervise_flows(
                     packet,
                 }) => {
                     let route = network.peer_route(destination);
-                    if let Some(route) = route.as_ref() {
-                        let hops = if route.relay.is_some() { 2 } else { 1 };
-                        if u16::from(ttl) < hops {
-                            if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
+                    if handle_peer_relay_expiration(
+                        route.as_ref(),
+                        destination,
+                        ttl,
+                        &packet,
+                        block,
+                        &updates,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    if route.is_some() {
                         let Some(ping) = network.ping(destination) else { continue };
                         let reply = if protocol == 17 {
                             latchet_tun::stack::port_unreachable(&packet, destination)
@@ -2738,12 +2787,10 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let answered = tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                ping,
-                            )
-                            .await
-                            .is_ok_and(|result| result.is_ok());
+                            let answered =
+                                tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                                    .await
+                                    .is_ok_and(|result| result.is_ok());
                             pings.release(destination, ttl);
                             if answered {
                                 let _ = updates.send(StackUpdate::Packet(reply)).await;
@@ -2754,98 +2801,22 @@ async fn supervise_flows(
                             continue;
                         }
                         let host = mapped_host(&mapping, destination);
-                        let Some(routed) = network.routed_icmp_path(dest_v4, host.as_deref()) else {
-                            continue;
+                        let mut ctx = ProbeContext {
+                            network: &network,
+                            pings: &pings,
+                            flows: &mut flows,
+                            updates: &updates,
+                            block,
                         };
-                        let hops = routed.latchet_hops();
-                        if ttl < hops {
-                            if let Some(relay) = routed.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) =
-                                    latchet_tun::stack::time_exceeded(&packet, source)
-                                {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
-                        if ttl == hops {
-                            let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
-                                continue;
-                            };
-                            let Some(reply) = routed.router_ip.and_then(|router_ip| {
-                                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
-                            }) else {
-                                continue;
-                            };
-                            if !pings.admit(destination, ttl) {
-                                continue;
-                            }
-                            let updates = updates.clone();
-                            let pings = Arc::clone(&pings);
-                            flows.spawn(async move {
-                                let answered = tokio::time::timeout(
-                                    std::time::Duration::from_secs(1),
-                                    ping,
-                                )
-                                .await
-                                .is_ok_and(|result| result.is_ok());
-                                pings.release(destination, ttl);
-                                if answered {
-                                    let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                }
-                            });
-                            continue;
-                        }
-                        let Some(remaining_ttl) = routed.remaining_ttl(ttl) else {
-                            continue;
-                        };
-                        let Some((id, seq)) =
-                            latchet_tun::stack::parse_ipv4_probe_id_seq(&packet)
-                        else {
-                            continue;
-                        };
-                        let Some(probe) = network.probe_routed(
+                        dispatch_routed_traceroute(
+                            &mut ctx,
                             dest_v4,
                             host.as_deref(),
-                            id,
-                            seq,
-                            remaining_ttl,
-                            Vec::new(),
-                        ) else {
-                            continue;
-                        };
-                        if !pings.admit(destination, ttl) {
-                            continue;
-                        }
-                        let updates = updates.clone();
-                        let pings = Arc::clone(&pings);
-                        flows.spawn(async move {
-                            let outcome = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                probe,
-                            )
-                            .await
-                            .ok()
-                            .and_then(|result| result.ok());
-                            pings.release(destination, ttl);
-                            let reply = match outcome {
-                                Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
-                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
-                                }
-                                Some(latchet_tun::RoutedProbeReply::Reached { .. }) => {
-                                    if protocol == 17 {
-                                        latchet_tun::stack::port_unreachable(&packet, destination)
-                                    } else {
-                                        latchet_tun::stack::tcp_probe_reset(&packet)
-                                    }
-                                }
-                                None => None,
-                            };
-                            if let Some(reply) = reply {
-                                let _ = updates.send(StackUpdate::Packet(reply)).await;
-                            }
-                        });
+                            ttl,
+                            packet,
+                            RoutedProbeKind::Transport { protocol },
+                        )
+                        .await;
                     }
                 }
                 None => break,

@@ -44,6 +44,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::probe::{
+    classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
+    EXIT_PING_TIMEOUT, ROUTED_PROBE_TIMEOUT,
+};
+
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -499,8 +504,7 @@ pub struct RewriteTerminator {
     /// Echo/probe requests in flight per `(destination, ttl_tag)` slot and in
     /// total, so a flood cannot occupy every session slot. Ordinary ping uses
     /// `ttl_tag == 0`; traceroute probes use their IPv4 TTL (`1..=30`).
-    pings: HashMap<(IpAddr, u8), u8>,
-    pings_in_flight: u32,
+    probe_slots: ProbeSlots,
     dropped: u64,
     /// Earliest expiry deadline across `tcp` and `udp` (conservative lower bound).
     next_expiry_ms: Option<u64>,
@@ -532,8 +536,7 @@ impl RewriteTerminator {
             next_identity_v6: 1,
             total_tcp_flows: 0,
             total_udp_flows: 0,
-            pings: HashMap::new(),
-            pings_in_flight: 0,
+            probe_slots: ProbeSlots::new(),
             dropped: 0,
             next_expiry_ms: None,
         })
@@ -551,7 +554,7 @@ impl RewriteTerminator {
 
     /// True while any TCP/UDP flow or ICMP ping/probe is in flight.
     pub fn has_pending_work(&self) -> bool {
-        self.active_flows() > 0 || self.pings_in_flight > 0
+        self.active_flows() > 0 || self.probe_slots.in_flight() > 0
     }
 
     /// Counters for the report: (TCP flows opened, UDP flows opened, dropped
@@ -561,6 +564,7 @@ impl RewriteTerminator {
             self.total_tcp_flows,
             self.total_udp_flows,
             self.dropped
+                .saturating_add(self.probe_slots.dropped())
                 .saturating_add(self.dropped_messages.load(Ordering::Relaxed)),
         )
     }
@@ -788,13 +792,7 @@ impl RewriteTerminator {
                 }
             }
             Message::PingDone { slot, reply } => {
-                if let Some(count) = self.pings.get_mut(&slot) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pings.remove(&slot);
-                    }
-                }
-                self.pings_in_flight = self.pings_in_flight.saturating_sub(1);
+                self.probe_slots.release(slot);
                 if let Some(reply) = reply {
                     self.queue(reply);
                 }
@@ -1287,8 +1285,6 @@ impl RewriteTerminator {
     }
 
     fn ingest_icmp(&mut self, header: &Ipv4Header, payload: &[u8]) {
-        const PER_DESTINATION: u8 = 4;
-        const TOTAL: u32 = 64;
         let Some(echo) = IcmpEcho::parse(payload) else {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -1296,11 +1292,6 @@ impl RewriteTerminator {
         let destination = IpAddr::V4(header.destination);
         let slot = (destination, 0u8);
         if let Some(ping) = self.host.ping(destination) {
-            let in_flight = self.pings.get(&slot).copied().unwrap_or(0);
-            if in_flight >= PER_DESTINATION || self.pings_in_flight >= TOTAL {
-                self.dropped = self.dropped.saturating_add(1);
-                return;
-            }
             let Some(reply) = build_icmp_reply(header, &echo) else {
                 self.dropped = self.dropped.saturating_add(1);
                 return;
@@ -1317,13 +1308,9 @@ impl RewriteTerminator {
             // Neither a visible peer nor an ICMP-enabled routed target: stay silent.
             return;
         };
-        let in_flight = self.pings.get(&slot).copied().unwrap_or(0);
-        if in_flight >= PER_DESTINATION || self.pings_in_flight >= TOTAL {
-            self.dropped = self.dropped.saturating_add(1);
+        if !self.probe_slots.admit(slot) {
             return;
         }
-        *self.pings.entry(slot).or_insert(0) += 1;
-        self.pings_in_flight += 1;
         let tx = self.message_tx.clone();
         let header_copy = *header;
         let id_bytes = echo.id;
@@ -1331,8 +1318,7 @@ impl RewriteTerminator {
         self.runtime.spawn(async move {
             // The exit node enforces a 1 s ICMP timeout; allow extra headroom
             // for the session round trip so a late-arriving exit reply is not cut off.
-            let reply = match tokio::time::timeout(std::time::Duration::from_secs(2), routed).await
-            {
+            let reply = match tokio::time::timeout(ROUTED_PROBE_TIMEOUT, routed).await {
                 Ok(Ok(reply_payload)) => {
                     let reply_echo = IcmpEcho {
                         id: id_bytes,
@@ -1358,18 +1344,12 @@ impl RewriteTerminator {
         ping: PeerFuture<()>,
         reply: Vec<u8>,
     ) -> bool {
-        const PER_DESTINATION: u8 = 4;
-        const TOTAL: u32 = 64;
-        let in_flight = self.pings.get(&slot).copied().unwrap_or(0);
-        if in_flight >= PER_DESTINATION || self.pings_in_flight >= TOTAL {
-            self.dropped = self.dropped.saturating_add(1);
+        if !self.probe_slots.admit(slot) {
             return false;
         }
-        *self.pings.entry(slot).or_insert(0) += 1;
-        self.pings_in_flight += 1;
         let tx = self.message_tx.clone();
         self.runtime.spawn(async move {
-            let answered = tokio::time::timeout(std::time::Duration::from_secs(1), ping)
+            let answered = tokio::time::timeout(EXIT_PING_TIMEOUT, ping)
                 .await
                 .is_ok_and(|result| result.is_ok());
             let _ = tx
@@ -1385,11 +1365,8 @@ impl RewriteTerminator {
     /// Handles a traceroute probe (ICMP, UDP, or TCP SYN) toward an off-network
     /// destination covered by an `icmp`-enabled exit route.
     fn ingest_routed_probe(&mut self, header: &Ipv4Header, payload: &[u8], routed: RoutedIcmpPath) {
-        const PER_HOP: u8 = 4;
-        const TOTAL: u32 = 64;
         let dest = IpAddr::V4(header.destination);
         let slot = (dest, header.ttl);
-        let hops = routed.latchet_hops();
 
         // Validate the probe payload before spending any session work.
         let (id, seq, echo_payload, echo_ids, tcp_hdr) = match header.protocol {
@@ -1429,55 +1406,49 @@ impl RewriteTerminator {
             }
         };
 
-        // Case 1: probe expires at the relay hop before reaching the exit router.
-        if header.ttl < hops {
-            if let Some(relay) = routed.relay.as_ref() {
-                let source = self.config.relay_hop(relay.as_str());
+        let remaining_ttl = match classify_routed_probe(&routed, header.ttl) {
+            // Case 1: probe expires at the relay hop before reaching the exit router.
+            RoutedProbeDecision::RelayHop(relay) => {
+                let source = self.config.relay_hop(relay);
                 if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                     self.queue(error);
                 }
-            }
-            return;
-        }
-
-        // Case 2: probe expires at the exit router itself. Measure the real
-        // Latchet session RTT via session ping, then answer Time Exceeded from
-        // the exit router's overlay address.
-        if header.ttl == hops {
-            let Some(router_ip) = routed.router_ip else {
                 return;
-            };
-            let Some(ping) = self.host.ping_exit(header.destination) else {
-                return;
-            };
-            if let Some(error) = icmp_error(header, payload, router_ip, 11, 0) {
-                self.start_ping_slot(slot, ping, error);
             }
-            return;
-        }
-
-        // Case 3: probe continues past the exit router with remaining TTL = ttl - N.
-        let Some(remaining_ttl) = routed.remaining_ttl(header.ttl) else {
-            return;
+            RoutedProbeDecision::ExpiredSilent => return,
+            // Case 2: probe expires at the exit router itself. Measure the real
+            // Latchet session RTT via session ping, then answer Time Exceeded from
+            // the exit router's overlay address.
+            RoutedProbeDecision::ExitRouter { router_ip } => {
+                let Some(router_ip) = router_ip else {
+                    return;
+                };
+                let Some(ping) = self.host.ping_exit(header.destination) else {
+                    return;
+                };
+                if let Some(error) = icmp_error(header, payload, router_ip, 11, 0) {
+                    self.start_ping_slot(slot, ping, error);
+                }
+                return;
+            }
+            // Case 3: probe continues past the exit router with remaining TTL = ttl - N.
+            RoutedProbeDecision::PastExit { remaining_ttl } => remaining_ttl,
         };
+
         let Some(probe) =
             self.host
                 .probe_routed(header.destination, id, seq, remaining_ttl, echo_payload)
         else {
             return;
         };
-        let in_flight = self.pings.get(&slot).copied().unwrap_or(0);
-        if in_flight >= PER_HOP || self.pings_in_flight >= TOTAL {
-            self.dropped = self.dropped.saturating_add(1);
+        if !self.probe_slots.admit(slot) {
             return;
         }
-        *self.pings.entry(slot).or_insert(0) += 1;
-        self.pings_in_flight += 1;
         let tx = self.message_tx.clone();
         let header_copy = *header;
         let payload_copy = payload.to_vec();
         self.runtime.spawn(async move {
-            let reply = match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
+            let reply = match tokio::time::timeout(ROUTED_PROBE_TIMEOUT, probe).await {
                 Ok(Ok(RoutedProbeReply::TimeExceeded { hop })) => {
                     icmp_error(&header_copy, &payload_copy, hop, 11, 0)
                 }
@@ -1511,24 +1482,35 @@ impl RewriteTerminator {
     }
 
     fn ingest_probe(&mut self, header: &Ipv4Header, payload: &[u8], route: PeerRoute) {
-        let hops = if route.relay.is_some() { 2 } else { 1 };
-        let arrived = u16::from(header.ttl) >= hops;
+        let echo = match header.protocol {
+            IPPROTO_ICMP => match IcmpEcho::parse(payload) {
+                Some(echo) => Some(echo),
+                None => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return;
+                }
+            },
+            IPPROTO_UDP | IPPROTO_TCP => None,
+            _ => {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
+        };
+        match classify_peer_probe(&route, header.ttl) {
+            PeerProbeDecision::RelayHop(relay) => {
+                let source = self.config.relay_hop(relay);
+                if let Some(error) = icmp_error(header, payload, source, 11, 0) {
+                    self.queue(error);
+                }
+                return;
+            }
+            PeerProbeDecision::ExpiredSilent => return,
+            PeerProbeDecision::Arrived => {}
+        }
         let dest = IpAddr::V4(header.destination);
         match header.protocol {
             IPPROTO_ICMP => {
-                let Some(echo) = IcmpEcho::parse(payload) else {
-                    self.dropped = self.dropped.saturating_add(1);
-                    return;
-                };
-                if !arrived {
-                    if let Some(relay) = route.relay.as_ref() {
-                        let source = self.config.relay_hop(relay.as_str());
-                        if let Some(error) = icmp_error(header, payload, source, 11, 0) {
-                            self.queue(error);
-                        }
-                    }
-                    return;
-                }
+                let echo = echo.expect("echo validated above");
                 let Some(ping) = self.host.ping(dest) else {
                     return;
                 };
@@ -1539,15 +1521,6 @@ impl RewriteTerminator {
                 self.start_ping(dest, ping, reply);
             }
             IPPROTO_UDP => {
-                if !arrived {
-                    if let Some(relay) = route.relay.as_ref() {
-                        let source = self.config.relay_hop(relay.as_str());
-                        if let Some(error) = icmp_error(header, payload, source, 11, 0) {
-                            self.queue(error);
-                        }
-                    }
-                    return;
-                }
                 let Some(ping) = self.host.ping(dest) else {
                     return;
                 };
@@ -1556,15 +1529,6 @@ impl RewriteTerminator {
                 }
             }
             IPPROTO_TCP => {
-                if !arrived {
-                    if let Some(relay) = route.relay.as_ref() {
-                        let source = self.config.relay_hop(relay.as_str());
-                        if let Some(error) = icmp_error(header, payload, source, 11, 0) {
-                            self.queue(error);
-                        }
-                    }
-                    return;
-                }
                 let Some(tcp) = TcpHeader::parse(payload) else {
                     self.dropped = self.dropped.saturating_add(1);
                     return;
@@ -1578,7 +1542,7 @@ impl RewriteTerminator {
                     self.start_ping(dest, ping, reply);
                 }
             }
-            _ => self.dropped = self.dropped.saturating_add(1),
+            _ => unreachable!("protocol validated above"),
         }
     }
 

@@ -31,6 +31,7 @@ mod flow;
 pub mod mapping;
 mod packet;
 pub mod pinned;
+pub mod probe;
 pub mod rewrite;
 pub mod stack;
 
@@ -46,6 +47,10 @@ pub use mapping::{
 };
 pub use packet::IpPacketIo;
 pub use pinned::PinnedNames;
+pub use probe::{
+    classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
+    EXIT_PING_TIMEOUT, PROBE_PER_SLOT_LIMIT, PROBE_TOTAL_LIMIT, ROUTED_PROBE_TIMEOUT,
+};
 pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,
