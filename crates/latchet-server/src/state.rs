@@ -1186,6 +1186,10 @@ pub struct Server {
     /// Wakes the writer as soon as a registration is queued; the one-second
     /// tick is a fallback, not the latency of every join.
     registration_wake: tokio::sync::Notify,
+    /// Serialises every durable commit (check, write, publish and approval-log
+    /// append) so `state` can be released during disk I/O without racing two
+    /// durable writers or interleaving policy commits with approval-log entries.
+    commit_gate: Mutex<()>,
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
@@ -1204,6 +1208,14 @@ pub struct Server {
     /// Test-only switch that makes the next state write fail.
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
+    /// Test-only callback invoked inside `write_state` before writing to disk.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_write_state: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only callback invoked after a policy commit and before its approval-log append.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_before_policy_approval: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The verifiable approval log of this data directory.
     audit: Mutex<crate::audit::AuditLog>,
     /// Reused buffer for encoding the state file.
@@ -1401,6 +1413,7 @@ impl Server {
             compile_threshold_nanos: AtomicU64::new(POLICY_COMPILE_THRESHOLD.as_nanos() as u64),
             registrations: Mutex::default(),
             registration_wake: tokio::sync::Notify::new(),
+            commit_gate: Mutex::new(()),
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1410,6 +1423,10 @@ impl Server {
             candidate_clones: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_write_state: Mutex::new(None),
+            #[cfg(test)]
+            on_before_policy_approval: Mutex::new(None),
             persist_buffer: Mutex::new(Vec::new()),
             netmap_snapshot: Mutex::new(None),
             snapshot_gate: Mutex::new(()),
@@ -1441,8 +1458,9 @@ impl Server {
                 .reap_locked(&mut guard, now)
                 .map_err(|error| StartupError::Corrupt(error.message))?;
             server.publish_node_counts(&guard);
+            drop(guard);
             server
-                .persist_now(&guard)
+                .flush()
                 .map_err(|error| StartupError::Corrupt(error.message))?;
         }
         Ok(server)
@@ -1556,6 +1574,111 @@ impl Server {
         guard
     }
 
+    fn lock_commit_gate(&self) -> MutexGuard<'_, ()> {
+        self.commit_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clones `Server::state` under the state lock so validation and disk I/O
+    /// can run without holding `Server::state`.
+    fn begin_durable_commit(&self) -> (ServerState, u64) {
+        let guard = self.lock();
+        #[cfg(test)]
+        self.candidate_clones.fetch_add(1, Ordering::Relaxed);
+        let base_generation = self.write_generation.load(Ordering::Acquire);
+        let candidate = guard.clone();
+        drop(guard);
+        (candidate, base_generation)
+    }
+
+    /// Copies runtime fields that can change while `Server::state` is unlocked
+    /// during disk I/O from the live state onto the committed candidate.
+    fn merge_runtime_state(candidate: &mut ServerState, live: &mut ServerState) {
+        candidate.events = std::mem::take(&mut live.events);
+        candidate.config.peer_relay_enabled = live.config.peer_relay_enabled;
+        candidate.config.last_run_address = std::mem::take(&mut live.config.last_run_address);
+        let mut live_nodes: HashMap<NodeId, &mut NodeRecord> =
+            live.nodes.iter_mut().map(|node| (node.id, node)).collect();
+        for node in &mut candidate.nodes {
+            let Some(live_node) = live_nodes.get_mut(&node.id) else {
+                continue;
+            };
+            node.endpoints = std::mem::take(&mut live_node.endpoints);
+            node.home_relay = live_node
+                .home_relay
+                .take()
+                .filter(|id| candidate.relays.iter().any(|r| &r.id == id));
+            node.services = std::mem::take(&mut live_node.services);
+            node.offers = std::mem::take(&mut live_node.offers);
+            node.last_seen = live_node.last_seen;
+            node.online = live_node.online;
+            node.paused = live_node.paused;
+            node.offline_since = live_node.offline_since;
+            node.peer_relay_excluded = live_node.peer_relay_excluded;
+        }
+    }
+
+    /// Publishes a persisted candidate into `Server::state`, preserving runtime
+    /// updates that landed while `Server::state` was unlocked during I/O.
+    fn finish_durable_commit(&self, mut candidate: ServerState, bump_maps: bool, force_full: bool) {
+        let mut state = self.lock();
+        Self::merge_runtime_state(&mut candidate, &mut state);
+        let min_version = if bump_maps {
+            state.netmap_version.saturating_add(1)
+        } else {
+            state.netmap_version
+        };
+        if candidate.netmap_version < min_version {
+            candidate.netmap_version = min_version;
+        }
+        if force_full {
+            self.force_full
+                .fetch_max(candidate.netmap_version, Ordering::Relaxed);
+        }
+        self.mark_changed();
+        *state = candidate;
+        if bump_maps {
+            self.publish_node_counts(&state);
+            self.publish_netmap_version(&state);
+        }
+    }
+
+    /// Runs a durable mutation under the caller's `commit_gate`, releasing
+    /// `Server::state` during validation, JSON encoding and disk writes.
+    fn commit_durable_if<T>(
+        &self,
+        _commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        let (mut candidate, base_generation) = self.begin_durable_commit();
+        let (result, should_commit) = change(&mut candidate)?;
+        if !should_commit {
+            return Ok(result);
+        }
+        if bump_maps {
+            candidate.netmap_version = candidate.netmap_version.saturating_add(1);
+        }
+        let bytes = self.encode_state(&candidate)?;
+        self.write_state(base_generation + 1, &bytes)?;
+        self.finish_durable_commit(candidate, bump_maps, force_full);
+        Ok(result)
+    }
+
+    fn commit_durable<T>(
+        &self,
+        commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        self.commit_durable_if(commit, bump_maps, force_full, |state| {
+            Ok((change(state)?, true))
+        })
+    }
+
     /// Applies one change, optionally persists it and bumps the map generation.
     fn update<T>(
         &self,
@@ -1563,15 +1686,11 @@ impl Server {
         bump_maps: bool,
         change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
     ) -> Result<T, ErrorObject> {
-        let mut guard = self.lock();
         if persist {
-            #[cfg(test)]
-            self.candidate_clones.fetch_add(1, Ordering::Relaxed);
-            let mut candidate = guard.clone();
-            let result = change(&mut candidate)?;
-            self.commit_candidate(&mut guard, candidate, bump_maps)?;
-            return Ok(result);
+            let commit = self.lock_commit_gate();
+            return self.commit_durable(&commit, bump_maps, false, change);
         }
+        let mut guard = self.lock();
         let result = change(&mut guard)?;
         self.mark_changed();
         if bump_maps {
@@ -1617,14 +1736,16 @@ impl Server {
 
     /// Writes runtime changes not already included in a committed generation.
     pub fn flush_dirty(&self) -> Result<(), ErrorObject> {
-        let (generation, bytes) = {
+        let _commit = self.lock_commit_gate();
+        let (generation, candidate) = {
             let guard = self.lock();
             let generation = self.write_generation.load(Ordering::Acquire);
             if generation <= self.persisted_generation.load(Ordering::Acquire) {
                 return Ok(());
             }
-            (generation, self.encode_state(&guard)?)
+            (generation, guard.clone())
         };
+        let bytes = self.encode_state(&candidate)?;
         let result = self.write_state(generation, &bytes);
         if result.is_err() {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
@@ -1675,14 +1796,24 @@ impl Server {
     /// Writes encoded state atomically, skipping an older snapshot.
     fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), ErrorObject> {
         #[cfg(test)]
-        if self
-            .fail_next_write
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Err(ErrorObject::new(
-                ErrorCode::IoError,
-                "a test made this write fail".to_owned(),
-            ));
+            let hook = self
+                .on_write_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self
+                .fail_next_write
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::IoError,
+                    "a test made this write fail".to_owned(),
+                ));
+            }
         }
         let _gate = self.write_gate.lock().expect("write gate");
         if generation
@@ -1709,16 +1840,20 @@ impl Server {
         self.write_state(generation, &bytes)
     }
 
-    /// Persists a mutation that did not go through `update`.
-    fn persist_now(&self, state: &ServerState) -> Result<(), ErrorObject> {
-        let generation = self.mark_changed();
-        self.persist(state, generation)
+    fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
+        let (generation, candidate) = {
+            let guard = self.lock();
+            let generation = self.mark_changed();
+            (generation, guard.clone())
+        };
+        let bytes = self.encode_state(&candidate)?;
+        self.write_state(generation, &bytes)
     }
 
     /// Flushes the state file on shutdown.
     pub fn flush(&self) -> Result<(), ErrorObject> {
-        let guard = self.lock();
-        self.persist_now(&guard)
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)
     }
 
     /// Records this run's control address in the state.
@@ -2490,6 +2625,7 @@ impl Server {
         if pending.is_empty() {
             return Ok(());
         }
+        let _commit = self.lock_commit_gate();
         // Match the disconnect path's lock order. The committed online state
         // and its connection count must move together.
         let mut live = self.live_connections.lock().expect("live connections");
@@ -3160,7 +3296,6 @@ impl Server {
         if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
             if node.online && !node.paused {
                 node.online = false;
-                node.online = false;
                 node.offline_since = Some(now);
                 changed = true;
             }
@@ -3178,22 +3313,37 @@ impl Server {
     pub fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
         let now = unix_now();
-        self.update(true, true, |state| {
+        let commit = self.lock_commit_gate();
+        let permanent = self.commit_durable(&commit, true, false, |state| {
             let Some(index) = state.nodes.iter().position(|node| node.id == node_id) else {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             };
             if state.nodes[index].ephemeral {
                 let removed = state.nodes[index].id;
                 remove_node_and_children(state, removed, TombstoneReason::Expired, now);
+                Ok(false)
             } else {
                 let node = &mut state.nodes[index];
                 node.online = false;
                 node.paused = false;
                 node.offline_since = Some(now);
                 node.last_seen = now;
+                Ok(true)
             }
-            Ok(())
-        })
+        })?;
+        if permanent {
+            let mut guard = self.lock();
+            if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
+                node.online = false;
+                node.paused = false;
+                node.offline_since = Some(now);
+                node.last_seen = node.last_seen.max(now);
+                self.publish_node_counts(&guard);
+                guard.netmap_version = guard.netmap_version.saturating_add(1);
+                self.publish_netmap_version(&guard);
+            }
+        }
+        Ok(())
     }
 
     /// Removes a node by name.
@@ -3250,6 +3400,7 @@ impl Server {
                 format!("The tag {tag} is in both the add and the remove list."),
             ));
         }
+        let commit = self.lock_commit_gate();
         let (node_id, before) = {
             let state = self.lock();
             if state.lock.is_some() {
@@ -3306,7 +3457,7 @@ impl Server {
         // entry was written, and then the entry only records a change that
         // found nothing to change.
         let applied = after.clone();
-        self.update(true, true, move |state| {
+        self.commit_durable(&commit, true, false, move |state| {
             let node = state
                 .nodes
                 .iter_mut()
@@ -3342,16 +3493,13 @@ impl Server {
     /// Returns the number of changes, so the caller can log one line per pass
     /// instead of one per node.
     pub fn reap(&self) -> Result<usize, ErrorObject> {
-        let mut guard = self.lock();
         let now = unix_now();
-        let changes = self.reap_locked(&mut guard, now)?;
-        if changes > 0 {
-            self.publish_node_counts(&guard);
-            guard.netmap_version = guard.netmap_version.saturating_add(1);
-            self.persist_now(&guard)?;
-            self.publish_netmap_version(&guard);
-        }
-        drop(guard);
+        let commit = self.lock_commit_gate();
+        let changes = self.commit_durable_if(&commit, true, false, |state| {
+            let changes = self.reap_locked(state, now)?;
+            Ok((changes, changes > 0))
+        })?;
+        drop(commit);
         self.retry_lagging_builds();
         self.retry_peer_relays();
         Ok(changes)
@@ -4310,6 +4458,7 @@ impl Server {
             version: leaf.authorization_version,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4338,6 +4487,7 @@ impl Server {
             body_sha256: leaf.body_sha256,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4383,14 +4533,14 @@ impl Server {
         signed: Option<(String, latchet_proto::lock::SignedPolicy)>,
         operator_uid: u32,
     ) -> Result<ProposalSummary, ErrorObject> {
-        let mut guard = self.lock();
-        let mut audit = self.audit.lock().expect("audit log");
-        Self::reconcile_approval(&guard, &mut audit)?;
-        audit.reserve_policy_entry()?;
-        let mut candidate = guard.clone();
-        let state = &mut candidate;
-        let compiled;
-        let summary = {
+        let commit = self.lock_commit_gate();
+        {
+            let guard = self.lock();
+            let mut audit = self.audit.lock().expect("audit log");
+            Self::reconcile_approval(&guard, &mut audit)?;
+            audit.reserve_policy_entry()?;
+        }
+        let (summary, compiled) = self.commit_durable(&commit, true, false, |state| {
             let index = pending_proposal(state, id)?;
             let proposal = state.proposals[index].clone();
             if let Some(expected) = expected_sha256 {
@@ -4495,7 +4645,7 @@ impl Server {
             // The node set may have grown since the proposal was created, so the
             // frame size limit is checked again for the document that is about to
             // become effective.
-            compiled = policy::compile(&proposal.document, &nodes, now)
+            let compiled = policy::compile(&proposal.document, &nodes, now)
                 .map_err(|error| error.to_error_object())?;
             check_map_sizes(
                 state,
@@ -4548,7 +4698,7 @@ impl Server {
             let entry = &mut state.proposals[index];
             entry.status = ProposalStatus::Applied;
             entry.decided_at = Some(now);
-            ProposalSummary {
+            let summary = ProposalSummary {
                 id,
                 created_at: proposal.created_at,
                 widening: proposal.widening,
@@ -4557,13 +4707,28 @@ impl Server {
                 removed: proposal.diff.removed.len(),
                 status: ProposalStatus::Applied,
                 policy_sha256: proposal.policy_sha256,
+            };
+            Ok((summary, compiled))
+        })?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .on_before_policy_approval
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
             }
+        }
+        let approval = {
+            let guard = self.lock();
+            let mut audit = self.audit.lock().expect("audit log");
+            Self::reconcile_approval(&guard, &mut audit)
         };
-        self.commit_candidate(&mut guard, candidate, true)?;
-        let approval = Self::reconcile_approval(&guard, &mut audit);
-        drop(audit);
         // The policy is already active even if publishing its approval failed.
-        self.rebuild_peer_relays(guard, Arc::new(compiled), false, false);
+        self.rebuild_peer_relays(self.lock(), Arc::new(compiled), false, false);
+        drop(commit);
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -5426,13 +5591,8 @@ impl Server {
     /// only be sent as a whole map: a refresh that arrived as a delta would
     /// leave every node with the ticket it was refreshing.
     pub fn refresh_maps(&self) -> Result<(), ErrorObject> {
-        let mut guard = self.lock();
-        guard.netmap_version = guard.netmap_version.saturating_add(1);
-        self.force_full
-            .fetch_max(guard.netmap_version, Ordering::Relaxed);
-        self.persist_now(&guard)?;
-        self.publish_netmap_version(&guard);
-        Ok(())
+        let commit = self.lock_commit_gate();
+        self.commit_durable(&commit, true, true, |_| Ok(()))
     }
 
     /// Saves the current state to disk, for a graceful shutdown.
@@ -5448,25 +5608,33 @@ impl Server {
 
     /// Takes a snapshot of every file a restore needs, at one instant.
     ///
-    /// The state lock is the lock every persistence write holds, and the first
-    /// step writes the current state through it, so the file the bundle carries
-    /// is exactly what a restart would read. The audit lock is held while the
+    /// The commit lock serialises every persistence write and approval-log
+    /// append, and the first step writes the current state through it without
+    /// holding `state` during the disk write, so the file the bundle carries is
+    /// exactly what a restart would read. The audit lock is held while the
     /// leaves and the checkpoint are read, so the two cannot come from either
     /// side of an append.
     fn backup_snapshot(&self) -> Result<crate::backup::Snapshot, ErrorObject> {
-        let guard = self.lock();
-        self.persist_now(&guard)?;
-        let mut files = vec![(
-            latchet_proto::naming::POLICY_FILE.to_owned(),
-            guard.policy_json.as_bytes().to_vec(),
-        )];
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)?;
+        let (policy_json, network_id, schema_version) = {
+            let guard = self.lock();
+            (
+                guard.policy_json.as_bytes().to_vec(),
+                guard.network.id.to_text(),
+                guard.schema_version,
+            )
+        };
+        let mut files = vec![(latchet_proto::naming::POLICY_FILE.to_owned(), policy_json)];
         for name in [SERVER_STATE_FILE, keys::SERVER_KEY_FILE] {
             let bytes = read_data_file(&self.data_dir, name, true)?.expect("required file");
             files.push((name.to_owned(), bytes));
         }
         {
+            let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
             Self::reconcile_approval(&guard, &mut audit)?;
+            drop(guard);
             for name in [
                 latchet_proto::naming::AUDIT_KEY_FILE,
                 latchet_proto::naming::AUDIT_LEAVES_FILE,
@@ -5482,8 +5650,8 @@ impl Server {
             }
         }
         Ok(crate::backup::Snapshot {
-            network_id: guard.network.id.to_text(),
-            schema_version: guard.schema_version,
+            network_id,
+            schema_version,
             files,
         })
     }
@@ -6116,7 +6284,13 @@ impl crate::control::Handler for Server {
     }
 
     async fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
-        Server::logout(self, key)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::logout(&server, key))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::logout(self, key)
+        }
     }
 
     async fn mint_child_key(
@@ -6124,7 +6298,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: MintChildKeyParams,
     ) -> Result<MintChildKeyResult, ErrorObject> {
-        Server::mint_child_key(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::mint_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::mint_child_key(self, key, params)
+        }
     }
 
     async fn request_access(
@@ -6132,7 +6312,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: RequestAccessParams,
     ) -> Result<RequestAccessResult, ErrorObject> {
-        Server::request_access(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::request_access(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::request_access(self, key, params)
+        }
     }
 
     async fn list_access_requests(
@@ -12415,6 +12601,369 @@ mod tests {
             reopened.netmap_for(key(3)).expect("other map").peers.len(),
             2
         );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_policy_apply_keeps_approval_log_atomic_across_restart() {
+        let (directory, _) = initialized("concurrent-policy-apply-restart");
+        let server = Server::open(&directory).expect("open");
+
+        let make_policy = |port: u16| {
+            serde_json::json!({
+                "rules": [
+                    { "src": ["tag:a"], "dst": ["tag:b"], "ports": [format!("tcp:{port}")] }
+                ],
+                "tests": [],
+                "endpoints": [],
+            })
+            .to_string()
+        };
+
+        let now = unix_now();
+        let baseline = server
+            .propose(make_policy(7070).as_bytes())
+            .expect("propose baseline");
+        server
+            .apply_proposal(baseline.id, &baseline.policy_sha256, now, 1000)
+            .expect("apply baseline");
+
+        let first = server
+            .propose(make_policy(8080).as_bytes())
+            .expect("propose first");
+        let second = server
+            .propose(make_policy(9090).as_bytes())
+            .expect("propose second");
+
+        let start_second = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_wrote = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes_seen = Arc::new(AtomicU64::new(0));
+        let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let start_second = Arc::clone(&start_second);
+            let second_wrote = Arc::clone(&second_wrote);
+            let writes_seen = Arc::clone(&writes_seen);
+            *server.on_write_state.lock().expect("write hook") = Some(Arc::new(move || {
+                let n = writes_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (lock, cvar) = &*start_second;
+                    *lock.lock().expect("start_second") = true;
+                    cvar.notify_all();
+                } else {
+                    let (lock, cvar) = &*second_wrote;
+                    *lock.lock().expect("second_wrote") = true;
+                    cvar.notify_all();
+                }
+            }));
+        }
+        {
+            let second_wrote = Arc::clone(&second_wrote);
+            let second_raced = Arc::clone(&second_raced);
+            let paused_once = Arc::clone(&paused_once);
+            *server
+                .on_before_policy_approval
+                .lock()
+                .expect("approval hook") = Some(Arc::new(move || {
+                if paused_once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (lock, cvar) = &*second_wrote;
+                let guard = lock.lock().expect("second_wrote");
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_millis(80), |wrote| !*wrote)
+                    .expect("wait");
+                if *guard {
+                    second_raced.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let (r1, r2) = std::thread::scope(|scope| {
+            let s1 = Arc::clone(&server);
+            let sha1 = first.policy_sha256.clone();
+            let h1 = scope.spawn(move || s1.apply_proposal(first.id, &sha1, now + 1, 1000));
+
+            let s2 = Arc::clone(&server);
+            let start_second = Arc::clone(&start_second);
+            let sha2 = second.policy_sha256.clone();
+            let h2 = scope.spawn(move || {
+                let (lock, cvar) = &*start_second;
+                let guard = lock.lock().expect("start_second");
+                let _guard = cvar
+                    .wait_while(guard, |started| !*started)
+                    .expect("wait start_second");
+                s2.apply_proposal(second.id, &sha2, now + 2, 1000)
+            });
+
+            (h1.join().expect("thread 1"), h2.join().expect("thread 2"))
+        });
+
+        *server.on_write_state.lock().expect("write hook") = None;
+        *server
+            .on_before_policy_approval
+            .lock()
+            .expect("approval hook") = None;
+
+        r1.expect("first concurrent apply");
+        r2.expect("second concurrent apply");
+        assert!(
+            !second_raced.load(Ordering::SeqCst),
+            "second policy apply must not write before the first approval-log entry is appended"
+        );
+
+        let export_path = directory.join("audit-export.json");
+        let exported = server.audit_export(&export_path).expect("audit export");
+        assert!(
+            exported.leaves >= 3,
+            "all three policy applications must be recorded in the approval log"
+        );
+        let active_version = server.lock().policy_version;
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen after concurrent policy apply");
+        assert_eq!(reopened.lock().policy_version, active_version);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn state_lock_is_not_held_during_durable_disk_write() {
+        let (directory, _) = initialized("state-unlocked-during-write");
+        let server = Server::open(&directory).expect("open");
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let hook_server = Arc::clone(&server);
+            let hook_ran = Arc::clone(&hook_ran);
+            let state_unlocked = Arc::clone(&state_unlocked);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                hook_ran.store(true, Ordering::SeqCst);
+                if hook_server.state.try_lock().is_ok() {
+                    state_unlocked.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("web").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(hook_ran.load(Ordering::SeqCst));
+        assert!(
+            state_unlocked.load(Ordering::SeqCst),
+            "Server::state must not be held during write_state"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn durable_commit_preserves_concurrent_batched_updates() {
+        let (directory, report) = initialized("durable-preserves-batched");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        for (i, name) in [(1u8, "alpha"), (2u8, "beta"), (3u8, "gamma")] {
+            server
+                .register(
+                    key(i),
+                    registration(Some(name), Some(secret.as_str()), &format!("host-{name}")),
+                    format!("127.0.0.1:410{i}").parse().expect("address"),
+                )
+                .expect("register node");
+        }
+
+        let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let hook_server = Arc::clone(&server);
+            let injected = Arc::clone(&injected);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                if injected.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                hook_server
+                    .set_endpoints(
+                        key(1),
+                        &SetEndpointsParams {
+                            candidates: vec![Endpoint {
+                                addr: latchet_proto::ip::EndpointAddr::parse("198.51.100.10:51820")
+                                    .expect("ep"),
+                                kind: latchet_proto::netmap::EndpointKind::Host,
+                            }],
+                            home_relay: None,
+                        },
+                    )
+                    .expect("set_endpoints during write_state");
+                hook_server
+                    .set_services(
+                        key(1),
+                        &SetServicesParams {
+                            services: vec![Service {
+                                proto: latchet_proto::policy::Proto::Tcp,
+                                port: 8080,
+                                available: None,
+                            }],
+                            offers: Offers::default(),
+                        },
+                    )
+                    .expect("set_services during write_state");
+                hook_server
+                    .set_node_peer_relay(&NodeName::parse("alpha").expect("name"), false)
+                    .expect("set_node_peer_relay during write_state");
+                hook_server.pause(key(2)).expect("pause during write_state");
+                hook_server.offline(key(3));
+                hook_server
+                    .set_network_peer_relay(false)
+                    .expect("set_network_peer_relay during write_state");
+                hook_server
+                    .set_last_run_address("10.0.0.1:7443")
+                    .expect("set_last_run_address during write_state");
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("worker").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(injected.load(Ordering::SeqCst));
+        {
+            let guard = server.lock();
+            let alpha = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(1)))
+                .expect("alpha node");
+            assert_eq!(alpha.endpoints.len(), 1);
+            assert_eq!(alpha.services.len(), 1);
+            assert_eq!(alpha.services[0].port, 8080);
+            assert!(alpha.peer_relay_excluded);
+
+            let beta = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(2)))
+                .expect("beta node");
+            assert!(beta.paused);
+            assert!(!beta.online);
+            assert!(beta.offline_since.is_none());
+
+            let gamma = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(3)))
+                .expect("gamma node");
+            assert!(!gamma.online);
+            assert!(!gamma.paused);
+            assert!(gamma.offline_since.is_some());
+
+            assert!(!guard.config.peer_relay_enabled);
+            assert_eq!(guard.config.last_run_address, "10.0.0.1:7443");
+        }
+        assert!(
+            server.write_generation.load(Ordering::Acquire)
+                > server.persisted_generation.load(Ordering::Acquire),
+            "merged runtime updates must remain dirty until flushed"
+        );
+        server.flush_dirty().expect("flush merged updates");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_durable_action_leaves_no_changes_in_state() {
+        let (directory, _) = initialized("failed-durable-no-leak");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let err = server
+            .update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-error".to_owned();
+                Err::<(), _>(ErrorObject::from_code(ErrorCode::InvalidArgument))
+            })
+            .expect_err("expected error");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(server.lock().config.last_run_address, before);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn panic_in_durable_action_does_not_stop_subsequent_commits() {
+        let (directory, _) = initialized("panic-durable-recovery");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = server.update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-panic".to_owned();
+                panic!("simulated durable action panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(server.lock().config.last_run_address, before);
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("after-panic").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("subsequent durable commit must succeed after panic");
+        server.flush_dirty().expect("flush_dirty after panic");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn logout_works_after_stop_registrations() {
+        let (directory, report) = initialized("logout-after-stop-registrations");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret.as_str()), "host-alpha"),
+                "127.0.0.1:4201".parse().expect("address"),
+            )
+            .expect("register alpha");
+
+        server.stop_registrations();
+        server
+            .logout(key(1))
+            .expect("logout must keep working after stop_registrations");
+        let guard = server.lock();
+        let node = guard
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId::from_bytes(key(1)))
+            .expect("persistent node remains registered");
+        assert!(!node.online, "logged out node must be offline");
+        assert!(node.offline_since.is_some());
+        drop(guard);
 
         let _ = fs::remove_dir_all(&directory);
     }
