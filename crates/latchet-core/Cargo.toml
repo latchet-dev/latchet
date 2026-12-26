@@ -35,8 +35,8 @@ packet-extension = []
 transport-probe = []
 
 [dependencies]
-latchet-proto = { version = "0.2.6", path = "../latchet-proto" }
-latchet-sys = { version = "0.2.6", path = "../latchet-sys" }
+latchet-proto = { version = "0.2.7", path = "../latchet-proto" }
+latchet-sys = { version = "0.2.7", path = "../latchet-sys" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }

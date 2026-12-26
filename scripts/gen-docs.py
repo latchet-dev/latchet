@@ -836,6 +836,8 @@ def build_llms_txt(full_files, data, ref_texts=None):
     and_arm_note = f" (v{and_arm_ver})" if and_arm_ver and and_arm_ver != memory_version else ""
     and_arm_mem = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
     ios_mem = mebibytes(mobile["ios-simulator"]["idle"]["footprint"] - mobile["ios-simulator"]["harness"]["footprint"])
+    ios_ver = mobile_versions.get("ios-simulator", memory_version)
+    ios_note = f" (v{ios_ver})" if ios_ver != memory_version else ""
     footprint_line = (
         "\nMeasured SDK footprint on `v" + sizes_version + "` (" +
         ("" if sizes_version == memory_version else "memory on `v" + memory_version + "`; ") +
@@ -845,7 +847,7 @@ def build_llms_txt(full_files, data, ref_texts=None):
         "Python ships a " + mib_size(si["python"]["manylinux_2_34_x86_64"]["native_lib_bytes"]) + " MiB native extension (" + mib_size(si["python"]["manylinux_2_34_x86_64"]["wheel_bytes"]) + " MiB wheel) / " + py_mem + " MiB idle; "
         "Node.js ships a " + mib_size(si["node"]["linux-x64-gnu"]["native_addon_bytes"]) + " MiB addon (" + mib_size(si["node"]["linux-x64-gnu"]["package_tgz_bytes"]) + " MiB tarball) / " + node_mem + " MiB idle; "
         "Android arm64-v8a adds " + mib_size(si["android"]["arm64-v8a"]["increment_bytes"]) + " MiB APK / " + and_arm_mem + " MiB idle PSS" + and_arm_note + "; "
-        "Swift adds " + mib_size(si["swift"]["ios-arm64"]["increment_bytes"]) + " MiB on `ios-arm64` (" + ios_mem + " MiB iOS simulator `phys_footprint`, " + swift_mem + " MiB Linux `VmRSS`) — "
+        "Swift adds " + mib_size(si["swift"]["ios-arm64"]["increment_bytes"]) + " MiB on `ios-arm64` (" + ios_mem + " MiB iOS simulator `phys_footprint`" + ios_note + ", " + swift_mem + " MiB Linux `VmRSS`) — "
         "see [SDK size and memory](resource-usage.md).\n"
     )
     intro = (
@@ -1189,8 +1191,8 @@ def sdk_footprint_line(lang, data):
         arm_ver = (mobile.get("mobile_versions") or {}).get("android-arm64-v8a")
         arm_prefix = f"`v{arm_ver}`; " if arm_ver and arm_ver != mem_ver else ""
         kotlin_tag = (
-            f"`v{sizes_ver}` sizes & Linux JVM memory, `v{arm_ver}` Android arm64-v8a memory"
-            if arm_ver and arm_ver != mem_ver and sizes_ver == mem_ver
+            f"`v{sizes_ver}` sizes, `v{arm_ver}` Android memory, `v{mem_ver}` Linux JVM memory"
+            if arm_ver and arm_ver != mem_ver
             else tag
         )
         return (
@@ -1319,12 +1321,13 @@ def how_much_section(data):
 def resource_page(data):
     """The memory page, generated from the measurements."""
     sizes_version, memory_version = measured_versions(data)
-    arm_ver = ((data.get("mobile") or {}).get("mobile_versions") or {}).get("android-arm64-v8a")
-    carry_note = (
-        f" (Android `arm64-v8a` memory carried over from v{arm_ver})"
-        if arm_ver and arm_ver != memory_version
-        else ""
-    )
+    versions = (data.get("mobile") or {}).get("mobile_versions") or {}
+    carried = [f"{label} on v{versions[target]}" for target, label in (
+        ("android-arm64-v8a", "Android `arm64-v8a`"),
+        ("android-x86_64", "Android `x86_64`"),
+        ("ios-simulator", "iOS simulator"),
+    ) if versions.get(target, memory_version) != memory_version]
+    carry_note = " (" + ", ".join(carried) + ")" if carried else ""
     measured = ("Measured on v" + sizes_version + " by adding each SDK to a minimal app" + carry_note + ". "
                 if sizes_version == memory_version else
                 "Measured by adding each SDK to a minimal app: sizes on v" + sizes_version +

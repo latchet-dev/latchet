@@ -1,4 +1,4 @@
-<!-- source-sha256: 41d6d7f4c3222ceaea32710d71925f71c23e353506bf10e6884543e3563aeebb -->
+<!-- source-sha256: 0e79ec67e75dfbe48e65d7b3cc7fc7f7e69798576b2812c9141b10c0dc63579d -->
 # 哪些接口是稳定的
 
 ## 承诺
@@ -45,6 +45,15 @@
 协议版本 2 随 0.2.0 发布，没有更老的版本可以和它并存：0.1 与 0.2.0 互相拒绝，见下面的升级说明。
 
 从 0.2.0 之后第一个把协议升过版本 2 的发布起，托管服务同时支持当前和上一个协议版本。停用较老的那个版本之前，`latchet status` 和面板会提前至少 6 个月显示提示。
+
+## 从 0.2.6 升级到 0.2.7
+
+0.2.6 和 0.2.7 的节点、服务端和中继可以互相配合，升级顺序不限。升到 0.2.7 还要再运行一次安装命令，以后用 `latchet update` 就行。
+
+- **`latchet update`。** 先核对新版本的签名，再开始改动。有新版本时，`latchet status` 会提示。见[更新](reference/cli.md#update)。
+- **Windows 系统安装。** 升级时，节点状态会从 `%ProgramFiles%\Latchet\state` 移到 `%ProgramData%\Latchet\state`。脚本和备份里用到旧路径的地方要改。
+- **Linux 上使用出口节点。** 机器走出口节点时，公网 IPv6 流量会被拒绝，不再绕过出口节点直接出去。Latchet 地址和外面连进来的连接不受影响。见[让一台机器的全部流量走出口节点](reference/recipe-full-tunnel-linux.md)。
+- **Go、Kotlin 和 Swift SDK。** 现在可以读取节点的事件和路由。在 Kotlin 和 Swift 里，`status.code` 会说明节点失败的原因，例如被管理员移除。
 
 ## 从 0.2.5 升级到 0.2.6
 

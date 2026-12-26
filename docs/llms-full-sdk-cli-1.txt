@@ -160,7 +160,7 @@ and `hint: String`. Match on `code` (`code.as_str()`); see
 ## Size and memory
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
@@ -379,7 +379,7 @@ The failure codes are the same ones the CLI and the Rust SDK use; see
 ## Size and memory
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.5 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:python -->
 
 
@@ -554,7 +554,7 @@ See [Handling errors](reference/error-codes.md). TUN mode is not part of this SD
 ## Size and memory
 
 <!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.2.7` memory): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:node -->
 
 
@@ -565,7 +565,7 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.6`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.7`.
 
 ## Join
 
@@ -779,7 +779,7 @@ A build without cgo has these differences:
 ## Size and memory
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0`): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.3 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.2.7` memory): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.4 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:go -->
 
 
@@ -957,7 +957,7 @@ supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes & Linux JVM memory, `v0.1.0` Android arm64-v8a memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 15.7 MiB `VmRSS` on Linux JVM; [size and memory table](resource-usage.md)).
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` Android memory, `v0.2.7` Linux JVM memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 12.7 MiB `VmRSS` on Linux JVM; [size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:kotlin -->
 
 
@@ -1144,7 +1144,7 @@ Windows and watchOS are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0`): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (7.0 MiB `VmRSS` on Linux; [size and memory table](resource-usage.md)).
+Measured footprint (`v0.2.0` sizes, `v0.2.7` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (6.8 MiB `VmRSS` on Linux; [size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:swift -->
 
 
@@ -1371,7 +1371,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.6",
+  "version": "0.2.7",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -1917,7 +1917,7 @@ such as a container, answers `unsupported`; pull the new image there.
 Output of `latchet update --json`:
 
 ```json
-{"from": "0.2.6", "to": "0.2.7", "updated": true}
+{"from": "0.2.7", "to": "0.2.8", "updated": true}
 ```
 
 `updated` is `false` when the latest release already runs, or when the installer

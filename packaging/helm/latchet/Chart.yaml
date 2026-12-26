@@ -2,8 +2,8 @@ apiVersion: v2
 name: latchet
 description: Private network node for applications and agents
 type: application
-version: 0.2.6
-appVersion: "0.2.6"
+version: 0.2.7
+appVersion: "0.2.7"
 home: https://latchet.dev
 sources:
   - https://github.com/latchet-dev/latchet

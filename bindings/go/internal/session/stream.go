@@ -84,8 +84,10 @@ func (s *Stream) revoke(reason *wire.Error) {
 }
 
 func (s *Stream) abort(code quic.StreamErrorCode) {
-	s.qs.CancelRead(code)
+	// The write side goes first. A service whose read fails may close the stream
+	// at once, and the peer would see a clean end instead of the reset.
 	s.qs.CancelWrite(code)
+	s.qs.CancelRead(code)
 	s.conn.tracker.forget(s.qs.StreamID())
 	s.end(readOver | writeOver)
 }

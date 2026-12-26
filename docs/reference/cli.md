@@ -219,7 +219,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.6",
+  "version": "0.2.7",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -765,7 +765,7 @@ such as a container, answers `unsupported`; pull the new image there.
 Output of `latchet update --json`:
 
 ```json
-{"from": "0.2.6", "to": "0.2.7", "updated": true}
+{"from": "0.2.7", "to": "0.2.8", "updated": true}
 ```
 
 `updated` is `false` when the latest release already runs, or when the installer
