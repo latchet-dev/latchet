@@ -48,7 +48,7 @@ Requires Rust 1.89 or newer. The API is async and runs on Tokio; a complete
 program is in the [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md).
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 

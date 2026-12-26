@@ -4,7 +4,7 @@
 
 Start with the agent kit when the task is to add Latchet to a project; start with the protocol specification when the task is to implement or review an implementation.
 
-Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6.7 MiB binary by default (3.7 MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / 6.7 MiB idle `VmRSS` on Linux x86_64; Go adds 6.8 MiB by default (6.2 MiB with `-ldflags="-s -w"`) / 6.3 MiB idle on Linux; Python ships a 5.2 MiB native extension (2.4 MiB wheel) / 11.5 MiB idle; Node.js ships a 5.1 MiB addon (2.4 MiB tarball) / 17.0 MiB idle; Android arm64-v8a adds 4.2 MiB APK / 5.3 MiB idle PSS (v0.1.0); Swift adds 3.7 MiB on `ios-arm64` (0.3 MiB iOS simulator `phys_footprint`, 7.0 MiB Linux `VmRSS`) — see [SDK size and memory](resource-usage.md).
+Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration delta): Rust adds 6.7 MiB binary by default (3.7 MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / 4.4 MiB idle `VmRSS` on Linux x86_64; Go adds 6.8 MiB by default (6.2 MiB with `-ldflags="-s -w"`) / 6.4 MiB idle on Linux; Python ships a 5.2 MiB native extension (2.4 MiB wheel) / 11.6 MiB idle; Node.js ships a 5.1 MiB addon (2.4 MiB tarball) / 17.0 MiB idle; Android arm64-v8a adds 4.2 MiB APK / 5.3 MiB idle PSS (v0.1.0); Swift adds 3.7 MiB on `ios-arm64` (0.3 MiB iOS simulator `phys_footprint` (v0.2.0), 6.8 MiB Linux `VmRSS`) — see [SDK size and memory](resource-usage.md).
 
 ## Start here
 

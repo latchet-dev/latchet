@@ -1,4 +1,4 @@
-<!-- source-sha256: 0fd662c48f1f639b71c8d0a713c1205c8b1b97230d6ffdd5aa9cd024daa2fa84 -->
+<!-- source-sha256: 5b5e2c5852af11d16208aade3f7176ec444f84f0ae48133abaf2ed7b1bac0413 -->
 # Latchet
 
 > Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
