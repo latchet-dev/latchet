@@ -587,6 +587,63 @@ async fn udp_flows_are_separate_per_application_endpoint() {
     assert_eq!(second_received, b"reply-two");
 }
 
+/// A UDP reply written to `UdpFlow::send` wakes `run()` and leaves promptly
+/// without waiting for another inbound packet or the one-second housekeeping
+/// tick.
+#[tokio::test]
+async fn udp_reply_leaves_promptly_without_other_traffic() {
+    let (to_stack_tx, to_stack_rx) = mpsc::unbounded_channel();
+    let (from_stack_tx, mut from_stack_rx) = mpsc::unbounded_channel();
+    let io = StackSideIo {
+        inbound: to_stack_rx,
+        outbound: from_stack_tx,
+    };
+    let mut events = start_stack(io);
+
+    // Send one inbound UDP datagram to open the flow, then stop all inbound
+    // traffic so only `UdpFlow::send` can wake the packet loop.
+    to_stack_tx
+        .send(udp_packet(LOCAL_APP, 5000, REMOTE_IP, 9000, b"ping"))
+        .expect("send inbound datagram");
+
+    let mut flow = match tokio::time::timeout(TEST_TIMEOUT, events.recv())
+        .await
+        .expect("event timeout")
+        .expect("event channel open")
+    {
+        Event::Udp(flow) => flow,
+        other => panic!("expected UDP flow event, got {other:?}"),
+    };
+    let payload = tokio::time::timeout(TEST_TIMEOUT, flow.recv())
+        .await
+        .expect("datagram timeout")
+        .expect("flow open");
+    assert_eq!(payload, b"ping");
+
+    // Wait briefly so the packet loop is parked in `select!`, then send two
+    // replies without any other traffic. Even if the first reply lands right
+    // before a housekeeping tick, the second starts right after it and would
+    // wait nearly a full second if `UdpFlow::send` did not wake `run()`.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for expected in [b"pong-1".as_slice(), b"pong-2".as_slice()] {
+        flow.send(expected.to_vec()).await.expect("send reply");
+        let reply = tokio::time::timeout(Duration::from_millis(250), from_stack_rx.recv())
+            .await
+            .expect("UDP reply waited for housekeeping instead of waking run()")
+            .expect("outbound channel open");
+        let ip = Ipv4Packet::new_checked(&reply).expect("ipv4");
+        assert_eq!(ip.src_addr(), REMOTE_IP);
+        assert_eq!(ip.dst_addr(), LOCAL_APP);
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).expect("udp");
+        assert_eq!(udp.src_port(), 9000);
+        assert_eq!(udp.dst_port(), 5000);
+        assert_eq!(udp.payload(), expected);
+    }
+
+    drop(to_stack_tx);
+}
+
 /// A daemon that cannot open the network stream for a flow aborts it, and the
 /// local application sees a reset instead of a clean end of stream.
 #[tokio::test]
