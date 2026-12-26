@@ -677,10 +677,6 @@ func (l *Layer) dispatch(out []outbound) {
 				l.mu.Lock()
 				l.direct.noteSendError(m.peer)
 				l.mu.Unlock()
-			} else if err == nil && m.peer != (wire.NodeID{}) {
-				l.mu.Lock()
-				l.direct.clearSendError(m.peer)
-				l.mu.Unlock()
 			}
 			continue
 		}

@@ -553,18 +553,66 @@ func TestDirectFallbackReasonClassification(t *testing.T) {
 	}
 	d.peers[remote.id].candidates[0].status = statusProbing
 
-	// Direct send error.
+	// Direct send error is not cleared until a direct path is selected,
+	// network changes, or the layer pauses.
 	d.noteSendError(remote.id)
 	if got := d.fallbackReason(remote.id, now); got != FallbackDirectSendError {
 		t.Fatalf("direct send error: got %q, want %q", got, FallbackDirectSendError)
 	}
-	d.clearSendError(remote.id)
 
-	// Direct blackhole cooldown.
+	// networkChanged resets fallbackReason and directSendError.
+	d.networkChanged(now.Add(time.Second), nil, addrHints{}, nil)
+	if got := d.fallbackReason(remote.id, now.Add(time.Second)); got != FallbackInitialProbing {
+		t.Fatalf("after networkChanged: got %q, want %q", got, FallbackInitialProbing)
+	}
+
+	// Direct blackhole WITH cooldown.
 	d.peers[remote.id].selected = cand
-	d.fallBack(d.peers[remote.id], now, true)
+	d.fallBack(d.peers[remote.id], now, true, FallbackDirectBlackhole)
 	if got := d.fallbackReason(remote.id, now.Add(time.Second)); got != FallbackDirectBlackhole {
-		t.Fatalf("direct blackhole: got %q, want %q", got, FallbackDirectBlackhole)
+		t.Fatalf("direct blackhole with cooldown: got %q, want %q", got, FallbackDirectBlackhole)
+	}
+
+	// pause resets fallbackReason and directSendError.
+	d.noteSendError(remote.id)
+	d.pause()
+	if d.peers[remote.id].fallbackReason != "" || d.peers[remote.id].directSendError {
+		t.Fatalf("pause did not reset fallback state: reason=%q sendErr=%v",
+			d.peers[remote.id].fallbackReason, d.peers[remote.id].directSendError)
+	}
+
+	// Direct blackhole WITHOUT cooldown (via relayedQUIC).
+	p := d.peers[remote.id]
+	p.candidates[0].status = statusVerified
+	p.candidates[0].verified = now
+	p.candidates[0].blackholedUntil = time.Time{}
+	p.candidates[0].lastQUIC = time.Time{}
+	p.selected = cand
+	d.relayedQUIC(now.Add(2*suspectWindow), remote.id)
+	if p.selected.IsValid() {
+		t.Fatalf("relayedQUIC did not fall back")
+	}
+	if !p.candidates[0].blackholedUntil.IsZero() {
+		t.Fatalf("relayedQUIC unexpectedly set blackholedUntil")
+	}
+	if got := d.fallbackReason(remote.id, now.Add(2*suspectWindow)); got != FallbackDirectBlackhole {
+		t.Fatalf("direct blackhole without cooldown: got %q, want %q", got, FallbackDirectBlackhole)
+	}
+
+	// Direct blackhole WITHOUT cooldown (via checkSelected stalled).
+	p.fallbackReason = ""
+	p.candidates[0].status = statusVerified
+	p.candidates[0].verified = now
+	p.candidates[0].lastQUIC = now
+	p.candidates[0].lastRx = now.Add(blackholeAfter)
+	p.candidates[0].lastPong = now
+	p.candidates[0].blackholedUntil = time.Time{}
+	p.selected = cand
+	p.firstTx = now.Add(time.Second)
+	p.secondTx = now.Add(2 * time.Second)
+	d.checkSelected(p, now.Add(time.Second+blackholeAfter))
+	if got := d.fallbackReason(remote.id, now.Add(time.Second+blackholeAfter)); got != FallbackDirectBlackhole {
+		t.Fatalf("stalled without cooldown: got %q, want %q", got, FallbackDirectBlackhole)
 	}
 
 	// Selected direct path clears fallback reason.

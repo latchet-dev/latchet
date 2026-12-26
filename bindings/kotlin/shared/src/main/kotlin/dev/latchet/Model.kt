@@ -192,7 +192,6 @@ data class NativeEvent(
     val peer: String? = null,
     val path: String? = null,
     val rttMs: Long? = null,
-    val fallbackReason: String? = null,
     val proto: String? = null,
     val port: Int? = null,
     val result: String? = null,
@@ -205,6 +204,7 @@ data class NativeEvent(
     val streams: Int? = null,
     val missed: Long? = null,
     val rawJson: String = "",
+    val fallbackReason: String? = null,
 ) {
     internal companion object {
         fun parse(json: ByteArray): NativeEvent {
@@ -222,7 +222,6 @@ data class NativeEvent(
                 peer = obj["peer"] as? String,
                 path = obj["path"] as? String,
                 rttMs = (obj["rtt_ms"] as? Number)?.toLong(),
-                fallbackReason = obj["fallback_reason"] as? String,
                 proto = obj["proto"] as? String,
                 port = (obj["port"] as? Number)?.toInt(),
                 result = obj["result"] as? String,
@@ -235,6 +234,7 @@ data class NativeEvent(
                 streams = (obj["streams"] as? Number)?.toInt(),
                 missed = (obj["missed"] as? Number)?.toLong(),
                 rawJson = raw,
+                fallbackReason = obj["fallback_reason"] as? String,
             )
         }
     }
