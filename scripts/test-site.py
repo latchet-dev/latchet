@@ -297,7 +297,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_ui_defines_async_state_strings_for_every_locale(self):
-        required = ("copying", "copied", "copy_failed", "search_loading", "search_error", "search_retry")
+        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry")
         for locale in ("en",) + sync.LOCALES:
             strings = self.config["ui"][locale]
             for key in required:
@@ -333,7 +333,6 @@ class BuiltSiteTests(unittest.TestCase):
             self.assertIn("data-search-status", page)
             self.assertIn("data-search-retry", page)
             self.assertIn(ui["search_retry"], page)
-            self.assertIn('data-copying="' + ui["copying"] + '"', page)
             self.assertIn('data-copy-failed="' + ui["copy_failed"] + '"', page)
 
     def test_multilingual_pages_hreflang_and_fallback(self):

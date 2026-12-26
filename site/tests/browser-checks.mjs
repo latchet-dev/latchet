@@ -206,7 +206,8 @@ await check('search shows localized loading state before Pagefind renders and fo
     const container = page.locator('dialog[open] .search-container');
     const status = page.locator('dialog[open] [data-search-status]');
     assert.equal(await container.getAttribute('data-search-state'), 'loading', path);
-    assert.equal(await container.getAttribute('aria-busy'), 'true', path);
+    assert.equal(await container.getAttribute('aria-busy'), null, path);
+    assert.equal(await status.getAttribute('aria-busy'), null, path);
     assert.equal(await status.getAttribute('role'), 'status', path);
     assert.equal(await status.isVisible(), true, path);
     assert.equal(await page.locator('dialog[open] [data-search-message]').textContent(), loadingText, path);
@@ -280,6 +281,24 @@ await check('search recovers from chunk load failure via Retry button and modal 
     assert.equal(await p2.locator('dialog[open] .search-container').getAttribute('data-search-state'), 'ready', path);
     await c2.close();
   }
+
+  // On narrow screens, Cancel button must sit above the error box without overlapping it
+  const cNarrow = await context({ viewport: { width: 375, height: 812 }, locale: 'en-US' });
+  const pNarrow = await cNarrow.newPage();
+  await pNarrow.route('**/*ui-core*.js', (route) => route.abort('failed'));
+  await pNarrow.goto(base + '/', { waitUntil: 'networkidle' });
+  await pNarrow.locator('button[data-open-modal]').first().click();
+  const narrowStatus = pNarrow.locator('dialog[open] [data-search-status]');
+  const narrowCancel = pNarrow.locator('dialog[open] button[data-close-modal]');
+  await narrowStatus.waitFor({ state: 'visible', timeout: 5000 });
+  const cancelBox = await narrowCancel.boundingBox();
+  const statusBox = await narrowStatus.boundingBox();
+  assert.ok(cancelBox && statusBox, 'narrow-screen cancel and error boxes should be visible');
+  assert.ok(
+    cancelBox.y + cancelBox.height <= statusBox.y,
+    `Cancel button overlaps error box on narrow screen: cancel bottom ${cancelBox.y + cancelBox.height} > status top ${statusBox.y}`
+  );
+  await cNarrow.close();
 });
 
 await check('copy action prevents concurrent fetches and surfaces HTTP and clipboard errors', async () => {
@@ -299,12 +318,23 @@ await check('copy action prevents concurrent fetches and surfaces HTTP and clipb
   await p1.goto(base + '/spec/relay', { waitUntil: 'networkidle' });
   const btn1 = p1.locator('.doc-actions button[data-copy-md]');
   const status1 = p1.locator('.doc-actions [role="status"]');
-  await btn1.click();
-  assert.equal(await btn1.isDisabled(), true);
+  await btn1.focus();
+  await p1.keyboard.press('Enter');
+  await p1.waitForFunction(
+    () => document.querySelector('.doc-actions button[data-copy-md]')?.getAttribute('aria-busy') === 'true',
+    undefined,
+    { timeout: 2000 }
+  );
+  assert.equal(await btn1.isDisabled(), false);
   assert.equal(await btn1.getAttribute('aria-busy'), 'true');
-  assert.equal(await btn1.textContent(), 'Copying...');
+  assert.equal(await btn1.textContent(), 'Copy as Markdown');
+  assert.equal(
+    await p1.evaluate(() => document.activeElement?.matches('.doc-actions button[data-copy-md]') ?? false),
+    true,
+    'copy button should keep keyboard focus while busy'
+  );
   // Second click while busy must be ignored
-  await btn1.click({ force: true });
+  await btn1.click();
   assert.equal(fetchCount, 1);
   releaseFetch();
   await p1.waitForFunction(

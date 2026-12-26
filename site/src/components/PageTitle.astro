@@ -14,7 +14,6 @@ const isHome = source === '/llms.txt';
 <Default {...Astro.props} />
 <div
   class="doc-actions"
-  data-copying={ui.copying}
   data-copied={ui.copied}
   data-copy-failed={ui.copy_failed}
 >
@@ -29,7 +28,6 @@ const isHome = source === '/llms.txt';
   const status = box?.querySelector<HTMLElement>('[role="status"]');
   if (box && button && 'clipboard' in navigator) {
     const defaultLabel = button.textContent ?? '';
-    const copyingLabel = box.dataset.copying ?? '';
     const copiedLabel = box.dataset.copied ?? '';
     const copyFailedLabel = box.dataset.copyFailed ?? '';
     let inFlight = false;
@@ -57,10 +55,9 @@ const isHome = source === '/llms.txt';
       }
 
       inFlight = true;
-      button.disabled = true;
       button.setAttribute('aria-busy', 'true');
-      button.dataset.state = 'copying';
-      if (copyingLabel) button.textContent = copyingLabel;
+      delete button.dataset.state;
+      if (button.textContent !== defaultLabel) button.textContent = defaultLabel;
 
       let succeeded = false;
       try {
@@ -73,7 +70,6 @@ const isHome = source === '/llms.txt';
         succeeded = false;
       } finally {
         inFlight = false;
-        button.disabled = false;
         button.removeAttribute('aria-busy');
       }
 
@@ -109,7 +105,6 @@ const isHome = source === '/llms.txt';
     padding: 0.15rem 0.7rem;
     cursor: pointer;
   }
-  .doc-actions button:disabled,
   .doc-actions button[aria-busy='true'] {
     cursor: progress;
     opacity: 0.7;
@@ -126,7 +121,7 @@ const isHome = source === '/llms.txt';
   .doc-actions a:hover {
     text-decoration: underline;
   }
-  .doc-actions button:hover:not(:disabled) {
+  .doc-actions button:hover:not([aria-busy='true']) {
     border-color: var(--sl-color-accent);
   }
 </style>

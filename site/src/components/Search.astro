@@ -121,29 +121,21 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 				state = next;
 				if (searchContainer) {
 					searchContainer.dataset.searchState = next;
-					if (next === 'loading') {
-						searchContainer.setAttribute('aria-busy', 'true');
-					} else {
-						searchContainer.removeAttribute('aria-busy');
-					}
 				}
 				if (!searchStatus || !searchMessage) return;
 				if (next === 'loading') {
 					searchStatus.hidden = false;
 					searchStatus.dataset.state = 'loading';
-					searchStatus.setAttribute('aria-busy', 'true');
 					searchMessage.textContent = loadingLabel;
 					if (retryBtn) retryBtn.hidden = true;
 				} else if (next === 'error') {
 					searchStatus.hidden = false;
 					searchStatus.dataset.state = 'error';
-					searchStatus.removeAttribute('aria-busy');
 					searchMessage.textContent = errorLabel;
 					if (retryBtn) retryBtn.hidden = false;
 				} else {
 					searchStatus.hidden = true;
 					delete searchStatus.dataset.state;
-					searchStatus.removeAttribute('aria-busy');
 					searchMessage.textContent = '';
 					if (retryBtn) retryBtn.hidden = true;
 				}
@@ -364,6 +356,7 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 			align-items: center;
 			justify-content: center;
 			gap: 0.75rem;
+			margin-top: calc(64px * var(--pagefind-ui-scale, 0.8) + 0.5rem);
 			min-height: 11rem;
 			padding: 1.5rem 1rem;
 			text-align: center;
@@ -417,6 +410,10 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 		@media (min-width: 50rem) {
 			#starlight__search {
 				--sl-search-cancel-space: 0px;
+			}
+
+			.search-status {
+				margin-top: 0;
 			}
 
 			dialog {

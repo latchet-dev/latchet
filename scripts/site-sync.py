@@ -66,7 +66,6 @@ UI = {
     "en": {
         "home_title": "Documentation",
         "copy_md": "Copy as Markdown",
-        "copying": "Copying...",
         "copied": "Copied",
         "copy_failed": "Copy failed",
         "search_loading": "Loading search...",
@@ -82,7 +81,6 @@ UI = {
     "zh": {
         "home_title": "\u6587\u6863",
         "copy_md": "\u590d\u5236 Markdown",
-        "copying": "\u6b63\u5728\u590d\u5236\u2026",
         "copied": "\u5df2\u590d\u5236",
         "copy_failed": "\u590d\u5236\u5931\u8d25",
         "search_loading": "\u6b63\u5728\u52a0\u8f7d\u641c\u7d22\u2026",
