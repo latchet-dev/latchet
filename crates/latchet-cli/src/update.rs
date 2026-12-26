@@ -80,10 +80,7 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
     };
     let Some(target) = target else {
         if json {
-            println!(
-                "{}",
-                json!({"from": CURRENT, "to": CURRENT, "updated": false})
-            );
+            crate::cli::print_json(&json!({"from": CURRENT, "to": CURRENT, "updated": false}));
         } else {
             println!("Latchet {CURRENT} is up to date.");
         }
@@ -119,22 +116,24 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
     let finished = follow(running, json)
         .map_err(|error| ErrorObject::new(ErrorCode::IoError, error.to_string()))?;
     if !finished {
-        // The installer has said what went wrong.
+        // The installer has said what went wrong on stderr.
         if json {
-            println!(
-                "{}",
-                json!({"from": CURRENT, "to": target, "updated": false})
-            );
+            return Err(installer_failed_error(CURRENT, &target));
         }
         return Ok(ExitCode::FAILURE);
     }
     if json {
-        println!(
-            "{}",
-            json!({"from": CURRENT, "to": target, "updated": true})
-        );
+        crate::cli::print_json(&json!({"from": CURRENT, "to": target, "updated": true}));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn installer_failed_error(from: &str, to: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("The installer failed while updating Latchet from {from} to {to}."),
+    )
+    .with_hint("Check stderr for installer output, then run latchet update again.")
 }
 
 /// Starts the installer of release `version` after checking it against the list
@@ -301,5 +300,13 @@ mod tests {
         ] {
             assert!(!is_web_address(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn installer_failure_error_has_standard_fields() {
+        let error = installer_failed_error("0.2.6", "0.2.7");
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert!(error.message.contains("0.2.6") && error.message.contains("0.2.7"));
+        assert!(!error.hint.is_empty());
     }
 }

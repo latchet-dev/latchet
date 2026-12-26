@@ -160,20 +160,27 @@ fn approval_writes_the_key_to_a_private_file_and_prints_it_nowhere() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 
-    let lines: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
-        .collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    assert_eq!(lines[0]["login"], "pending");
-    assert_eq!(lines[0]["user_code"], "BCDF-GHJK");
+    let approved: Value = serde_json::from_str(stdout.trim()).expect("one final JSON object");
     assert_eq!(
-        lines[0]["verification_uri_complete"],
-        format!("http://127.0.0.1:{}/device?code=BCDF-GHJK", mock.port)
+        stdout.trim(),
+        serde_json::to_string_pretty(&approved).expect("pretty json"),
+        "expected uniform pretty-printed JSON: {stdout}"
     );
-    assert_eq!(lines[1]["login"], "approved");
-    assert_eq!(lines[1]["network"], "acme net");
-    assert_eq!(lines[1]["node"], "laptop");
+    assert_eq!(approved["login"], "approved");
+    assert_eq!(approved["network"], "acme net");
+    assert_eq!(approved["node"], "laptop");
+
+    assert!(
+        stderr.contains("BCDF-GHJK"),
+        "expected user code on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "http://127.0.0.1:{}/device?code=BCDF-GHJK",
+            mock.port
+        )),
+        "expected verification link on stderr: {stderr}"
+    );
 
     for output in [&stdout, &stderr] {
         assert!(!output.contains(KEY), "the key was printed: {output}");
@@ -282,13 +289,20 @@ fn a_refusal_exits_with_a_clear_error_and_leaves_no_key() {
     );
     assert_eq!(output.status.code(), Some(1));
     let stdout = text(&output.stdout);
-    let error: Value =
-        serde_json::from_str(stdout.lines().last().expect("error line")).expect("error JSON");
+    let stderr = text(&output.stderr);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one error JSON object");
     assert_eq!(error["code"], "forbidden");
     assert!(error["hint"]
         .as_str()
         .expect("hint")
         .contains("latchet login"));
+    assert!(error["docs_url"]
+        .as_str()
+        .is_some_and(|url| url.contains("#forbidden")));
+    assert!(
+        stderr.contains("BCDF-GHJK"),
+        "expected progress on stderr: {stderr}"
+    );
     assert!(!env_file.exists());
 }
 
@@ -302,13 +316,20 @@ fn an_expired_code_says_to_run_login_again() {
     let output = login(&mock, &dir.path().join("state"), &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = text(&output.stdout);
-    let error: Value =
-        serde_json::from_str(stdout.lines().last().expect("error line")).expect("error JSON");
+    let stderr = text(&output.stderr);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one error JSON object");
     assert_eq!(error["code"], "timeout");
     assert!(error["hint"]
         .as_str()
         .expect("hint")
         .contains("latchet login"));
+    assert!(error["docs_url"]
+        .as_str()
+        .is_some_and(|url| url.contains("#timeout")));
+    assert!(
+        stderr.contains("BCDF-GHJK"),
+        "expected progress on stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -429,21 +450,62 @@ fn expose_flag_and_env_reach_the_daemon_started_by_login() {
         let output = cmd.output().expect("run latchet login");
         assert_eq!(output.status.code(), Some(1));
         let stdout = text(&output.stdout);
-        let lines: Vec<Value> = stdout
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
-            .collect();
+        let stderr = text(&output.stderr);
+        let error: Value = serde_json::from_str(stdout.trim()).expect("one error JSON object");
         // Login completed and handed off to `start_up`, where `parse_static_config`
         // parsed `--expose` / `LATCHET_EXPOSE` before failing on the mock join key.
-        assert_eq!(lines.len(), 3, "{name}: {stdout}");
-        assert_eq!(lines[0]["login"], "pending", "{name}: {stdout}");
-        assert_eq!(lines[1]["login"], "approved", "{name}: {stdout}");
-        assert_eq!(lines[2]["code"], "invalid_argument", "{name}: {stdout}");
+        assert_eq!(error["code"], "invalid_argument", "{name}: {stdout}");
         assert!(
-            lines[2]["message"]
+            error["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("LATCHET_EXPOSE")),
             "{name}: expected LATCHET_EXPOSE validation error from start_up, got: {stdout}"
         );
+        assert!(
+            stderr.contains("BCDF-GHJK") && stderr.contains("Confirmed."),
+            "{name}: expected progress on stderr: {stderr}"
+        );
     }
+}
+
+#[test]
+fn login_stream_emits_ndjson_progress_and_requires_json() {
+    let pending: &'static str = error_reply("400 Bad Request", "authorization_pending");
+    let tokens: &'static [&'static str] = Box::leak(vec![pending, granted()].into_boxed_slice());
+    let mock = start(authorize_ok(), tokens);
+    let dir = support::TempDir::new("login-stream");
+    let env_file = dir.path().join("login.env");
+    let output = login(
+        &mock,
+        &dir.path().join("state"),
+        &["--stream", "--env-file", env_file.to_str().expect("path")],
+    );
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(lines[0]["login"], "pending");
+    assert_eq!(lines[0]["user_code"], "BCDF-GHJK");
+    assert_eq!(
+        lines[0]["verification_uri_complete"],
+        format!("http://127.0.0.1:{}/device?code=BCDF-GHJK", mock.port)
+    );
+    assert_eq!(lines[1]["login"], "approved");
+    assert_eq!(lines[1]["network"], "acme net");
+    assert_eq!(lines[1]["node"], "laptop");
+    assert!(!stdout.contains(KEY));
+    assert!(!stderr.contains(KEY));
+
+    // `--stream` without `--json` is refused.
+    let refused = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["login", "--no-browser", "--stream"])
+        .output()
+        .expect("run latchet login --stream");
+    assert!(!refused.status.success());
 }

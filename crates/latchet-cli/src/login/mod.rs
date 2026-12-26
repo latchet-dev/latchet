@@ -516,6 +516,8 @@ pub fn approved_json(grant: &Grant) -> Value {
 pub struct LoginOptions<'a> {
     /// Print the link and code without opening a browser.
     pub no_browser: bool,
+    /// Emit newline-delimited JSON progress events on stdout (requires `--json`).
+    pub stream: bool,
     /// Where an installer wants the join key saved.
     pub env_file: Option<PathBuf>,
     /// The kind of node the installer says this is.
@@ -535,10 +537,12 @@ pub async fn login_command(
 ) -> Result<ExitCode, ErrorObject> {
     let LoginOptions {
         no_browser,
+        stream,
         env_file,
         kind,
         network,
     } = options;
+    let stream_json = json_output && stream;
     if join.is_some() || args.join_file.is_some() {
         let with_key =
             sys::state_dir::join_key_command(sys::state_dir::install_scope(&state_dir), &state_dir);
@@ -640,8 +644,8 @@ pub async fn login_command(
                 sys::state_dir::join_key_command(scope, &state_dir)
             ))
         })?;
-    if json_output {
-        println!("{}", pending_json(&authorization));
+    if stream_json {
+        crate::cli::print_json_line(&pending_json(&authorization));
     } else {
         for line in human_lines(&authorization) {
             eprintln!("{line}");
@@ -650,17 +654,17 @@ pub async fn login_command(
     if !no_browser
         && sys::browser::available()
         && !sys::browser::open(authorization.link())
-        && !json_output
+        && !stream_json
     {
         eprintln!("The browser could not be opened. Open the link above yourself.");
     }
-    if !json_output {
+    if !stream_json {
         eprintln!("{WAITING_LINE}");
     }
 
     let grant = wait_for_grant(&mut HttpApi { server: &server }, &authorization).await?;
-    if json_output {
-        println!("{}", approved_json(&grant));
+    if stream_json {
+        crate::cli::print_json_line(&approved_json(&grant));
     } else if env_file.is_none() {
         // With --env-file the installer that called this prints the result.
         eprintln!();
@@ -695,11 +699,22 @@ pub async fn login_command(
             )
             .with_hint("Pass a path that does not exist yet in a directory only you can read.")
         })?;
+        if json_output && !stream_json {
+            crate::cli::print_json(&approved_json(&grant));
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(scope) = installed_service {
-        return register_for_installed_service(scope, args, state_dir, grant, name, json_output)
-            .await;
+        return register_for_installed_service(
+            scope,
+            args,
+            state_dir,
+            grant,
+            name,
+            json_output,
+            stream_json,
+        )
+        .await;
     }
     args.name = Some(name);
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
@@ -750,6 +765,7 @@ async fn register_for_installed_service(
     grant: Grant,
     name: String,
     json_output: bool,
+    stream_json: bool,
 ) -> Result<ExitCode, ErrorObject> {
     let parsed_name = NodeName::parse(&name).map_err(|_| {
         ErrorObject::new(
@@ -838,11 +854,22 @@ async fn register_for_installed_service(
     .await
     .unwrap_or(false);
 
-    if json_output {
-        println!(
-            "{}",
-            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started)
-        );
+    if stream_json {
+        crate::cli::print_json_line(&service_saved_json(
+            &grant,
+            &assigned_name,
+            &state_dir,
+            scope,
+            service_started,
+        ));
+    } else if json_output {
+        crate::cli::print_json(&service_saved_json(
+            &grant,
+            &assigned_name,
+            &state_dir,
+            scope,
+            service_started,
+        ));
     } else {
         for line in service_login_lines(&assigned_name, &state_dir, scope, service_started) {
             println!("{line}");
@@ -1342,6 +1369,7 @@ mod tests {
         };
         let options = LoginOptions {
             no_browser: true,
+            stream: false,
             env_file: None,
             kind: Some("tablet"),
             network: None,

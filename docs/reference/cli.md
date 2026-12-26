@@ -6,7 +6,7 @@ accepts these global flags:
 
 | Flag | Meaning |
 |---|---|
-| `--json` | Print one JSON object instead of human text. Every value below is the JSON form. |
+| `--json` | Print one JSON object instead of human text. Streaming commands (`events --follow`, `login --stream`, and foreground `up`) emit newline-delimited JSON objects. Every value below is the JSON form. |
 | `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramData%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
@@ -37,7 +37,8 @@ Sign in with your Latchet account from the browser:
 
 ```sh
 latchet login --state-dir /tmp/state-api            # prints a link and a code on stderr
-latchet login --no-browser --json                   # pending, approved, then saved for an installed service
+latchet login --no-browser --json                   # progress on stderr, one final JSON object on stdout
+latchet login --no-browser --json --stream          # newline-delimited pending, approved, then saved on stdout
 ```
 
 `latchet login` asks the hosted service for a link and a code. It opens the
@@ -57,6 +58,7 @@ Foreground login takes the options of `latchet up`. Both modes accept
 
 * `--server <url>` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`).
 * `--no-browser`: print the link and code instead of opening the browser.
+* `--stream`: emit newline-delimited JSON progress events (`pending`, `approved`, `saved`) on stdout instead of printing one final JSON object (requires `--json`).
 * `--network <network-id>`: the network the person copied the command from. The
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.
@@ -64,13 +66,17 @@ Foreground login takes the options of `latchet up`. Both modes accept
 Without `--name` the node gets the name chosen in the browser. `latchet login`
 takes no `--join`.
 
-With `--json` the first line has `"login":"pending"`, `verification_uri`,
-`verification_uri_complete`, `user_code` and `expires_in`. The second has
-`"login":"approved"`, `network` and `node`. This confirms browser approval.
+With `--json`, the sign-in link and code are written to standard error, and
+standard output is reserved for one final JSON object (for example
+`"login":"saved"` for an installed service, or a standard error object on
+failure). Pass `--json --stream` when a caller wants newline-delimited JSON
+progress events on standard output: the first line has `"login":"pending"`,
+`verification_uri`, `verification_uri_complete`, `user_code` and `expires_in`,
+and the second has `"login":"approved"`, `network` and `node`.
 
-When login saves the identity for an installed service, a third line reports
+When login saves the identity for an installed service, the final object reports
 `"login":"saved"`, `network`, `node`, `state_dir` and `service_started`.
-If `service_started` is false, login still exits successfully and the line
+If `service_started` is false, login still exits successfully and the object
 includes `start_command`. Run that command to start the service.
 
 It stops with an error when:
@@ -467,8 +473,9 @@ latchet forward add 47998-48000 gamepc --udp --json
 
 `expose add --json` and `forward add --json` print the entry they started. Adding
 exactly the same entry again succeeds and adds `"already_exists": true`. With a
-list of ports they print an array of entries. `expose --json` and
-`forward --json` (the lists) and both `del` commands print an array too:
+list of ports, and for `expose --json`, `forward --json`, `expose del --json`,
+and `forward del --json`, the entries are wrapped in a top-level JSON object
+(`{"expose": [...]}` or `{"forward": [...]}`):
 
 ```json
 {"proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8080"}
@@ -768,9 +775,10 @@ Output of `latchet update --json`:
 {"from": "0.2.6", "to": "0.2.7", "updated": true}
 ```
 
-`updated` is `false` when the latest release already runs, or when the installer
-failed; the command then exits with a non-zero status. What the installer prints
-goes to standard error.
+`updated` is `false` when the latest release already runs. If the installer
+fails under `--json`, the command exits with a non-zero status and prints a
+standard JSON error object (`code`, `message`, `hint`, `docs_url`). What the
+installer prints goes to standard error.
 
 ## Uninstall
 
