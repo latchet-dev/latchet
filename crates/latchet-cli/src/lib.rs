@@ -16,6 +16,7 @@ pub mod local_proxy;
 pub mod login;
 pub mod peer_relay;
 pub mod policy;
+pub mod progress;
 pub mod release;
 pub mod sys;
 pub mod tun;

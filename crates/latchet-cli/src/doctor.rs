@@ -23,6 +23,7 @@ use latchet_proto::identity::{JoinToken, NodeId};
 use latchet_proto::relay::{Hello, RelayMessage};
 
 use crate::daemon::view::{DialCheckView, DoctorSnapshot, EventView, PeerView};
+use crate::progress::Progress;
 
 /// How long one relay probe waits for the challenge.
 pub const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -848,6 +849,15 @@ pub struct Inputs {
 
 /// Runs every check.
 pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
+    report_with_progress(inputs, prober, &Progress::disabled()).await
+}
+
+/// Runs every check, updating `progress` before network probes.
+pub async fn report_with_progress(
+    inputs: Inputs,
+    prober: &dyn Prober,
+    progress: &Progress,
+) -> Report {
     let mut checks = Vec::new();
     // Resolve outbound proxy from the doctor's environment first; if unset,
     // fall back to the sanitized proxy reported by the running daemon so a
@@ -904,8 +914,10 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     let mapped = registered || (inputs.mode == "daemon" && inputs.snapshot.self_node.is_some());
     checks.push(control_check(&inputs.snapshot));
     if let Some(proxy) = proxy.as_ref() {
+        progress.set_message("Checking outbound proxy...");
         checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
     }
+    progress.set_message("Probing relays...");
     let relay = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
     let relay_down = relay.verdict == Verdict::Fail;
     checks.push(relay);
@@ -916,8 +928,9 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         proxy.as_ref(),
     ));
     checks.push(policy_check(&inputs.snapshot, mapped));
-    checks.push(services_check(&inputs.snapshot, mapped, prober).await);
+    checks.push(services_check(&inputs.snapshot, mapped, prober, progress).await);
     for target in &inputs.targets {
+        progress.set_message(format!("Probing {}:{}...", target.node, target.port));
         checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
     }
     checks.extend(route_checks(&inputs.snapshot, mapped));
@@ -1511,7 +1524,12 @@ fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
     )
 }
 
-async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dyn Prober) -> Check {
+async fn services_check(
+    snapshot: &DoctorSnapshot,
+    registered: bool,
+    prober: &dyn Prober,
+    progress: &Progress,
+) -> Check {
     let published = snapshot.expose.len();
     if !registered {
         return Check::warn(
@@ -1535,6 +1553,7 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
                 break;
             }
             probes += 1;
+            progress.set_message(format!("Probing {}:{}...", peer.name, service.port));
             let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
                 Ok(probe) => probe,
                 Err(error) if error.code == ErrorCode::PolicyDenied => {
@@ -2571,6 +2590,27 @@ pub async fn node_report_with_snapshot(
     token: TokenState,
     targets: Vec<ConnectTarget>,
 ) -> (Report, DoctorSnapshot) {
+    node_report_with_snapshot_and_progress(
+        node,
+        mode,
+        state_dir,
+        token,
+        targets,
+        &Progress::disabled(),
+    )
+    .await
+}
+
+/// Runs every check against a node the caller started itself, updating
+/// `progress` before network probes and returning both the report and snapshot.
+pub async fn node_report_with_snapshot_and_progress(
+    node: &Node,
+    mode: &str,
+    state_dir: &Path,
+    token: TokenState,
+    targets: Vec<ConnectTarget>,
+    progress: &Progress,
+) -> (Report, DoctorSnapshot) {
     let publications = Publications::default();
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2578,7 +2618,7 @@ pub async fn node_report_with_snapshot(
         .unwrap_or(0);
     let snapshot = doctor_snapshot(node, state_dir, "", &publications, None, None, started);
     let prober = NodeProber::new(node.clone());
-    let report = report(
+    let report = report_with_progress(
         Inputs {
             mode: mode.to_owned(),
             snapshot: snapshot.clone(),
@@ -2586,6 +2626,7 @@ pub async fn node_report_with_snapshot(
             targets,
         },
         &prober,
+        progress,
     )
     .await;
     (report, snapshot)

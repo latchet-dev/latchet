@@ -620,9 +620,19 @@ pub async fn login_command(
         ensure_state_dir_writable(&state_dir)?;
     }
 
-    let authorization = authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network)
-        .await
-        .map_err(|error| {
+    let authorization = {
+        let progress =
+            crate::progress::Progress::start(json_output, "Contacting sign-in server...");
+        let result = tokio::select! {
+            result = authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network) => result,
+            _ = sys::signal::shutdown() => {
+                drop(progress);
+                crate::progress::clear_active();
+                return Ok(ExitCode::from(crate::cli::EXIT_INTERRUPTED));
+            }
+        };
+        progress.finish();
+        result.map_err(|error| {
             if error.code != ErrorCode::Unsupported {
                 return error;
             }
@@ -639,7 +649,8 @@ pub async fn login_command(
                 "This server uses join keys; get one from its administrator and run: {}",
                 sys::state_dir::join_key_command(scope, &state_dir)
             ))
-        })?;
+        })?
+    };
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -658,7 +669,14 @@ pub async fn login_command(
         eprintln!("{WAITING_LINE}");
     }
 
-    let grant = wait_for_grant(&mut HttpApi { server: &server }, &authorization).await?;
+    let mut api = HttpApi { server: &server };
+    let grant = tokio::select! {
+        result = wait_for_grant(&mut api, &authorization) => result?,
+        _ = sys::signal::shutdown() => {
+            crate::progress::clear_active();
+            return Ok(ExitCode::from(crate::cli::EXIT_INTERRUPTED));
+        }
+    };
     if json_output {
         println!("{}", approved_json(&grant));
     } else if env_file.is_none() {
@@ -698,8 +716,13 @@ pub async fn login_command(
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(scope) = installed_service {
-        return register_for_installed_service(scope, args, state_dir, grant, name, json_output)
-            .await;
+        return tokio::select! {
+            result = register_for_installed_service(scope, args, state_dir, grant, name, json_output) => result,
+            _ = sys::signal::shutdown() => {
+                crate::progress::clear_active();
+                Ok(ExitCode::from(crate::cli::EXIT_INTERRUPTED))
+            }
+        };
     }
     args.name = Some(name);
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
@@ -832,11 +855,17 @@ async fn register_for_installed_service(
         .with_hint("Check permissions and free disk space, then run latchet login again."));
     }
 
-    let service_started = tokio::task::spawn_blocking(move || {
-        sys::state_dir::try_start_installed_service(scope).is_ok()
-    })
-    .await
-    .unwrap_or(false);
+    let service_started = {
+        let progress =
+            crate::progress::Progress::start(json_output, "Starting installed service...");
+        let started = tokio::task::spawn_blocking(move || {
+            sys::state_dir::try_start_installed_service(scope).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        progress.finish();
+        started
+    };
 
     if json_output {
         println!(

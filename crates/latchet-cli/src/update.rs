@@ -11,6 +11,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::naming;
 use serde_json::json;
 
+use crate::progress::Progress;
 use crate::release::{sha256_hex, ReleaseList};
 use crate::sys::uninstall::{self as install, InstallScope};
 use crate::sys::update::{self as sys_update, Running};
@@ -71,8 +72,10 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             (version != CURRENT).then_some(version)
         }
         None => {
+            let progress = Progress::start(json, "Checking latest release...");
             let text = sys_update::fetch(&format!("{base}/VERSION"))
                 .map_err(|reason| download_error(base, &reason))?;
+            progress.finish();
             let latest = published_version(&text)
                 .ok_or_else(|| download_error(base, "the download site did not name a release"))?;
             is_newer_release(&latest, CURRENT).then_some(latest)
@@ -151,6 +154,7 @@ fn start_verified_installer(
         sys_update::fetch(&format!("{release}/{file}"))
             .map_err(|reason| download_error(base, &reason))
     };
+    let progress = Progress::start(quiet, "Fetching release checksums...");
     let list = fetch("SHA256SUMS")?;
     if !list.contains(sys_update::INSTALLER) {
         return Err(ErrorObject::new(
@@ -162,6 +166,7 @@ fn start_verified_installer(
             naming::docs_base()
         )));
     }
+    progress.set_message("Fetching release signature...");
     let signature = fetch("SHA256SUMS.sig")?;
     let installer = ReleaseList::verified(&list, &signature, version)
         .and_then(|release| release.sha256(sys_update::INSTALLER))
@@ -176,7 +181,8 @@ fn start_verified_installer(
                 "Try again later. If it keeps failing, do not install this release another way.",
             )
         })?;
-    sys_update::start_installer(&sys_update::Installer {
+    progress.set_message("Starting installer...");
+    let running = sys_update::start_installer(&sys_update::Installer {
         base,
         version,
         sha256: installer,
@@ -184,7 +190,9 @@ fn start_verified_installer(
         user,
         quiet,
     })
-    .map_err(|reason| download_error(base, &reason))
+    .map_err(|reason| download_error(base, &reason))?;
+    progress.finish();
+    Ok(running)
 }
 
 /// Refuses an update that the installer would turn into something else: a node
