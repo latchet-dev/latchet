@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: Latchet.Latchet
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: latchet.exe
+  PortableCommandAlias: latchet
+UpgradeBehavior: install
+Commands:
+- latchet
+Installers:
+- Architecture: x64
+  InstallerUrl: https://get.latchet.dev/@VERSION@/latchet-windows-amd64.zip
+  InstallerSha256: @WINDOWS_AMD64_SHA256@
+- Architecture: arm64
+  InstallerUrl: https://get.latchet.dev/@VERSION@/latchet-windows-arm64.zip
+  InstallerSha256: @WINDOWS_ARM64_SHA256@
+ManifestType: installer
+ManifestVersion: 1.28.0

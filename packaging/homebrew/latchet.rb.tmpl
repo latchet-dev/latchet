@@ -1,0 +1,39 @@
+class Latchet < Formula
+  desc "Encrypted private networking CLI for machines, services, and containers"
+  homepage "https://latchet.dev"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  depends_on :macos
+
+  on_macos do
+    on_arm do
+      url "https://get.latchet.dev/@VERSION@/latchet-darwin-arm64.tar.gz"
+      sha256 "@DARWIN_ARM64_SHA256@"
+    end
+
+    on_intel do
+      url "https://get.latchet.dev/@VERSION@/latchet-darwin-amd64.tar.gz"
+      sha256 "@DARWIN_AMD64_SHA256@"
+    end
+  end
+
+  def install
+    bin.install "latchet"
+  end
+
+  def caveats
+    <<~EOS
+      This formula installs the latchet CLI only and does not configure a background
+      service. Client commands and foreground or user-mode workflows work immediately.
+
+      For system-wide TUN mode, install via the official script, which places the
+      root-owned daemon binary under /Library/Latchet:
+        https://docs.latchet.dev/operator/install
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/latchet --version")
+  end
+end
