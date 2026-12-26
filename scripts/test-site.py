@@ -296,6 +296,13 @@ class SyncTests(unittest.TestCase):
                         found.append(os.path.join(locale, path) + ": " + line.strip()[:80])
         self.assertEqual(found, [])
 
+    def test_ui_defines_async_state_strings_for_every_locale(self):
+        required = ("copying", "copied", "copy_failed", "search_loading", "search_error", "search_retry")
+        for locale in ("en",) + sync.LOCALES:
+            strings = self.config["ui"][locale]
+            for key in required:
+                self.assertTrue(strings.get(key), f"missing ui.{locale}.{key}")
+
 
 @unittest.skipUnless(os.path.isfile(os.path.join(DIST, "index.html")), "site not built (scripts/site.sh)")
 class BuiltSiteTests(unittest.TestCase):
@@ -316,6 +323,18 @@ class BuiltSiteTests(unittest.TestCase):
         top = page[start:page.index("</div>", start)]
         self.assertEqual(top.count("<a "), 1)
         self.assertEqual(top.count("<button"), 1)
+
+    def test_search_and_copy_controls_include_async_state_markup(self):
+        for rel, locale in (("index.html", "en"), ("zh/quickstart", "zh")):
+            page = self.page(rel)
+            ui = sync.UI[locale]
+            self.assertIn('data-loading-label="' + ui["search_loading"] + '"', page)
+            self.assertIn('data-error-label="' + ui["search_error"] + '"', page)
+            self.assertIn("data-search-status", page)
+            self.assertIn("data-search-retry", page)
+            self.assertIn(ui["search_retry"], page)
+            self.assertIn('data-copying="' + ui["copying"] + '"', page)
+            self.assertIn('data-copy-failed="' + ui["copy_failed"] + '"', page)
 
     def test_multilingual_pages_hreflang_and_fallback(self):
         self.assertTrue(os.path.isfile(os.path.join(DIST, "llms.txt")))

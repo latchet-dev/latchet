@@ -1,6 +1,10 @@
 ---
 import { Icon } from '@astrojs/starlight/components';
 import project from 'virtual:starlight/project-context';
+import site from '../generated/site.json';
+
+const locale = Astro.locals.starlightRoute?.locale ?? 'en';
+const ui = (site.ui as Record<string, Record<string, string>>)[locale] ?? site.ui.en;
 
 const pagefindTranslations = {
 	placeholder: Astro.locals.t('search.label'),
@@ -11,7 +15,11 @@ const pagefindTranslations = {
 	),
 };
 
-const dataAttributes: DOMStringMap = { 'data-translations': JSON.stringify(pagefindTranslations) };
+const dataAttributes: DOMStringMap = {
+	'data-translations': JSON.stringify(pagefindTranslations),
+	'data-loading-label': ui.search_loading,
+	'data-error-label': ui.search_error,
+};
 if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash'] = '';
 ---
 
@@ -41,7 +49,15 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 					<p>{Astro.locals.t('search.devWarning')}</p>
 				</div>
 			) : (
-				<div class="search-container"><div id="starlight__search" /></div>
+				<div class="search-container" data-search-state="idle">
+					<div class="search-status" data-search-status role="status" aria-live="polite" hidden>
+						<p class="search-status-message" data-search-message></p>
+						<button type="button" class="search-retry" data-search-retry hidden>
+							{ui.search_retry}
+						</button>
+					</div>
+					<div id="starlight__search" />
+				</div>
 			)}
 		</div>
 	</dialog>
@@ -89,12 +105,59 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 				}
 			};
 
+			const searchContainer = this.querySelector<HTMLElement>('.search-container');
+			const searchStatus = this.querySelector<HTMLElement>('[data-search-status]');
+			const searchMessage = this.querySelector<HTMLElement>('[data-search-message]');
+			const retryBtn = this.querySelector<HTMLButtonElement>('[data-search-retry]');
+			const searchRoot = this.querySelector<HTMLElement>('#starlight__search');
+			const loadingLabel = this.dataset.loadingLabel ?? '';
+			const errorLabel = this.dataset.errorLabel ?? '';
+
+			type SearchState = 'idle' | 'loading' | 'ready' | 'error';
+			let state: SearchState = 'idle';
+			let initPromise: Promise<void> | null = null;
+
+			const setState = (next: SearchState) => {
+				state = next;
+				if (searchContainer) {
+					searchContainer.dataset.searchState = next;
+					if (next === 'loading') {
+						searchContainer.setAttribute('aria-busy', 'true');
+					} else {
+						searchContainer.removeAttribute('aria-busy');
+					}
+				}
+				if (!searchStatus || !searchMessage) return;
+				if (next === 'loading') {
+					searchStatus.hidden = false;
+					searchStatus.dataset.state = 'loading';
+					searchStatus.setAttribute('aria-busy', 'true');
+					searchMessage.textContent = loadingLabel;
+					if (retryBtn) retryBtn.hidden = true;
+				} else if (next === 'error') {
+					searchStatus.hidden = false;
+					searchStatus.dataset.state = 'error';
+					searchStatus.removeAttribute('aria-busy');
+					searchMessage.textContent = errorLabel;
+					if (retryBtn) retryBtn.hidden = false;
+				} else {
+					searchStatus.hidden = true;
+					delete searchStatus.dataset.state;
+					searchStatus.removeAttribute('aria-busy');
+					searchMessage.textContent = '';
+					if (retryBtn) retryBtn.hidden = true;
+				}
+			};
+
 			let startSearch: () => Promise<void> = async () => {};
 			const openModal = (event?: MouseEvent) => {
-				dialog.showModal();
-				void startSearch();
+				if (!dialog.open) dialog.showModal();
 				document.body.toggleAttribute('data-search-modal-open', true);
-				this.querySelector('input')?.focus();
+				if (state === 'ready') {
+					this.querySelector<HTMLInputElement>('#starlight__search input')?.focus();
+				} else {
+					void startSearch();
+				}
 				event?.stopPropagation();
 				window.addEventListener('click', onClick);
 			};
@@ -104,6 +167,10 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 			openBtn.addEventListener('click', openModal);
 			openBtn.disabled = false;
 			closeBtn.addEventListener('click', closeModal);
+			retryBtn?.addEventListener('click', (event) => {
+				event.stopPropagation();
+				void startSearch();
+			});
 
 			dialog.addEventListener('close', () => {
 				document.body.toggleAttribute('data-search-modal-open', false);
@@ -130,29 +197,46 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 			// The search UI (about 100 KB of script) is fetched when the dialog is first
 			// opened, not with every page. The index is chosen by the language of the
 			// page being read (the html lang attribute), never by the browser locale.
-			let started = false;
-			startSearch = async () => {
-				if (started || import.meta.env.DEV) return;
-				started = true;
-				// @ts-expect-error: the package ships no types.
-				const { PagefindUI } = await import('@pagefind/default-ui');
-				new PagefindUI({
-					...pagefindUserConfig,
-					element: '#starlight__search',
-					baseUrl: import.meta.env.BASE_URL,
-					bundlePath: import.meta.env.BASE_URL.replace(/\/$/, '') + '/pagefind/',
-					showImages: false,
-					translations,
-					showSubResults: true,
-					processResult: (result: { url: string; sub_results: Array<{ url: string }> }) => {
-						result.url = formatURL(result.url);
-						result.sub_results = result.sub_results.map((sub_result) => {
-							sub_result.url = formatURL(sub_result.url);
-							return sub_result;
+			startSearch = (): Promise<void> => {
+				if (import.meta.env.DEV || state === 'ready') return Promise.resolve();
+				if (initPromise) return initPromise;
+				setState('loading');
+				initPromise = (async () => {
+					try {
+						// @ts-expect-error: the package ships no types.
+						const { PagefindUI } = await import('@pagefind/default-ui');
+						if (searchRoot) searchRoot.innerHTML = '';
+						new PagefindUI({
+							...pagefindUserConfig,
+							element: '#starlight__search',
+							baseUrl: import.meta.env.BASE_URL,
+							bundlePath: import.meta.env.BASE_URL.replace(/\/$/, '') + '/pagefind/',
+							showImages: false,
+							translations,
+							showSubResults: true,
+							processResult: (result: { url: string; sub_results: Array<{ url: string }> }) => {
+								result.url = formatURL(result.url);
+								result.sub_results = result.sub_results.map((sub_result) => {
+									sub_result.url = formatURL(sub_result.url);
+									return sub_result;
+								});
+							},
 						});
-					},
-				});
-				this.querySelector('input')?.focus();
+						setState('ready');
+						if (dialog.open) {
+							this.querySelector<HTMLInputElement>('#starlight__search input')?.focus();
+						}
+					} catch {
+						if (searchRoot) searchRoot.innerHTML = '';
+						setState('error');
+						if (dialog.open) {
+							retryBtn?.focus();
+						}
+					} finally {
+						initPromise = null;
+					}
+				})();
+				return initPromise;
 			};
 		}
 	}
@@ -272,6 +356,58 @@ if (project.trailingSlash === 'never') dataAttributes['data-strip-trailing-slash
 			--pagefind-ui-border-width: 1px;
 			--pagefind-ui-tag: var(--sl-color-gray-5);
 			--sl-search-cancel-space: 5rem;
+		}
+
+		.search-status {
+			display: flex;
+			flex-direction: column;
+			align-items: center;
+			justify-content: center;
+			gap: 0.75rem;
+			min-height: 11rem;
+			padding: 1.5rem 1rem;
+			text-align: center;
+			color: var(--sl-color-gray-2);
+			font-size: var(--sl-text-sm);
+		}
+
+		.search-status[hidden] {
+			display: none;
+		}
+
+		.search-status[data-state='error'] {
+			background-color: var(--bad-soft);
+			border: 1px solid var(--bad);
+			border-radius: var(--r-md);
+			color: var(--bad);
+		}
+
+		.search-status-message {
+			margin: 0;
+		}
+
+		.search-retry {
+			font: inherit;
+			font-weight: 500;
+			color: var(--sl-color-white);
+			background-color: var(--sl-color-black);
+			border: 1px solid var(--sl-color-gray-5);
+			border-radius: var(--r-sm);
+			padding: 0.4rem 1rem;
+			cursor: pointer;
+		}
+
+		.search-retry:hover {
+			border-color: var(--sl-color-accent);
+		}
+
+		.search-retry:focus-visible {
+			outline: 2px solid var(--sl-color-accent);
+			outline-offset: 2px;
+		}
+
+		.search-retry[hidden] {
+			display: none;
 		}
 
 		:root[data-theme='light'] #starlight__search {
