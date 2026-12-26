@@ -2,7 +2,8 @@
 # Regression tests for scripts/go-module-version.sh and scripts/verify-release.sh.
 # Verifies valid semver handling (including the 0.2.0 -> 0.2.1 mapping and
 # prerelease suffixes), rejection of malformed and shell-metacharacter inputs,
-# positional argument passing to docker sh -c, and literal dot matching.
+# positional argument passing to docker sh -c, literal dot matching, and
+# crates.io crate list parity with scripts/publish-crates.sh.
 # Usage: sh scripts/test-verify-release.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -117,7 +118,18 @@ done
 body=
 case $url in
     https://crates.io/api/v1/crates/*)
-        body="{\"crate\":{\"max_version\":\"$FAKE_VER\"}}" ;;
+        crate=${url#https://crates.io/api/v1/crates/}
+        if [ -n "${CRATES_LOG_FILE:-}" ]; then
+            printf '%s\n' "$crate" >> "$CRATES_LOG_FILE"
+        fi
+        if [ -n "${FAKE_STALE_CRATE:-}" ] && [ "$crate" = "$FAKE_STALE_CRATE" ]; then
+            if [ "${FAKE_STALE_VER+set}" = set ] && [ -z "$FAKE_STALE_VER" ]; then
+                exit 22
+            fi
+            body="{\"crate\":{\"max_version\":\"${FAKE_STALE_VER:-0.0.0}\"}}"
+        else
+            body="{\"crate\":{\"max_version\":\"$FAKE_VER\"}}"
+        fi ;;
     https://pypi.org/pypi/latchet/json)
         body="{\"info\":{\"version\":\"$FAKE_VER\"}}" ;;
     https://pypi.org/pypi/latchet/*/json)
@@ -174,15 +186,37 @@ GH
 chmod +x "$work/stub/curl" "$work/stub/docker" "$work/stub/gh"
 
 # Happy path with SKIP_SITES=0.
-rm -f "$work/docker-args"
+rm -f "$work/docker-args" "$work/crates-queried"
 if out=$(env PATH="$work/stub:$PATH" \
     LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
     FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
-    DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
+    CRATES_LOG_FILE="$work/crates-queried" DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
     bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1); then
     pass 'verify-release accepts valid 0.2.6 with SKIP_SITES=0'
 else
     fail "verify-release accepts valid 0.2.6 with SKIP_SITES=0: $out"
+fi
+
+# Confirm crates.io checks cover every crate in scripts/publish-crates.sh in order.
+expected_crates=$(sed -n 's/^CRATES="\([^"]*\)"$/\1/p' "$here/publish-crates.sh" | tr ' ' '\n')
+got_crates=$(cat "$work/crates-queried" 2>/dev/null || true)
+if [ -n "$expected_crates" ] && [ "$got_crates" = "$expected_crates" ]; then
+    pass 'verify-release checks all crates in publish-crates.sh order'
+else
+    fail "verify-release crates mismatch: got [$(printf '%s' "$got_crates" | tr '\n' ' ')], expected [$(printf '%s' "$expected_crates" | tr '\n' ' ')]"
+fi
+
+# A version mismatch on a late-published crate such as latchet-ffi must fail.
+rc=0
+out=$(env PATH="$work/stub:$PATH" \
+    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 \
+    FAKE_STALE_CRATE=latchet-ffi FAKE_STALE_VER=0.2.5 \
+    DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=1 \
+    bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Fq 'FAIL  crates.io latchet-ffi is 0.2.6'; then
+    pass 'verify-release fails when latchet-ffi version mismatches'
+else
+    fail "verify-release did not fail on stale latchet-ffi: rc=$rc out=$out"
 fi
 
 # Confirm docker sh -c passes GO_VERSION as a positional argument after _ and

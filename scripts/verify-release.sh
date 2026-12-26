@@ -60,7 +60,8 @@ sha256_matches() {
 }
 
 # Registries.
-for crate in latchet-proto latchet-core latchet; do
+for crate in latchet-proto latchet-sys latchet-audit latchet-policy latchet-tun \
+    latchet-core latchet latchet-control latchet-ffi; do
     [ "$(curl -fsS -A latchet-verify "https://crates.io/api/v1/crates/$crate" | python3 -c 'import json,sys; print(json.load(sys.stdin)["crate"]["max_version"])')" = "$VERSION" ] \
         && ok "crates.io $crate is $VERSION" || bad "crates.io $crate is $VERSION"
 done
