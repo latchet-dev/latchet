@@ -1,4 +1,4 @@
-<!-- source-sha256: 443c44dad83f6b35d41a17eea105bbd957da7c22a626788dc6cd2171c36540d2 -->
+<!-- source-sha256: b79dd425dfb6286999bff5c8a8e0c2e84a172a16cf17f320699aa82b925051b9 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -7,7 +7,19 @@
 
 ## 凭据方式
 
-* **自建开源服务端**：在控制服务器本机创建一把可重复使用的临时加入密钥，并存入 operator 所在命名空间的 `Secret`：
+* **自建开源服务端（按服务签发委托子密钥，非锁定网络推荐）**：在控制服务器本机管理套接字上创建一把可委托的父加入密钥，限定集群允许签发的标签范围、子密钥最长有效期和最大子密钥数量：
+
+  ```sh
+  latchet-server --data /var/lib/latchet admin key create \
+    --reusable --ephemeral \
+    --delegable-tags svc-web,svc-api,k8s-router \
+    --delegable-max-ttl 24h \
+    --delegable-max-children 64
+  ```
+
+  把这把父密钥放进只挂载到 operator Pod 的 `Secret`（绝不挂载到代理 Pod、sidecar 或 Connector）。operator 建立自己的临时控制会话，通过控制通道为每个代理副本和每个 `Connector` 单独签发一把短时、单次使用的子密钥，并带上对应的 `latchet.dev/tags`（或 `--delegated-default-tags`）。删除或轮换 Service 或 Connector 时，operator 会在服务端撤销旧子密钥。如果申请的标签超出父密钥允许的范围，operator 会拒绝创建并记录 Warning 事件。锁定的网络不支持密钥委托，请改用下面的静态共享密钥模式。
+
+* **自建开源服务端（静态共享密钥）**：在控制服务器本机创建一把可重复使用的临时加入密钥，并存入 operator 所在命名空间的 `Secret`：
 
   ```sh
   latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
@@ -33,7 +45,22 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
   --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
 ```
 
-### 自建服务器
+### 自建服务器（按服务签发委托子密钥）
+
+运行第一行后，粘贴上面创建的可委托父加入密钥，按回车。再运行剩下的命令。
+
+```sh
+read -rs LATCHET_DELEGATED_JOIN_KEY
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_DELEGATED_JOIN_KEY" | kubectl -n latchet-system create secret generic latchet-operator-delegated-key \
+  --from-file=LATCHET_JOIN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system \
+  --set clusterName=prod \
+  --set delegated.enabled=true
+```
+
+### 自建服务器（静态共享密钥）
 
 运行第一行后，粘贴上面创建的加入密钥，按回车。再运行剩下的命令。
 
@@ -169,13 +196,13 @@ kubectl -n latchet-system describe connector cluster-router
 | `latchet.dev/node-name` | 所有模式 | 覆盖默认的 `<service>-<namespace>` 节点名 |
 | `latchet.dev/proxy-protocol` | Expose、LoadBalancer | 设为 `"true"` 时给 TCP 目标流量加上 PROXY protocol v2 头 |
 | `latchet.dev/allow-from` | 出向（`target`） | 逗号分隔的 `key=value` Pod 标签，用于收窄出向 `NetworkPolicy` 来源 |
-| `latchet.dev/tags` | 托管云模式 | 在 operator 令牌允许范围内申请的标签，静态加入密钥模式下忽略 |
+| `latchet.dev/tags` | 托管云或自建委托模式 | 在 operator 令牌或可委托父密钥允许范围内申请的标签，静态加入密钥模式下忽略 |
 | `latchet.dev/replicas` | 所有模式 | 填 `"1"` 到 `"8"`。每个副本各用一把密钥。缩容时填 "1" 可保留共享服务名和 0 号副本。省略注解时使用独立节点。 |
 
 ## 安全边界
 
 * **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
-* 自建模式下，Operator 管理 Service 和 Connector 时无需读写 Secret。开启 sidecar 注入后，Operator 需要读取应用命名空间里的 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
+* 自建静态模式下，Operator 管理 Service 和 Connector 时无需读写 Secret。在托管云和自建委托模式下，Secret 读写权限仅限于 operator 所在的 `proxyNamespace`（`latchet-system`），且可委托父密钥只挂载到 operator Pod。开启 sidecar 注入后，Operator 需要读取应用命名空间里的 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
 * **谁能发布**：能在被监听的命名空间里创建或修改 `Service` 的人，可以用任何空闲的节点名发布。如果规则里写了某个节点名，又信不过这些人，就把规则改成按标签写，或者设置 `watchNamespace`，让 Operator 只看一个命名空间。
 * **不能发布 ExternalName 类型的 Service**：否则代理会替写这个 `Service` 的人去连别的命名空间或主机。
@@ -197,13 +224,13 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 名称 `web` 要指向这些副本：
 
 * **托管云：** 在 Operator 令牌的 `operator_services` 里加上 `web`，新副本会自动用上这个名称。
-* **自建服务器**。如果只有这组副本使用标签 `svc-web`，可以按标签绑定。Pod 重启后，名称会自动指向新副本。
+* **自建服务器**。在委托模式下，给 Service 加上 `latchet.dev/tags: "svc-web"` 并按标签绑定名称。每个副本都会拿到带 `svc-web` 标签的独立临时子密钥，Pod 重启后名称仍指向新副本。
 
   ```sh
   latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
   ```
 
-  如果其他服务也用同一把密钥，改用 `--node web-0 --node web-1 --node web-2` 代替 `--tag svc-web`。Pod 重启后，先运行 `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`，再按节点名重新绑定。锁定的网络用签名策略里的目标 `tag:svc-web` 绑定名称。
+  在静态共享密钥模式下，如果其他服务也用同一把密钥，改用 `--node web-0 --node web-1 --node web-2` 代替 `--tag svc-web`。Pod 重启后，先运行 `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`，再按节点名重新绑定。锁定的网络用签名策略里的目标 `tag:svc-web` 绑定名称。
 
 如果已经有一个单独的节点在用 `web`，Operator 不会动它。先停止发布那个 Service，或者用新名称发布副本，再把调用方切过去。要缩到一个副本，把值设成 `"1"`，不要删掉注解，这样名称会保留。
 
@@ -251,7 +278,7 @@ Operator 停机时，Pod 照常创建，只是没有 sidecar。Operator 恢复�
 
 ## 用 Connector 提供集群网段
 
-Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。它用 Operator 的加入密钥加入，所以需要自托管服务端：
+Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。在自建委托模式下，每个 Connector 都会获得独立签发的子密钥（使用 `latchet.dev/tags` 或 `--delegated-default-tags`），不再挂载 operator 的 Secret；在静态模式下则使用 operator 的共享加入密钥：
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
@@ -322,6 +349,7 @@ EOF
 ```sh
 kubectl delete crd connectors.latchet.dev
 kubectl -n latchet-system delete secret latchet-operator-join --ignore-not-found
+kubectl -n latchet-system delete secret latchet-operator-delegated-key --ignore-not-found
 kubectl -n latchet-system delete secret latchet-operator-cloud-token --ignore-not-found
 kubectl -n default delete secret latchet-sidecar-join --ignore-not-found
 kubectl delete namespace latchet-system

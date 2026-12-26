@@ -1,16 +1,18 @@
 //! Credential providers for operator-managed proxy nodes.
 //!
-//! Two credential models are defined:
+//! Three credential models are defined:
 //!
-//! 1. **Self-hosted control server (`StaticJoinKeyProvider`):** mounts a
-//!    pre-created Kubernetes Secret in the operator namespace carrying a
-//!    reusable ephemeral join key (`latchet-server admin key create --reusable
-//!    --ephemeral --tags ...`). Join-key minting stays strictly on the server's
-//!    local admin socket.
-//! 2. **Hosted cloud (`HostedCloudTokenProvider`):** interface and HTTP JSON
+//! 1. **Self-hosted delegated control key (`DelegatedControlKeyProvider`):**
+//!    joins the control server from the operator pod using one delegable parent
+//!    join key mounted only into the operator pod, and mints an isolated
+//!    ephemeral child join key per proxy replica and Connector via the
+//!    `mint_child_key` / `revoke_child_key` control RPCs.
+//! 2. **Self-hosted static join Secret (`StaticJoinKeyProvider`):** opt-in
+//!    fallback that mounts a pre-created Kubernetes Secret in the operator
+//!    namespace carrying a reusable ephemeral join key.
+//! 3. **Hosted cloud (`HostedCloudTokenProvider`):** interface and HTTP JSON
 //!    contract for a scoped operator API token restricted to one network and an
-//!    allowed tag set, with zero policy-mutation authority. The cloud backend
-//!    endpoint is implemented separately.
+//!    allowed tag set, with zero policy-mutation authority.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -18,12 +20,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use latchet_proto::identity::Tag;
+use latchet_core::control::{
+    ControlClient, ControlConfig, ControlEvent, ControlHandle, ControlState,
+};
+use latchet_core::tls::Identity;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{JoinToken, NodeName, Tag};
+use latchet_proto::limits::{MAX_MINT_TTL_SECS, MAX_TAGS_PER_NODE};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -31,6 +40,38 @@ use crate::config::{ProxyMode, ServicePlan};
 
 const CLOUD_API_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_LOGOUT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default lifetime in seconds for delegated child join keys (1 hour).
+pub const DEFAULT_DELEGATED_CHILD_TTL_SECS: u64 = 3600;
+
+/// Structured prefix for tag-scope rejection errors so reconcilers emit `DelegationTagDenied`.
+pub const PREFIX_TAG_SCOPE_DENIED: &str = "delegation_tag_denied: ";
+/// Structured prefix for locked-network rejection errors so reconcilers emit `DelegationUnsupported`.
+pub const PREFIX_LOCKED_NETWORK: &str = "delegation_locked_network: ";
+/// Structured prefix for other delegation errors so reconcilers emit `DelegationFailed`.
+pub const PREFIX_DELEGATION_FAILED: &str = "delegation_failed: ";
+
+/// Classifies a credential provisioning error into a Kubernetes Event reason and user message.
+pub fn classify_credential_error(error: &str) -> (&'static str, &str) {
+    if let Some(msg) = error.strip_prefix(PREFIX_TAG_SCOPE_DENIED) {
+        ("DelegationTagDenied", msg)
+    } else if let Some(msg) = error.strip_prefix(PREFIX_LOCKED_NETWORK) {
+        ("DelegationUnsupported", msg)
+    } else if let Some(msg) = error.strip_prefix(PREFIX_DELEGATION_FAILED) {
+        ("DelegationFailed", msg)
+    } else {
+        ("ProvisionFailed", error)
+    }
+}
+
+/// Clear guidance surfaced when delegated minting is attempted on a locked network.
+pub fn locked_network_error_message() -> String {
+    format!(
+        "{PREFIX_LOCKED_NETWORK}Delegated child key minting is not supported on locked networks because locked networks require offline network-key signatures on every admission grant. Use --join-secret (static join Secret) or per-Service Secrets instead."
+    )
+}
 
 /// Metadata describing the Kubernetes Service a proxy node represents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +209,401 @@ impl CredentialProvider for StaticJoinKeyProvider {
         _previous_account: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-hosted delegated control-channel provider
+// ---------------------------------------------------------------------------
+
+struct DelegatedSession {
+    parent_digest: String,
+    handle: ControlHandle,
+    failed: watch::Receiver<Option<ErrorObject>>,
+    events_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DelegatedSession {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        self.events_task.abort();
+    }
+}
+
+/// Self-hosted credential provider that joins the control server using a single
+/// delegable parent join key mounted only in the operator pod and mints isolated
+/// ephemeral child join keys per proxy replica and Connector.
+#[derive(Clone)]
+pub struct DelegatedControlKeyProvider {
+    parent_key_path: PathBuf,
+    cluster_name: String,
+    child_ttl_secs: u64,
+    default_tags: Vec<Tag>,
+    session: Arc<Mutex<Option<DelegatedSession>>>,
+}
+
+impl DelegatedControlKeyProvider {
+    /// Builds a delegated self-hosted provider backed by `parent_key_path`.
+    pub fn new(
+        parent_key_path: PathBuf,
+        cluster_name: String,
+        child_ttl_secs: u64,
+        default_tags: Vec<Tag>,
+    ) -> Result<Self, String> {
+        if child_ttl_secs == 0 || child_ttl_secs > MAX_MINT_TTL_SECS {
+            return Err(format!(
+                "--delegated-child-ttl-secs must be between 1 and {MAX_MINT_TTL_SECS} seconds"
+            ));
+        }
+        if default_tags.len() > MAX_TAGS_PER_NODE {
+            return Err(format!(
+                "--delegated-default-tags must contain at most {MAX_TAGS_PER_NODE} tags"
+            ));
+        }
+        let mut seen = Vec::with_capacity(default_tags.len());
+        for tag in &default_tags {
+            if seen.contains(tag) {
+                return Err(format!(
+                    "--delegated-default-tags contains duplicate tag `{}`",
+                    tag.as_str()
+                ));
+            }
+            seen.push(tag.clone());
+        }
+        Ok(Self {
+            parent_key_path,
+            cluster_name,
+            child_ttl_secs,
+            default_tags,
+            session: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Parses comma-separated default tags from CLI/env configuration.
+    pub fn parse_default_tags(raw: Option<&str>) -> Result<Vec<Tag>, String> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let mut tags = Vec::new();
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tag = Tag::parse(trimmed)
+                .map_err(|e| format!("invalid tag `{trimmed}` in --delegated-default-tags: {e}"))?;
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        Ok(tags)
+    }
+
+    fn read_parent_key(&self) -> Result<(Zeroizing<String>, String), String> {
+        let raw = std::fs::read_to_string(&self.parent_key_path).map_err(|e| {
+            format!(
+                "could not read delegated parent join key from {}: {e}",
+                self.parent_key_path.display()
+            )
+        })?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+            return Err("delegated parent join key file is empty or malformed".to_owned());
+        }
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"delegated-control-key\0");
+        digest.update(trimmed.as_bytes());
+        let parent_digest = hex::encode(digest.finish());
+        Ok((Zeroizing::new(trimmed), parent_digest))
+    }
+
+    /// Verifies the parent key file and control-plane session at operator startup.
+    ///
+    /// Fails fast on missing/malformed parent keys, locked networks, or rejected
+    /// parent credentials before the reconcile loop begins.
+    pub async fn verify_startup(&self) -> Result<(), String> {
+        let _ = self.ensure_session().await?;
+        Ok(())
+    }
+
+    /// Logs out and shuts down the active operator control session, if any.
+    pub async fn shutdown(&self) {
+        let old = self.session.lock().await.take();
+        if let Some(session) = old {
+            let _ = tokio::time::timeout(CONTROL_LOGOUT_TIMEOUT, session.handle.logout()).await;
+            drop(session);
+        }
+    }
+
+    async fn clear_session(&self) {
+        let old = self.session.lock().await.take();
+        if let Some(session) = old {
+            drop(session);
+        }
+    }
+
+    async fn ensure_session(&self) -> Result<ControlHandle, String> {
+        let mut guard = self.session.lock().await;
+        let (raw_token, parent_digest) = self.read_parent_key()?;
+
+        if let Some(active) = guard.as_ref() {
+            if active.parent_digest == parent_digest && active.failed.borrow().is_none() {
+                return Ok(active.handle.clone());
+            }
+        }
+
+        if let Some(old) = guard.take() {
+            let _ = tokio::time::timeout(CONTROL_LOGOUT_TIMEOUT, old.handle.logout()).await;
+            drop(old);
+        }
+
+        let token = JoinToken::parse(raw_token.as_str()).map_err(|_| {
+            "delegated parent join key file does not contain a valid Latchet join key".to_owned()
+        })?;
+        if token.lock().is_some() {
+            return Err(locked_network_error_message());
+        }
+
+        let identity = Arc::new(
+            Identity::generate()
+                .map_err(|e| format!("could not generate operator identity: {e}"))?,
+        );
+        let mut config = ControlConfig::from_token(&token, identity);
+        config.ephemeral = true;
+        config.requested_name = Some(operator_node_name(&self.cluster_name));
+        config.hostname = format!("k8s-operator:{}", self.cluster_name);
+
+        let (events_tx, mut events_rx) = mpsc::channel::<ControlEvent>(64);
+        let handle = ControlClient::new(config).spawn(events_tx);
+
+        let mut last_reconnect_code: Option<ErrorCode> = None;
+        let connect_result = tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, async {
+            while let Some(event) = events_rx.recv().await {
+                match event {
+                    ControlEvent::Identity(_) => return Ok(()),
+                    ControlEvent::State(ControlState::Failed(err)) => return Err(err),
+                    ControlEvent::State(ControlState::Reconnecting { code, .. }) => {
+                        last_reconnect_code = code;
+                    }
+                    ControlEvent::State(ControlState::Stopped) => {
+                        return Err(ErrorObject::new(
+                            ErrorCode::ControlUnavailable,
+                            "control connection stopped before registration completed",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "control event stream closed before registration completed",
+            ))
+        })
+        .await;
+
+        match connect_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                handle.shutdown();
+                return Err(format_control_connect_error(&err));
+            }
+            Err(_) => {
+                handle.shutdown();
+                let detail = match last_reconnect_code {
+                    Some(code) => format!(" (last error: {})", code.as_str()),
+                    None => String::new(),
+                };
+                return Err(format!(
+                    "{PREFIX_DELEGATION_FAILED}timed out connecting to control server with delegated parent key{detail}"
+                ));
+            }
+        }
+
+        let (failed_tx, failed_rx) = watch::channel::<Option<ErrorObject>>(None);
+        let events_task = tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                if let ControlEvent::State(ControlState::Failed(err)) = event {
+                    let _ = failed_tx.send(Some(err));
+                    break;
+                }
+            }
+        });
+
+        *guard = Some(DelegatedSession {
+            parent_digest,
+            handle: handle.clone(),
+            failed: failed_rx,
+            events_task,
+        });
+        Ok(handle)
+    }
+}
+
+fn operator_node_name(cluster_name: &str) -> NodeName {
+    let sanitized: String = cluster_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    let candidate = if trimmed.is_empty() {
+        "k8s-operator".to_owned()
+    } else {
+        let mut name = format!("k8s-operator-{trimmed}");
+        if name.len() > 63 {
+            name.truncate(63);
+            name = name.trim_end_matches('-').to_owned();
+        }
+        name
+    };
+    NodeName::parse(&candidate).unwrap_or_else(|_| {
+        NodeName::parse("k8s-operator").expect("fallback operator node name is valid")
+    })
+}
+
+fn format_control_connect_error(err: &ErrorObject) -> String {
+    if err.code == ErrorCode::Unsupported || err.message.to_ascii_lowercase().contains("locked") {
+        return locked_network_error_message();
+    }
+    format!(
+        "{PREFIX_DELEGATION_FAILED}operator failed to register with delegated parent key ({}): {}",
+        err.code.as_str(),
+        err.message
+    )
+}
+
+impl CredentialProvider for DelegatedControlKeyProvider {
+    fn kind(&self) -> &'static str {
+        "delegated-control-key"
+    }
+
+    fn scope_id(&self) -> Result<String, String> {
+        let (_, digest) = self.read_parent_key()?;
+        Ok(digest)
+    }
+
+    fn provision<'a>(
+        &'a self,
+        req: &'a ProxyIdentityRequest,
+    ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+        Box::pin(async move {
+            let tags = if !req.requested_tags.is_empty() {
+                req.requested_tags.clone()
+            } else if !self.default_tags.is_empty() {
+                self.default_tags.clone()
+            } else {
+                return Err(format!(
+                    "{PREFIX_TAG_SCOPE_DENIED}workload {}/{} did not set latchet.dev/tags and no --delegated-default-tags are configured. Set latchet.dev/tags within the operator parent key's delegable scope.",
+                    req.namespace, req.service
+                ));
+            };
+
+            let handle = self.ensure_session().await?;
+            match handle
+                .mint_child_key(tags.clone(), self.child_ttl_secs, 1)
+                .await
+            {
+                Ok(minted) => {
+                    if minted.token.trim().is_empty() {
+                        return Err(format!(
+                            "{PREFIX_DELEGATION_FAILED}control server returned an empty child join token"
+                        ));
+                    }
+                    Ok(ProxyJoinSource::MintedKey {
+                        token: Zeroizing::new(minted.token),
+                        key_id: minted.key_id,
+                        expires_at: minted.expires_at,
+                        granted_tags: tags.into_iter().map(|t| t.as_str().to_owned()).collect(),
+                    })
+                }
+                Err(err) => {
+                    if matches!(
+                        err.code,
+                        ErrorCode::Unauthorized
+                            | ErrorCode::NodeExpired
+                            | ErrorCode::NodeRemoved
+                            | ErrorCode::ControlUnavailable
+                    ) {
+                        self.clear_session().await;
+                    }
+                    match err.code {
+                        ErrorCode::DelegationTagDenied => {
+                            let tag_list: Vec<&str> = tags.iter().map(Tag::as_str).collect();
+                            Err(format!(
+                                "{PREFIX_TAG_SCOPE_DENIED}requested tags [{}] for {}/{} are outside the operator parent key's delegable scope. Use tags permitted by the parent key or recreate the delegable parent key.",
+                                tag_list.join(", "),
+                                req.namespace,
+                                req.service
+                            ))
+                        }
+                        ErrorCode::Unsupported => Err(locked_network_error_message()),
+                        ErrorCode::DelegationDenied
+                        | ErrorCode::DelegationTtlDenied
+                        | ErrorCode::DelegationLimit => Err(format!(
+                            "{PREFIX_DELEGATION_FAILED}{}",
+                            err.message
+                        )),
+                        _ => Err(format!(
+                            "{PREFIX_DELEGATION_FAILED}control server rejected mint_child_key ({}): {}",
+                            err.code.as_str(),
+                            err.message
+                        )),
+                    }
+                }
+            }
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        key_id: &'a str,
+        previous_account: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if key_id.is_empty()
+                || !key_id.starts_with('k')
+                || !key_id[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("invalid delegated child key id".to_owned());
+            }
+            let handle = self.ensure_session().await?;
+            match handle.revoke_child_key(key_id.to_owned()).await {
+                Ok(()) => Ok(()),
+                Err(err) if err.code == ErrorCode::NotFound => {
+                    if previous_account {
+                        tracing::debug!(
+                            key_id,
+                            "previous parent key's child key is no longer owned by the rotated operator session"
+                        );
+                    }
+                    Ok(())
+                }
+                Err(err) if err.code == ErrorCode::Unsupported => {
+                    Err(locked_network_error_message())
+                }
+                Err(err) => {
+                    if matches!(
+                        err.code,
+                        ErrorCode::Unauthorized
+                            | ErrorCode::NodeExpired
+                            | ErrorCode::NodeRemoved
+                            | ErrorCode::ControlUnavailable
+                    ) {
+                        self.clear_session().await;
+                    }
+                    Err(format!(
+                        "{PREFIX_DELEGATION_FAILED}control server rejected revoke_child_key ({}): {}",
+                        err.code.as_str(),
+                        err.message
+                    ))
+                }
+            }
+        })
     }
 }
 
@@ -681,5 +1117,88 @@ mod tests {
             format_host_header("app.latchet.dev", 8443),
             "app.latchet.dev:8443"
         );
+    }
+
+    #[test]
+    fn delegated_provider_validates_ttl_default_tags_and_error_classification() {
+        let dummy = PathBuf::from("/tmp/nonexistent-delegated-key");
+        assert!(DelegatedControlKeyProvider::new(dummy.clone(), "prod".into(), 0, vec![]).is_err());
+        assert!(DelegatedControlKeyProvider::new(
+            dummy.clone(),
+            "prod".into(),
+            MAX_MINT_TTL_SECS + 1,
+            vec![],
+        )
+        .is_err());
+        let dup = Tag::parse("svc-web").unwrap();
+        assert!(DelegatedControlKeyProvider::new(
+            dummy.clone(),
+            "prod".into(),
+            3600,
+            vec![dup.clone(), dup],
+        )
+        .is_err());
+
+        let parsed =
+            DelegatedControlKeyProvider::parse_default_tags(Some("svc-web, k8s-router, svc-web"))
+                .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].as_str(), "svc-web");
+        assert_eq!(parsed[1].as_str(), "k8s-router");
+
+        assert_eq!(
+            classify_credential_error(&format!("{PREFIX_TAG_SCOPE_DENIED}outside scope")),
+            ("DelegationTagDenied", "outside scope")
+        );
+        let locked = locked_network_error_message();
+        let (reason, msg) = classify_credential_error(&locked);
+        assert_eq!(reason, "DelegationUnsupported");
+        assert!(msg.contains("--join-secret"), "{msg}");
+        assert_eq!(
+            classify_credential_error(&format!("{PREFIX_DELEGATION_FAILED}limit reached")),
+            ("DelegationFailed", "limit reached")
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_provider_rejects_locked_parent_token_at_startup() {
+        use latchet_proto::identity::{ControlEndpoint, JoinSecret, LockMaterial, NodeId};
+        use latchet_proto::lock::{Grant, GRANT_ID_LEN, SIGNATURE_LEN};
+
+        let locked_token = JoinToken::new(
+            ControlEndpoint::parse("127.0.0.1:7300").unwrap(),
+            NodeId::from_bytes([7u8; 32]),
+            JoinSecret::parse("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+        )
+        .with_lock_material(LockMaterial {
+            network_key: NodeId::from_bytes([3u8; 32]),
+            grant: Grant {
+                id: [1u8; GRANT_ID_LEN],
+                tags: vec![],
+                ephemeral: true,
+                admit_until: None,
+                max_members: 1,
+                grant_pub: NodeId::from_bytes([4u8; 32]),
+                policy_version: 1,
+                name: None,
+            },
+            grant_signature: [2u8; SIGNATURE_LEN],
+            admission_key: vec![5, 6, 7, 8],
+        });
+        let key_file = std::env::temp_dir().join(format!(
+            "latchet-op-locked-parent-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&key_file, format!("{}\n", locked_token.encode())).unwrap();
+
+        let provider =
+            DelegatedControlKeyProvider::new(key_file.clone(), "prod".into(), 3600, vec![])
+                .unwrap();
+        let err = provider.verify_startup().await.unwrap_err();
+        let (reason, msg) = classify_credential_error(&err);
+        assert_eq!(reason, "DelegationUnsupported");
+        assert!(msg.contains("locked networks"), "{msg}");
+        assert!(msg.contains("--join-secret"), "{msg}");
+        let _ = std::fs::remove_file(&key_file);
     }
 }

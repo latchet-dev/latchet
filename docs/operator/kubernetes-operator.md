@@ -12,8 +12,32 @@ rules on the control plane.
 
 ## How credentials work
 
-* **Self-hosted server:** create one reusable ephemeral join key on the control
-  server and store it in a Kubernetes `Secret` inside the operator namespace:
+* **Self-hosted server (delegated per-Service keys, recommended on unlocked networks):**
+  create one delegable parent join key on the control server's local admin socket
+  with the tags, maximum child lifetime, and maximum child count that the cluster
+  may mint:
+
+  ```sh
+  latchet-server --data /var/lib/latchet admin key create \
+    --reusable --ephemeral \
+    --delegable-tags svc-web,svc-api,k8s-router \
+    --delegable-max-ttl 24h \
+    --delegable-max-children 64
+  ```
+
+  Store that parent key in a `Secret` mounted **only** into the operator pod
+  (never into proxy pods, sidecars, or Connectors). The operator registers its
+  own ephemeral control session and mints one single-use, short-lived child key
+  per proxy replica and per `Connector` over the control channel, passing each
+  workload's `latchet.dev/tags` (or `--delegated-default-tags`). When a Service
+  or Connector is removed or rotated, the operator revokes the old child key on
+  the server. Requests for tags outside the parent key's delegable scope fail
+  closed and emit a Warning Event. Locked networks do not support key
+  delegation; use the static shared key mode below on locked networks.
+
+* **Self-hosted server (static shared key):** create one reusable ephemeral join
+  key on the control server and store it in a Kubernetes `Secret` inside the
+  operator namespace:
 
   ```sh
   latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
@@ -47,7 +71,23 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
   --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
 ```
 
-### Self-hosted server
+### Self-hosted server (delegated per-Service keys)
+
+After the first line, paste the delegable parent join key from above and press
+Enter. Then run the remaining commands.
+
+```sh
+read -rs LATCHET_DELEGATED_JOIN_KEY
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_DELEGATED_JOIN_KEY" | kubectl -n latchet-system create secret generic latchet-operator-delegated-key \
+  --from-file=LATCHET_JOIN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system \
+  --set clusterName=prod \
+  --set delegated.enabled=true
+```
+
+### Self-hosted server (static shared key)
 
 After the first line, paste the reusable join key from above and press Enter.
 Then run the remaining commands.
@@ -210,7 +250,7 @@ kubectl -n latchet-system describe connector cluster-router
 | `latchet.dev/node-name` | All modes | Override the default `<service>-<namespace>` Latchet node name |
 | `latchet.dev/proxy-protocol` | Expose, LoadBalancer | Set `"true"` to prepend PROXY protocol v2 headers on TCP targets |
 | `latchet.dev/allow-from` | Egress (`target`) | Comma-separated `key=value` pod labels allowed by the egress `NetworkPolicy` |
-| `latchet.dev/tags` | Hosted cloud mode | Comma-separated tags requested within the operator token's allowed scope (ignored in static join-secret mode) |
+| `latchet.dev/tags` | Hosted cloud or self-hosted delegated mode | Comma-separated tags requested within the operator token or delegable parent key's allowed scope (ignored in static join-secret mode) |
 | `latchet.dev/replicas` | All modes | Set `"1"` to `"8"`. Each pod uses its own key. Keep the annotation at "1" to retain the shared name and replica zero when scaling down. Omit it for a standalone node. |
 
 ## Security model
@@ -219,9 +259,12 @@ kubectl -n latchet-system describe connector cluster-router
   own ephemeral in-memory Ed25519 key (never written to disk or Secrets), its
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
-* **Least-privilege operator RBAC:** self-hosted Service and Connector management
-  needs no Secret access. Admission can get only `latchet-sidecar-join` in
-  the application namespace. The operator never holds `pods/exec`.
+* **Least-privilege operator RBAC:** self-hosted static mode needs no Secret
+  access. In hosted cloud and self-hosted delegated modes, Secret management
+  stays restricted to the operator's `proxyNamespace` (`latchet-system`), and
+  the delegable parent key is mounted only into the operator pod. Admission can
+  get only `latchet-sidecar-join` in the application namespace. The operator
+  never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
 * **Who can publish:** anyone who can create or annotate a Service in a watched
@@ -253,15 +296,18 @@ The name `web` must point at the replicas:
 
 * **Hosted cloud:** list `web` in the operator token's `operator_services`.
   New replicas take the name automatically.
-* **Self-hosted server:** If only these replicas use the `svc-web` tag,
-  bind the name to that tag. New pods keep the binding after a restart.
+* **Self-hosted server:** In delegated mode, add `latchet.dev/tags: "svc-web"`
+  to the Service and bind the name to that tag. Each replica receives its own
+  ephemeral child key carrying `svc-web`, and new pods keep the binding after a
+  restart.
 
   ```sh
   latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
   ```
 
-  If other services share the key, replace `--tag svc-web` with
-  `--node web-0 --node web-1 --node web-2`. After a pod restarts, run
+  In static shared-key mode where other services share the key, replace
+  `--tag svc-web` with `--node web-0 --node web-1 --node web-2`. After a pod
+  restarts, run
   `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`
   before adding the node binding again. In a locked network, a signed policy
   destination `tag:svc-web` does the binding.
@@ -324,8 +370,10 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 ## Offer cluster networks with a Connector
 
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
-such as the Service range, to the private network. It joins with the
-operator's join key, so it needs a self-hosted server:
+such as the Service range, to the private network. In self-hosted delegated
+mode, each Connector gets its own minted child key (using `latchet.dev/tags`
+or `--delegated-default-tags`) instead of mounting the operator's Secret. In
+static mode, it joins with the operator's shared join key:
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
@@ -406,6 +454,7 @@ uninstalled the operator, install it again and follow the steps above.
 ```sh
 kubectl delete crd connectors.latchet.dev
 kubectl -n latchet-system delete secret latchet-operator-join --ignore-not-found
+kubectl -n latchet-system delete secret latchet-operator-delegated-key --ignore-not-found
 kubectl -n latchet-system delete secret latchet-operator-cloud-token --ignore-not-found
 kubectl -n default delete secret latchet-sidecar-join --ignore-not-found
 kubectl delete namespace latchet-system

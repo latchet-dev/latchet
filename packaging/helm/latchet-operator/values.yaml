@@ -26,6 +26,16 @@ joinSecret:
   name: latchet-operator-join
   key: LATCHET_JOIN
 
+# Self-hosted delegated mode: mounts one delegable parent join key ONLY into the
+# operator pod and mints an isolated ephemeral child join key per Service replica
+# and Connector. Keeps Secret RBAC restricted to the operator namespace.
+delegated:
+  enabled: false
+  parentKeySecretName: latchet-operator-delegated-join
+  parentKeySecretKey: LATCHET_JOIN
+  childTtlSeconds: 3600
+  defaultTags: ""
+
 # Optional hosted-cloud scoped operator token mode (cloud endpoint shipped separately).
 # When enabled, the operator mounts a scoped token restricted to one network and
 # an allowed tag subset, and mints one ephemeral join key per managed Service.

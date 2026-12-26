@@ -24,7 +24,7 @@ use latchet_proto::control::{
     AccessRequestUpdate, EventDirection, EventResult, ListAccessRequestsResult, MintChildKeyParams,
     MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult,
     ReportEventsParams, ReportPathsParams, RequestAccessParams, RequestAccessResult,
-    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    RevokeChildKeyParams, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -3664,6 +3664,52 @@ impl Server {
         Ok(MintChildKeyResult {
             token: token.encode(),
             expires_at: record.node_expiry_at,
+            key_id: Some(format!("k{}", record.id)),
+        })
+    }
+
+    /// Revokes a child join key previously minted by the calling parent node.
+    ///
+    /// Strictly parent-scoped: a node may only revoke child keys whose `parent`
+    /// matches its own `NodeId`. Already-joined live nodes are unaffected; only
+    /// further uses of the key are blocked and its unused child slot is freed.
+    pub fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        let id = params.parse_id()?;
+        if self.lock().lock.is_some() {
+            return Err(locked_unsupported("revoke_child_key"));
+        }
+        let parent_id = NodeId::from_bytes(key);
+        // Pre-check under read lock so unauthorized or idempotent calls do not
+        // persist a full state snapshot.
+        {
+            let guard = self.lock();
+            if !guard.nodes.iter().any(|node| node.id == parent_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+            let record = guard
+                .join_keys
+                .iter()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            if record.revoked {
+                return Ok(());
+            }
+        }
+        self.update(true, false, |state| {
+            if !state.nodes.iter().any(|node| node.id == parent_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+            let record = state
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            record.revoked = true;
+            Ok(())
         })
     }
 
@@ -6127,6 +6173,14 @@ impl crate::control::Handler for Server {
         Server::mint_child_key(self, key, params)
     }
 
+    async fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        Server::revoke_child_key(self, key, params)
+    }
+
     async fn request_access(
         &self,
         key: [u8; 32],
@@ -8078,6 +8132,141 @@ mod tests {
             .expect_err("a plain key may not mint");
         assert_eq!(error.code, ErrorCode::DelegationDenied);
         assert!(error.message.contains("delegate"), "{}", error.message);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parent_can_revoke_its_own_child_key_and_free_the_slot() {
+        let (directory, report) = initialized("revoke-child-key");
+        let root_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+        register_node(&server, 2, "other-node", root_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.clone().expect("key_id");
+        assert!(key_id.starts_with('k'), "{key_id}");
+
+        // Slot is full (max_children == 1).
+        assert_eq!(
+            server
+                .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+                .expect_err("slot full")
+                .code,
+            ErrorCode::DelegationLimit
+        );
+
+        // Another node cannot revoke a sibling's child key or an admin key.
+        for target in [key_id.clone(), "k1".to_owned()] {
+            assert_eq!(
+                server
+                    .revoke_child_key(key(2), RevokeChildKeyParams { key_id: target })
+                    .expect_err("non-parent must not revoke")
+                    .code,
+                ErrorCode::NotFound
+            );
+        }
+        // Parent cannot revoke an admin key (k1) either.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(1),
+                    RevokeChildKeyParams {
+                        key_id: "k1".to_owned(),
+                    }
+                )
+                .expect_err("parent must not revoke admin key")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Parent revokes its own unused child key.
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: key_id.clone(),
+                },
+            )
+            .expect("revoke");
+        // Idempotent second revoke succeeds without error.
+        server
+            .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
+            .expect("idempotent revoke");
+
+        // Revoked child key can no longer admit a node.
+        let child_secret = secret_from_token(&minted.token);
+        assert_eq!(
+            server
+                .register(
+                    key(3),
+                    registration(Some("svc-a"), Some(child_secret.as_str()), "k8s-svc:a"),
+                    "127.0.0.1:1003".parse().unwrap(),
+                )
+                .expect_err("revoked child key")
+                .code,
+            ErrorCode::JoinSecretRevoked
+        );
+
+        // Slot is now free again for a fresh child key.
+        let replacement = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint after revoke");
+        assert_ne!(replacement.key_id, minted.key_id);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn distinct_child_keys_cannot_evict_each_others_live_ephemeral_nodes() {
+        let (directory, _report) = initialized("child-key-isolation");
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+
+        let key_a = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 2))
+            .expect("mint a");
+        let key_b = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 2))
+            .expect("mint b");
+        assert_ne!(key_a.key_id, key_b.key_id);
+
+        let sec_a = secret_from_token(&key_a.token);
+        let sec_b = secret_from_token(&key_b.token);
+
+        let mut reg_a = registration(
+            Some("svc-a"),
+            Some(sec_a.as_str()),
+            "k8s-svc:prod/default/svc-a",
+        );
+        reg_a.ephemeral = Some(true);
+        let res_a = server
+            .register(key(10), reg_a, "127.0.0.1:1010".parse().unwrap())
+            .expect("register svc-a");
+        assert_eq!(res_a.name.as_str(), "svc-a");
+
+        // Compromised pod B tries to claim svc-a's exact name & hostname using key B.
+        let mut reg_b = registration(
+            Some("svc-a"),
+            Some(sec_b.as_str()),
+            "k8s-svc:prod/default/svc-a",
+        );
+        reg_b.ephemeral = Some(true);
+        let res_b = server
+            .register(key(11), reg_b, "127.0.0.1:1011".parse().unwrap())
+            .expect("register attacker");
+        // Attacker must NOT replace svc-a; svc-a remains alive with its original key.
+        assert_ne!(res_b.name.as_str(), "svc-a");
+        let snap = server.snapshot();
+        let node_a = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == NodeId::from_bytes(key(10)))
+            .expect("svc-a still live");
+        assert_eq!(node_a.name.as_str(), "svc-a");
         let _ = fs::remove_dir_all(&directory);
     }
 

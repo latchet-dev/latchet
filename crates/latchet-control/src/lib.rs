@@ -32,8 +32,8 @@ use latchet_core::tls::{
 use latchet_proto::control::{
     AccessRequestUpdate, ListAccessRequestsResult, MintChildKeyParams, MintChildKeyResult,
     PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
-    ReportPathsParams, RequestAccessParams, RequestAccessResult, SetEndpointsParams,
-    SetPeerRelayParams, SetServicesParams,
+    ReportPathsParams, RequestAccessParams, RequestAccessResult, RevokeChildKeyParams,
+    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -276,6 +276,15 @@ pub trait Handler: Send + Sync + 'static {
         key: NodeKey,
         params: MintChildKeyParams,
     ) -> impl Future<Output = Result<MintChildKeyResult, ErrorObject>> + Send;
+
+    /// Revokes an unused child join key minted by this node.
+    fn revoke_child_key(
+        &self,
+        _key: NodeKey,
+        _params: RevokeChildKeyParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
 
     /// Submits a node-side access request for administrator review.
     ///
