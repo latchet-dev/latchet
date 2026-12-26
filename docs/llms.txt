@@ -63,8 +63,8 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
 - [Running a standby control plane](reference/cold-standby.md): Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 - [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
-- [Migrate from Tailscale](operator/migrate-from-tailscale.md): Map Tailscale commands, MagicDNS, ACLs, subnet routers, exit nodes and tsnet to Latchet, with zero-downtime coexistence.
-- [Migrate from WireGuard](operator/migrate-from-wireguard.md): Replace static wg0.conf peer files, AllowedIPs, keepalives and root TUN setups with Latchet join keys, policies and QUIC traversal.
+- [Migrate from Tailscale](operator/migrate-from-tailscale.md): Map Tailscale commands, MagicDNS, ACLs, subnet routers, exit nodes and tsnet to Latchet, running side by side during cutover.
+- [Migrate from WireGuard](operator/migrate-from-wireguard.md): Replace static wg0.conf peer files, AllowedIPs and keepalives with Latchet join keys, policies and QUIC traversal.
 
 ## Protocol specification
 

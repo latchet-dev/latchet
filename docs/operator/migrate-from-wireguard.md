@@ -5,8 +5,10 @@ retire `wg0.conf` once everything checks out. Pointing an app at a new address
 reconnects it, so keep `wg0` up until each service is verified.
 
 The default install is a system service, so Linux and macOS commands need `sudo`
-(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (the
-account that ran the installer uses a normal PowerShell).
+(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (a
+normal PowerShell works for routine commands under the account that ran the
+installer, while `latchet login` and restarting the service after `latchet down`
+need an Administrator PowerShell).
 
 ## Mapping
 
@@ -26,14 +28,18 @@ Full CLI options: [Command line reference](../reference/cli.md).
 
 ## What to know first
 
-- **A new network starts open.** Panel and `latchet-server init` networks start
-  with one allow-all rule (`*` to `*` on `*`). Replace it before publishing a
-  port.
+- **The first network starts open.** The first network created in the panel, and
+  a network created with `latchet-server init`, start with one allow-all rule
+  (`*` to `*` on `*`). Replace it before publishing a port.
 - **Policy selectors are `*`, `tag:`, and `node:`.** There are no users or
   groups.
-- **Published services see `127.0.0.1`.** This affects `pg_hba.conf`, address
-  allowlists, and logs. Pass `--proxy-protocol` to `latchet expose add` where
-  supported ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
+- **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`
+  forwards to `127.0.0.1:<port>` unless `--target <host:port>` is given, so a
+  service bound only to its `wg0` address is not reachable until it also listens
+  on `127.0.0.1` or you pass `--target`. Incoming connections arrive from
+  `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
+  `--proxy-protocol` where supported
+  ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
 - **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
   open connections back into Latchet.
 - **Exit nodes carry IPv4 only, on Linux and macOS.**
@@ -47,7 +53,6 @@ least one `expect: "deny"` test:
 ```json
 {
   "rules": [{"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}],
-  "routes": [{"name": "vpc-internal", "via": "node:gw1", "targets": ["10.20.0.0/24"], "ports": ["tcp:5432"], "src": ["tag:app"]}],
   "tests": [
     {"src": "tag:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
     {"src": "tag:app", "dst": "node:db", "port": "tcp:22", "expect": "deny"}
@@ -56,18 +61,19 @@ least one `expect: "deny"` test:
 }
 ```
 
-Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
-— it sees only what this node can see, so submit in **Access** (or
-`latchet-server admin policy propose`) for a network-wide check. To inspect the
-**policy in force** (not a draft), run
+If you also migrate routed subnets, add a `"routes"` entry naming an installed
+router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
+draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
+sees only what this node can see, so submit in **Access** (or
+`latchet-server --data /var/lib/latchet admin policy propose`) for a
+network-wide check. To inspect the **policy in force** (not a draft), run
 `sudo latchet policy explain self db tcp:5432`. See the
-[Policy guide](../reference/policy-guide.md) and
-[Deploy a router node](../reference/recipe-router.md).
+[Policy guide](../reference/policy-guide.md).
 
 ## Install modes
 
 - **Linux / macOS system install (TUN):** `curl -fsSL https://get.latchet.dev | sh` (add `--no-tun` for a system install without TUN).
-- **Windows (PowerShell):** `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))` (add `-User -LocalProxy` without Administrator rights).
+- **Windows (PowerShell):** `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))` (add `-NoTun` to skip TUN, or `-User -LocalProxy` without Administrator rights).
 - **Without root on Linux / macOS:** `curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy` (or `--user` with `latchet forward add`). `--no-tun` alone is still a system install; without root means `--user`.
 - **Inside your app:** link a [Latchet SDK](../reference/install-sdk.md) (Rust, Go, Python, Node.js, Kotlin, Swift).
 
@@ -96,8 +102,8 @@ Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
    unset LATCHET_JOIN
    ```
 
-4. **Replace the open starting policy** in **Access** (or `latchet-server admin policy propose` and `apply`) before publishing ports.
-5. **Publish on `db`:** `sudo latchet expose add 5432` (and `sudo latchet set router on` if it also routes a subnet).
+4. **Replace the open starting policy** (if present) in **Access** (or `latchet-server --data /var/lib/latchet admin policy propose` and `apply`) before publishing ports.
+5. **Publish on `db`:** `sudo latchet expose add 5432`.
 6. **Verify from `app`:**
 
    ```sh
@@ -115,5 +121,5 @@ Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
 
 - **Keep `wg0.conf` intact** during cutover; Latchet does not modify it.
 - **Service:** point the client back to the WireGuard IP.
-- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start the installed service again with `sudo systemctl start latchet` (Linux), `sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows).
+- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a system install again with `sudo systemctl start latchet` (Linux), `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator PowerShell). For `--user` installs, use `systemctl --user start latchet` (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS).
 - **Restore `wg0` if stopped:** `sudo wg-quick up wg0` and check `wg show` before running `sudo latchet down`.

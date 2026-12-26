@@ -5,14 +5,16 @@ Pointing an app at a new address reconnects it, so keep Tailscale up until each
 service checks out.
 
 The default install is a system service, so Linux and macOS commands need `sudo`
-(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (the
-account that ran the installer uses a normal PowerShell).
+(`sudo latchet status`). Omit `sudo` for `--user` installs or on Windows (a
+normal PowerShell works for routine commands under the account that ran the
+installer, while `latchet login` and restarting the service after `latchet down`
+need an Administrator PowerShell).
 
 ## Mapping
 
 | Tailscale | Latchet | Notes |
 |---|---|---|
-| `tailscale login` | `sudo latchet login` | Browser sign-in for `https://app.latchet.dev`; `--no-browser` over SSH. |
+| `tailscale login` | `sudo latchet login` | Prints a browser sign-in link and code for `https://app.latchet.dev` (Administrator PowerShell on Windows). |
 | `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` + [installer](install.md#unattended-installs-with-a-join-key) | One node per key by default (`--reusable` to share). `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. |
 | `tailscale status` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
 | `tailscale ping <peer>` | `sudo latchet ping <node>` | Shows `direct` or `relay:<id>` and RTT. |
@@ -21,7 +23,6 @@ account that ran the installer uses a normal PowerShell).
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + `routes` | Needs both the router role and an approved policy route. |
 | Exit node | `sudo latchet set router on` + `0.0.0.0/0` route, then `sudo latchet set exit-node on` | IPv4 only, on Linux and macOS. |
 | `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; see [Rollback](#rollback) to restart the service. |
-| `tailscale netcheck` | `sudo latchet doctor` | Add `--connect <node>:<port>` to test a peer port. |
 | MagicDNS | Private DNS names (`<node>.<suffix>`, **Names**) | No shared IPv4; TUN maps names to a host-local block. See [Give a service a name](../reference/recipe-split-domain.md). |
 | `tsnet` | [Latchet SDKs](../reference/install-sdk.md) | Rust, Go, Python, Node.js, Kotlin, Swift. |
 | Tailscale SSH | No equivalent | Tailscale SSH signs users in by identity. `sudo latchet expose add 22` forwards SSH, but normal SSH keys or certificates still apply. |
@@ -30,15 +31,19 @@ Full CLI options: [Command line reference](../reference/cli.md).
 
 ## What to know first
 
-- **A new network starts open.** Panel and `latchet-server init` networks start
-  with one allow-all rule (`*` to `*` on `*`). Replace it before publishing a
-  port.
+- **The first network starts open.** The first network created in the panel, and
+  a network created with `latchet-server init`, start with one allow-all rule
+  (`*` to `*` on `*`). Replace it before publishing a port.
 - **No users or groups in policy.** Like Tailscale, Latchet is default-deny, has
   no deny rules, and supports policy tests. Selectors are only `*`, `tag:<name>`,
   and `node:<name>`, and access requires both a rule and `latchet expose add`.
-- **Published services see `127.0.0.1`.** This affects `pg_hba.conf`, address
-  allowlists, and logs. Pass `--proxy-protocol` to `latchet expose add` where
-  supported ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
+- **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`
+  forwards to `127.0.0.1:<port>` unless `--target <host:port>` is given, so a
+  service bound only to its Tailscale address is not reachable until it also
+  listens on `127.0.0.1` or you pass `--target`. Incoming connections arrive from
+  `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
+  `--proxy-protocol` where supported
+  ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
 - **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
   open connections back into Latchet.
 - **Exit nodes carry IPv4 only, on Linux and macOS.**
@@ -54,7 +59,6 @@ Map Tailscale users, groups, and tags to `node:`, `tag:`, or `*`, keep
 ```json
 {
   "rules": [{"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]}],
-  "routes": [{"name": "corp-db", "via": "node:router1", "targets": ["10.20.0.0/24"], "ports": ["tcp:5432"], "src": ["node:web"]}],
   "tests": [
     {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
     {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
@@ -63,10 +67,12 @@ Map Tailscale users, groups, and tags to `node:`, `tag:`, or `*`, keep
 }
 ```
 
-Check a draft locally with `sudo latchet policy draft-check latchet-policy.json`
-— it sees only what this node can see, so submit in **Access** (or
-`latchet-server admin policy propose`) for a network-wide check. To inspect the
-**policy in force** (not a draft), run
+If you also migrate subnet routes, add a `"routes"` entry naming an installed
+router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
+draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
+sees only what this node can see, so submit in **Access** (or
+`latchet-server --data /var/lib/latchet admin policy propose`) for a
+network-wide check. To inspect the **policy in force** (not a draft), run
 `sudo latchet policy explain self api tcp:8000`. See the
 [Policy guide](../reference/policy-guide.md).
 
@@ -82,8 +88,8 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
   time, or test with `sudo latchet forward add --via` or `sudo latchet proxy`.
 - To skip TUN: `--no-tun` (still a system install) or `--user --local-proxy`
   (without root). Windows uses the PowerShell installer:
-  `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))` (add
-  `-User -LocalProxy` without Administrator rights).
+  `& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -NoTun`
+  (or `-User -LocalProxy` without Administrator rights).
 
 ## Cutover
 
@@ -94,14 +100,14 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
    curl -fsSL https://get.latchet.dev | sh -s -- --name web   # client host
    ```
 
-   Confirm each sign-in link and code in a browser (`https://app.latchet.dev`),
-   or export a separate `LATCHET_JOIN` key per host first (or a `--reusable`
-   key).
+   Confirm each sign-in link and code in a browser (`https://app.latchet.dev`).
+   For unattended installs or a self-hosted server, export a separate
+   `LATCHET_JOIN` key per host first (or use a `--reusable` key).
 
 2. **Verify both nodes:** `sudo latchet status` and `sudo latchet doctor`.
-3. **Replace the open starting policy** in **Access** (or `latchet-server admin policy propose` and `apply`) before publishing ports.
+3. **Replace the open starting policy** (if present) in **Access** (or `latchet-server --data /var/lib/latchet admin policy propose` and `apply`) before publishing ports.
 4. **Publish the port on `api`:** `sudo latchet expose add 8000`.
-5. **Test from `web`:** `sudo latchet ping api` and `sudo latchet doctor --connect api:8000` (for routed targets, `sudo latchet routes` or `sudo latchet forward add 15432 --via router1 10.20.0.5:5432`).
+5. **Test from `web`:** `sudo latchet ping api` and `sudo latchet doctor --connect api:8000`.
 6. **Point the app** at the Latchet private DNS name (or local forward / SDK), then repeat service by service.
 
 ## Rollback
@@ -109,10 +115,12 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
 - **Service:** switch the client back to Tailscale and run `sudo latchet expose del <port>` if needed.
 - **Exit node:** `sudo latchet set exit-node off`.
 - **Pause and restart Latchet:** `sudo latchet down` stops the daemon while
-  keeping state. Start the installed service again with
+  keeping state. Start a system install again with
   `sudo systemctl start latchet` (Linux),
-  `sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist`
-  (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows).
+  `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or
+  `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator
+  PowerShell). For `--user` installs, use `systemctl --user start latchet`
+  (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS).
 - **Retire Tailscale:** once `sudo latchet doctor` passes, run `tailscale down`
   or `tailscale logout`. Latchet keeps its chosen local block after `tailscale0`
   is removed.

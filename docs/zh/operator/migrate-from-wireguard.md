@@ -1,9 +1,9 @@
-<!-- source-sha256: 2c629907f5331c15d0ba149a70020ebc180bbf6564742fdf61d7705b0c3e80c1 -->
+<!-- source-sha256: cc8586e2bcfaa0ae6ae3a67e5eae0c1cd54410d8ad6a446d9a5edace311154fb -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
 
-默认安装会配置系统服务，因此 Linux 和 macOS 上的命令需要加 `sudo`（例如 `sudo latchet status`）。使用 `--user` 安装，或在 Windows 上用执行安装器的账号打开普通 PowerShell 时，不需要加 `sudo`。
+默认安装会配置系统服务，因此 Linux 和 macOS 上的命令需要加 `sudo`（例如 `sudo latchet status`）。使用 `--user` 安装或 Windows 上不需要加 `sudo`（在 Windows 上，执行安装器的账号可用普通 PowerShell 运行常规命令，但 `latchet login` 和 `latchet down` 后重新启动服务需要管理员 PowerShell）。
 
 ## 对照表
 
@@ -23,9 +23,9 @@
 
 ## 迁移前需要了解的差异
 
-- **新网络默认全放行。** 面板或 `latchet-server init` 创建的新网络带有一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口）。发布端口前请先替换为最小权限策略。
+- **首个网络默认全放行。** 面板中创建的第一个网络，以及用 `latchet-server init` 初始化的网络，默认带有一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口）。发布端口前请先替换为最小权限策略。
 - **策略选择器只有 `*`、`tag:` 和 `node:`。** 没有用户或分组。
-- **已发布服务看到的来源地址是 `127.0.0.1`。** 这会影响 `pg_hba.conf`、IP 白名单和访问日志。如果服务支持 PROXY protocol v2，在 `latchet expose add` 时加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
+- **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping，不支持 site-to-site。** 路由节点后面的机器无法主动向 Latchet 网络内发起连接。
 - **出口节点仅承载 IPv4，仅支持 Linux 和 macOS。**
 - **自建服务端需要开放 TCP 7300 和 UDP/TCP 7301。**
@@ -37,7 +37,6 @@
 ```json
 {
   "rules": [{"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}],
-  "routes": [{"name": "vpc-internal", "via": "node:gw1", "targets": ["10.20.0.0/24"], "ports": ["tcp:5432"], "src": ["tag:app"]}],
   "tests": [
     {"src": "tag:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
     {"src": "tag:app", "dst": "node:db", "port": "tcp:22", "expect": "deny"}
@@ -46,12 +45,12 @@
 }
 ```
 
-运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **Access** 提交提案（或运行 `latchet-server admin policy propose`）。查看**当前生效策略**（而非草案）请运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)与[部署路由节点](../reference/recipe-router.md)。
+如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **Access** 提交提案（或运行 `latchet-server --data /var/lib/latchet admin policy propose`）。查看**当前生效策略**（而非草案）请运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)。
 
 ## 安装方式
 
 - **Linux / macOS 系统安装（TUN）：** `curl -fsSL https://get.latchet.dev | sh`（加 `--no-tun` 为不启用 TUN 的系统安装）。
-- **Windows（PowerShell）：** `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))`（无需管理员权限时加 `-User -LocalProxy`）。
+- **Windows（PowerShell）：** `& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))`（加 `-NoTun` 跳过 TUN，无需管理员权限时加 `-User -LocalProxy`）。
 - **Linux / macOS 无 root 安装：** `curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy`（或 `--user` 配合 `latchet forward add`）。只加 `--no-tun` 仍是系统安装，无 root 需要 `--user`。
 - **嵌入应用进程：** 接入 [Latchet SDK](../reference/install-sdk.md)（Rust、Go、Python、Node.js、Kotlin、Swift）。
 
@@ -75,8 +74,8 @@
    unset LATCHET_JOIN
    ```
 
-4. **发布端口前先替换默认全放行策略：** 在面板 **Access**（或 `latchet-server admin policy propose` 与 `apply`）批准最小权限策略。
-5. **在 `db` 上发布端口：** `sudo latchet expose add 5432`（若同时路由私网子网，再运行 `sudo latchet set router on`）。
+4. **发布端口前先替换默认全放行策略（如存在）：** 在面板 **Access**（或 `latchet-server --data /var/lib/latchet admin policy propose` 与 `apply`）批准最小权限策略。
+5. **在 `db` 上发布端口：** `sudo latchet expose add 5432`。
 6. **在 `app` 上验证：**
 
    ```sh
@@ -93,5 +92,5 @@
 
 - **切换期间保留 `wg0.conf`，** Latchet 不会改动 WireGuard 接口或配置文件。
 - **单个服务：** 把客户端改回原来的 WireGuard IP。
-- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动已安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist`，Windows 运行 `Start-ScheduledTask -TaskName Latchet`。
+- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动系统安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl kickstart system/com.latchet.daemon`，Windows 在管理员 PowerShell 中运行 `Start-ScheduledTask -TaskName Latchet`。使用 `--user` 安装时：Linux 运行 `systemctl --user start latchet`，macOS 运行 `launchctl kickstart gui/$(id -u)/com.latchet.agent`。
 - **如果已停掉 `wg0`：** 运行 `sudo wg-quick up wg0` 并用 `wg show` 确认恢复，再执行 `sudo latchet down`。
