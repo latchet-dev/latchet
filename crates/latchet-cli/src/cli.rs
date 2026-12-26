@@ -402,7 +402,20 @@ pub enum Command {
     /// Print the Latchet version and build commit.
     Version,
     /// List the peers this node can see.
-    Peers,
+    Peers {
+        /// Show full diagnostics for each peer (key, addresses, tags, path, key exchange, and allowed ports).
+        #[arg(long)]
+        detail: bool,
+        /// Only show peers that are online and not paused.
+        #[arg(long)]
+        online: bool,
+        /// Only show peers carrying this tag (repeatable; peer must carry all specified tags).
+        #[arg(long = "tag", value_name = "TAG")]
+        tag: Vec<String>,
+        /// Only show peers whose name, overlay IPv6, or TUN address contains this text (case-insensitive).
+        #[arg(long, value_name = "TEXT")]
+        filter: Option<String>,
+    },
     /// Show published ports of this node and of its peers.
     Services,
     /// Publish ports of this node to the network: add, del, or list them.
@@ -1607,10 +1620,23 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Peers => {
+        Command::Peers {
+            detail,
+            online,
+            tag,
+            filter,
+        } => {
             let peers: Vec<PeerView> =
                 protocol::call_typed_once(&state_dir, Method::Peers, json!({})).await?;
-            print_peers(json, &peers);
+            let peer_filter = PeerFilter {
+                online,
+                tags: tag,
+                filter,
+            };
+            let visible = filter_peers(&peers, &peer_filter);
+            let excluded_by_filter =
+                peer_filter.is_active() && !peers.is_empty() && visible.is_empty();
+            print_peers(json, detail, excluded_by_filter, &visible);
             Ok(ExitCode::SUCCESS)
         }
         Command::Services => {
@@ -4153,14 +4179,146 @@ fn control_text(control: &ControlView) -> String {
     }
 }
 
-fn print_peers(json: bool, peers: &[PeerView]) {
-    if json {
-        print_json(&json!({ "peers": peers }));
-        return;
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PeerFilter {
+    online: bool,
+    tags: Vec<String>,
+    filter: Option<String>,
+}
+
+impl PeerFilter {
+    fn is_active(&self) -> bool {
+        self.online || !self.tags.is_empty() || self.filter.is_some()
     }
+
+    fn matches(&self, peer: &PeerView) -> bool {
+        if self.online && (!peer.online || peer.paused) {
+            return false;
+        }
+        if !self
+            .tags
+            .iter()
+            .all(|wanted| peer.tags.iter().any(|tag| tag == wanted))
+        {
+            return false;
+        }
+        if let Some(needle) = &self.filter {
+            let needle = needle.to_lowercase();
+            let matches_name = peer.name.to_lowercase().contains(&needle);
+            let matches_ip6 = peer.ip6.to_lowercase().contains(&needle);
+            let matches_tun = peer
+                .tun_addr
+                .as_deref()
+                .is_some_and(|addr| addr.to_lowercase().contains(&needle));
+            if !matches_name && !matches_ip6 && !matches_tun {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn filter_peers(peers: &[PeerView], filter: &PeerFilter) -> Vec<PeerView> {
+    peers
+        .iter()
+        .filter(|peer| filter.matches(peer))
+        .cloned()
+        .collect()
+}
+
+fn format_list_or_dash(items: &[String]) -> String {
+    if items.is_empty() {
+        String::from("-")
+    } else {
+        items.join(", ")
+    }
+}
+
+fn peers_lines(peers: &[PeerView], detail: bool, excluded_by_filter: bool) -> Vec<String> {
     if peers.is_empty() {
-        println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
-        return;
+        if excluded_by_filter {
+            return vec![String::from("no peers match the given filters")];
+        }
+        return vec![String::from(
+            "no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)",
+        )];
+    }
+    if detail {
+        let mut lines = Vec::new();
+        for (index, peer) in peers.iter().enumerate() {
+            if index > 0 {
+                lines.push(String::new());
+            }
+            if peer.shared {
+                lines.push(format!("{}  (from another network)", peer.name));
+            } else {
+                lines.push(peer.name.clone());
+            }
+            lines.push(format!("  {:<11}{}", "key", peer.key));
+            lines.push(format!("  {:<11}{}", "ip6", peer.ip6));
+            if let Some(tun_addr) = &peer.tun_addr {
+                lines.push(format!("  {:<11}{}", "tun_addr", tun_addr));
+            }
+            lines.push(format!(
+                "  {:<11}{}",
+                "tags",
+                format_list_or_dash(&peer.tags)
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "shared",
+                if peer.shared { "yes" } else { "no" }
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "online",
+                if peer.online { "yes" } else { "no" }
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "paused",
+                if peer.paused { "yes" } else { "no" }
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "path",
+                peer.path.as_deref().unwrap_or("-")
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "rtt",
+                peer.rtt_ms
+                    .map(|rtt| format!("{rtt}ms"))
+                    .unwrap_or_else(|| String::from("-"))
+            ));
+            if let Some(reason) = &peer.fallback_reason {
+                lines.push(format!("  {:<11}{}", "fallback", reason));
+            }
+            if let Some(kx) = &peer.kx {
+                lines.push(format!("  {:<11}{}", "kx", kx));
+            }
+            lines.push(format!(
+                "  {:<11}{}",
+                "allow_in",
+                format_list_or_dash(&peer.allow_in)
+            ));
+            lines.push(format!(
+                "  {:<11}{}",
+                "allow_out",
+                format_list_or_dash(&peer.allow_out)
+            ));
+            let services = if peer.services.is_empty() {
+                String::from("-")
+            } else {
+                peer.services
+                    .iter()
+                    .map(ServiceView::text)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            lines.push(format!("  {:<11}{}", "services", services));
+        }
+        return lines;
     }
     let name_width = peers
         .iter()
@@ -4168,10 +4326,11 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         .max()
         .unwrap_or(4)
         .max(4);
-    println!(
+    let mut lines = Vec::with_capacity(peers.len() + 1);
+    lines.push(format!(
         "{:<name_width$}  {:<8}  {:<12}  {:>4}  PORTS",
         "NAME", "ONLINE", "PATH", "RTT"
-    );
+    ));
     for peer in peers {
         let ports = if peer.services.is_empty() {
             String::from("-")
@@ -4182,7 +4341,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        println!(
+        lines.push(format!(
             "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}{}",
             peer.name,
             if peer.paused {
@@ -4202,7 +4361,18 @@ fn print_peers(json: bool, peers: &[PeerView]) {
             } else {
                 ""
             }
-        );
+        ));
+    }
+    lines
+}
+
+fn print_peers(json: bool, detail: bool, excluded_by_filter: bool, peers: &[PeerView]) {
+    if json {
+        print_json(&json!({ "peers": peers }));
+        return;
+    }
+    for line in peers_lines(peers, detail, excluded_by_filter) {
+        println!("{line}");
     }
 }
 
@@ -6521,5 +6691,244 @@ mod tests {
         })
         .await;
         assert_eq!((out, fired), (3, 1));
+    }
+
+    fn sample_peer(name: &str) -> PeerView {
+        PeerView {
+            key: format!("key-{name}"),
+            name: name.to_owned(),
+            ip6: String::from("fd66:7ced:345f:79e4:ca67:f502:90aa:a342"),
+            tun_addr: Some(String::from("100.127.86.240")),
+            tags: vec![String::from("prod"), String::from("db")],
+            shared: false,
+            online: true,
+            paused: false,
+            path: Some(String::from("direct")),
+            rtt_ms: Some(3),
+            fallback_reason: None,
+            kx: Some(String::from("X25519MLKEM768")),
+            allow_in: vec![String::from("tcp:8080")],
+            allow_out: vec![String::from("tcp:5432")],
+            services: vec![ServiceView {
+                proto: String::from("tcp"),
+                port: 5432,
+            }],
+        }
+    }
+
+    #[test]
+    fn peers_flag_parsing_supports_detail_and_filters() {
+        let default_cli = Cli::try_parse_from(["latchet", "peers"]).expect("default peers");
+        match default_cli.command {
+            Command::Peers {
+                detail,
+                online,
+                tag,
+                filter,
+            } => {
+                assert!(!detail);
+                assert!(!online);
+                assert!(tag.is_empty());
+                assert!(filter.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let filtered_cli = Cli::try_parse_from([
+            "latchet", "peers", "--detail", "--online", "--tag", "prod", "--tag", "db", "--filter",
+            "100.127", "--json",
+        ])
+        .expect("peers with flags");
+        assert!(filtered_cli.json);
+        match filtered_cli.command {
+            Command::Peers {
+                detail,
+                online,
+                tag,
+                filter,
+            } => {
+                assert!(detail);
+                assert!(online);
+                assert_eq!(tag, vec![String::from("prod"), String::from("db")]);
+                assert_eq!(filter.as_deref(), Some("100.127"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn filter_peers_handles_online_paused_tags_and_text_filter() {
+        let active_db = sample_peer("db-Primary");
+
+        let mut paused_db = sample_peer("db-paused");
+        paused_db.online = true;
+        paused_db.paused = true;
+
+        let mut offline_api = sample_peer("api-edge");
+        offline_api.online = false;
+        offline_api.ip6 = String::from("fd66:7ced:345f::beef");
+        offline_api.tun_addr = Some(String::from("100.127.0.99"));
+        offline_api.tags = vec![String::from("prod"), String::from("web")];
+
+        let mut no_tun_worker = sample_peer("worker-1");
+        no_tun_worker.tun_addr = None;
+        no_tun_worker.ip6 = String::from("fd66:7ced:345f::cafe");
+        no_tun_worker.tags = vec![String::from("batch")];
+
+        let peers = vec![active_db, paused_db, offline_api, no_tun_worker];
+
+        // --online excludes offline and paused peers.
+        let online_only = filter_peers(
+            &peers,
+            &PeerFilter {
+                online: true,
+                ..Default::default()
+            },
+        );
+        let online_names: Vec<&str> = online_only.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(online_names, vec!["db-Primary", "worker-1"]);
+
+        // Single and repeatable --tag require all requested tags.
+        let prod_only = filter_peers(
+            &peers,
+            &PeerFilter {
+                tags: vec![String::from("prod")],
+                ..Default::default()
+            },
+        );
+        assert_eq!(prod_only.len(), 3);
+
+        let prod_web = filter_peers(
+            &peers,
+            &PeerFilter {
+                tags: vec![String::from("prod"), String::from("web")],
+                ..Default::default()
+            },
+        );
+        assert_eq!(prod_web.len(), 1);
+        assert_eq!(prod_web[0].name, "api-edge");
+
+        // --filter matches name, ip6, and tun_addr case-insensitively.
+        let by_name = filter_peers(
+            &peers,
+            &PeerFilter {
+                filter: Some(String::from("PRIMARY")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].name, "db-Primary");
+
+        let by_ip6 = filter_peers(
+            &peers,
+            &PeerFilter {
+                filter: Some(String::from("CAFE")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_ip6.len(), 1);
+        assert_eq!(by_ip6[0].name, "worker-1");
+
+        let by_tun = filter_peers(
+            &peers,
+            &PeerFilter {
+                filter: Some(String::from("100.127.0.99")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_tun.len(), 1);
+        assert_eq!(by_tun[0].name, "api-edge");
+
+        // Combined filters narrow together.
+        let combined = filter_peers(
+            &peers,
+            &PeerFilter {
+                online: true,
+                tags: vec![String::from("prod"), String::from("db")],
+                filter: Some(String::from("db-")),
+            },
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].name, "db-Primary");
+    }
+
+    #[test]
+    fn peers_lines_renders_summary_detail_and_empty_messages() {
+        assert_eq!(
+            peers_lines(&[], false, false),
+            vec![
+                "no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)"
+            ]
+        );
+        assert_eq!(
+            peers_lines(&[], false, true),
+            vec!["no peers match the given filters"]
+        );
+        assert_eq!(
+            peers_lines(&[], true, true),
+            vec!["no peers match the given filters"]
+        );
+
+        let full = sample_peer("db");
+        let summary = peers_lines(std::slice::from_ref(&full), false, false);
+        assert_eq!(
+            summary,
+            vec![
+                "NAME  ONLINE    PATH           RTT  PORTS",
+                "db    yes       direct         3ms  tcp:5432",
+            ]
+        );
+
+        let mut minimal = sample_peer("edge");
+        minimal.tun_addr = None;
+        minimal.tags.clear();
+        minimal.shared = true;
+        minimal.online = true;
+        minimal.paused = true;
+        minimal.path = None;
+        minimal.rtt_ms = None;
+        minimal.fallback_reason = None;
+        minimal.kx = None;
+        minimal.allow_in.clear();
+        minimal.allow_out.clear();
+        minimal.services.clear();
+
+        let mut relayed = full;
+        relayed.fallback_reason = Some(String::from("symmetric NAT"));
+
+        let detail = peers_lines(&[relayed, minimal], true, false);
+        assert_eq!(
+            detail,
+            vec![
+                "db",
+                "  key        key-db",
+                "  ip6        fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
+                "  tun_addr   100.127.86.240",
+                "  tags       prod, db",
+                "  shared     no",
+                "  online     yes",
+                "  paused     no",
+                "  path       direct",
+                "  rtt        3ms",
+                "  fallback   symmetric NAT",
+                "  kx         X25519MLKEM768",
+                "  allow_in   tcp:8080",
+                "  allow_out  tcp:5432",
+                "  services   tcp:5432",
+                "",
+                "edge  (from another network)",
+                "  key        key-edge",
+                "  ip6        fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
+                "  tags       -",
+                "  shared     yes",
+                "  online     yes",
+                "  paused     yes",
+                "  path       -",
+                "  rtt        -",
+                "  allow_in   -",
+                "  allow_out  -",
+                "  services   -",
+            ]
+        );
     }
 }

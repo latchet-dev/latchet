@@ -1265,6 +1265,7 @@ latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is hea
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
 latchet version --json                              # print version and commit (same as --version --json)
 latchet peers --json --state-dir /tmp/state-api
+latchet peers --detail --online --tag prod --filter db --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
@@ -1417,6 +1418,17 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   }
 }
 ```
+
+`latchet peers` prints a five-column summary table (`NAME`, `ONLINE`, `PATH`,
+`RTT`, `PORTS`). Pass `--detail` for a per-peer diagnostic block showing the
+peer's key, overlay IPv6 address, TUN address, tags, shared status, online and
+paused state, path, RTT, relay fallback reason, key exchange group, allowed
+inbound and outbound ports, and published services (absent optional fields are
+omitted). Narrow the output client-side with `--online` (online peers that are
+not paused), repeatable `--tag <tag>` (peers carrying all specified tags), and
+`--filter <text>` (case-insensitive substring match against name, overlay IPv6,
+or TUN address). Combining `--json` with any filter flag returns the filtered
+list in the same `{"peers": [...]}` envelope.
 
 Output of `latchet peers --json`, one peer shown:
 
