@@ -4950,47 +4950,7 @@ fn format_report(report: &doctor::Report) -> String {
             }
         }
     }
-    if let Some(profile) = &report.network_profile {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Network profile:");
-        let _ = writeln!(
-            out,
-            "  UDP: {}",
-            if profile.udp_reachable {
-                "reachable"
-            } else {
-                "unreachable"
-            }
-        );
-        let _ = writeln!(
-            out,
-            "  IPv4: {}",
-            if profile.ipv4_reachable {
-                "reachable"
-            } else {
-                "unreachable"
-            }
-        );
-        let _ = writeln!(
-            out,
-            "  IPv6: {}",
-            if profile.ipv6_reachable {
-                "reachable"
-            } else {
-                "unreachable"
-            }
-        );
-        let mapping = match profile.mapping_varies_by_dest_ip {
-            Some(true) => "yes",
-            Some(false) => "no",
-            None => "unknown",
-        };
-        let _ = writeln!(out, "  Mapping varies by dest IP: {mapping}");
-        let nearest = profile.nearest_relay.as_deref().unwrap_or("none");
-        let _ = writeln!(out, "  Nearest relay: {nearest}");
-    }
     if !report.relays.is_empty() {
-        let _ = writeln!(out);
         let _ = writeln!(out, "Relays:");
         let id_width = report
             .relays
@@ -5001,23 +4961,13 @@ fn format_report(report: &doctor::Report) -> String {
             .max(8);
         for relay in &report.relays {
             if relay.reachable {
-                let transport = relay.transport.as_deref().unwrap_or("ok");
                 let rtt = relay
                     .rtt_ms
                     .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| String::from("-"));
-                if relay.nearest {
-                    let _ = writeln!(
-                        out,
-                        "  {:<id_width$} {transport:<4} {rtt}  (nearest)",
-                        relay.id
-                    );
-                } else {
-                    let _ = writeln!(out, "  {:<id_width$} {transport:<4} {rtt}", relay.id);
-                }
+                let _ = writeln!(out, "  {:<id_width$} reachable    {rtt}", relay.id);
             } else {
-                let reason = relay.error.as_deref().unwrap_or("unreachable");
-                let _ = writeln!(out, "  {:<id_width$} fail {reason}", relay.id);
+                let _ = writeln!(out, "  {:<id_width$} unreachable", relay.id);
             }
         }
     }
@@ -6606,52 +6556,28 @@ mod tests {
     }
 
     #[test]
-    fn format_report_renders_network_profile_and_relay_table() {
+    fn format_report_renders_relay_list() {
         let report = doctor::Report {
             ok: true,
             mode: String::from("daemon"),
             temporary_node: false,
             notice: None,
             access: None,
-            network_profile: Some(doctor::NetworkProfile {
-                udp_reachable: true,
-                ipv4_reachable: true,
-                ipv6_reachable: false,
-                nearest_relay: Some(String::from("us-east")),
-                mapping_varies_by_dest_ip: Some(true),
-            }),
             relays: vec![
                 doctor::RelayProbeResult {
                     id: String::from("us-east"),
                     reachable: true,
-                    transport: Some(String::from("udp")),
                     rtt_ms: Some(12),
-                    nearest: true,
-                    error: None,
                 },
                 doctor::RelayProbeResult {
                     id: String::from("eu-west"),
                     reachable: true,
-                    transport: Some(String::from("udp")),
                     rtt_ms: Some(84),
-                    nearest: false,
-                    error: None,
-                },
-                doctor::RelayProbeResult {
-                    id: String::from("ap-south"),
-                    reachable: true,
-                    transport: Some(String::from("tcp")),
-                    rtt_ms: Some(142),
-                    nearest: false,
-                    error: None,
                 },
                 doctor::RelayProbeResult {
                     id: String::from("sa-east"),
                     reachable: false,
-                    transport: None,
                     rtt_ms: None,
-                    nearest: false,
-                    error: Some(String::from("udp 198.51.100.4:7301: no answer in time")),
                 },
             ],
             checks: vec![doctor::Check::ok(
@@ -6659,28 +6585,11 @@ mod tests {
                 String::from("Relay us-east answered over UDP in 12 ms."),
             )],
         };
-
         let text = format_report(&report);
-        assert!(text.contains("Network profile:\n"), "{text}");
-        assert!(text.contains("  UDP: reachable\n"), "{text}");
-        assert!(text.contains("  IPv4: reachable\n"), "{text}");
-        assert!(text.contains("  IPv6: unreachable\n"), "{text}");
-        assert!(
-            text.contains("  Mapping varies by dest IP: yes\n"),
-            "{text}"
-        );
-        assert!(text.contains("  Nearest relay: us-east\n"), "{text}");
         assert!(text.contains("Relays:\n"), "{text}");
-        assert!(
-            text.contains("  us-east  udp  12 ms  (nearest)\n"),
-            "{text}"
-        );
-        assert!(text.contains("  eu-west  udp  84 ms\n"), "{text}");
-        assert!(text.contains("  ap-south tcp  142 ms\n"), "{text}");
-        assert!(
-            text.contains("  sa-east  fail udp 198.51.100.4:7301: no answer in time\n"),
-            "{text}"
-        );
+        assert!(text.contains("  us-east  reachable    12 ms\n"), "{text}");
+        assert!(text.contains("  eu-west  reachable    84 ms\n"), "{text}");
+        assert!(text.contains("  sa-east  unreachable\n"), "{text}");
         assert!(text.contains("Summary: 1 ok, 0 warn, 0 fail.\n"), "{text}");
     }
 }
