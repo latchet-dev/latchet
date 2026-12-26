@@ -68,6 +68,7 @@ zeroize = { version = "1", features = ["derive"] }
 
 # Command line and logging for binaries.
 clap = { version = "4", default-features = false, features = ["derive", "env", "std", "help", "usage", "error-context"] }
+clap_complete = "4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 # TUN mode. The userspace stack is device independent; the TUN device crate is

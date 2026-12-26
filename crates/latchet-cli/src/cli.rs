@@ -95,6 +95,31 @@ pub enum Switch {
     Off,
 }
 
+/// Target shell for `latchet completion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompletionShell {
+    /// Bourne Again SHell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive SHell.
+    Fish,
+    /// PowerShell.
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+impl CompletionShell {
+    fn into_clap_shell(self) -> clap_complete::Shell {
+        match self {
+            Self::Bash => clap_complete::Shell::Bash,
+            Self::Zsh => clap_complete::Shell::Zsh,
+            Self::Fish => clap_complete::Shell::Fish,
+            Self::PowerShell => clap_complete::Shell::PowerShell,
+        }
+    }
+}
+
 /// Whether the daemon offers to host peer relays (`--relay=on|off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RelayMode {
@@ -401,6 +426,12 @@ pub enum Command {
     },
     /// Print the Latchet version and build commit.
     Version,
+    /// Print shell completion script for bash, zsh, fish, or PowerShell.
+    Completion {
+        /// Target shell.
+        #[arg(value_enum, value_name = "SHELL")]
+        shell: CompletionShell,
+    },
     /// List the peers this node can see.
     Peers,
     /// Show published ports of this node and of its peers.
@@ -874,6 +905,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "admin",
             "update",
             "uninstall",
+            "completion",
             "version",
         ],
     ),
@@ -957,6 +989,11 @@ pub(crate) fn cli_command() -> clap::Command {
         .mut_subcommand("doctor", |sub| sub.arg(visible_join))
 }
 
+fn write_completion(shell: CompletionShell, out: &mut impl std::io::Write) {
+    let mut cmd = cli_command();
+    clap_complete::generate(shell.into_clap_shell(), &mut cmd, naming::BINARY_NAME, out);
+}
+
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
     exit_on_panic();
@@ -999,6 +1036,10 @@ pub fn main() -> ExitCode {
         } else {
             println!("latchet {}", naming::VERSION_WITH_COMMIT);
         }
+        return ExitCode::SUCCESS;
+    }
+    if let Command::Completion { shell } = cli.command {
+        write_completion(shell, &mut std::io::stdout());
         return ExitCode::SUCCESS;
     }
     init_logging();
@@ -1545,7 +1586,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
     match cli.command {
-        Command::Up { .. } | Command::Version => unreachable!("handled above"),
+        Command::Up { .. } | Command::Version | Command::Completion { .. } => {
+            unreachable!("handled above")
+        }
         Command::Login {
             server,
             no_browser,
@@ -6322,7 +6365,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 24);
+        assert_eq!(registered.len(), 25);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -6521,5 +6564,70 @@ mod tests {
         })
         .await;
         assert_eq!((out, fired), (3, 1));
+    }
+
+    #[test]
+    fn completion_subcommand_parses_supported_shells_only() {
+        for (arg, expected) in [
+            ("bash", CompletionShell::Bash),
+            ("zsh", CompletionShell::Zsh),
+            ("fish", CompletionShell::Fish),
+            ("powershell", CompletionShell::PowerShell),
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(["latchet", "completion", arg])
+                .unwrap_or_else(|err| panic!("completion {arg} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert!(
+                matches!(cli.command, Command::Completion { shell } if shell == expected),
+                "unexpected command for {arg}: {:?}",
+                cli.command
+            );
+        }
+
+        let err = cli_command()
+            .try_get_matches_from(["latchet", "completion", "elvish"])
+            .expect_err("elvish must not be accepted");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn completion_generates_non_empty_scripts_for_all_shells() {
+        for (shell, marker) in [
+            (CompletionShell::Bash, "_latchet()"),
+            (CompletionShell::Zsh, "#compdef latchet"),
+            (CompletionShell::Fish, "complete -c latchet"),
+            (CompletionShell::PowerShell, "Register-ArgumentCompleter"),
+        ] {
+            let mut buf = Vec::new();
+            write_completion(shell, &mut buf);
+            let script = String::from_utf8(buf)
+                .unwrap_or_else(|err| panic!("{shell:?} completion is not valid UTF-8: {err}"));
+            assert!(
+                !script.trim().is_empty(),
+                "{shell:?} completion script should not be empty"
+            );
+            assert!(
+                script.contains(naming::BINARY_NAME),
+                "{shell:?} completion script missing binary name"
+            );
+            assert!(
+                script.contains(marker),
+                "{shell:?} completion script missing expected marker {marker:?}"
+            );
+            assert!(
+                script.contains("completion") && script.contains("status") && script.contains("up"),
+                "{shell:?} completion script missing expected subcommands"
+            );
+            let join_flag = if shell == CompletionShell::Fish {
+                "-l join"
+            } else {
+                "--join"
+            };
+            assert!(
+                script.contains(join_flag),
+                "{shell:?} completion script should include {join_flag}"
+            );
+        }
     }
 }

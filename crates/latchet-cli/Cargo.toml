@@ -30,6 +30,7 @@ latchet-core = { version = "0.2.7", path = "../latchet-core", features = ["cross
 latchet-proto = { version = "0.2.7", path = "../latchet-proto", features = ["cross-org", "daemon"] }
 latchet-relay-core = { version = "0.2.7", path = "../latchet-relay-core" }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
