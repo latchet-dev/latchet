@@ -101,7 +101,7 @@ fn realistic_peer(index: usize) -> Peer {
         key: node_id(index),
         name: NodeName::parse(&format!("node-{:07}", index)).expect("test name is valid"),
         tags: vec![],
-        online: index % 2 == 0,
+        online: index.is_multiple_of(2),
         endpoints: Vec::new(),
         home_relay: None,
         services: vec![Service {

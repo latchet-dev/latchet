@@ -9,7 +9,7 @@ RUN GOBIN=/out go install github.com/zricethezav/gitleaks/v8@v8.24.3
 FROM rust:1-bookworm AS cargo-tools
 RUN cargo install --locked --root /out cargo-deny cargo-xwin
 
-FROM rust:1.89.0-bookworm
+FROM rust:1.91.0-bookworm
 COPY --from=node-tools /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-tools /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \

@@ -77,10 +77,8 @@ pub struct Config {
     pub mtu: usize,
     /// TCP receive buffer per connection.
     ///
-    /// Capped at 65535 bytes on purpose: smoltcp 0.12 turns on TCP window
-    /// scaling for larger buffers, and its receive-window accounting can then
-    /// panic on a full buffer. The window scaling fix is only in later smoltcp
-    /// releases, which need a newer toolchain than this project pins.
+    /// Capped at 65535 bytes to keep the advertised receive window within an
+    /// unscaled 16-bit TCP window (window scaling off).
     pub tcp_rx_bytes: usize,
     /// TCP transmit buffer per connection.
     pub tcp_tx_bytes: usize,
@@ -229,7 +227,7 @@ impl Config {
                 return Err(ConfigError::Mtu);
             }
         }
-        // 65535 keeps smoltcp's window scaling off; see the field docs.
+        // 65535 keeps TCP window scaling off; see the field docs.
         if !(1280..=65535).contains(&self.tcp_rx_bytes) {
             return Err(ConfigError::TcpRxBytes);
         }

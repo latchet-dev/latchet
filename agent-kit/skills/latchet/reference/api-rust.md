@@ -1,6 +1,6 @@
 # Rust SDK quick reference
 
-Crate: `latchet` (Apache-2.0), Rust 1.89 or newer. Install per [Installing an SDK](install-sdk.md).
+Crate: `latchet` (Apache-2.0), Rust 1.91 or newer. Install per [Installing an SDK](install-sdk.md).
 
 ## Join
 
