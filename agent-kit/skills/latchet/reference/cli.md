@@ -648,7 +648,10 @@ optional `decided_at`.
 ## Observe
 
 ```sh
-latchet ping api --json
+latchet ping api
+latchet ping api -c 5 --until-direct=false --interval 500ms --timeout 2s
+latchet ping api -c 0 --until-direct=false --json
+latchet ping api -c 1 --json
 latchet events --json
 latchet events --count 50 --json
 latchet events --follow
@@ -658,13 +661,21 @@ latchet doctor --report
 latchet doctor --report /tmp/latchet-diag.json
 ```
 
-`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
-this node itself fails with `invalid_argument`.
+`latchet ping <node>` sends up to 10 probes by default (`-c`/`--count 10`, or
+`0` for continuous probing until `Ctrl+C`), waits `1s` between probes
+(`--interval`), enforces a `5s` per-probe timeout (`--timeout`), and stops as
+soon as a probe reports a `direct` path (`--until-direct=true` by default; pass
+`--until-direct=false` to keep probing). When more than one probe runs in human
+output mode, `ping` prints a final summary with sent/received counts, packet
+loss, and min/avg/max RTT. It returns a non-zero exit code when peer resolution
+fails, the target is this node itself (`invalid_argument`), or every probe
+fails. `ping` of a node that is offline reports `peer_unreachable`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
 and `inbound` when the peer did.
 
-`latchet ping db --json`:
+`latchet ping db -c 1 --json` emits a single `PingView` JSON object (multi-probe
+runs with `--json` emit one compact JSON object per line as each probe finishes):
 
 ```json
 {"node": "<node-id>", "name": "db", "path": "relay:r1", "rtt_ms": 21, "elapsed_ms": 34}

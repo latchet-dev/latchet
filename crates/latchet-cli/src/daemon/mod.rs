@@ -356,6 +356,54 @@ fn ping_error(node: &str, offline: bool, error: ErrorObject) -> ErrorObject {
     error
 }
 
+/// Structured timeout error for a single ping probe that exceeded its limit.
+fn ping_timeout_error(node: &str, timeout: Duration) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("Ping to {node} timed out after {} ms.", timeout.as_millis()),
+    )
+    .with_hint("Increase --timeout or run latchet doctor to check connectivity.")
+}
+
+/// Runs one session ping probe, enforcing an optional per-probe timeout.
+async fn run_ping_probe(
+    node: &latchet_core::node::Node,
+    peer: latchet_proto::identity::NodeId,
+    target_name: &str,
+    timeout: Option<Duration>,
+) -> Result<u64, ErrorObject> {
+    let started = Instant::now();
+    let outcome = match timeout {
+        Some(limit) => match tokio::time::timeout(limit, node.ping(peer)).await {
+            Ok(result) => result,
+            Err(_) => {
+                let offline = node
+                    .status()
+                    .peers
+                    .iter()
+                    .find(|entry| entry.peer.key == peer)
+                    .is_some_and(|entry| !entry.online);
+                return Err(ping_error(
+                    target_name,
+                    offline,
+                    ping_timeout_error(target_name, limit),
+                ));
+            }
+        },
+        None => node.ping(peer).await,
+    };
+    if let Err(error) = outcome {
+        let offline = node
+            .status()
+            .peers
+            .iter()
+            .find(|entry| entry.peer.key == peer)
+            .is_some_and(|entry| !entry.online);
+        return Err(ping_error(target_name, offline, error));
+    }
+    Ok(started.elapsed().as_millis() as u64)
+}
+
 type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
 
 async fn run_session(
@@ -3169,6 +3217,13 @@ impl DaemonState {
     }
 
     async fn ping(&self, params: PingParams) -> Result<Value, ErrorObject> {
+        if params.timeout_ms == Some(0) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Ping timeout must be greater than zero.",
+            )
+            .with_hint("Pass a positive --timeout such as 500ms or 5s."));
+        }
         let target = Target::from(params.node.clone());
         // A peer that joined moments ago may not be in this node's map yet: the
         // map reaches the daemon through the push path, after the peer's own
@@ -3191,25 +3246,17 @@ impl DaemonState {
             )
             .with_hint("Ping another node. latchet peers lists them."));
         }
-        let started = Instant::now();
-        if let Err(error) = self.inner.node.ping(peer).await {
-            let offline = self
-                .inner
-                .node
-                .status()
-                .peers
-                .iter()
-                .find(|entry| entry.peer.key == peer)
-                .is_some_and(|entry| !entry.online);
-            return Err(ping_error(&params.node, offline, error));
-        }
-        // The first ping may have opened the connection; the second one tells
-        // how long a message takes there and back.
-        let connected_ms = started.elapsed().as_millis() as u64;
-        let started = Instant::now();
-        let elapsed_ms = match self.inner.node.ping(peer).await {
-            Ok(()) => started.elapsed().as_millis() as u64,
-            Err(_) => connected_ms,
+        let timeout = params.timeout_ms.map(Duration::from_millis);
+        let first_ms = run_ping_probe(&self.inner.node, peer, &params.node, timeout).await?;
+        let elapsed_ms = if params.single_probe {
+            first_ms
+        } else {
+            // Legacy one-shot callers do not loop: the first ping may have
+            // opened the connection, so a second probe measures the steady RTT.
+            match run_ping_probe(&self.inner.node, peer, &params.node, timeout).await {
+                Ok(ms) => ms,
+                Err(_) => first_ms,
+            }
         };
         let status = self.inner.node.status();
         let entry = status
@@ -3853,6 +3900,10 @@ fn forward_endpoint(
 #[serde(deny_unknown_fields)]
 struct PingParams {
     node: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    single_probe: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4460,5 +4511,34 @@ mod tests {
             ping_error("db", false, timeout.clone()).message,
             timeout.message
         );
+    }
+
+    #[test]
+    fn ping_params_defaults_and_timeout_error_shape() {
+        let minimal: PingParams =
+            serde_json::from_value(json!({ "node": "db" })).expect("minimal PingParams");
+        assert_eq!(minimal.node, "db");
+        assert_eq!(minimal.timeout_ms, None);
+        assert!(!minimal.single_probe);
+
+        let full: PingParams = serde_json::from_value(json!({
+            "node": "db",
+            "timeout_ms": 250,
+            "single_probe": true
+        }))
+        .expect("full PingParams");
+        assert_eq!(full.node, "db");
+        assert_eq!(full.timeout_ms, Some(250));
+        assert!(full.single_probe);
+
+        assert!(
+            serde_json::from_value::<PingParams>(json!({ "node": "db", "extra": 1 })).is_err(),
+            "unknown fields must be rejected"
+        );
+
+        let timeout = ping_timeout_error("db", Duration::from_millis(250));
+        assert_eq!(timeout.code, ErrorCode::Timeout);
+        assert!(timeout.message.contains("250 ms"), "{}", timeout.message);
+        assert!(timeout.hint.contains("--timeout"), "{}", timeout.hint);
     }
 }

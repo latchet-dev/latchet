@@ -187,15 +187,17 @@ mod tests {
     #[tokio::test]
     async fn a_request_in_another_version_is_refused_before_any_method_runs() {
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
-        for body in [
+        let newer = LOCAL_PROTOCOL_VERSION + 1;
+        let bodies = [
             // A newer command, with a member this daemon does not know.
-            br#"{"v":3,"id":5,"method":"status","params":{},"deadline_ms":100}"#.as_slice(),
+            format!(r#"{{"v":{newer},"id":5,"method":"status","params":{{}},"deadline_ms":100}}"#),
             // A newer command whose request this daemon could read.
-            br#"{"v":3,"id":5,"method":"down","params":{}}"#.as_slice(),
+            format!(r#"{{"v":{newer},"id":5,"method":"down","params":{{}}}}"#),
             // A command from before the version was stated.
-            br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
-        ] {
-            let response = respond(handler.clone(), body).await;
+            String::from(r#"{"id":5,"method":"down","params":{}}"#),
+        ];
+        for body in &bodies {
+            let response = respond(handler.clone(), body.as_bytes()).await;
             let error = response.error.expect("the request is refused");
             assert_eq!(error.code, ErrorCode::VersionUnsupported);
             assert!(error.message.starts_with("The latchet command"));
@@ -225,7 +227,8 @@ mod tests {
 
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
-        let response = respond(handler.clone(), br#"{"v":2,"nonsense":true}"#).await;
+        let malformed = format!(r#"{{"v":{LOCAL_PROTOCOL_VERSION},"nonsense":true}}"#);
+        let response = respond(handler.clone(), malformed.as_bytes()).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
