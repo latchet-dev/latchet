@@ -2106,15 +2106,15 @@ impl SessionLayer {
         self.inner.dial_tcp_via(router, target, port).await
     }
 
-    /// Open a TCP connection to an external target through exactly `router`,
-    /// without failing over to any standby router.
-    pub async fn dial_tcp_via_only(
+    /// Open a TCP connection to an external target through an explicit list of
+    /// routers in order, using `via_failover` when multiple routers are given.
+    pub async fn dial_tcp_via_routers(
         &self,
-        router: NodeId,
+        routers: &[NodeId],
         target: ViaTarget,
         port: u16,
     ) -> Result<TcpStream, SessionError> {
-        self.inner.dial_tcp_via_one(router, target, port).await
+        self.inner.dial_tcp_via_routers(routers, target, port).await
     }
 
     /// Open a TCP connection through whichever route of this node matches.
@@ -2139,15 +2139,17 @@ impl SessionLayer {
         self.inner.associate_udp_via(router, target, port).await
     }
 
-    /// Open a UDP association to an external target through exactly `router`,
-    /// without failing over to any standby router.
-    pub async fn associate_udp_via_only(
+    /// Open a UDP association to an external target through an explicit list of
+    /// routers in order, using `via_failover` when multiple routers are given.
+    pub async fn associate_udp_via_routers(
         &self,
-        router: NodeId,
+        routers: &[NodeId],
         target: ViaTarget,
         port: u16,
     ) -> Result<UdpAssociation, SessionError> {
-        self.inner.associate_udp_via_one(router, target, port).await
+        self.inner
+            .associate_udp_via_routers(routers, target, port)
+            .await
     }
 
     /// Round trip a cheap PING stream to 'peer'.
@@ -2183,12 +2185,13 @@ impl SessionLayer {
         }
     }
 
-    /// Sends one unprivileged ICMP echo to an external target through exactly
-    /// `router`, without failing over to any standby router.
+    /// Sends one unprivileged ICMP echo to an external target through an
+    /// explicit list of routers in order, using `via_failover` when multiple
+    /// routers are given.
     #[cfg(feature = "routed-icmp")]
-    pub async fn icmp_echo_via_only(
+    pub async fn icmp_echo_via_routers(
         &self,
-        router: NodeId,
+        routers: &[NodeId],
         target: ViaTarget,
         id: u16,
         seq: u16,
@@ -2196,7 +2199,7 @@ impl SessionLayer {
     ) -> Result<crate::sys::IcmpEchoOutcome, SessionError> {
         match self
             .inner
-            .icmp_probe_via_one(router, target, id, seq, None, payload)
+            .icmp_probe_via_routers(routers, target, id, seq, None, payload)
             .await?
         {
             crate::sys::IcmpProbeOutcome::Reply { rtt, payload } => {
@@ -3585,6 +3588,18 @@ impl Inner {
     /// router role off, or failed recently) move behind the others but stay in
     /// the list: when every router looks down, trying them is still the only
     /// way to reach the target. `None` for the port means ICMP echo.
+    fn order_routers(self: &Arc<Self>, mut order: Vec<NodeId>) -> Vec<NodeId> {
+        if order.len() > 1 {
+            let map = self.netmap.current();
+            let (mut ready, waiting): (Vec<NodeId>, Vec<NodeId>) = order
+                .into_iter()
+                .partition(|router| self.router_ready(map.as_deref(), *router));
+            ready.extend(waiting);
+            order = ready;
+        }
+        order
+    }
+
     fn router_order(
         self: &Arc<Self>,
         named: NodeId,
@@ -3596,15 +3611,8 @@ impl Inner {
             .as_ref()
             .and_then(|map| map.self_node.routes_out.as_deref())
             .unwrap_or_default();
-        let mut order = route_candidates(routes, named, target, port);
-        if order.len() > 1 {
-            let (mut ready, waiting): (Vec<NodeId>, Vec<NodeId>) = order
-                .into_iter()
-                .partition(|router| self.router_ready(map.as_deref(), *router));
-            ready.extend(waiting);
-            order = ready;
-        }
-        order
+        let order = route_candidates(routes, named, target, port);
+        self.order_routers(order)
     }
 
     /// True when the router can take a request now. A router that failed is
@@ -3792,6 +3800,19 @@ impl Inner {
         .await
     }
 
+    async fn dial_tcp_via_routers(
+        self: &Arc<Self>,
+        routers: &[NodeId],
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<TcpStream, SessionError> {
+        let order = self.order_routers(routers.to_vec());
+        self.via_failover(order, |router| {
+            self.dial_tcp_via_one(router, target.clone(), port)
+        })
+        .await
+    }
+
     async fn dial_tcp_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -3875,6 +3896,19 @@ impl Inner {
         port: u16,
     ) -> Result<UdpAssociation, SessionError> {
         let order = self.router_order(router_node, &target, Some((Proto::Udp, port)));
+        self.via_failover(order, |router| {
+            self.associate_udp_via_one(router, target.clone(), port)
+        })
+        .await
+    }
+
+    async fn associate_udp_via_routers(
+        self: &Arc<Self>,
+        routers: &[NodeId],
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<UdpAssociation, SessionError> {
+        let order = self.order_routers(routers.to_vec());
         self.via_failover(order, |router| {
             self.associate_udp_via_one(router, target.clone(), port)
         })
@@ -4082,6 +4116,23 @@ impl Inner {
         payload: Vec<u8>,
     ) -> Result<crate::sys::IcmpProbeOutcome, SessionError> {
         let order = self.router_order(router_node, &target, None);
+        self.via_failover(order, |router| {
+            self.icmp_probe_via_one(router, target.clone(), id, seq, ttl, payload.clone())
+        })
+        .await
+    }
+
+    #[cfg(feature = "routed-icmp")]
+    async fn icmp_probe_via_routers(
+        self: &Arc<Self>,
+        routers: &[NodeId],
+        target: ViaTarget,
+        id: u16,
+        seq: u16,
+        ttl: Option<u8>,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpProbeOutcome, SessionError> {
+        let order = self.order_routers(routers.to_vec());
         self.via_failover(order, |router| {
             self.icmp_probe_via_one(router, target.clone(), id, seq, ttl, payload.clone())
         })
@@ -6567,7 +6618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_via_only_dials_exact_router_without_standby_failover() {
+    async fn via_routers_uses_exact_router_list_and_via_failover() {
         #[derive(Debug, Default)]
         struct RecordingTransport {
             dialed: Mutex<Vec<NodeKey>>,
@@ -6660,20 +6711,27 @@ mod tests {
 
         let (primary_layer, primary_transport, _tx1) = make_layer();
         let (standby_layer, standby_transport, _tx2) = make_layer();
-        let (auto_layer, auto_transport, _tx3) = make_layer();
+        let (pair_layer, pair_transport, _tx3) = make_layer();
         let target = ViaTarget::Ip(Ipv4Addr::new(1, 1, 1, 1));
 
         let primary_check = async {
+            let only_primary = [primary];
             #[cfg(feature = "routed-icmp")]
             let (tcp, udp, icmp) = tokio::join!(
-                primary_layer.dial_tcp_via_only(primary, target.clone(), 443),
-                primary_layer.associate_udp_via_only(primary, target.clone(), 53),
-                primary_layer.icmp_echo_via_only(primary, target.clone(), 7, 1, vec![1, 2, 3]),
+                primary_layer.dial_tcp_via_routers(&only_primary, target.clone(), 443),
+                primary_layer.associate_udp_via_routers(&only_primary, target.clone(), 53),
+                primary_layer.icmp_echo_via_routers(
+                    &only_primary,
+                    target.clone(),
+                    7,
+                    1,
+                    vec![1, 2, 3]
+                ),
             );
             #[cfg(not(feature = "routed-icmp"))]
             let (tcp, udp) = tokio::join!(
-                primary_layer.dial_tcp_via_only(primary, target.clone(), 443),
-                primary_layer.associate_udp_via_only(primary, target.clone(), 53),
+                primary_layer.dial_tcp_via_routers(&only_primary, target.clone(), 443),
+                primary_layer.associate_udp_via_routers(&only_primary, target.clone(), 53),
             );
             assert!(tcp.is_err());
             assert!(udp.is_err());
@@ -6682,16 +6740,23 @@ mod tests {
         };
 
         let standby_check = async {
+            let only_standby = [standby];
             #[cfg(feature = "routed-icmp")]
             let (tcp, udp, icmp) = tokio::join!(
-                standby_layer.dial_tcp_via_only(standby, target.clone(), 443),
-                standby_layer.associate_udp_via_only(standby, target.clone(), 53),
-                standby_layer.icmp_echo_via_only(standby, target.clone(), 7, 2, vec![1, 2, 3]),
+                standby_layer.dial_tcp_via_routers(&only_standby, target.clone(), 443),
+                standby_layer.associate_udp_via_routers(&only_standby, target.clone(), 53),
+                standby_layer.icmp_echo_via_routers(
+                    &only_standby,
+                    target.clone(),
+                    7,
+                    2,
+                    vec![1, 2, 3]
+                ),
             );
             #[cfg(not(feature = "routed-icmp"))]
             let (tcp, udp) = tokio::join!(
-                standby_layer.dial_tcp_via_only(standby, target.clone(), 443),
-                standby_layer.associate_udp_via_only(standby, target.clone(), 53),
+                standby_layer.dial_tcp_via_routers(&only_standby, target.clone(), 443),
+                standby_layer.associate_udp_via_routers(&only_standby, target.clone(), 53),
             );
             assert!(tcp.is_err());
             assert!(udp.is_err());
@@ -6699,23 +6764,25 @@ mod tests {
             assert!(icmp.is_err());
         };
 
-        let auto_check = async {
-            assert!(auto_layer
-                .dial_tcp_via(primary, target.clone(), 443)
+        let pair_check = async {
+            assert!(pair_layer
+                .dial_tcp_via_routers(&[primary, standby], target.clone(), 443)
                 .await
                 .is_err());
         };
 
-        tokio::join!(primary_check, standby_check, auto_check);
+        tokio::join!(primary_check, standby_check, pair_check);
 
-        // Pinning primary dialed only primary and never touched standby.
+        // Single-router list dialed only primary and never touched standby.
         assert_eq!(primary_transport.take_dialed_routers(), vec![primary_key]);
-        // Pinning standby dialed only standby and never fell back to primary.
+        // Single-router list dialed only standby and never fell back to primary.
         assert_eq!(standby_transport.take_dialed_routers(), vec![standby_key]);
-        // Unpinned dial_tcp_via still failed over from primary to standby.
+        // Multi-router list ran via_failover from primary to standby and remembered failures.
         assert_eq!(
-            auto_transport.take_dialed_routers(),
+            pair_transport.take_dialed_routers(),
             vec![primary_key, standby_key]
         );
+        assert!(pair_layer.router_failed(primary));
+        assert!(pair_layer.router_failed(standby));
     }
 }
