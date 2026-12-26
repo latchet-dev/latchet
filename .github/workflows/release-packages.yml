@@ -944,11 +944,13 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      # One tag per architecture, then the version and latest tags list all three.
+      # One tag per architecture, then the version tag (and latest, unless
+      # rebuilding an earlier tag via images_from_tag) lists all three.
       - name: Push the images
         id: push
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          IMAGES_FROM_TAG: ${{ inputs.images_from_tag }}
         run: |
           set -euo pipefail
           gunzip -c images.tar.gz | docker load
@@ -963,7 +965,11 @@ jobs:
               docker push "$remote:$VERSION-$arch"
               refs+=("$remote:$VERSION-$arch")
             done
-            docker buildx imagetools create -t "$remote:$VERSION" -t "$remote:latest" "${refs[@]}"
+            tags=(-t "$remote:$VERSION")
+            if [[ -z "${IMAGES_FROM_TAG:-}" ]]; then
+              tags+=(-t "$remote:latest")
+            fi
+            docker buildx imagetools create "${tags[@]}" "${refs[@]}"
             docker buildx imagetools inspect "$remote:$VERSION"
             # The digest of the multi-architecture index is what users pull by.
             digest="$(docker buildx imagetools inspect "$remote:$VERSION" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
