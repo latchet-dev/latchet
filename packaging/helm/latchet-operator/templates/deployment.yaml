@@ -27,15 +27,9 @@ spec:
         - name: operator
           image: {{ include "latchet-operator.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if and .Values.cloud.enabled (.Values.delegated | default dict).enabled }}
-          {{- fail "Enable either cloud.enabled or delegated.enabled, not both." }}
-          {{- end }}
           {{- if or (.Values.injection | default dict).namespace (.Values.connectors | default dict).enabled }}
           {{- if .Values.cloud.enabled }}
-          {{- fail "Use a static join Secret or delegated mode for Connectors, and a static join Secret for injection." }}
-          {{- end }}
-          {{- if and (.Values.injection | default dict).namespace (.Values.delegated | default dict).enabled }}
-          {{- fail "Use a static join Secret for pod sidecar injection." }}
+          {{- fail "Use a static join Secret for injection and Connectors." }}
           {{- end }}
           env:
             {{- if (.Values.connectors | default dict).enabled }}
@@ -82,15 +76,6 @@ spec:
             - {{ .Values.cloud.apiUrl | quote }}
             - --cloud-token-file
             - /etc/latchet-cloud/{{ .Values.cloud.tokenSecretKey }}
-            {{- else if (.Values.delegated | default dict).enabled }}
-            - --delegated-join-key-file
-            - /etc/latchet-delegated/{{ .Values.delegated.parentKeySecretKey }}
-            - --delegated-child-ttl-secs
-            - {{ .Values.delegated.childTtlSeconds | default 3600 | quote }}
-            {{- if .Values.delegated.defaultTags }}
-            - --delegated-default-tags
-            - {{ .Values.delegated.defaultTags | quote }}
-            {{- end }}
             {{- else }}
             - --join-secret
             - {{ .Values.joinSecret.name | quote }}
@@ -141,10 +126,6 @@ spec:
             - name: cloud-token
               mountPath: /etc/latchet-cloud
               readOnly: true
-            {{- else if (.Values.delegated | default dict).enabled }}
-            - name: delegated-parent-key
-              mountPath: /etc/latchet-delegated
-              readOnly: true
             {{- end }}
       volumes:
         - name: runtime
@@ -154,8 +135,4 @@ spec:
         - name: cloud-token
           secret:
             secretName: {{ .Values.cloud.tokenSecretName }}
-        {{- else if (.Values.delegated | default dict).enabled }}
-        - name: delegated-parent-key
-          secret:
-            secretName: {{ .Values.delegated.parentKeySecretName }}
         {{- end }}

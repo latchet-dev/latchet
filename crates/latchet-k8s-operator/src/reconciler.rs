@@ -13,9 +13,7 @@ use crate::config::{
 };
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
-use crate::credentials::{
-    classify_credential_error, CredentialProvider, ProxyIdentityRequest, ProxyJoinSource,
-};
+use crate::credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource};
 use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
 use crate::resources::{
@@ -311,12 +309,7 @@ impl<A: K8sApi> Reconciler<A> {
                             .await;
                     }
                     for replica in &plans {
-                        let remint_trigger = proxy_pods
-                            .get(&replica.proxy_name)
-                            .and_then(|pods| exhausted_pod_termination_key(pods));
-                        let result = self
-                            .reconcile_proxy(replica, remint_trigger.as_deref(), &mut summary)
-                            .await;
+                        let result = self.reconcile_proxy(replica, &mut summary).await;
                         if replica.mode == ProxyMode::Egress {
                             if let Some(pods) = proxy_pods.get_mut(&replica.proxy_name) {
                                 for pod in pods {
@@ -330,10 +323,6 @@ impl<A: K8sApi> Reconciler<A> {
                         }
                         if let Err(error) = result {
                             status_maps.remove(&replica.proxy_name);
-                            let (reason, message) = classify_credential_error(&error);
-                            if reason != "ProvisionFailed" {
-                                self.report(&svc, reason, message).await;
-                            }
                             warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
                             summary.needs_fast_requeue = true;
                         }
@@ -408,15 +397,13 @@ impl<A: K8sApi> Reconciler<A> {
     async fn reconcile_proxy(
         &self,
         plan: &ServicePlan,
-        remint_trigger: Option<&str>,
         summary: &mut ReconcileSummary,
     ) -> Result<String, String> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
         let ns = &self.cfg.proxy_namespace;
 
-        let (join_secret_name, join_secret_key, join_scope) = self
-            .ensure_join_secret(plan, &names, remint_trigger, summary)
-            .await?;
+        let (join_secret_name, join_secret_key, join_scope) =
+            self.ensure_join_secret(plan, &names, summary).await?;
 
         self.apply_object(
             &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
@@ -628,7 +615,6 @@ impl<A: K8sApi> Reconciler<A> {
         &self,
         plan: &ServicePlan,
         names: &ProxyResourceNames,
-        remint_trigger: Option<&str>,
         summary: &mut ReconcileSummary,
     ) -> Result<(String, String, Option<String>), String> {
         let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
@@ -650,38 +636,30 @@ impl<A: K8sApi> Reconciler<A> {
             self.cfg.proxy_namespace, names.minted_join_secret
         );
         let mut previous = None;
-        let mut reminted_for = None;
         if self.creds.kind() != "static-join-secret" {
             let existing = self.api.request("GET", &minted_path, None, None).await?;
             if existing.status == 200 {
                 let annotations = &existing.body["metadata"]["annotations"];
                 self.revoke_previous(&minted_path, annotations).await?;
-                let needs_remint_for_pod = remint_trigger.is_some_and(|trigger| {
-                    annotations["latchet.dev/reminted-for"].as_str() != Some(trigger)
-                });
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_secs();
-                if !needs_remint_for_pod {
-                    if let Some(expiry) = annotations["latchet.dev/join-expiry"]
-                        .as_str()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|&t| {
-                            t > now + 30
-                                && annotations["latchet.dev/join-scope"].as_str()
-                                    == Some(scope.as_str())
-                        })
-                    {
-                        summary.schedule_renewal(expiry);
-                        return Ok((
-                            names.minted_join_secret.clone(),
-                            "LATCHET_JOIN".to_owned(),
-                            Some(scope),
-                        ));
-                    }
-                } else {
-                    reminted_for = remint_trigger.map(str::to_owned);
+                if let Some(expiry) = annotations["latchet.dev/join-expiry"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&t| {
+                        t > now + 30
+                            && annotations["latchet.dev/join-scope"].as_str()
+                                == Some(scope.as_str())
+                    })
+                {
+                    summary.schedule_renewal(expiry);
+                    return Ok((
+                        names.minted_join_secret.clone(),
+                        "LATCHET_JOIN".to_owned(),
+                        Some(scope),
+                    ));
                 }
                 previous = annotations["latchet.dev/cloud-key-id"]
                     .as_str()
@@ -708,9 +686,6 @@ impl<A: K8sApi> Reconciler<A> {
                 if let Some((old, old_issuer)) = previous {
                     annotations["latchet.dev/previous-key-id"] = json!(old);
                     annotations["latchet.dev/previous-issuer"] = old_issuer;
-                }
-                if let Some(trigger) = reminted_for {
-                    annotations["latchet.dev/reminted-for"] = json!(trigger);
                 }
                 annotations["latchet.dev/join-scope"] = json!(scope);
                 annotations["latchet.dev/join-expiry"] =
@@ -1299,49 +1274,6 @@ struct PodInfo {
     deleting: bool,
 }
 
-/// Returns a stable `(pod_uid/finished_at)` marker when an unready, non-deleting
-/// proxy pod terminated because its join key was exhausted, expired, or revoked.
-/// Recording this marker on the minted Secret ensures a restarted pod receives a
-/// fresh single-use key at most once per termination event.
-fn exhausted_pod_termination_key(pods: &[PodInfo]) -> Option<String> {
-    for pod in pods {
-        if pod.ready || pod.deleting {
-            continue;
-        }
-        let Some(status) = pod.object["status"]["containerStatuses"]
-            .as_array()
-            .and_then(|all| all.iter().find(|c| c["name"] == "latchet"))
-            .filter(|c| c["ready"] != true)
-        else {
-            continue;
-        };
-        let pod_uid = pod.object["metadata"]["uid"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| pod.object["metadata"]["name"].as_str())
-            .unwrap_or("pod");
-        for field in ["state", "lastState"] {
-            let term = &status[field]["terminated"];
-            let Some(msg) = term["message"].as_str() else {
-                continue;
-            };
-            let code = msg
-                .lines()
-                .rev()
-                .find_map(|l| l.strip_prefix("code: "))
-                .unwrap_or_default();
-            if matches!(
-                code,
-                "join_secret_exhausted" | "join_secret_expired" | "join_secret_revoked"
-            ) {
-                let finished_at = term["finishedAt"].as_str().unwrap_or("terminated");
-                return Some(format!("{pod_uid}/{finished_at}"));
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,16 +1297,6 @@ mod tests {
 
         fn get(&self, path: &str) -> Option<Value> {
             self.objects.lock().unwrap().get(path).cloned()
-        }
-
-        fn events(&self) -> Vec<Value> {
-            self.objects
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(k, _)| k.contains("/events/"))
-                .map(|(_, v)| v.clone())
-                .collect()
         }
     }
 
@@ -2271,194 +2193,5 @@ mod tests {
         api.insert(&at(&numbered), other);
         rec.reconcile_all().await.unwrap();
         assert!(api.get(&mine).is_some());
-    }
-
-    #[tokio::test]
-    async fn delegated_mode_emits_warning_events_and_remints_exhausted_pod_keys() {
-        use crate::credentials::{locked_network_error_message, PREFIX_TAG_SCOPE_DENIED};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use zeroize::Zeroizing;
-
-        struct FakeDelegated {
-            seq: AtomicU64,
-            locked: Mutex<bool>,
-            revoked: Mutex<Vec<String>>,
-        }
-
-        impl CredentialProvider for FakeDelegated {
-            fn kind(&self) -> &'static str {
-                "delegated-control-key"
-            }
-
-            fn provision<'a>(
-                &'a self,
-                req: &'a ProxyIdentityRequest,
-            ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
-                Box::pin(async move {
-                    if *self.locked.lock().unwrap() {
-                        return Err(locked_network_error_message());
-                    }
-                    if req.requested_tags.iter().any(|t| t.as_str() == "forbidden") {
-                        return Err(format!(
-                            "{PREFIX_TAG_SCOPE_DENIED}requested tags [forbidden] are outside scope"
-                        ));
-                    }
-                    let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    Ok(ProxyJoinSource::MintedKey {
-                        token: Zeroizing::new(format!("latchet1.child-{id}")),
-                        key_id: Some(format!("k{id}")),
-                        expires_at: Some(u64::MAX),
-                        granted_tags: req
-                            .requested_tags
-                            .iter()
-                            .map(|t| t.as_str().to_owned())
-                            .collect(),
-                    })
-                })
-            }
-
-            fn revoke<'a>(
-                &'a self,
-                key_id: &'a str,
-                _previous_account: bool,
-            ) -> BoxFuture<'a, Result<(), String>> {
-                let key_id = key_id.to_owned();
-                Box::pin(async move {
-                    self.revoked.lock().unwrap().push(key_id);
-                    Ok(())
-                })
-            }
-        }
-
-        let api = Arc::new(FakeK8s::default());
-        let creds = Arc::new(FakeDelegated {
-            seq: AtomicU64::new(0),
-            locked: Mutex::new(false),
-            revoked: Mutex::new(Vec::new()),
-        });
-        let rec = Reconciler::new(api.clone(), creds.clone(), test_cfg());
-
-        // 1. Valid tagged Service succeeds without emitting TagsIgnored.
-        api.insert(
-            "/api/v1/namespaces/shop/services/web",
-            json!({
-                "metadata": {
-                    "namespace": "shop", "name": "web", "uid": "u-web",
-                    "annotations": {
-                        "latchet.dev/expose": "true",
-                        "latchet.dev/tags": "svc-web"
-                    },
-                    "finalizers": [crate::config::FINALIZER]
-                },
-                "spec": {"type": "ClusterIP", "clusterIP": "10.43.0.10", "ports": [{"port": 80}]}
-            }),
-        );
-        // 2. Service requesting a tag outside DelegableScope fails closed + emits DelegationTagDenied.
-        api.insert(
-            "/api/v1/namespaces/shop/services/rogue",
-            json!({
-                "metadata": {
-                    "namespace": "shop", "name": "rogue", "uid": "u-rogue",
-                    "annotations": {
-                        "latchet.dev/expose": "true",
-                        "latchet.dev/tags": "forbidden"
-                    },
-                    "finalizers": [crate::config::FINALIZER]
-                },
-                "spec": {"type": "ClusterIP", "clusterIP": "10.43.0.11", "ports": [{"port": 80}]}
-            }),
-        );
-        rec.reconcile_all().await.unwrap();
-
-        let web_proxy = proxy_resource_name("shop", "web");
-        let rogue_proxy = proxy_resource_name("shop", "rogue");
-        let web_secret_path = format!("/api/v1/namespaces/latchet-system/secrets/{web_proxy}-join");
-        let rogue_dep_path =
-            format!("/apis/apps/v1/namespaces/latchet-system/deployments/{rogue_proxy}");
-        assert!(api.get(&web_secret_path).is_some());
-        assert_eq!(
-            api.get(&web_secret_path).unwrap()["metadata"]["annotations"]
-                ["latchet.dev/cloud-key-id"],
-            json!("k1")
-        );
-        assert!(api.get(&rogue_dep_path).is_none(), "rogue must fail closed");
-
-        let events = api.events();
-        assert!(
-            !events.iter().any(|e| e["reason"] == "TagsIgnored"),
-            "delegated mode must honor latchet.dev/tags: {events:?}"
-        );
-        assert!(
-            events.iter().any(|e| e["reason"] == "DelegationTagDenied"),
-            "expected DelegationTagDenied event: {events:?}"
-        );
-
-        // 3. Simulate pod restart hitting join_secret_exhausted -> operator re-mints once.
-        api.insert(
-            &format!("/api/v1/namespaces/latchet-system/pods/{web_proxy}-pod1"),
-            json!({
-                "metadata": {
-                    "namespace": "latchet-system",
-                    "name": format!("{web_proxy}-pod1"),
-                    "uid": "pod-uid-1",
-                    "labels": {
-                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                        LABEL_PROXY: web_proxy,
-                    }
-                },
-                "status": {
-                    "containerStatuses": [{
-                        "name": "latchet",
-                        "ready": false,
-                        "lastState": {
-                            "terminated": {
-                                "finishedAt": "2026-12-26T00:00:00Z",
-                                "message": "error: The join key has been used up.\ncode: join_secret_exhausted\n"
-                            }
-                        }
-                    }]
-                }
-            }),
-        );
-        rec.reconcile_all().await.unwrap();
-        assert_eq!(
-            api.get(&web_secret_path).unwrap()["metadata"]["annotations"]
-                ["latchet.dev/cloud-key-id"],
-            json!("k2"),
-            "exhausted single-use key should be re-minted on pod restart"
-        );
-        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["k1"]);
-
-        // Reconciling again with the same pod termination does not spin-loop re-mint.
-        rec.reconcile_all().await.unwrap();
-        assert_eq!(
-            api.get(&web_secret_path).unwrap()["metadata"]["annotations"]
-                ["latchet.dev/cloud-key-id"],
-            json!("k2")
-        );
-
-        // 4. Locked network rejection emits DelegationUnsupported.
-        *creds.locked.lock().unwrap() = true;
-        api.insert(
-            "/api/v1/namespaces/shop/services/locked-svc",
-            json!({
-                "metadata": {
-                    "namespace": "shop", "name": "locked-svc", "uid": "u-locked",
-                    "annotations": {
-                        "latchet.dev/expose": "true",
-                        "latchet.dev/tags": "svc-web"
-                    },
-                    "finalizers": [crate::config::FINALIZER]
-                },
-                "spec": {"type": "ClusterIP", "clusterIP": "10.43.0.12", "ports": [{"port": 80}]}
-            }),
-        );
-        rec.reconcile_all().await.unwrap();
-        assert!(
-            api.events()
-                .iter()
-                .any(|e| e["reason"] == "DelegationUnsupported"),
-            "expected DelegationUnsupported event"
-        );
     }
 }

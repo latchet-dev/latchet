@@ -3683,12 +3683,21 @@ impl Server {
             return Err(locked_unsupported("revoke_child_key"));
         }
         let parent_id = NodeId::from_bytes(key);
+        let now = unix_now();
         // Pre-check under read lock so unauthorized or idempotent calls do not
         // persist a full state snapshot.
         {
             let guard = self.lock();
-            if !guard.nodes.iter().any(|node| node.id == parent_id) {
-                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            let parent = guard
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
             }
             let record = guard
                 .join_keys
@@ -3700,8 +3709,16 @@ impl Server {
             }
         }
         self.update(true, false, |state| {
-            if !state.nodes.iter().any(|node| node.id == parent_id) {
-                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            let parent = state
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
             }
             let record = state
                 .join_keys
@@ -8183,6 +8200,20 @@ mod tests {
             ErrorCode::NotFound
         );
 
+        // Unknown/unregistered caller is rejected with Unauthorized.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(99),
+                    RevokeChildKeyParams {
+                        key_id: key_id.clone(),
+                    }
+                )
+                .expect_err("unknown caller must be unauthorized")
+                .code,
+            ErrorCode::Unauthorized
+        );
+
         // Parent revokes its own unused child key.
         server
             .revoke_child_key(
@@ -8216,6 +8247,33 @@ mod tests {
             .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
             .expect("mint after revoke");
         assert_ne!(replacement.key_id, minted.key_id);
+
+        // Revoking a child key after a child has already joined keeps the live
+        // child node intact.
+        let repl_secret = secret_from_token(&replacement.token);
+        server
+            .register(
+                key(4),
+                registration(Some("svc-b"), Some(repl_secret.as_str()), "k8s-svc:b"),
+                "127.0.0.1:1004".parse().unwrap(),
+            )
+            .expect("register svc-b");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: replacement.key_id.expect("replacement key_id"),
+                },
+            )
+            .expect("revoke used child key");
+        assert!(
+            server
+                .snapshot()
+                .nodes
+                .iter()
+                .any(|node| node.id == NodeId::from_bytes(key(4))),
+            "revoking a child key must not remove already-joined live nodes"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -8939,7 +8997,7 @@ mod tests {
                 .expect("version"),
             3
         );
-        // Minting is not offered by a locked network.
+        // Minting and child-key revocation are not offered by a locked network.
         let minted = server.mint_child_key(
             key(1),
             latchet_proto::control::MintChildKeyParams {
@@ -8949,6 +9007,13 @@ mod tests {
             },
         );
         assert_eq!(minted.expect_err("mint").code, ErrorCode::Unsupported);
+        let revoked = server.revoke_child_key(
+            key(1),
+            RevokeChildKeyParams {
+                key_id: "k1".to_owned(),
+            },
+        );
+        assert_eq!(revoked.expect_err("revoke").code, ErrorCode::Unsupported);
         cleanup_locked(&directory, &key_file);
     }
 
