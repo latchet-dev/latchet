@@ -9,17 +9,21 @@
 //! The check runs against the daemon when one is running, so it reports the
 //! live node; otherwise it runs standalone.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
 use latchet_core::proxy::{ProxyError, ProxySettings, TargetAddr};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{JoinToken, NodeId};
+use latchet_proto::ip::EndpointAddr;
 use latchet_proto::relay::{Hello, RelayMessage};
 
 use crate::daemon::view::{DialCheckView, DoctorSnapshot, EventView, PeerView};
@@ -38,6 +42,8 @@ pub const DEFAULT_DIAGNOSTIC_REPORT_PATH: &str = "latchet-doctor-report.json";
 pub const MAX_DIAGNOSTIC_REPORT_BYTES: usize = 256 * 1024;
 /// Maximum peer path entries kept in one diagnostic report.
 pub const MAX_DIAGNOSTIC_PEERS: usize = 128;
+/// Maximum relay probe entries kept in one diagnostic report.
+pub const MAX_DIAGNOSTIC_RELAYS: usize = 128;
 /// Maximum recent error entries kept in one diagnostic report.
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 64;
 
@@ -147,6 +153,45 @@ pub const TEMPORARY_NODE_NOTICE: &str =
 pub const STOPPED_NODE_NOTICE: &str =
     "No running daemon was found; running a standalone check against the saved node identity.";
 
+/// Host network reachability and NAT mapping profile measured by relay probes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkProfile {
+    /// True when at least one relay answered a UDP probe.
+    pub udp_reachable: bool,
+    /// True when at least one relay answered over IPv4.
+    pub ipv4_reachable: bool,
+    /// True when at least one relay answered over IPv6.
+    pub ipv6_reachable: bool,
+    /// Identifier of the fastest reachable relay (preferring UDP over TCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_relay: Option<String>,
+    /// Whether the external UDP mapping varied across relays on the same local socket.
+    /// `None` when fewer than two relays answered on the same local UDP socket.
+    #[serde(default)]
+    pub mapping_varies_by_dest_ip: Option<bool>,
+}
+
+/// Result of probing one relay during `latchet doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayProbeResult {
+    /// Relay identifier from the network map.
+    pub id: String,
+    /// True when the relay answered a UDP or TCP probe.
+    pub reachable: bool,
+    /// Transport that answered (`"udp"` or `"tcp"`), when reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// Round-trip time in milliseconds, when reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// True for the fastest reachable relay (preferring UDP over TCP).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nearest: bool,
+    /// Failure reason when the relay could not be reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// The whole doctor answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Report {
@@ -163,6 +208,12 @@ pub struct Report {
     /// How applications on this host reach the network, as status reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::daemon::view::AccessView>,
+    /// Host network reachability and NAT mapping profile, when relay probes ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_profile: Option<NetworkProfile>,
+    /// Per-relay probe results sorted by reachability and latency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayProbeResult>,
     /// The checks in output order.
     pub checks: Vec<Check>,
 }
@@ -292,6 +343,12 @@ pub struct DiagnosticReport {
     pub ok: bool,
     /// Control-plane connection summary.
     pub control: DiagnosticControl,
+    /// Host network reachability and NAT mapping profile, when relay probes ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_profile: Option<NetworkProfile>,
+    /// Per-relay probe results (redacted, sorted by reachability and latency).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayProbeResult>,
     /// Visible peer path states (IPv6 address and path/RTT only).
     pub paths: Vec<DiagnosticPeerPath>,
     /// Doctor checks after secret/path redaction.
@@ -408,6 +465,32 @@ impl DiagnosticReport {
             truncated = true;
         }
 
+        let network_profile = report
+            .network_profile
+            .as_ref()
+            .map(|profile| NetworkProfile {
+                udp_reachable: profile.udp_reachable,
+                ipv4_reachable: profile.ipv4_reachable,
+                ipv6_reachable: profile.ipv6_reachable,
+                nearest_relay: profile.nearest_relay.as_deref().map(redact_sensitive_text),
+                mapping_varies_by_dest_ip: profile.mapping_varies_by_dest_ip,
+            });
+
+        let mut relays = Vec::with_capacity(report.relays.len().min(MAX_DIAGNOSTIC_RELAYS));
+        if report.relays.len() > MAX_DIAGNOSTIC_RELAYS {
+            truncated = true;
+        }
+        for relay in report.relays.iter().take(MAX_DIAGNOSTIC_RELAYS) {
+            relays.push(RelayProbeResult {
+                id: redact_sensitive_text(&relay.id),
+                reachable: relay.reachable,
+                transport: relay.transport.as_deref().map(redact_sensitive_text),
+                rtt_ms: relay.rtt_ms,
+                nearest: relay.nearest,
+                error: relay.error.as_deref().map(redact_sensitive_text),
+            });
+        }
+
         Self {
             format: String::from(DIAGNOSTIC_REPORT_FORMAT),
             version: DiagnosticVersion {
@@ -436,6 +519,8 @@ impl DiagnosticReport {
                     .as_ref()
                     .map(|tun| redact_sensitive_text(&tun.mode)),
             },
+            network_profile,
+            relays,
             paths,
             checks,
             recent_errors,
@@ -456,6 +541,11 @@ impl DiagnosticReport {
             if !bounded.paths.is_empty() {
                 let next = bounded.paths.len() / 2;
                 bounded.paths.truncate(next);
+                continue;
+            }
+            if !bounded.relays.is_empty() {
+                let next = bounded.relays.len() / 2;
+                bounded.relays.truncate(next);
                 continue;
             }
             if !bounded.recent_errors.is_empty() {
@@ -906,7 +996,8 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     if let Some(proxy) = proxy.as_ref() {
         checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
     }
-    let relay = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
+    let (relay, network_profile, relays) =
+        relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
     let relay_down = relay.verdict == Verdict::Fail;
     checks.push(relay);
     checks.push(path_check(
@@ -938,6 +1029,8 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         temporary_node: false,
         notice: None,
         access: (!access.mode.is_empty()).then(|| access.clone()),
+        network_profile,
+        relays,
         checks,
     }
 }
@@ -1064,135 +1157,514 @@ fn control_check(snapshot: &DoctorSnapshot) -> Check {
     }
 }
 
+struct PendingUdpProbe {
+    relay_idx: usize,
+    address: String,
+    is_v6: bool,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct RelayProbeState {
+    udp_rtt: Option<Duration>,
+    tcp_rtt: Option<Duration>,
+    failures: Vec<String>,
+}
+
+fn duration_to_ms(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+fn compute_socket_mapping_varies(observed: &[(usize, EndpointAddr)]) -> Option<bool> {
+    let mut by_relay: HashMap<usize, EndpointAddr> = HashMap::new();
+    for &(relay_idx, addr) in observed {
+        by_relay.entry(relay_idx).or_insert(addr);
+    }
+    if by_relay.len() < 2 {
+        return None;
+    }
+    let mut values = by_relay.values();
+    let first = *values.next()?;
+    Some(values.any(|addr| *addr != first))
+}
+
+fn compute_mapping_varies(
+    v4_observed: &[(usize, EndpointAddr)],
+    v6_observed: &[(usize, EndpointAddr)],
+) -> Option<bool> {
+    match (
+        compute_socket_mapping_varies(v4_observed),
+        compute_socket_mapping_varies(v6_observed),
+    ) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+async fn recv_udp_challenge(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> io::Result<usize> {
+    let Some(socket) = socket else {
+        return std::future::pending().await;
+    };
+    let (len, _from) = socket.recv_from(buffer).await?;
+    Ok(len)
+}
+
 async fn relay_check(
     snapshot: &DoctorSnapshot,
     registered: bool,
     proxy: Option<&ProxySettings>,
-) -> Check {
+) -> (Check, Option<NetworkProfile>, Vec<RelayProbeResult>) {
     if !registered {
-        return Check::warn(
-            "relay",
-            String::from("Skipped: the node has no network map, so no relay is known."),
-            String::from("Fix the control plane check above first."),
+        return (
+            Check::warn(
+                "relay",
+                String::from("Skipped: the node has no network map, so no relay is known."),
+                String::from("Fix the control plane check above first."),
+            ),
+            None,
+            Vec::new(),
         );
     }
     if snapshot.relays.is_empty() {
-        return Check::fail(
-            "relay",
-            ErrorCode::RelayUnavailable,
-            String::from("The network has no relay, so peers behind a NAT cannot be reached."),
+        return (
+            Check::fail(
+                "relay",
+                ErrorCode::RelayUnavailable,
+                String::from("The network has no relay, so peers behind a NAT cannot be reached."),
+            ),
+            None,
+            Vec::new(),
         );
     }
     let Some(self_node) = &snapshot.self_node else {
-        return Check::warn(
-            "relay",
-            String::from("Skipped: the node has no network map entry."),
-            String::from("Fix the control plane check above first."),
+        return (
+            Check::warn(
+                "relay",
+                String::from("Skipped: the node has no network map entry."),
+                String::from("Fix the control plane check above first."),
+            ),
+            None,
+            Vec::new(),
         );
     };
     let Ok(node_key) = NodeId::from_hex(&self_node.key) else {
-        return Check::fail(
-            "relay",
-            ErrorCode::Internal,
-            String::from("The node identity in the network map is not valid."),
+        return (
+            Check::fail(
+                "relay",
+                ErrorCode::Internal,
+                String::from("The node identity in the network map is not valid."),
+            ),
+            None,
+            Vec::new(),
         );
     };
-    let mut probes = JoinSet::new();
+
+    let relay_count = snapshot.relays.len();
+    let mut states: Vec<RelayProbeState> = (0..relay_count)
+        .map(|_| RelayProbeState::default())
+        .collect();
+
+    // Phase 1: probe every relay's UDP addresses concurrently over one shared
+    // IPv4 socket and one optional shared IPv6 socket so replies from multiple
+    // relays can be compared for endpoint-dependent NAT mapping.
+    let v4_bind = latchet_core::egress::bind_udp("0.0.0.0:0").await;
+    let v6_bind = latchet_core::egress::bind_udp("[::]:0").await;
+    let v4_err = v4_bind.as_ref().err().map(ToString::to_string);
+    let v6_err = v6_bind.as_ref().err().map(ToString::to_string);
+    let v4_socket = v4_bind.ok();
+    let v6_socket = v6_bind.ok();
+
+    let rng = ring::rand::SystemRandom::new();
+    let mut pending: HashMap<[u8; 16], PendingUdpProbe> = HashMap::new();
+    let mut pending_v4 = 0usize;
+    let mut pending_v6 = 0usize;
+
+    use ring::rand::SecureRandom;
+    for (relay_idx, relay) in snapshot.relays.iter().enumerate() {
+        for raw_addr in &relay.udp {
+            let address: SocketAddr = match raw_addr.parse() {
+                Ok(addr) => addr,
+                Err(_) => {
+                    states[relay_idx]
+                        .failures
+                        .push(format!("udp {raw_addr}: {raw_addr} is not an address"));
+                    continue;
+                }
+            };
+            let is_v6 = address.is_ipv6();
+            let socket = if is_v6 {
+                match v6_socket.as_ref() {
+                    Some(sock) => sock,
+                    None => {
+                        let reason = v6_err
+                            .as_deref()
+                            .unwrap_or("IPv6 UDP socket is unavailable");
+                        states[relay_idx]
+                            .failures
+                            .push(format!("udp {raw_addr}: {reason}"));
+                        continue;
+                    }
+                }
+            } else {
+                match v4_socket.as_ref() {
+                    Some(sock) => sock,
+                    None => {
+                        let reason = v4_err
+                            .as_deref()
+                            .unwrap_or("IPv4 UDP socket is unavailable");
+                        states[relay_idx]
+                            .failures
+                            .push(format!("udp {raw_addr}: {reason}"));
+                        continue;
+                    }
+                }
+            };
+            let mut nonce = [0u8; 16];
+            if rng.fill(&mut nonce).is_err() {
+                states[relay_idx].failures.push(format!(
+                    "udp {raw_addr}: could not initialize the relay probe"
+                ));
+                continue;
+            }
+            let hello = match RelayMessage::Hello(Hello {
+                nonce,
+                node: node_key,
+            })
+            .encode()
+            {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    states[relay_idx]
+                        .failures
+                        .push(format!("udp {raw_addr}: {error}"));
+                    continue;
+                }
+            };
+            let started = Instant::now();
+            if let Err(error) = socket.send_to(&hello, address).await {
+                states[relay_idx]
+                    .failures
+                    .push(format!("udp {raw_addr}: {error}"));
+                continue;
+            }
+            pending.insert(
+                nonce,
+                PendingUdpProbe {
+                    relay_idx,
+                    address: raw_addr.clone(),
+                    is_v6,
+                    started,
+                },
+            );
+            if is_v6 {
+                pending_v6 += 1;
+            } else {
+                pending_v4 += 1;
+            }
+        }
+    }
+
+    let mut udp_reachable = false;
+    let mut ipv4_reachable = false;
+    let mut ipv6_reachable = false;
+    let mut v4_observed: Vec<(usize, EndpointAddr)> = Vec::new();
+    let mut v6_observed: Vec<(usize, EndpointAddr)> = Vec::new();
+
+    if !pending.is_empty() {
+        let mut v4_buf = [0u8; 1500];
+        let mut v6_buf = [0u8; 1500];
+        let mut v4_closed = false;
+        let mut v6_closed = false;
+        let _ = tokio::time::timeout(RELAY_PROBE_TIMEOUT, async {
+            while !pending.is_empty() {
+                let listen_v4 = pending_v4 > 0 && v4_socket.is_some() && !v4_closed;
+                let listen_v6 = pending_v6 > 0 && v6_socket.is_some() && !v6_closed;
+                if !listen_v4 && !listen_v6 {
+                    break;
+                }
+                let received = tokio::select! {
+                    res = recv_udp_challenge(v4_socket.as_ref(), &mut v4_buf), if listen_v4 => {
+                        match res {
+                            Ok(len) => Some((&v4_buf[..len], false)),
+                            Err(err) if matches!(
+                                err.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) => None,
+                            Err(_) => {
+                                v4_closed = true;
+                                None
+                            }
+                        }
+                    }
+                    res = recv_udp_challenge(v6_socket.as_ref(), &mut v6_buf), if listen_v6 => {
+                        match res {
+                            Ok(len) => Some((&v6_buf[..len], true)),
+                            Err(err) if matches!(
+                                err.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) => None,
+                            Err(_) => {
+                                v6_closed = true;
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some((packet, from_v6)) = received {
+                    if let Ok(RelayMessage::Challenge(challenge)) = RelayMessage::decode(packet) {
+                        if let Some(probe) = pending.remove(&challenge.nonce) {
+                            if probe.is_v6 {
+                                pending_v6 = pending_v6.saturating_sub(1);
+                            } else {
+                                pending_v4 = pending_v4.saturating_sub(1);
+                            }
+                            let elapsed = probe.started.elapsed();
+                            let entry = &mut states[probe.relay_idx];
+                            entry.udp_rtt = Some(match entry.udp_rtt {
+                                Some(prev) => prev.min(elapsed),
+                                None => elapsed,
+                            });
+                            udp_reachable = true;
+                            if from_v6 {
+                                ipv6_reachable = true;
+                                if !challenge.observed_addr.is_unspecified() {
+                                    v6_observed.push((probe.relay_idx, challenge.observed_addr));
+                                }
+                            } else {
+                                ipv4_reachable = true;
+                                if !challenge.observed_addr.is_unspecified() {
+                                    v4_observed.push((probe.relay_idx, challenge.observed_addr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        for probe in pending.into_values() {
+            states[probe.relay_idx]
+                .failures
+                .push(format!("udp {}: no answer in time", probe.address));
+        }
+    }
+
+    // Phase 2: fall back to TCP/TLS only for relays whose UDP probes failed.
     let has_proxy = proxy.is_some();
+    let proxy_owned = proxy.cloned();
+    let mut tcp_probes = JoinSet::new();
+    for (relay_idx, relay) in snapshot.relays.iter().enumerate() {
+        if states[relay_idx].udp_rtt.is_some() {
+            continue;
+        }
+        let Ok(relay_key) = NodeId::from_hex(&relay.key) else {
+            continue;
+        };
+        if relay.tcp.is_empty() {
+            continue;
+        }
+        let tcp_addrs = relay.tcp.clone();
+        let proxy = proxy_owned.clone();
+        tcp_probes.spawn(async move {
+            let outcome = probe_relay_tcp_any(&tcp_addrs, relay_key, proxy.as_ref()).await;
+            (relay_idx, outcome)
+        });
+    }
+    while let Some(joined) = tcp_probes.join_next().await {
+        if let Ok((relay_idx, outcome)) = joined {
+            match outcome {
+                Ok((elapsed, peer_addr)) => {
+                    states[relay_idx].tcp_rtt = Some(elapsed);
+                    if !has_proxy {
+                        if let Some(addr) = peer_addr {
+                            if addr.is_ipv6() {
+                                ipv6_reachable = true;
+                            } else {
+                                ipv4_reachable = true;
+                            }
+                        }
+                    }
+                }
+                Err(tcp_failures) => {
+                    states[relay_idx].failures.extend(tcp_failures);
+                }
+            }
+        }
+    }
+
+    // Build and sort per-relay results: UDP reachable (fastest first), then
+    // TCP reachable (fastest first), then unreachable (by relay id).
+    let mut ranked: Vec<(u8, Duration, usize, RelayProbeResult)> = Vec::with_capacity(relay_count);
+    for (relay_idx, relay) in snapshot.relays.iter().enumerate() {
+        let state = &states[relay_idx];
+        if let Some(elapsed) = state.udp_rtt {
+            ranked.push((
+                0,
+                elapsed,
+                relay_idx,
+                RelayProbeResult {
+                    id: relay.id.clone(),
+                    reachable: true,
+                    transport: Some(String::from("udp")),
+                    rtt_ms: Some(duration_to_ms(elapsed)),
+                    nearest: false,
+                    error: None,
+                },
+            ));
+        } else if let Some(elapsed) = state.tcp_rtt {
+            ranked.push((
+                1,
+                elapsed,
+                relay_idx,
+                RelayProbeResult {
+                    id: relay.id.clone(),
+                    reachable: true,
+                    transport: Some(String::from("tcp")),
+                    rtt_ms: Some(duration_to_ms(elapsed)),
+                    nearest: false,
+                    error: None,
+                },
+            ));
+        } else {
+            let error = if state.failures.is_empty() {
+                String::from("no relay address is configured")
+            } else {
+                state.failures.join("; ")
+            };
+            ranked.push((
+                2,
+                Duration::MAX,
+                relay_idx,
+                RelayProbeResult {
+                    id: relay.id.clone(),
+                    reachable: false,
+                    transport: None,
+                    rtt_ms: None,
+                    nearest: false,
+                    error: Some(error),
+                },
+            ));
+        }
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.id.cmp(&b.3.id))
+    });
+
+    let nearest_idx = ranked.iter().position(|(_, _, _, result)| result.reachable);
+    let mut nearest_relay = None;
+    if let Some(pos) = nearest_idx {
+        ranked[pos].3.nearest = true;
+        nearest_relay = Some(ranked[pos].3.id.clone());
+    }
+
+    let check = if let Some((rank, _elapsed, relay_idx, best)) =
+        ranked.first().filter(|r| r.3.reachable)
+    {
+        let rtt_ms = best.rtt_ms.unwrap_or(0);
+        if *rank == 0 {
+            Check::ok(
+                "relay",
+                format!("Relay {} answered over UDP in {rtt_ms} ms.", best.id),
+            )
+        } else {
+            let udp_ports = extract_udp_ports(&snapshot.relays[*relay_idx].udp);
+            if has_proxy || udp_ports.is_empty() {
+                Check::ok(
+                    "relay",
+                    format!("Relay {} answered over TCP in {rtt_ms} ms.", best.id),
+                )
+            } else {
+                let ports = format_port_list(&udp_ports);
+                Check::warn(
+                    "relay",
+                    format!(
+                        "Relay {} answered over TCP in {rtt_ms} ms after UDP probes failed; outbound UDP appears blocked.",
+                        best.id
+                    ),
+                    format!(
+                        "Allow outbound {ports} in your firewall or security group so traffic can use direct UDP paths instead of TCP relay fallback, then run latchet doctor again."
+                    ),
+                )
+            }
+        }
+    } else {
+        let failures: Vec<String> = ranked
+            .iter()
+            .filter_map(|(_, _, _, result)| {
+                result
+                    .error
+                    .as_ref()
+                    .map(|error| format!("{}: {error}", result.id))
+            })
+            .collect();
+        Check::fail_with(
+            "relay",
+            ErrorCode::RelayUnavailable,
+            format!(
+                "No relay answered a UDP probe ({}).",
+                if failures.is_empty() {
+                    String::from("no UDP address configured")
+                } else {
+                    failures.join("; ")
+                }
+            ),
+            String::from(
+                "Check that the relay is running and that this host may send UDP to its address, then run latchet doctor again.",
+            ),
+        )
+    };
+
+    let profile = NetworkProfile {
+        udp_reachable,
+        ipv4_reachable,
+        ipv6_reachable,
+        nearest_relay,
+        mapping_varies_by_dest_ip: compute_mapping_varies(&v4_observed, &v6_observed),
+    };
+    let results: Vec<RelayProbeResult> = ranked.into_iter().map(|(_, _, _, r)| r).collect();
+    (check, Some(profile), results)
+}
+
+async fn probe_relay_tcp_any(
+    tcp: &[String],
+    relay_key: NodeId,
+    proxy: Option<&ProxySettings>,
+) -> Result<(Duration, Option<SocketAddr>), Vec<String>> {
+    if tcp.len() == 1 {
+        let address = &tcp[0];
+        return probe_relay_tcp(address, relay_key, proxy)
+            .await
+            .map_err(|error| vec![format!("tcp {address}: {error}")]);
+    }
+    let mut set = JoinSet::new();
     let proxy = proxy.cloned();
-    for relay in snapshot.relays.iter().take(MAX_RELAY_PROBES) {
-        let id = relay.id.clone();
-        let key = NodeId::from_hex(&relay.key).ok();
-        let udp = relay.udp.clone();
-        let tcp = relay.tcp.clone();
+    for address in tcp {
+        let address = address.clone();
         let proxy = proxy.clone();
-        probes.spawn(async move {
-            let udp_ports = extract_udp_ports(&udp);
-            match probe_relay_any(&udp, &tcp, key, node_key, proxy.as_ref()).await {
-                Ok((transport, elapsed)) => Ok((id, transport, elapsed, udp_ports)),
-                Err(error) => Err((id, error)),
+        set.spawn(async move {
+            match probe_relay_tcp(&address, relay_key, proxy.as_ref()).await {
+                Ok(ok) => Ok(ok),
+                Err(error) => Err(format!("tcp {address}: {error}")),
             }
         });
     }
     let mut failures = Vec::new();
-    let mut tcp_fallback: Option<(String, Duration, Vec<u16>)> = None;
-    while let Some(joined) = probes.join_next().await {
+    while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(Ok((id, transport, elapsed, udp_ports))) => {
-                if transport == "UDP" || has_proxy || udp_ports.is_empty() {
-                    return Check::ok(
-                        "relay",
-                        format!(
-                            "Relay {id} answered over {transport} in {} ms.",
-                            elapsed.as_millis()
-                        ),
-                    );
-                }
-                if tcp_fallback.is_none() {
-                    tcp_fallback = Some((id, elapsed, udp_ports));
-                }
-            }
-            Ok(Err((id, error))) => failures.push(format!("{id}: {error}")),
-            Err(_) => failures.push(String::from("relay probe did not complete")),
+            Ok(Ok(ok)) => return Ok(ok),
+            Ok(Err(error)) => failures.push(error),
+            Err(_) => failures.push(String::from("tcp probe did not complete")),
         }
     }
-    if let Some((id, elapsed, udp_ports)) = tcp_fallback {
-        let ports = format_port_list(&udp_ports);
-        return Check::warn(
-            "relay",
-            format!(
-                "Relay {id} answered over TCP in {} ms after UDP probes failed; outbound UDP appears blocked.",
-                elapsed.as_millis()
-            ),
-            format!(
-                "Allow outbound {ports} in your firewall or security group so traffic can use direct UDP paths instead of TCP relay fallback, then run latchet doctor again."
-            ),
-        );
-    }
-    Check::fail_with(
-        "relay",
-        ErrorCode::RelayUnavailable,
-        format!(
-            "No relay answered a UDP probe ({}).",
-            if failures.is_empty() {
-                String::from("no UDP address configured")
-            } else {
-                failures.join("; ")
-            }
-        ),
-        String::from(
-            "Check that the relay is running and that this host may send UDP to its address, then run latchet doctor again.",
-        ),
-    )
-}
-
-async fn probe_relay_any(
-    udp: &[String],
-    tcp: &[String],
-    relay_key: Option<NodeId>,
-    node: NodeId,
-    proxy: Option<&ProxySettings>,
-) -> Result<(&'static str, Duration), String> {
-    let mut failures = Vec::new();
-    for address in udp {
-        match probe_relay(address, node).await {
-            Ok(elapsed) => return Ok(("UDP", elapsed)),
-            Err(error) => failures.push(format!("udp {address}: {error}")),
-        }
-    }
-    if let Some(relay_key) = relay_key {
-        for address in tcp {
-            match probe_relay_tcp(address, relay_key, proxy).await {
-                Ok(elapsed) => return Ok(("TCP", elapsed)),
-                Err(error) => failures.push(format!("tcp {address}: {error}")),
-            }
-        }
-    }
-    if failures.is_empty() {
-        Err(String::from("no relay address is configured"))
-    } else {
-        Err(failures.join("; "))
-    }
+    Err(failures)
 }
 
 /// Proves the relay answers on its TCP/TLS fallback with the expected key.
@@ -1204,7 +1676,7 @@ async fn probe_relay_tcp(
     address: &str,
     relay_key: NodeId,
     proxy: Option<&ProxySettings>,
-) -> Result<Duration, String> {
+) -> Result<(Duration, Option<SocketAddr>), String> {
     let config = latchet_core::tls::client_config_relay_fallback(*relay_key.as_bytes())
         .map_err(|error| error.to_string())?;
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
@@ -1215,60 +1687,33 @@ async fn probe_relay_tcp(
     let address = address.to_owned();
     let connect = async move {
         let target: TargetAddr = parse_target_addr(&address)?;
-        let stream = match proxy.as_ref() {
-            Some(proxy) => proxy
-                .connect(&target, RELAY_PROBE_TIMEOUT)
-                .await
-                .map_err(|error| error.to_string())?,
-            None => latchet_core::egress::connect_tcp(address.as_str())
-                .await
-                .map_err(|error| error.to_string())?,
+        let (stream, peer_addr) = match proxy.as_ref() {
+            Some(proxy) => (
+                proxy
+                    .connect(&target, RELAY_PROBE_TIMEOUT)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                None,
+            ),
+            None => {
+                let stream = latchet_core::egress::connect_tcp(address.as_str())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let peer_addr = stream.peer_addr().ok();
+                (stream, peer_addr)
+            }
         };
         connector
             .connect(server_name, stream)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok::<Option<SocketAddr>, String>(peer_addr)
     };
     match tokio::time::timeout(RELAY_PROBE_TIMEOUT, connect).await {
-        Ok(Ok(_stream)) => Ok(started.elapsed()),
+        Ok(Ok(peer_addr)) => Ok((started.elapsed(), peer_addr)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(String::from("no answer in time")),
     }
-}
-
-async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
-    let address: SocketAddr = address
-        .parse()
-        .map_err(|_| format!("{address} is not an address"))?;
-    let socket = latchet_core::egress::bind_udp("0.0.0.0:0")
-        .await
-        .map_err(|error| error.to_string())?;
-    socket
-        .connect(address)
-        .await
-        .map_err(|error| error.to_string())?;
-    use ring::rand::SecureRandom;
-    let mut nonce = [0; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| String::from("could not initialize the relay probe"))?;
-    let hello = RelayMessage::Hello(Hello { nonce, node })
-        .encode()
-        .map_err(|error| error.to_string())?;
-    let started = Instant::now();
-    socket
-        .send(&hello)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut buffer = [0u8; 1500];
-    tokio::time::timeout(RELAY_PROBE_TIMEOUT, async {
-        loop {
-            let len = socket.recv(&mut buffer).await.map_err(|error| error.to_string())?;
-            if matches!(RelayMessage::decode(&buffer[..len]), Ok(RelayMessage::Challenge(challenge)) if challenge.nonce == nonce) {
-                return Ok(started.elapsed());
-            }
-        }
-    }).await.map_err(|_| String::from("no answer in time"))?
 }
 
 fn path_check(
@@ -3667,6 +4112,8 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            network_profile: None,
+            relays: Vec::new(),
             checks: vec![
                 Check {
                     name: String::from("token"),
@@ -3793,6 +4240,8 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            network_profile: None,
+            relays: Vec::new(),
             checks: vec![Check::fail("control", ErrorCode::ControlUnavailable, huge)],
         };
         let diag = DiagnosticReport::from_doctor(&report, &snap, &[]);
@@ -4007,6 +4456,8 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            network_profile: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         };
         let daemon_diag = DiagnosticReport::from_doctor(&daemon_report, &snap, &[]);
@@ -4020,6 +4471,8 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            network_profile: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         }
         .with_standalone_context(true);
@@ -4402,11 +4855,413 @@ mod tests {
             temporary_node: false,
             notice: None,
             access: None,
+            network_profile: None,
+            relays: Vec::new(),
             checks: Vec::new(),
         };
         let diag = DiagnosticReport::from_doctor(&doc, &snap, &[]);
         let json = serde_json::to_value(&diag).expect("diag json");
         assert_eq!(json["paths"][0]["fallback_reason"], "udp_blocked");
         assert!(json["paths"][1].get("fallback_reason").is_none());
+    }
+
+    async fn fake_relay_custom(
+        bind_addr: &str,
+        observed_override: Option<EndpointAddr>,
+        delay: Duration,
+    ) -> Option<String> {
+        let socket = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+        let address = socket.local_addr().ok()?;
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            loop {
+                let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
+                    return;
+                };
+                let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(&buffer[..length]) else {
+                    continue;
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let observed_addr = observed_override
+                    .or_else(|| EndpointAddr::from_socket_addr(from))
+                    .unwrap_or_else(EndpointAddr::unspecified);
+                let challenge = RelayMessage::Challenge(Challenge {
+                    nonce: hello.nonce,
+                    cookie: [7u8; 16],
+                    observed_addr,
+                })
+                .encode()
+                .expect("encode the challenge");
+                let _ = socket.send_to(&challenge, from).await;
+            }
+        });
+        Some(address.to_string())
+    }
+
+    #[tokio::test]
+    async fn relay_check_probes_all_relays_concurrently_beyond_old_cap_and_sorts_by_rtt() {
+        let fast_udp = fake_relay_custom("127.0.0.1:0", None, Duration::ZERO)
+            .await
+            .expect("fast udp relay");
+        let mid_udp = fake_relay_custom("127.0.0.1:0", None, Duration::from_millis(25))
+            .await
+            .expect("mid udp relay");
+        let slow_udp = fake_relay_custom("127.0.0.1:0", None, Duration::from_millis(70))
+            .await
+            .expect("slow udp relay");
+        let (tcp_addr, tcp_key) = fake_tcp_relay().await;
+        // Keep two blackhole UDP sockets bound so packets are silently dropped until timeout.
+        let blackhole_1 = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole 1");
+        let blackhole_1_addr = blackhole_1.local_addr().expect("bh1 addr").to_string();
+        let blackhole_2 = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("blackhole 2");
+        let blackhole_2_addr = blackhole_2.local_addr().expect("bh2 addr").to_string();
+        // Closed UDP port for the TCP fallback relay.
+        let closed_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("closed udp");
+        let closed_udp_addr = closed_udp
+            .local_addr()
+            .expect("closed udp addr")
+            .to_string();
+        drop(closed_udp);
+
+        let relays = vec![
+            RelayView {
+                id: String::from("r-dead-1"),
+                key: String::new(),
+                udp: vec![blackhole_1_addr],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-slow"),
+                key: String::new(),
+                udp: vec![slow_udp],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-tcp"),
+                key: tcp_key,
+                udp: vec![closed_udp_addr],
+                tcp: vec![tcp_addr],
+            },
+            RelayView {
+                id: String::from("r-dead-2"),
+                key: String::new(),
+                udp: vec![blackhole_2_addr],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-mid"),
+                key: String::new(),
+                udp: vec![mid_udp],
+                tcp: Vec::new(),
+            },
+            RelayView {
+                id: String::from("r-fast"),
+                key: String::new(),
+                udp: vec![fast_udp],
+                tcp: Vec::new(),
+            },
+        ];
+        assert!(relays.len() > MAX_RELAY_PROBES);
+
+        let started = Instant::now();
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(registered(), vec![peer("b", Some("direct"), &[])], relays),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let total_elapsed = started.elapsed();
+        drop(blackhole_1);
+        drop(blackhole_2);
+
+        // Concurrent probing must not multiply RELAY_PROBE_TIMEOUT by the number of dead relays.
+        assert!(
+            total_elapsed < RELAY_PROBE_TIMEOUT + Duration::from_millis(800),
+            "concurrent relay probing took too long: {total_elapsed:?}"
+        );
+        assert!(result.ok, "{result:?}");
+        let relay_check = find(&result, "relay");
+        assert_eq!(relay_check.verdict, Verdict::Ok);
+        assert!(
+            relay_check.message.contains("r-fast") && relay_check.message.contains("UDP"),
+            "{relay_check:?}"
+        );
+
+        let profile = result
+            .network_profile
+            .as_ref()
+            .expect("network_profile must be populated");
+        assert!(profile.udp_reachable);
+        assert!(profile.ipv4_reachable);
+        assert!(!profile.ipv6_reachable);
+        assert_eq!(profile.nearest_relay.as_deref(), Some("r-fast"));
+        assert_eq!(profile.mapping_varies_by_dest_ip, Some(false));
+
+        assert_eq!(result.relays.len(), 6, "{:?}", result.relays);
+        assert_eq!(result.relays[0].id, "r-fast");
+        assert!(result.relays[0].reachable);
+        assert!(result.relays[0].nearest);
+        assert_eq!(result.relays[0].transport.as_deref(), Some("udp"));
+
+        assert_eq!(result.relays[1].id, "r-mid");
+        assert!(result.relays[1].reachable);
+        assert!(!result.relays[1].nearest);
+        assert_eq!(result.relays[1].transport.as_deref(), Some("udp"));
+
+        assert_eq!(result.relays[2].id, "r-slow");
+        assert!(result.relays[2].reachable);
+        assert!(!result.relays[2].nearest);
+        assert_eq!(result.relays[2].transport.as_deref(), Some("udp"));
+
+        assert_eq!(result.relays[3].id, "r-tcp");
+        assert!(result.relays[3].reachable);
+        assert!(!result.relays[3].nearest);
+        assert_eq!(result.relays[3].transport.as_deref(), Some("tcp"));
+
+        assert_eq!(result.relays[4].id, "r-dead-1");
+        assert!(!result.relays[4].reachable);
+        assert!(result.relays[4]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no answer in time")));
+
+        assert_eq!(result.relays[5].id, "r-dead-2");
+        assert!(!result.relays[5].reachable);
+        assert!(result.relays[5]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no answer in time")));
+    }
+
+    #[tokio::test]
+    async fn relay_check_detects_mapping_varies_by_dest_ip_true_false_and_unknown() {
+        let pub_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let addr_a = EndpointAddr::new(pub_ip, 50000);
+        let addr_b = EndpointAddr::new(pub_ip, 50001);
+
+        // 1. Fewer than 2 UDP replies -> mapping_varies_by_dest_ip is None (null in JSON).
+        let r1 = fake_relay_custom("127.0.0.1:0", Some(addr_a), Duration::ZERO)
+            .await
+            .expect("r1");
+        let single_res = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[])],
+                    vec![RelayView {
+                        id: String::from("r1"),
+                        key: String::new(),
+                        udp: vec![r1.clone()],
+                        tcp: Vec::new(),
+                    }],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert_eq!(
+            single_res
+                .network_profile
+                .as_ref()
+                .expect("profile")
+                .mapping_varies_by_dest_ip,
+            None
+        );
+        let single_json = serde_json::to_value(&single_res).expect("single json");
+        assert!(single_json["network_profile"]["mapping_varies_by_dest_ip"].is_null());
+
+        // 2. Two relays return the same observed_addr -> Some(false).
+        let r2_same = fake_relay_custom("127.0.0.1:0", Some(addr_a), Duration::ZERO)
+            .await
+            .expect("r2_same");
+        let same_res = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[])],
+                    vec![
+                        RelayView {
+                            id: String::from("r1"),
+                            key: String::new(),
+                            udp: vec![r1.clone()],
+                            tcp: Vec::new(),
+                        },
+                        RelayView {
+                            id: String::from("r2"),
+                            key: String::new(),
+                            udp: vec![r2_same],
+                            tcp: Vec::new(),
+                        },
+                    ],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert_eq!(
+            same_res
+                .network_profile
+                .as_ref()
+                .expect("profile")
+                .mapping_varies_by_dest_ip,
+            Some(false)
+        );
+
+        // 3. Two relays return different observed_addr -> Some(true), and raw public IP never leaks.
+        let r2_diff = fake_relay_custom("127.0.0.1:0", Some(addr_b), Duration::ZERO)
+            .await
+            .expect("r2_diff");
+        let diff_snap = snapshot(
+            registered(),
+            vec![peer("b", Some("direct"), &[])],
+            vec![
+                RelayView {
+                    id: String::from("r1"),
+                    key: String::new(),
+                    udp: vec![r1],
+                    tcp: Vec::new(),
+                },
+                RelayView {
+                    id: String::from("r2"),
+                    key: String::new(),
+                    udp: vec![r2_diff],
+                    tcp: Vec::new(),
+                },
+            ],
+        );
+        let diff_res = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: diff_snap.clone(),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert_eq!(
+            diff_res
+                .network_profile
+                .as_ref()
+                .expect("profile")
+                .mapping_varies_by_dest_ip,
+            Some(true)
+        );
+        let diag = DiagnosticReport::from_doctor(&diff_res, &diff_snap, &[]);
+        let rendered = diag.render_json().expect("render diag");
+        assert!(
+            !rendered.contains("203.0.113.10"),
+            "diagnostic report must not leak observed public IP: {rendered}"
+        );
+        let parsed: DiagnosticReport = serde_json::from_str(&rendered).expect("parse diag");
+        assert_eq!(
+            parsed
+                .network_profile
+                .as_ref()
+                .expect("diag profile")
+                .mapping_varies_by_dest_ip,
+            Some(true)
+        );
+        assert_eq!(parsed.relays.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn relay_check_probes_ipv4_and_ipv6_independently() {
+        let v4_addr = fake_relay_custom("127.0.0.1:0", None, Duration::ZERO)
+            .await
+            .expect("v4 relay");
+        let Some(v6_addr) = fake_relay_custom("[::1]:0", None, Duration::ZERO).await else {
+            // Host lacks IPv6 loopback; verify IPv4-only still succeeds without panic.
+            return;
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[])],
+                    vec![RelayView {
+                        id: String::from("dual-stack"),
+                        key: String::new(),
+                        udp: vec![v4_addr, v6_addr],
+                        tcp: Vec::new(),
+                    }],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(result.ok, "{result:?}");
+        let profile = result.network_profile.as_ref().expect("network profile");
+        assert!(profile.udp_reachable);
+        assert!(profile.ipv4_reachable);
+        assert!(profile.ipv6_reachable);
+        assert_eq!(profile.nearest_relay.as_deref(), Some("dual-stack"));
+        assert_eq!(profile.mapping_varies_by_dest_ip, None);
+    }
+
+    #[test]
+    fn diagnostic_report_redacts_and_trims_relays_within_budget() {
+        let mut relays = Vec::new();
+        for i in 0..100usize {
+            relays.push(RelayProbeResult {
+                id: format!("relay-{i}"),
+                reachable: false,
+                transport: None,
+                rtt_ms: None,
+                nearest: false,
+                error: Some(format!(
+                    "failed at /home/alice/secret with lct_secret12345 {}",
+                    "x".repeat(4000)
+                )),
+            });
+        }
+        let doc = Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            access: None,
+            network_profile: Some(NetworkProfile {
+                udp_reachable: false,
+                ipv4_reachable: false,
+                ipv6_reachable: false,
+                nearest_relay: None,
+                mapping_varies_by_dest_ip: None,
+            }),
+            relays,
+            checks: Vec::new(),
+        };
+        let snap = snapshot(registered(), Vec::new(), Vec::new());
+        let diag = DiagnosticReport::from_doctor(&doc, &snap, &[]);
+        let rendered = diag.render_json().expect("bounded json");
+        assert!(
+            rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES,
+            "rendered report was {} bytes",
+            rendered.len()
+        );
+        assert!(!rendered.contains("/home/alice/"));
+        assert!(!rendered.contains("lct_secret12345"));
+        let parsed: DiagnosticReport = serde_json::from_str(&rendered).expect("valid json");
+        assert!(parsed.truncated);
+        assert!(parsed.relays.len() < 100);
     }
 }
