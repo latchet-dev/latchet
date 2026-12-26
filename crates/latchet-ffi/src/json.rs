@@ -218,6 +218,32 @@ fn state_name(state: &ConnectionState) -> &'static str {
     }
 }
 
+#[derive(Serialize)]
+struct PathEventJson<'a> {
+    kind: &'static str,
+    peer: String,
+    path: Option<String>,
+    rtt_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct UdpDropEventJson<'a> {
+    kind: &'static str,
+    reason: &'a str,
+    peer: Option<String>,
+    port: Option<u16>,
+    ts: u64,
+}
+
+#[derive(Serialize)]
+struct ShutdownIncompleteEventJson {
+    kind: &'static str,
+    undelivered_bytes: u64,
+    streams: usize,
+}
+
 struct EventJson<'a>(&'a NodeEvent);
 
 impl<'a> Serialize for EventJson<'a> {
@@ -259,16 +285,19 @@ impl<'a> Serialize for EventJson<'a> {
                 s.end()
             }
             NodeEvent::PathChanged {
-                peer, path, rtt_ms, ..
-            } => {
-                let mut s = serializer.serialize_struct("EventJson", 4)?;
-                s.serialize_field("kind", "path")?;
-                s.serialize_field("peer", &peer.to_hex())?;
-                let path_str = path.as_ref().map(ToString::to_string);
-                s.serialize_field("path", &path_str)?;
-                s.serialize_field("rtt_ms", rtt_ms)?;
-                s.end()
+                peer,
+                path,
+                rtt_ms,
+                fallback_reason,
+                ..
+            } => PathEventJson {
+                kind: "path",
+                peer: peer.to_hex(),
+                path: path.as_ref().map(ToString::to_string),
+                rtt_ms: *rtt_ms,
+                fallback_reason: fallback_reason.map(|reason| reason.as_str()),
             }
+            .serialize(serializer),
             NodeEvent::Connection(event) => {
                 let mut s = serializer.serialize_struct("EventJson", 6)?;
                 s.serialize_field("kind", "connection")?;
@@ -285,16 +314,14 @@ impl<'a> Serialize for EventJson<'a> {
                 port,
                 ts,
                 ..
-            } => {
-                let mut s = serializer.serialize_struct("EventJson", 5)?;
-                s.serialize_field("kind", "udp_drop")?;
-                s.serialize_field("reason", reason.as_str())?;
-                let peer_hex = peer.map(|id| id.to_hex());
-                s.serialize_field("peer", &peer_hex)?;
-                s.serialize_field("port", port)?;
-                s.serialize_field("ts", ts)?;
-                s.end()
+            } => UdpDropEventJson {
+                kind: "udp_drop",
+                reason: reason.as_str(),
+                peer: peer.map(|id| id.to_hex()),
+                port: *port,
+                ts: *ts,
             }
+            .serialize(serializer),
             NodeEvent::Ingress(ingress) => {
                 let mut s = serializer.serialize_struct("EventJson", 7)?;
                 s.serialize_field("kind", "ingress")?;
@@ -311,13 +338,12 @@ impl<'a> Serialize for EventJson<'a> {
                 undelivered_bytes,
                 streams,
                 ..
-            } => {
-                let mut s = serializer.serialize_struct("EventJson", 3)?;
-                s.serialize_field("kind", "shutdown_incomplete")?;
-                s.serialize_field("undelivered_bytes", undelivered_bytes)?;
-                s.serialize_field("streams", streams)?;
-                s.end()
+            } => ShutdownIncompleteEventJson {
+                kind: "shutdown_incomplete",
+                undelivered_bytes: *undelivered_bytes,
+                streams: *streams,
             }
+            .serialize(serializer),
             NodeEvent::Lagged { missed, .. } => {
                 let mut s = serializer.serialize_struct("EventJson", 2)?;
                 s.serialize_field("kind", "lagged")?;
@@ -372,5 +398,60 @@ mod tests {
         let relayed_json = serde_json::to_value(&relayed).expect("relayed json");
         assert_eq!(relayed_json["path"], "relay-tcp:r1");
         assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+    }
+
+    #[test]
+    fn event_json_serializes_path_fallback_reason_udp_drop_and_shutdown_incomplete() {
+        let peer_hex = String::from("ab").repeat(32);
+
+        let direct = PathEventJson {
+            kind: "path",
+            peer: peer_hex.clone(),
+            path: Some(String::from("direct")),
+            rtt_ms: Some(7),
+            fallback_reason: None,
+        };
+        let direct_json = serde_json::to_value(&direct).expect("direct event json");
+        assert_eq!(direct_json["kind"], "path");
+        assert_eq!(direct_json["peer"], peer_hex);
+        assert_eq!(direct_json["path"], "direct");
+        assert_eq!(direct_json["rtt_ms"], 7);
+        assert!(direct_json.get("fallback_reason").is_none());
+
+        let relayed = PathEventJson {
+            kind: "path",
+            peer: peer_hex.clone(),
+            path: Some(String::from("relay-tcp:r1")),
+            rtt_ms: Some(32),
+            fallback_reason: Some(FallbackReason::UdpBlocked.as_str()),
+        };
+        let relayed_json = serde_json::to_value(&relayed).expect("relayed event json");
+        assert_eq!(relayed_json["kind"], "path");
+        assert_eq!(relayed_json["path"], "relay-tcp:r1");
+        assert_eq!(relayed_json["rtt_ms"], 32);
+        assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+
+        let drop = UdpDropEventJson {
+            kind: "udp_drop",
+            reason: latchet::UdpDropReason::ReceiveDropped.as_str(),
+            peer: Some(peer_hex.clone()),
+            port: Some(5353),
+            ts: 1700000001,
+        };
+        let drop_json = serde_json::to_value(&drop).expect("udp_drop event json");
+        assert_eq!(drop_json["kind"], "udp_drop");
+        assert_eq!(drop_json["reason"], "udp_receive_dropped");
+        assert_eq!(drop_json["peer"], peer_hex);
+        assert_eq!(drop_json["port"], 5353);
+
+        let incomplete = ShutdownIncompleteEventJson {
+            kind: "shutdown_incomplete",
+            undelivered_bytes: 4096,
+            streams: 2,
+        };
+        let incomplete_json = serde_json::to_value(&incomplete).expect("shutdown_incomplete json");
+        assert_eq!(incomplete_json["kind"], "shutdown_incomplete");
+        assert_eq!(incomplete_json["undelivered_bytes"], 4096);
+        assert_eq!(incomplete_json["streams"], 2);
     }
 }

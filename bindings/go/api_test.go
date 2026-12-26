@@ -2,6 +2,7 @@ package latchet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -425,5 +426,44 @@ func TestEventsCloseDrainsAndStoppedReaderDoesNotBlock(t *testing.T) {
 	// Second Close() must be a no-op and not panic on double close.
 	if err := node.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestNodeEventJSONContract(t *testing.T) {
+	peerHex := strings.Repeat("ab", 32)
+
+	var direct NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"path","peer":"`+peerHex+`","path":"direct","rtt_ms":7}`), &direct); err != nil {
+		t.Fatalf("unmarshal direct path event: %v", err)
+	}
+	if direct.Kind != "path" || direct.Peer == nil || *direct.Peer != peerHex || direct.Path == nil || *direct.Path != "direct" || direct.RTTMs == nil || *direct.RTTMs != 7 {
+		t.Fatalf("unexpected direct event: %+v", direct)
+	}
+	if direct.FallbackReason != nil {
+		t.Fatalf("direct path event must have nil FallbackReason, got %q", *direct.FallbackReason)
+	}
+
+	var relayed NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"path","peer":"`+peerHex+`","path":"relay-tcp:r1","rtt_ms":28,"fallback_reason":"udp_blocked"}`), &relayed); err != nil {
+		t.Fatalf("unmarshal relayed path event: %v", err)
+	}
+	if relayed.FallbackReason == nil || *relayed.FallbackReason != "udp_blocked" {
+		t.Fatalf("relayed path event FallbackReason = %v, want udp_blocked", relayed.FallbackReason)
+	}
+
+	var drop NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"udp_drop","reason":"udp_receive_dropped","peer":"`+peerHex+`","port":5353,"ts":1700000001}`), &drop); err != nil {
+		t.Fatalf("unmarshal udp_drop event: %v", err)
+	}
+	if drop.Reason != "udp_receive_dropped" || drop.Peer == nil || *drop.Peer != peerHex || drop.Port == nil || *drop.Port != 5353 {
+		t.Fatalf("unexpected udp_drop event: %+v", drop)
+	}
+
+	var incomplete NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"shutdown_incomplete","undelivered_bytes":4096,"streams":2}`), &incomplete); err != nil {
+		t.Fatalf("unmarshal shutdown_incomplete event: %v", err)
+	}
+	if incomplete.UndeliveredBytes != 4096 || incomplete.Streams != 2 {
+		t.Fatalf("unexpected shutdown_incomplete event: %+v", incomplete)
 	}
 }

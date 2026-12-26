@@ -36,6 +36,16 @@ const (
 	backoffSteps          = 3
 )
 
+// Canonical snake_case fallback reasons matching latchet::FallbackReason.
+const (
+	FallbackUDPBlocked         = "udp_blocked"
+	FallbackDirectBlackhole    = "direct_blackhole"
+	FallbackDirectSendError    = "direct_send_error"
+	FallbackHolePunchTimeout   = "hole_punch_timeout"
+	FallbackNoDirectCandidates = "no_direct_candidates"
+	FallbackInitialProbing     = "initial_probing"
+)
+
 // Bounds of what other nodes can make this one do.
 const (
 	// A probe over either limit gets no answer. A peer that probes all
@@ -132,8 +142,10 @@ type peerState struct {
 	candidates []candidate
 	pending    []probe
 	// selected is the address QUIC goes to; the zero value means the relay.
-	selected     netip.AddrPort
-	active       bool
+	selected        netip.AddrPort
+	fallbackReason  string
+	directSendError bool
+	active          bool
 	flowing      bool
 	activeSince  time.Time
 	probingSince time.Time
@@ -643,11 +655,62 @@ func (d *direct) fallBack(p *peerState, now time.Time, cooldown bool) {
 		c.peerConfirmed = false
 		if cooldown {
 			c.blackholedUntil = now.Add(blackholeRest)
+			p.fallbackReason = FallbackDirectBlackhole
 		}
 	}
 	d.clearSelected(p)
 	p.probingSince = now
 	p.nextCallme = now
+}
+
+func (d *direct) noteSendError(peer wire.NodeID) {
+	if p := d.peers[peer]; p != nil {
+		p.directSendError = true
+	}
+}
+
+func (d *direct) clearSendError(peer wire.NodeID) {
+	if p := d.peers[peer]; p != nil {
+		p.directSendError = false
+	}
+}
+
+// fallbackReason classifies why traffic to peer is not using a direct UDP path,
+// or returns "" when a direct path is active.
+func (d *direct) fallbackReason(peer wire.NodeID, now time.Time) string {
+	p := d.peers[peer]
+	if p == nil {
+		return ""
+	}
+	if p.selected.IsValid() {
+		return ""
+	}
+	if p.fallbackReason == FallbackDirectBlackhole {
+		return FallbackDirectBlackhole
+	}
+	for i := range p.candidates {
+		if now.Before(p.candidates[i].blackholedUntil) {
+			return FallbackDirectBlackhole
+		}
+	}
+	if p.directSendError {
+		return FallbackDirectSendError
+	}
+	if len(p.candidates) == 0 {
+		return FallbackNoDirectCandidates
+	}
+	allFailed := true
+	for i := range p.candidates {
+		if p.candidates[i].status != statusFailed {
+			allFailed = false
+			break
+		}
+	}
+	probeTimedOut := !p.probingSince.IsZero() && now.Sub(p.probingSince) >= callmeFastPeriod
+	if allFailed || probeTimedOut {
+		return FallbackHolePunchTimeout
+	}
+	return FallbackInitialProbing
 }
 
 func (d *direct) suspect(p *peerState, now time.Time) {
@@ -711,6 +774,8 @@ func (d *direct) reselect(p *peerState, now time.Time) {
 	switch {
 	case best != nil:
 		p.selected = best.addr
+		p.fallbackReason = ""
+		p.directSendError = false
 	case current != nil:
 		return
 	case !p.selected.IsValid():
@@ -800,7 +865,7 @@ func (d *direct) ping(p *peerState, index int, now time.Time, force, reactive bo
 	if len(p.pending) > maxCandidates*2 {
 		p.pending = slices.Delete(p.pending, 0, 1)
 	}
-	d.out = append(d.out, outbound{to: c.addr, direct: true, data: message.Encode(d.sign)})
+	d.out = append(d.out, outbound{to: c.addr, peer: p.key, direct: true, data: message.Encode(d.sign)})
 }
 
 func (d *direct) callme(p *peerState, now time.Time) bool {

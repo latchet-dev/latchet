@@ -25,6 +25,11 @@ const (
 	maxFlows      = wire.MaxUDPFlows
 )
 
+type queuedDatagram struct {
+	port   uint16
+	frames [][]byte
+}
+
 // udpState is the part of a connection that carries UDP.
 type udpState struct {
 	mu sync.Mutex
@@ -36,7 +41,7 @@ type udpState struct {
 	expiring  bool
 	queued    int
 	receiving bool
-	out       chan [][]byte
+	out       chan queuedDatagram
 }
 
 // Association is a UDP flow between this node and one port of a peer.
@@ -70,7 +75,7 @@ func (c *conn) associate(qs *quic.Stream, id uint64, f *flow) (*Association, boo
 	defer u.mu.Unlock()
 	if u.flows == nil {
 		u.flows = map[bool]map[uint64]*Association{true: {}, false: {}}
-		u.out = make(chan [][]byte, sendBacklog)
+		u.out = make(chan queuedDatagram, sendBacklog)
 	}
 	flows := u.flows[f.dialed]
 	if len(flows) >= maxFlows || flows[id] != nil {
@@ -185,11 +190,22 @@ func (a *Association) consumed(data []byte) []byte {
 	return data
 }
 
+func (a *Association) dropMeta() (*wire.NodeID, *uint16) {
+	peer := a.conn.peer
+	var port *uint16
+	if a.flow != nil {
+		p := a.flow.port
+		port = &p
+	}
+	return &peer, port
+}
+
 // Send queues one datagram. Like any UDP datagram it may get lost; what does
 // not even leave this node is counted.
 func (a *Association) Send(data []byte) *wire.Error {
 	if len(data) > wire.MaxUDPPayload {
-		a.conn.session.dropped(DropSend)
+		peer, port := a.dropMeta()
+		a.conn.session.dropped(DropSend, peer, port)
 		return wire.NewError(wire.CodeFrameTooLarge)
 	}
 	select {
@@ -197,11 +213,16 @@ func (a *Association) Send(data []byte) *wire.Error {
 		return a.reason
 	default:
 	}
+	var port uint16
+	if a.flow != nil {
+		port = a.flow.port
+	}
 	frames := a.fragment(data)
 	select {
-	case a.conn.udp.out <- frames:
+	case a.conn.udp.out <- queuedDatagram{port: port, frames: frames}:
 	default:
-		a.conn.session.dropped(DropSend)
+		peer, portPtr := a.dropMeta()
+		a.conn.session.dropped(DropSend, peer, portPtr)
 	}
 	return nil
 }
@@ -233,11 +254,13 @@ func (c *conn) sendDatagrams() {
 		select {
 		case <-c.qc.Context().Done():
 			return
-		case frames := <-c.udp.out:
+		case item := <-c.udp.out:
 			c.noteDatagram()
-			for _, frame := range frames {
+			for _, frame := range item.frames {
 				if c.qc.SendDatagram(frame) != nil {
-					c.session.dropped(DropSend)
+					peer := c.peer
+					port := item.port
+					c.session.dropped(DropSend, &peer, &port)
 					break
 				}
 			}
@@ -260,9 +283,10 @@ func (c *conn) receiveDatagrams() {
 }
 
 func (c *conn) deliverDatagram(data []byte) {
+	peer := c.peer
 	d, err := wire.DecodeUDPDatagram(data)
 	if err != nil {
-		c.session.dropped(DropInvalidFragment)
+		c.session.dropped(DropInvalidFragment, &peer, nil)
 		return
 	}
 	u := &c.udp
@@ -270,8 +294,13 @@ func (c *conn) deliverDatagram(data []byte) {
 	defer u.mu.Unlock()
 	a := u.flows[d.ToInitiator][d.Flow]
 	if a == nil {
-		c.session.dropped(DropReceive)
+		c.session.dropped(DropReceive, &peer, nil)
 		return
+	}
+	var port *uint16
+	if a.flow != nil {
+		p := a.flow.port
+		port = &p
 	}
 	payload, result := u.assembler.push(&a.parts, &d, time.Now())
 	switch result {
@@ -281,33 +310,44 @@ func (c *conn) deliverDatagram(data []byte) {
 			time.AfterFunc(partialLifetime, c.expireDatagrams)
 		}
 	case invalid:
-		c.session.dropped(DropInvalidFragment)
+		c.session.dropped(DropInvalidFragment, &peer, port)
 	case limited:
-		c.session.dropped(DropReassemblyLimit)
+		c.session.dropped(DropReassemblyLimit, &peer, port)
 	case complete:
 		cost := max(len(payload), 1)
 		if u.queued+cost > receiveBudget {
-			c.session.dropped(DropReceive)
+			c.session.dropped(DropReceive, &peer, port)
 			return
 		}
 		select {
 		case a.incoming <- payload:
 			u.queued += cost
 		default:
-			c.session.dropped(DropReceive)
+			c.session.dropped(DropReceive, &peer, port)
 		}
 	}
 }
 
 func (c *conn) expireDatagrams() {
+	type expiredFlow struct {
+		port  *uint16
+		count int
+	}
 	u := &c.udp
 	u.mu.Lock()
 	u.expiring = false
 	now := time.Now()
-	expired := 0
+	var expired []expiredFlow
 	for _, flows := range u.flows {
 		for _, a := range flows {
-			expired += u.assembler.expire(&a.parts, now)
+			if n := u.assembler.expire(&a.parts, now); n > 0 {
+				var port *uint16
+				if a.flow != nil {
+					p := a.flow.port
+					port = &p
+				}
+				expired = append(expired, expiredFlow{port: port, count: n})
+			}
 			if len(a.parts.parts) > 0 && !u.expiring {
 				u.expiring = true
 				time.AfterFunc(partialLifetime/4, c.expireDatagrams)
@@ -315,8 +355,11 @@ func (c *conn) expireDatagrams() {
 		}
 	}
 	u.mu.Unlock()
-	for i := 0; i < expired; i++ {
-		c.session.dropped(DropReassemblyTimeout)
+	peer := c.peer
+	for _, item := range expired {
+		for i := 0; i < item.count; i++ {
+			c.session.dropped(DropReassemblyTimeout, &peer, item.port)
+		}
 	}
 }
 

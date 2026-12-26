@@ -155,9 +155,10 @@ type NodeEvent struct {
 	Hint    string  `json:"hint,omitempty"`
 
 	// path, connection, udp_drop
-	Peer  *string `json:"peer,omitempty"`
-	Path  *string `json:"path,omitempty"`
-	RTTMs *uint32 `json:"rtt_ms,omitempty"`
+	Peer           *string `json:"peer,omitempty"`
+	Path           *string `json:"path,omitempty"`
+	RTTMs          *uint32 `json:"rtt_ms,omitempty"`
+	FallbackReason *string `json:"fallback_reason,omitempty"`
 
 	// connection, ingress
 	Proto  string `json:"proto,omitempty"`

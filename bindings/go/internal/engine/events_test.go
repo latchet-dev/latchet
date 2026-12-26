@@ -86,7 +86,7 @@ func TestEventStreamEmitsAllParityKindsAndDrainsOnFinish(t *testing.T) {
 	node.emitNetmapEvent(3)
 	node.emitNetmapRejectedEvent(wire.Errorf(wire.CodeNetmapInvalid, "bad map"))
 	node.emitControlEvent(State{Name: Registered})
-	node.emitPathEvent(peer, "direct", 12)
+	node.emitPathEvent(peer, "direct", 12, "")
 	node.emitConnectionEvent(session.Event{Peer: peer, Proto: wire.TCP, Port: 443, Result: session.Allowed, Time: 100})
 	node.emitUdpDropEvent(session.DropReceive, &peer, &port, 101)
 	node.emitIngressEvent("web", "198.51.100.1", peer, 8080, session.Allowed, 102)
@@ -126,6 +126,57 @@ func TestEventStreamEmitsAllParityKindsAndDrainsOnFinish(t *testing.T) {
 	_, ended, err := stream.Next(context.Background())
 	if err != nil || !ended {
 		t.Fatalf("expected ended=true after draining finished stream, got ended=%v err=%v", ended, err)
+	}
+}
+
+func TestEmitPathEventIncludesFallbackReasonOnlyWhenRelayed(t *testing.T) {
+	node := &Node{}
+	stream := node.SubscribeEvents()
+
+	var peer wire.NodeID
+	peer[0] = 0xcd
+
+	node.emitPathEvent(peer, "direct", 5, "")
+	node.emitPathEvent(peer, "relay-tcp:r1", 25, "udp_blocked")
+	node.emitPathEvent(peer, "", 0, "initial_probing")
+
+	// Direct path must omit fallback_reason.
+	payload, ended, err := stream.Next(context.Background())
+	if err != nil || ended {
+		t.Fatalf("direct event: ended=%v err=%v", ended, err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		t.Fatalf("unmarshal direct: %v", err)
+	}
+	if _, exists := parsed["fallback_reason"]; exists {
+		t.Fatalf("direct path event must omit fallback_reason, got %s", payload)
+	}
+
+	// Relayed path must include fallback_reason.
+	payload, ended, err = stream.Next(context.Background())
+	if err != nil || ended {
+		t.Fatalf("relayed event: ended=%v err=%v", ended, err)
+	}
+	parsed = nil
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		t.Fatalf("unmarshal relayed: %v", err)
+	}
+	if parsed["path"] != "relay-tcp:r1" || parsed["fallback_reason"] != "udp_blocked" {
+		t.Fatalf("unexpected relayed path event: %s", payload)
+	}
+
+	// Empty path must omit fallback_reason.
+	payload, ended, err = stream.Next(context.Background())
+	if err != nil || ended {
+		t.Fatalf("empty path event: ended=%v err=%v", ended, err)
+	}
+	parsed = nil
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		t.Fatalf("unmarshal empty path: %v", err)
+	}
+	if _, exists := parsed["fallback_reason"]; exists {
+		t.Fatalf("empty path event must omit fallback_reason, got %s", payload)
 	}
 }
 

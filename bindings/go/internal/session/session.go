@@ -115,7 +115,7 @@ type Session struct {
 	identity  *identity.Identity
 	path      Path
 	event     func(Event)
-	onDrop    func(reason Drop)
+	onDrop    func(reason Drop, peer *wire.NodeID, port *uint16)
 	transport *quic.Transport
 	listener  *quic.Listener
 	config    *quic.Config
@@ -431,22 +431,22 @@ func (s *Session) record(peer wire.NodeID, inbound bool, proto wire.Proto, port 
 }
 
 // SetOnDrop registers a callback invoked whenever a UDP datagram is dropped.
-func (s *Session) SetOnDrop(fn func(reason Drop)) {
+func (s *Session) SetOnDrop(fn func(reason Drop, peer *wire.NodeID, port *uint16)) {
 	s.mu.Lock()
 	s.onDrop = fn
 	s.mu.Unlock()
 }
 
 // Drop counts a datagram that was lost outside the session.
-func (s *Session) Drop(reason Drop) { s.dropped(reason) }
+func (s *Session) Drop(reason Drop, peer *wire.NodeID, port *uint16) { s.dropped(reason, peer, port) }
 
-func (s *Session) dropped(reason Drop) {
+func (s *Session) dropped(reason Drop, peer *wire.NodeID, port *uint16) {
 	s.drops[reason].Add(1)
 	s.mu.Lock()
 	cb := s.onDrop
 	s.mu.Unlock()
 	if cb != nil {
-		cb(reason)
+		cb(reason, peer, port)
 	}
 }
 
@@ -510,8 +510,8 @@ func (s *Session) SetPaused(paused bool) {
 
 // Shutdown waits until the peers have acknowledged what was written to finished
 // streams, but not beyond the deadline, and closes everything. It reports how
-// many streams were not acknowledged.
-func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int) {
+// many streams were not acknowledged and an upper bound on bytes written to them.
+func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int, undeliveredBytes uint64) {
 	s.mu.Lock()
 	s.stopping = true
 	var waiting []*Stream
@@ -533,10 +533,11 @@ func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int) {
 		}
 		if delivered, _ := stream.delivery(); !delivered {
 			unacknowledged++
+			undeliveredBytes += stream.writtenBytes()
 		}
 	}
 	s.close()
-	return unacknowledged
+	return unacknowledged, undeliveredBytes
 }
 
 // connections lists the live and the draining ones. The lock is held.

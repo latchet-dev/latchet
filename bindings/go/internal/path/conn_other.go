@@ -15,7 +15,9 @@ func (s *socket) init(udp *net.UDPConn) { s.udp = udp }
 
 func segmentSize([]byte) int { return 0 }
 
-func (s *socket) write(data []byte, size int, to netip.AddrPort) { writeEach(s.udp, data, size, to) }
+func (s *socket) write(data []byte, size int, to netip.AddrPort) error {
+	return writeEach(s.udp, data, size, to)
+}
 
 // ReadBatch reads one packet. Without it the engine would read the socket
 // itself and miss the layer.

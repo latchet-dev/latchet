@@ -25,6 +25,7 @@ type Stream struct {
 	// engine requires.
 	writing sync.Mutex
 	ended   bool
+	written atomic.Uint64
 
 	// reading keeps salvage apart from reads.
 	reading sync.Mutex
@@ -224,11 +225,16 @@ func (s *Stream) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	n, err := s.qs.Write(p)
+	if n > 0 {
+		s.written.Add(uint64(n))
+	}
 	if err != nil {
 		err = s.explain(err)
 	}
 	return n, err
 }
+
+func (s *Stream) writtenBytes() uint64 { return s.written.Load() }
 
 // CloseWrite tells the peer that nothing more follows.
 func (s *Stream) CloseWrite() error {

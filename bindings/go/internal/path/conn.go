@@ -151,10 +151,14 @@ func (c *Conn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err e
 }
 
 // writeEach sends packets of one size one by one.
-func writeEach(udp *net.UDPConn, data []byte, size int, to netip.AddrPort) {
+func writeEach(udp *net.UDPConn, data []byte, size int, to netip.AddrPort) error {
+	var firstErr error
 	for len(data) > 0 {
 		n := min(size, len(data))
-		_, _ = udp.WriteToUDPAddrPort(data[:n], to)
+		if _, err := udp.WriteToUDPAddrPort(data[:n], to); err != nil && firstErr == nil {
+			firstErr = err
+		}
 		data = data[n:]
 	}
+	return firstErr
 }

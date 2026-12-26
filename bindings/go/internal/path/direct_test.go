@@ -512,3 +512,118 @@ func TestDirectPathSurvivesBridgeChurn(t *testing.T) {
 		t.Fatalf("direct path routed from a new address was not cleared: got %v", selected)
 	}
 }
+
+func TestDirectFallbackReasonClassification(t *testing.T) {
+	now := time.Now()
+	local := newParty()
+	remote := newParty()
+	d := newDirect(local.id, local.sign)
+
+	// No direct candidates.
+	d.update(now, &wire.Netmap{
+		Peers: []wire.Peer{{Key: remote.id, HomeRelay: "r1"}},
+	})
+	if got := d.fallbackReason(remote.id, now); got != FallbackNoDirectCandidates {
+		t.Fatalf("no candidates: got %q, want %q", got, FallbackNoDirectCandidates)
+	}
+
+	// Candidate present, still probing.
+	cand := netip.MustParseAddrPort("198.51.100.10:51820")
+	d.update(now, &wire.Netmap{
+		Peers: []wire.Peer{{
+			Key:       remote.id,
+			HomeRelay: "r1",
+			Endpoints: []wire.Candidate{{Addr: cand, Kind: wire.KindHost}},
+		}},
+	})
+	d.activate(now, remote.id)
+	if got := d.fallbackReason(remote.id, now); got != FallbackInitialProbing {
+		t.Fatalf("initial probing: got %q, want %q", got, FallbackInitialProbing)
+	}
+
+	// Hole-punch timeout after fast callme period.
+	if got := d.fallbackReason(remote.id, now.Add(callmeFastPeriod)); got != FallbackHolePunchTimeout {
+		t.Fatalf("hole punch timeout: got %q, want %q", got, FallbackHolePunchTimeout)
+	}
+
+	// All candidates failed also classifies as hole_punch_timeout.
+	d.peers[remote.id].candidates[0].status = statusFailed
+	if got := d.fallbackReason(remote.id, now); got != FallbackHolePunchTimeout {
+		t.Fatalf("all failed: got %q, want %q", got, FallbackHolePunchTimeout)
+	}
+	d.peers[remote.id].candidates[0].status = statusProbing
+
+	// Direct send error.
+	d.noteSendError(remote.id)
+	if got := d.fallbackReason(remote.id, now); got != FallbackDirectSendError {
+		t.Fatalf("direct send error: got %q, want %q", got, FallbackDirectSendError)
+	}
+	d.clearSendError(remote.id)
+
+	// Direct blackhole cooldown.
+	d.peers[remote.id].selected = cand
+	d.fallBack(d.peers[remote.id], now, true)
+	if got := d.fallbackReason(remote.id, now.Add(time.Second)); got != FallbackDirectBlackhole {
+		t.Fatalf("direct blackhole: got %q, want %q", got, FallbackDirectBlackhole)
+	}
+
+	// Selected direct path clears fallback reason.
+	d.peers[remote.id].selected = cand
+	if got := d.fallbackReason(remote.id, now.Add(time.Second)); got != "" {
+		t.Fatalf("selected direct: got %q, want empty", got)
+	}
+}
+
+func TestLayerNotifyPathChangesIncludesFallbackReason(t *testing.T) {
+	local, err := identity.New(newParty().key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := newParty()
+	var events []pathChange
+	l, err := New(Config{
+		Identity: local,
+		PathChanged: func(peer wire.NodeID, kind string, rtt uint32, fallbackReason string) {
+			events = append(events, pathChange{
+				peer:           peer,
+				kind:           kind,
+				rtt:            rtt,
+				fallbackReason: fallbackReason,
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	l.Update(&wire.Netmap{
+		Peers: []wire.Peer{{Key: remote.id, HomeRelay: "r1"}},
+	})
+	l.notifyPathChanges()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 path event, got %d (%+v)", len(events), events)
+	}
+	if events[0].kind != "relay:r1" || events[0].fallbackReason != FallbackNoDirectCandidates {
+		t.Fatalf("unexpected relayed path event: %+v", events[0])
+	}
+
+	// Switching to a direct candidate emits direct with empty fallback_reason.
+	cand := netip.MustParseAddrPort("198.51.100.11:51820")
+	l.mu.Lock()
+	p := l.direct.peers[remote.id]
+	c := newCandidate(cand, time.Now())
+	c.status = statusVerified
+	c.rtt = 4
+	p.candidates = []candidate{c}
+	p.selected = cand
+	l.mu.Unlock()
+
+	l.notifyPathChanges()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 path events, got %d (%+v)", len(events), events)
+	}
+	if events[1].kind != "direct" || events[1].fallbackReason != "" {
+		t.Fatalf("unexpected direct path event: %+v", events[1])
+	}
+}

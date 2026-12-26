@@ -397,8 +397,8 @@ func (n *Node) startNetwork() *wire.Error {
 	n.applying.Lock()
 	defer n.applying.Unlock()
 	sessions := session.New(n.identity, n.record)
-	sessions.SetOnDrop(func(reason session.Drop) {
-		n.emitUdpDropEvent(reason, nil, nil, control.Now())
+	sessions.SetOnDrop(func(reason session.Drop, peer *wire.NodeID, port *uint16) {
+		n.emitUdpDropEvent(reason, peer, port, control.Now())
 	})
 	layer, err := path.New(path.Config{
 		Identity:       n.identity,
@@ -676,8 +676,8 @@ func (n *Node) shutdown() {
 	}
 	n.services.close()
 	if n.session != nil {
-		if unacknowledged := n.session.Shutdown(deadline); unacknowledged > 0 {
-			n.emitShutdownIncompleteEvent(0, uint64(unacknowledged))
+		if unacknowledged, undeliveredBytes := n.session.Shutdown(deadline); unacknowledged > 0 {
+			n.emitShutdownIncompleteEvent(undeliveredBytes, uint64(unacknowledged))
 		}
 	}
 	n.mu.Lock()

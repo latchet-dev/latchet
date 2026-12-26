@@ -216,6 +216,7 @@ public struct NativeEvent: Hashable, Sendable {
     public let peer: String?
     public let path: String?
     public let rttMs: Int?
+    public let fallbackReason: String?
     public let proto: String?
     public let port: Int?
     public let result: String?
@@ -241,6 +242,7 @@ public struct NativeEvent: Hashable, Sendable {
         peer: String? = nil,
         path: String? = nil,
         rttMs: Int? = nil,
+        fallbackReason: String? = nil,
         proto: String? = nil,
         port: Int? = nil,
         result: String? = nil,
@@ -265,6 +267,7 @@ public struct NativeEvent: Hashable, Sendable {
         self.peer = peer
         self.path = path
         self.rttMs = rttMs
+        self.fallbackReason = fallbackReason
         self.proto = proto
         self.port = port
         self.result = result
@@ -301,6 +304,7 @@ public struct NativeEvent: Hashable, Sendable {
             peer: obj["peer"] as? String,
             path: obj["path"] as? String,
             rttMs: (obj["rtt_ms"] as? NSNumber)?.intValue,
+            fallbackReason: obj["fallback_reason"] as? String,
             proto: obj["proto"] as? String,
             port: (obj["port"] as? NSNumber)?.intValue,
             result: obj["result"] as? String,

@@ -50,7 +50,7 @@ type Config struct {
 	// Changed is called when Published may return something new.
 	Changed func()
 	// PathChanged is called when the active path to a peer changes.
-	PathChanged func(peer wire.NodeID, kind string, rtt uint32)
+	PathChanged func(peer wire.NodeID, kind string, rtt uint32, fallbackReason string)
 }
 
 type peer struct {
@@ -103,7 +103,7 @@ type Layer struct {
 	mode         Mode
 	paused       bool
 	closed       bool
-	lastPath     map[wire.NodeID]string
+	lastPath     map[wire.NodeID]lastPathState
 	readHost     func([]netip.AddrPort, netip.Addr) (*host, bool)
 	routeSource  func(netip.AddrPort) netip.Addr
 
@@ -326,35 +326,49 @@ func (l *Layer) Opened(key wire.NodeID) (closed func()) {
 func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.infoLocked(key)
+	kind, rtt, _ = l.infoLocked(key, time.Now())
+	return kind, rtt
 }
 
-func (l *Layer) infoLocked(key wire.NodeID) (kind string, rtt uint32) {
+func (l *Layer) infoLocked(key wire.NodeID, now time.Time) (kind string, rtt uint32, fallbackReason string) {
 	if d := l.direct.peers[key]; d != nil {
 		if c := d.find(d.selected); c != nil {
-			return "direct", c.rtt
+			return "direct", c.rtt, ""
 		}
 	}
 	p := l.peers[key]
 	if p == nil || p.homeRelay == "" {
-		return "", 0
+		return "", 0, ""
 	}
 	kind = "relay:" + p.homeRelay
+	tcpRelay := false
 	if client := l.relays[p.homeRelay]; client != nil {
 		if session := client.ready(); session != nil {
 			rtt = uint32(session.rtt.Milliseconds())
 			if session.tcp != nil {
 				kind = "relay-tcp:" + p.homeRelay
+				tcpRelay = true
 			}
 		}
 	}
-	return kind, rtt
+	if tcpRelay || l.config.Proxy != nil {
+		fallbackReason = FallbackUDPBlocked
+	} else {
+		fallbackReason = l.direct.fallbackReason(key, now)
+	}
+	return kind, rtt, fallbackReason
+}
+
+type lastPathState struct {
+	kind           string
+	fallbackReason string
 }
 
 type pathChange struct {
-	peer wire.NodeID
-	kind string
-	rtt  uint32
+	peer           wire.NodeID
+	kind           string
+	rtt            uint32
+	fallbackReason string
 }
 
 func (l *Layer) notifyPathChanges() {
@@ -362,33 +376,35 @@ func (l *Layer) notifyPathChanges() {
 		return
 	}
 	var changes []pathChange
+	now := time.Now()
 	l.mu.Lock()
 	if l.lastPath == nil {
-		l.lastPath = map[wire.NodeID]string{}
+		l.lastPath = map[wire.NodeID]lastPathState{}
 	}
 	for key := range l.peers {
-		kind, rtt := l.infoLocked(key)
+		kind, rtt, reason := l.infoLocked(key, now)
+		state := lastPathState{kind: kind, fallbackReason: reason}
 		if prev, seen := l.lastPath[key]; !seen {
 			if kind != "" {
-				l.lastPath[key] = kind
-				changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+				l.lastPath[key] = state
+				changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt, fallbackReason: reason})
 			}
-		} else if prev != kind {
-			l.lastPath[key] = kind
-			changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+		} else if prev != state {
+			l.lastPath[key] = state
+			changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt, fallbackReason: reason})
 		}
 	}
 	for key, prev := range l.lastPath {
 		if _, ok := l.peers[key]; !ok {
 			delete(l.lastPath, key)
-			if prev != "" {
-				changes = append(changes, pathChange{peer: key, kind: "", rtt: 0})
+			if prev.kind != "" {
+				changes = append(changes, pathChange{peer: key, kind: "", rtt: 0, fallbackReason: ""})
 			}
 		}
 	}
 	l.mu.Unlock()
 	for _, change := range changes {
-		l.config.PathChanged(change.peer, change.kind, change.rtt)
+		l.config.PathChanged(change.peer, change.kind, change.rtt, change.fallbackReason)
 	}
 }
 
@@ -657,7 +673,15 @@ func (l *Layer) checkHost(reported bool) {
 func (l *Layer) dispatch(out []outbound) {
 	for _, m := range out {
 		if m.direct {
-			l.writeUDP(m.data, m.to)
+			if err := l.writeUDP(m.data, m.to); err != nil && m.peer != (wire.NodeID{}) {
+				l.mu.Lock()
+				l.direct.noteSendError(m.peer)
+				l.mu.Unlock()
+			} else if err == nil && m.peer != (wire.NodeID{}) {
+				l.mu.Lock()
+				l.direct.clearSendError(m.peer)
+				l.mu.Unlock()
+			}
 			continue
 		}
 		l.mu.Lock()
@@ -674,8 +698,9 @@ func (l *Layer) dispatch(out []outbound) {
 
 // writeUDP sends one datagram. A datagram the kernel does not take is a lost
 // packet; whoever sent it recovers like from any loss.
-func (l *Layer) writeUDP(data []byte, to netip.AddrPort) {
-	_, _ = l.udp.WriteToUDPAddrPort(data, to)
+func (l *Layer) writeUDP(data []byte, to netip.AddrPort) error {
+	_, err := l.udp.WriteToUDPAddrPort(data, to)
+	return err
 }
 
 func canonical(addr netip.AddrPort) netip.AddrPort {
@@ -812,7 +837,11 @@ func (l *Layer) send(data []byte, size int, addr *net.UDPAddr) {
 	}
 	l.mu.Unlock()
 	if target.IsValid() {
-		l.socket.write(data, size, target)
+		if err := l.socket.write(data, size, target); err != nil {
+			l.mu.Lock()
+			l.direct.noteSendError(p.key)
+			l.mu.Unlock()
+		}
 		if client != nil && len(data) <= dualMaxLen && time.Now().Before(dualUntil) {
 			client.send(p.key, data)
 		}

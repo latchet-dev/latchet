@@ -24,6 +24,7 @@ type Datagram struct {
 // UDPListener is a published UDP port.
 type UDPListener struct {
 	node     *Node
+	port     uint16
 	listener *session.UDPListener
 	incoming chan Datagram
 	done     chan struct{}
@@ -42,6 +43,7 @@ func (n *Node) ListenUDP(ctx context.Context, port uint16) (*UDPListener, *wire.
 	}
 	l := &UDPListener{
 		node:     n,
+		port:     port,
 		listener: listener,
 		incoming: make(chan Datagram, incomingBacklog),
 		done:     make(chan struct{}),
@@ -99,7 +101,9 @@ func (l *UDPListener) receive(a *session.Association, peer *wire.Peer) {
 		select {
 		case l.incoming <- Datagram{data, peer}:
 		default:
-			l.node.session.Drop(session.DropReceive)
+			peerID := a.Peer()
+			port := l.port
+			l.node.session.Drop(session.DropReceive, &peerID, &port)
 		}
 	}
 	l.mu.Lock()
@@ -245,7 +249,9 @@ func (s *UDPSocket) follow(current *session.Association) {
 			select {
 			case s.incoming <- data:
 			default:
-				n.session.Drop(session.DropReceive)
+				peerID := a.Peer()
+				port := s.port
+				n.session.Drop(session.DropReceive, &peerID, &port)
 			}
 		}
 	}
@@ -315,13 +321,15 @@ func (s *UDPSocket) Send(data []byte) *wire.Error {
 	default:
 	}
 	if len(data) > wire.MaxUDPPayload {
-		s.node.session.Drop(session.DropSend)
+		port := s.port
+		s.node.session.Drop(session.DropSend, nil, &port)
 		return wire.NewError(wire.CodeFrameTooLarge)
 	}
 	select {
 	case s.outgoing <- append([]byte(nil), data...):
 	default:
-		s.node.session.Drop(session.DropSend)
+		port := s.port
+		s.node.session.Drop(session.DropSend, nil, &port)
 	}
 	return nil
 }

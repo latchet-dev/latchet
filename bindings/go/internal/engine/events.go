@@ -212,7 +212,7 @@ func (n *Node) emitNetmapRejectedEvent(err *wire.Error) {
 	}))
 }
 
-func (n *Node) emitPathEvent(peer wire.NodeID, kind string, rtt uint32) {
+func (n *Node) emitPathEvent(peer wire.NodeID, kind string, rtt uint32, fallbackReason string) {
 	var pathVal any
 	var rttVal any
 	if kind != "" {
@@ -221,12 +221,16 @@ func (n *Node) emitPathEvent(peer wire.NodeID, kind string, rtt uint32) {
 			rttVal = rtt
 		}
 	}
-	n.broadcastEvent(marshalEvent(map[string]any{
+	obj := map[string]any{
 		"kind":   "path",
 		"peer":   peer.String(),
 		"path":   pathVal,
 		"rtt_ms": rttVal,
-	}))
+	}
+	if kind != "" && fallbackReason != "" {
+		obj["fallback_reason"] = fallbackReason
+	}
+	n.broadcastEvent(marshalEvent(obj))
 }
 
 func (n *Node) emitConnectionEvent(event session.Event) {
