@@ -56,14 +56,8 @@ fn proxy_settings(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<std::
 /// terminal, and says whether it succeeded. None without sudo on this machine.
 #[cfg(unix)]
 pub fn run_with_sudo(version: &str) -> Option<bool> {
-    let program = std::env::current_exe().ok()?;
-    let mut command = std::process::Command::new(tool::find("sudo")?);
-    command.arg("--");
     let proxy = proxy_settings(|name| std::env::var_os(name));
-    if !proxy.is_empty() {
-        command.arg("env").args(proxy);
-    }
-    command.arg(program).args(["update", "--version", version]);
+    let mut command = tool::sudo_self(&proxy, ["update", "--version", version])?;
     Some(command.status().ok()?.success())
 }
 
