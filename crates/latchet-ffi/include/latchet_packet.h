@@ -293,7 +293,9 @@ int32_t latchet_packet_choose_exit(latchet_packet handle, const char * state_dir
  * network, and with networks: one object per network in the order they were
  * added, each with id, suffix (null until its first map arrived), exit,
  * address_v6 and overlay_v6 as described there, and refused. The host
- * configures the IPv6 address and range of every network that has them.
+ * configures the IPv6 address and range of every network that has them. A
+ * network that is away can have overlay_v6 alone: route it to the interface
+ * all the same, or traffic for that network leaves outside of it.
  *
  * refused lists what the network asked for and does not get because another
  * one has it: kind is suffix, name, route or ipv6, value says

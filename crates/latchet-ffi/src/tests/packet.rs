@@ -2003,6 +2003,20 @@ fn a_reserved_network_keeps_its_place_without_a_node() {
     let config = packet_config(device.names.block, &now, live_domains(&device), true).unwrap();
     let config: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(config["routes"][1], "93.184.216.34/32");
+    // The one that is away has no address, but its range stays on the interface.
+    let map = second.node.runtime_unstable().netmap().unwrap();
+    let own = map.self_node.ip6;
+    let range = |id: NetworkId| {
+        let mut octets = [0u8; 16];
+        octets[..6].copy_from_slice(&latchet_proto::names::network_prefix(&id));
+        format!("{}/48", Ipv6Addr::from(octets))
+    };
+    let ids: Vec<NetworkId> = now.networks().collect();
+    let networks = &config["networks"];
+    assert_eq!(networks[0]["overlay_v6"], range(ids[0]));
+    assert!(networks[0].get("address_v6").is_none());
+    assert_eq!(networks[1]["overlay_v6"], range(ids[1]));
+    assert_eq!(networks[1]["address_v6"], own.to_string());
     let app = device.names.block.self_addr();
     let bytes = udp_packet(app, 47001, shared, 53, b"dns");
     // SAFETY: the packet is readable for its length.
