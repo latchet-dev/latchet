@@ -1296,6 +1296,35 @@ impl PathLayer {
         }
     }
 
+    /// Refresh peer metadata and prune departed peers from `self.peers`,
+    /// `PeerSocket`, and queued early datagrams.
+    fn update_peer_table(&self, netmap: &Netmap) {
+        let visible: HashSet<PeerKey> = netmap
+            .peers
+            .iter()
+            .map(|peer| *peer.key.as_bytes())
+            .collect();
+        let socket = self.socket();
+        for peer in &netmap.peers {
+            let _ = socket.register_peer(*peer.key.as_bytes());
+        }
+        let mut peers = self.peers.lock().expect("peer table");
+        for peer in &netmap.peers {
+            let path = peers.entry(*peer.key.as_bytes()).or_default();
+            path.home_relay = home_relay_of(netmap, peer).cloned();
+            path.shared = peer.shared;
+        }
+        peers.retain(|key, _| {
+            if visible.contains(key) {
+                return true;
+            }
+            socket.release_peer(key);
+            let _ = self.early.lock().expect("early datagrams").take(key);
+            false
+        });
+        crate::shrink_map_if_sparse(&mut peers, 16);
+    }
+
     /// Applies a new network map: peers, relays and the current ticket.
     pub fn update_netmap(&self, netmap: impl Into<Arc<Netmap>>) {
         let netmap: Arc<Netmap> = netmap.into();
@@ -1316,28 +1345,7 @@ impl PathLayer {
         // If the source is not known yet, the answer is dropped and the whole
         // handshake waits one retransmission.
         self.index_relay_sources(&netmap);
-        let visible: Vec<NodeId> = netmap.peers.iter().map(|peer| peer.key).collect();
-        let socket = self.socket();
-        for peer in &netmap.peers {
-            let _ = socket.register_peer(*peer.key.as_bytes());
-        }
-        {
-            let mut peers = self.peers.lock().expect("peer table");
-            for peer in &netmap.peers {
-                let path = peers.entry(*peer.key.as_bytes()).or_default();
-                path.home_relay = home_relay_of(&netmap, peer).cloned();
-                path.shared = peer.shared;
-            }
-            let known: Vec<PeerKey> = peers.keys().copied().collect();
-            for key in known {
-                if !visible.iter().any(|id| id.as_bytes() == &key) {
-                    peers.remove(&key);
-                    socket.release_peer(&key);
-                    let _ = self.early.lock().expect("early datagrams").take(&key);
-                }
-            }
-            crate::shrink_map_if_sparse(&mut peers, 16);
-        }
+        self.update_peer_table(&netmap);
         let paused = self.is_paused();
         if !paused {
             self.ensure_relays(&netmap);
@@ -5567,5 +5575,138 @@ mod tests {
         }
         assert!(entry_rx.try_recv().is_err());
         assert_eq!(layer.multihop_stats().packets_sent, 4);
+    }
+
+    #[tokio::test]
+    async fn update_netmap_prunes_removed_peers_from_table_socket_and_early_queue() {
+        let layer = layer_with_candidates();
+        let (mut netmap, keys) = many_peers(6);
+        // Leave peers 0 and 4 without a home relay so outbound datagrams stay in `early`.
+        netmap.peers[0].home_relay = None;
+        netmap.peers[4].home_relay = None;
+
+        layer.update_netmap(netmap.clone());
+        Sender::send(&*layer, *keys[0].as_bytes(), b"early-kept");
+        Sender::send(&*layer, *keys[4].as_bytes(), b"early-pruned");
+
+        assert_eq!(layer.peers.lock().expect("peer table").len(), 6);
+        for key in &keys {
+            assert!(
+                layer.socket().peer_addr(key.as_bytes()).is_some(),
+                "peer should be registered in PeerSocket"
+            );
+        }
+        {
+            let early = layer.early.lock().expect("early datagrams");
+            assert!(early.per_peer.contains_key(keys[0].as_bytes()));
+            assert!(early.per_peer.contains_key(keys[4].as_bytes()));
+        }
+
+        // Remove the second half of the peers (indices 3, 4, 5).
+        let mut trimmed = netmap.clone();
+        trimmed.peers.truncate(3);
+        layer.update_netmap(trimmed);
+
+        {
+            let peers = layer.peers.lock().expect("peer table");
+            assert_eq!(peers.len(), 3);
+            for key in &keys[..3] {
+                assert!(peers.contains_key(key.as_bytes()));
+                assert!(layer.socket().peer_addr(key.as_bytes()).is_some());
+            }
+            for key in &keys[3..] {
+                assert!(!peers.contains_key(key.as_bytes()));
+                assert!(layer.socket().peer_addr(key.as_bytes()).is_none());
+            }
+        }
+        {
+            let early = layer.early.lock().expect("early datagrams");
+            assert!(
+                early.per_peer.contains_key(keys[0].as_bytes()),
+                "retained peer without home relay keeps its queued early datagram"
+            );
+            assert!(
+                !early.per_peer.contains_key(keys[4].as_bytes()),
+                "removed peer has its queued early datagram cleared"
+            );
+        }
+
+        // An empty netmap prunes every remaining peer, socket slot, and early datagram.
+        let mut empty = netmap;
+        empty.peers.clear();
+        layer.update_netmap(empty);
+
+        assert!(layer.peers.lock().expect("peer table").is_empty());
+        for key in &keys {
+            assert!(layer.socket().peer_addr(key.as_bytes()).is_none());
+        }
+        assert!(
+            layer
+                .early
+                .lock()
+                .expect("early datagrams")
+                .per_peer
+                .is_empty(),
+            "empty netmap clears all queued early datagrams"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_netmap_deduplicates_duplicate_peer_keys_keeping_last_metadata() {
+        let layer = layer_with_candidates();
+        let (mut netmap, keys) = many_peers(1);
+        let mut second = netmap.peers[0].clone();
+        netmap.peers[0].home_relay = None;
+        netmap.peers[0].shared = false;
+        second.home_relay = Some(RelayId::parse("r1").expect("relay id"));
+        second.shared = true;
+        netmap.peers.push(second);
+
+        layer.update_netmap(netmap);
+
+        let peers = layer.peers.lock().expect("peer table");
+        assert_eq!(peers.len(), 1);
+        let path = peers.get(keys[0].as_bytes()).expect("peer entry");
+        assert!(path.shared, "last duplicate entry metadata must win");
+        assert_eq!(path.home_relay.as_ref().map(RelayId::as_str), Some("r1"));
+        assert!(layer.socket().peer_addr(keys[0].as_bytes()).is_some());
+    }
+
+    #[tokio::test]
+    async fn update_netmap_prunes_large_peer_table_in_linear_time() {
+        let measure = |count: usize| -> std::time::Duration {
+            let layer = layer_with_candidates();
+            let (initial, _) = many_peers(count);
+            layer.update_peer_table(&initial);
+
+            let mut trimmed = initial.clone();
+            trimmed.peers.truncate(count * 9 / 10);
+
+            let start = std::time::Instant::now();
+            layer.update_peer_table(&initial);
+            layer.update_peer_table(&trimmed);
+            let elapsed = start.elapsed();
+
+            assert_eq!(
+                layer.peers.lock().expect("peer table").len(),
+                trimmed.peers.len()
+            );
+            elapsed
+        };
+
+        let small = measure(1_000);
+        let large = measure(10_000);
+        let ratio = large.as_secs_f64()
+            / small
+                .max(std::time::Duration::from_micros(50))
+                .as_secs_f64();
+        assert!(
+            ratio < 40.0,
+            "10x more peers should scale linearly, not quadratically (1k={small:?}, 10k={large:?}, ratio={ratio:.2}x)"
+        );
+        assert!(
+            large < std::time::Duration::from_secs(1),
+            "10k peer table update+prune took too long: {large:?}"
+        );
     }
 }
