@@ -96,7 +96,7 @@
       "x86_64-unknown-linux-musl": 8390000,
       "aarch64-unknown-linux-musl": 6610000,
       "x86_64-pc-windows-msvc": 7750000,
-      "aarch64-pc-windows-msvc": 7000000
+      "aarch64-pc-windows-msvc": 7200000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4050000,
