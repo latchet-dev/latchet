@@ -335,6 +335,18 @@ fn standalone_doctor_flags_temporary_node_in_human_json_and_report() {
             .is_some_and(|line| line.starts_with("Note:")),
         "expected leading Note line in human --report output, got: {stdout}"
     );
+    assert!(
+        stdout.contains("Summary:"),
+        "expected human Summary line in --report output, got: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("report   saved to {}", report_file.display())),
+        "expected saved-path line in --report output, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"format\":"),
+        "expected human --report output not to dump raw JSON, got: {stdout}"
+    );
     let saved: Value = serde_json::from_str(
         &std::fs::read_to_string(&report_file).expect("read diagnostic report"),
     )
@@ -346,6 +358,18 @@ fn standalone_doctor_flags_temporary_node_in_human_json_and_report() {
             .as_str()
             .is_some_and(|text| text.contains("temporary throwaway node")),
         "expected temporary-node notice in saved diagnostic report: {saved}"
+    );
+
+    // --report - emits the raw redacted diagnostic JSON to stdout without writing a file.
+    let (dash_code, dash_stdout, _dash_stderr) =
+        run(&["doctor", "--state-dir", dir, "--report", "-"]);
+    assert_eq!(dash_code, 1);
+    let dash_json: Value = serde_json::from_str(&dash_stdout).expect("valid JSON from --report -");
+    assert_eq!(dash_json["mode"], "standalone");
+    assert_eq!(dash_json["temporary_node"], true);
+    assert!(
+        !std::path::Path::new("-").exists(),
+        "--report - must not create a file named `-`"
     );
 }
 

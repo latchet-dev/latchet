@@ -1167,36 +1167,55 @@ network-scoped **OIDC trust rule** for your CI provider (`github_actions` or
 since repository names can be reused) and the job's tag (for example `ci`).
 Note the trust rule ID (`LATCHET_OIDC_RULE_ID`).
 
-In the CI job, request a signed runner OIDC JWT with the configured audience
-and exchange it before starting the unchanged Latchet SDK or CLI:
+In the CI job, grant both `contents: read` and `id-token: write` (`id-token: write`
+alone removes `contents: read` and makes `actions/checkout` fail in a private
+repository), pass `LATCHET_OIDC_RULE_ID` through `env:`, request a signed
+runner OIDC JWT with the configured audience, and exchange it before starting
+the unchanged Latchet SDK or CLI:
 
-```sh
-set -eu
+```yaml
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exchange OIDC token and run tests
+        env:
+          LATCHET_OIDC_RULE_ID: ${{ vars.LATCHET_OIDC_RULE_ID }}
+        run: |
+          set -eu
 
-# Example on GitHub Actions (job requires `permissions: { id-token: write }`)
-oidc_response=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://app.latchet.dev")
-oidc_jwt=$(printf '%s' "$oidc_response" | jq -er '.value')
-test -n "$oidc_jwt"
+          oidc_response=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://app.latchet.dev")
+          oidc_jwt=$(printf '%s' "$oidc_response" | jq -er '.value')
+          test -n "$oidc_jwt"
 
-exchange_body=$(jq -cn --arg rule_id "$LATCHET_OIDC_RULE_ID" --arg token "$oidc_jwt" \
-  '{rule_id: $rule_id, token: $token}')
-exchange_response=$(curl -fsS -X POST \
-  -H 'content-type: application/json' \
-  "https://app.latchet.dev/api/v1/oidc/exchange" \
-  -d "$exchange_body")
-LATCHET_JOIN=$(printf '%s' "$exchange_response" | jq -er '.key')
-test -n "$LATCHET_JOIN"
+          exchange_body=$(jq -cn --arg rule_id "$LATCHET_OIDC_RULE_ID" --arg token "$oidc_jwt" \
+            '{rule_id: $rule_id, token: $token}')
+          exchange_response=$(curl -fsS --retry 3 -X POST \
+            -H 'content-type: application/json' \
+            "https://app.latchet.dev/api/v1/oidc/exchange" \
+            -d "$exchange_body")
+          LATCHET_JOIN=$(printf '%s' "$exchange_response" | jq -er '.key')
+          test -n "$LATCHET_JOIN"
 
-printf '::add-mask::%s\n' "$LATCHET_JOIN"
-export LATCHET_JOIN
+          printf '::add-mask::%s\n' "$LATCHET_JOIN"
+          export LATCHET_JOIN
+          pytest
 ```
 
 The exchange endpoint returns a single-use `ephemeral_only` join key once and
-rejects replayed tokens. `::add-mask::` hides the key from GitHub Actions job
-logs; on other CI systems, do not echo it to logs. `export LATCHET_JOIN` only
-lasts for the current step, so run the SDK or CLI in the same step (or write
-`LATCHET_JOIN` to `$GITHUB_ENV` after masking it if a later step needs it).
+rejects replayed tokens. Keep `--retry` on the exchange `curl` call: the
+endpoint can answer `503` with `Retry-After` while refreshing its cached
+signing keys (which a job matrix can hit), and retrying after `503` or `429`
+is safe because the token has not been used yet. `::add-mask::` hides the key
+from GitHub Actions job logs; on other CI systems, do not echo it to logs.
+`export LATCHET_JOIN` only lasts for the current step, so run the SDK or CLI
+in the same step (or write `LATCHET_JOIN` to `$GITHUB_ENV` after masking it if
+a later step needs it).
 
 ## The job
 

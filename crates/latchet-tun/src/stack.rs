@@ -392,64 +392,31 @@ impl Stack {
                 return;
             }
         }
-        match ip.next_header() {
-            IpProtocol::Tcp => {
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
-                    return;
-                };
-                let local = SocketAddr::from((src, tcp.src_port()));
-                let remote = SocketAddr::from((dst, tcp.dst_port()));
-                let key = (local, remote);
-                if tcp.syn() && !tcp.ack() {
-                    if self.defer_tcp && !self.admitted_syn.contains(&key) {
-                        if !self.deferred_syn.contains_key(&key)
-                            && self.deferred_syn.len() < self.config.max_pending_handshakes
-                        {
-                            self.deferred_syn.insert(key, packet.to_vec());
-                            self.tcp_connect_events
-                                .push_back((local, remote, packet.to_vec()));
-                        }
-                        return;
-                    }
-                    self.ensure_tcp_listener(local, remote, now_ms);
+        if protocol == IpProtocol::Icmp {
+            if self.defer_icmp
+                || (self.defer_routed_icmp
+                    && !self.in_overlay_v4(dst)
+                    && self.dns_address() != Some(dst))
+            {
+                if self.icmp_events.len() < self.config.max_queued_packets {
+                    self.icmp_events
+                        .push_back((IpAddr::V4(dst), ip.hop_limit(), packet.to_vec()));
                 }
-                if let Some(&handle) = self.connections_by_tuple.get(&key) {
-                    self.dirty.insert(handle);
+            } else if let Some(reply) = echo_reply(packet) {
+                if self.icmp_out.len() < self.config.max_queued_packets {
+                    self.icmp_out.push_back(reply);
                 }
             }
-            IpProtocol::Udp => {
-                let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
-                    return;
-                };
-                let local = SocketAddr::from((src, udp.src_port()));
-                let remote = SocketAddr::from((dst, udp.dst_port()));
-                self.ensure_udp_flow(local, remote, now_ms);
-            }
-            IpProtocol::Icmp => {
-                if self.defer_icmp
-                    || (self.defer_routed_icmp
-                        && !self.in_overlay_v4(dst)
-                        && self.dns_address() != Some(dst))
-                {
-                    if self.icmp_events.len() < self.config.max_queued_packets {
-                        self.icmp_events.push_back((
-                            IpAddr::V4(dst),
-                            ip.hop_limit(),
-                            packet.to_vec(),
-                        ));
-                    }
-                } else if let Some(reply) = echo_reply(packet) {
-                    if self.icmp_out.len() < self.config.max_queued_packets {
-                        self.icmp_out.push_back(reply);
-                    }
-                }
-                return;
-            }
-            _ => return,
+            return;
         }
-        if self.rx_queue.len() < self.config.max_queued_packets {
-            self.rx_queue.push_back(packet.to_vec());
-        }
+        self.ingest_transport(
+            IpAddr::V4(src),
+            IpAddr::V4(dst),
+            protocol,
+            ip.payload(),
+            packet,
+            now_ms,
+        );
     }
 
     fn in_overlay_v4(&self, address: Ipv4Addr) -> bool {
@@ -524,13 +491,50 @@ impl Stack {
             }
             return;
         }
+        if protocol == IpProtocol::Icmpv6 {
+            let payload = ip.payload();
+            // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
+            if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
+                return;
+            }
+            if self.defer_icmp {
+                if self.icmp_events.len() < self.config.max_queued_packets {
+                    self.icmp_events
+                        .push_back((IpAddr::V6(dst), hop_limit, packet.to_vec()));
+                }
+            } else if let Some(reply) = echo_reply_v6(packet) {
+                if self.icmp_out.len() < self.config.max_queued_packets {
+                    self.icmp_out.push_back(reply);
+                }
+            }
+            return;
+        }
+        self.ingest_transport(
+            IpAddr::V6(src),
+            IpAddr::V6(dst),
+            protocol,
+            ip.payload(),
+            packet,
+            now_ms,
+        );
+    }
+
+    fn ingest_transport(
+        &mut self,
+        src: IpAddr,
+        dst: IpAddr,
+        protocol: IpProtocol,
+        payload: &[u8],
+        packet: &[u8],
+        now_ms: u64,
+    ) {
         match protocol {
             IpProtocol::Tcp => {
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                let Ok(tcp) = TcpPacket::new_checked(payload) else {
                     return;
                 };
-                let local = SocketAddr::from((src, tcp.src_port()));
-                let remote = SocketAddr::from((dst, tcp.dst_port()));
+                let local = SocketAddr::new(src, tcp.src_port());
+                let remote = SocketAddr::new(dst, tcp.dst_port());
                 let key = (local, remote);
                 if tcp.syn() && !tcp.ack() {
                     if self.defer_tcp && !self.admitted_syn.contains(&key) {
@@ -550,30 +554,12 @@ impl Stack {
                 }
             }
             IpProtocol::Udp => {
-                let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+                let Ok(udp) = UdpPacket::new_checked(payload) else {
                     return;
                 };
-                let local = SocketAddr::from((src, udp.src_port()));
-                let remote = SocketAddr::from((dst, udp.dst_port()));
+                let local = SocketAddr::new(src, udp.src_port());
+                let remote = SocketAddr::new(dst, udp.dst_port());
                 self.ensure_udp_flow(local, remote, now_ms);
-            }
-            IpProtocol::Icmpv6 => {
-                let payload = ip.payload();
-                // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
-                if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
-                    return;
-                }
-                if self.defer_icmp {
-                    if self.icmp_events.len() < self.config.max_queued_packets {
-                        self.icmp_events
-                            .push_back((IpAddr::V6(dst), hop_limit, packet.to_vec()));
-                    }
-                } else if let Some(reply) = echo_reply_v6(packet) {
-                    if self.icmp_out.len() < self.config.max_queued_packets {
-                        self.icmp_out.push_back(reply);
-                    }
-                }
-                return;
             }
             _ => return,
         }
@@ -1527,6 +1513,24 @@ pub fn tcp_probe_reset(request: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn write_tcp_probe_reset(
+    out_payload: &mut [u8],
+    request_tcp: &TcpPacket<&[u8]>,
+    src: &IpAddress,
+    dst: &IpAddress,
+) {
+    let mut out_tcp = TcpPacket::new_unchecked(out_payload);
+    out_tcp.set_src_port(request_tcp.dst_port());
+    out_tcp.set_dst_port(request_tcp.src_port());
+    out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
+    out_tcp.set_ack_number(request_tcp.seq_number() + 1);
+    out_tcp.set_rst(true);
+    out_tcp.set_ack(true);
+    out_tcp.set_header_len(20);
+    out_tcp.set_window_len(0);
+    out_tcp.fill_checksum(src, dst);
+}
+
 fn tcp_probe_reset_v4(request: &[u8]) -> Option<Vec<u8>> {
     let ip = Ipv4Packet::new_checked(request).ok()?;
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
@@ -1542,18 +1546,9 @@ fn tcp_probe_reset_v4(request: &[u8]) -> Option<Vec<u8>> {
         let checksums = ChecksumCapabilities::default();
         let mut packet = Ipv4Packet::new_unchecked(&mut reply[..]);
         repr.emit(&mut packet, &checksums);
-        let src_addr = packet.src_addr();
-        let dst_addr = packet.dst_addr();
-        let mut out_tcp = TcpPacket::new_unchecked(packet.payload_mut());
-        out_tcp.set_src_port(tcp.dst_port());
-        out_tcp.set_dst_port(tcp.src_port());
-        out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
-        out_tcp.set_ack_number(tcp.seq_number() + 1);
-        out_tcp.set_rst(true);
-        out_tcp.set_ack(true);
-        out_tcp.set_header_len(20);
-        out_tcp.set_window_len(0);
-        out_tcp.fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));
+        let src_addr = IpAddress::Ipv4(packet.src_addr());
+        let dst_addr = IpAddress::Ipv4(packet.dst_addr());
+        write_tcp_probe_reset(packet.payload_mut(), &tcp, &src_addr, &dst_addr);
     }
     Some(reply)
 }
@@ -1572,18 +1567,9 @@ fn tcp_probe_reset_v6(request: &[u8]) -> Option<Vec<u8>> {
     {
         let mut packet = Ipv6Packet::new_unchecked(&mut reply[..]);
         repr.emit(&mut packet);
-        let src_addr = packet.src_addr();
-        let dst_addr = packet.dst_addr();
-        let mut out_tcp = TcpPacket::new_unchecked(packet.payload_mut());
-        out_tcp.set_src_port(tcp.dst_port());
-        out_tcp.set_dst_port(tcp.src_port());
-        out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
-        out_tcp.set_ack_number(tcp.seq_number() + 1);
-        out_tcp.set_rst(true);
-        out_tcp.set_ack(true);
-        out_tcp.set_header_len(20);
-        out_tcp.set_window_len(0);
-        out_tcp.fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
+        let src_addr = IpAddress::Ipv6(packet.src_addr());
+        let dst_addr = IpAddress::Ipv6(packet.dst_addr());
+        write_tcp_probe_reset(packet.payload_mut(), &tcp, &src_addr, &dst_addr);
     }
     Some(reply)
 }
@@ -3225,5 +3211,68 @@ mod tests {
             "stack must send zero-window probe when a window update is lost"
         );
         drop(writer.await.expect("writer"));
+    }
+
+    #[test]
+    fn tcp_probe_reset_builds_valid_ipv4_and_ipv6_resets() {
+        let peer_v4 = Ipv4Addr::new(100, 64, 0, 5);
+        let probe_v4 = syn_packet(LOCAL_APP, peer_v4, 41_234, 8080);
+        let reset_v4 = tcp_probe_reset(&probe_v4).expect("ipv4 probe reset");
+        let ip4 = Ipv4Packet::new_checked(&reset_v4).expect("ipv4");
+        assert_eq!(ip4.src_addr(), peer_v4);
+        assert_eq!(ip4.dst_addr(), LOCAL_APP);
+        assert_eq!(ip4.next_header(), IpProtocol::Tcp);
+        let tcp4 = TcpPacket::new_checked(ip4.payload()).expect("tcp4");
+        assert_eq!(tcp4.src_port(), 8080);
+        assert_eq!(tcp4.dst_port(), 41_234);
+        assert_eq!(tcp4.seq_number(), smoltcp::wire::TcpSeqNumber(0));
+        assert_eq!(tcp4.ack_number(), smoltcp::wire::TcpSeqNumber(1_001));
+        assert!(tcp4.rst() && tcp4.ack());
+        assert_eq!(tcp4.header_len(), 20);
+        assert_eq!(tcp4.window_len(), 0);
+        assert!(tcp4.verify_checksum(
+            &IpAddress::Ipv4(ip4.src_addr()),
+            &IpAddress::Ipv4(ip4.dst_addr())
+        ));
+
+        let app_v6: Ipv6Addr = "fd00:1::9".parse().unwrap();
+        let peer_v6: Ipv6Addr = "fd00:1::5".parse().unwrap();
+        let probe_v6 = ipv6_syn_packet(app_v6, peer_v6, 42_345, 9090);
+        let reset_v6 = tcp_probe_reset(&probe_v6).expect("ipv6 probe reset");
+        let ip6 = Ipv6Packet::new_checked(&reset_v6).expect("ipv6");
+        assert_eq!(ip6.src_addr(), peer_v6);
+        assert_eq!(ip6.dst_addr(), app_v6);
+        assert_eq!(ip6.next_header(), IpProtocol::Tcp);
+        let tcp6 = TcpPacket::new_checked(ip6.payload()).expect("tcp6");
+        assert_eq!(tcp6.src_port(), 9090);
+        assert_eq!(tcp6.dst_port(), 42_345);
+        assert_eq!(tcp6.seq_number(), smoltcp::wire::TcpSeqNumber(0));
+        assert_eq!(tcp6.ack_number(), smoltcp::wire::TcpSeqNumber(2_001));
+        assert!(tcp6.rst() && tcp6.ack());
+        assert_eq!(tcp6.header_len(), 20);
+        assert_eq!(tcp6.window_len(), 0);
+        assert!(tcp6.verify_checksum(
+            &IpAddress::Ipv6(ip6.src_addr()),
+            &IpAddress::Ipv6(ip6.dst_addr())
+        ));
+    }
+
+    #[test]
+    fn tcp_probe_reset_rejects_malformed_packets() {
+        assert!(tcp_probe_reset(&[]).is_none());
+        assert!(tcp_probe_reset(&[0x30, 0x00, 0x00, 0x00]).is_none());
+        // Truncated IPv4 and IPv6 headers.
+        assert!(tcp_probe_reset(&[0x45; 10]).is_none());
+        assert!(tcp_probe_reset(&[0x60; 20]).is_none());
+        // Valid outer IPv4/IPv6 headers with truncated TCP payload.
+        let mut short_v4 = syn_packet(LOCAL_APP, Ipv4Addr::new(100, 64, 0, 5), 40_000, 80);
+        short_v4.truncate(IPV4_HEADER_LEN + 8);
+        assert!(tcp_probe_reset(&short_v4).is_none());
+
+        let app_v6: Ipv6Addr = "fd00:1::9".parse().unwrap();
+        let peer_v6: Ipv6Addr = "fd00:1::5".parse().unwrap();
+        let mut short_v6 = ipv6_syn_packet(app_v6, peer_v6, 40_000, 80);
+        short_v6.truncate(IPV6_HEADER_LEN + 8);
+        assert!(tcp_probe_reset(&short_v6).is_none());
     }
 }
