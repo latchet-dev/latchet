@@ -502,33 +502,54 @@ pub fn exit_node_view(
     if access.wanted != "tun" {
         return view(
             "not_working",
-            Some(String::from("TUN mode is off. Run latchet set tun on")),
+            Some(String::from(
+                "TUN mode is off, so this machine's traffic goes out directly. Run latchet set tun on",
+            )),
         );
     }
     if access.mode != "tun" {
         return view(
             "not_working",
-            Some(String::from("the TUN device does not run")),
+            Some(String::from(
+                "the TUN device does not run, so this machine's traffic goes out directly",
+            )),
         );
     }
+    let blocked_traffic = |covers_ipv6: bool| -> String {
+        if let Some(iface) = ipv6_leak {
+            format!(
+                "public IPv4 traffic is blocked (public IPv6 traffic still leaves through {iface} outside the exit node)"
+            )
+        } else if !covers_ipv6 {
+            String::from("public IPv4 traffic is blocked (IPv6 is not covered on macOS)")
+        } else {
+            String::from("public traffic is blocked")
+        }
+    };
+    let not_installed_reason = || -> String {
+        match &outcome.problem {
+            Some(problem) => {
+                format!("this machine's traffic goes out directly: {problem}")
+            }
+            None => String::from(
+                "its routing is not in place yet, so this machine's traffic goes out directly. Run latchet status again in a moment",
+            ),
+        }
+    };
     if mode.is_pinned() {
+        if !outcome.installed {
+            return view("not_working", Some(not_installed_reason()));
+        }
+        let blocked = blocked_traffic(crate::sys::tun_bridge::exit_covers_ipv6());
         let label = selected_name.as_deref().unwrap_or("the pinned router");
         let Some(router) = pinned_router else {
             return view(
                 "no_route",
                 Some(format!(
-                    "{label} does not have an approved 0.0.0.0/0 exit route, so public traffic is blocked. Run latchet exit-node list to choose another router, or run latchet set exit-node off"
+                    "{label} does not have an approved 0.0.0.0/0 exit route, so {blocked}. Run latchet exit-node list to choose another router, or run latchet set exit-node off"
                 )),
             );
         };
-        if !outcome.installed {
-            let reason = outcome.problem.clone().unwrap_or_else(|| {
-                String::from(
-                    "its routing is not in place yet. Run latchet status again in a moment",
-                )
-            });
-            return view("not_working", Some(reason));
-        }
         let (others, all) = taken;
         if !others.is_empty() {
             return view(
@@ -548,7 +569,7 @@ pub fn exit_node_view(
             return view(
                 "not_working",
                 Some(format!(
-                    "{} does not forward traffic, so public traffic is blocked. Run latchet set router on there, or run latchet set exit-node off",
+                    "{} does not forward traffic, so {blocked}. Run latchet set router on there, or run latchet set exit-node off",
                     router.name
                 )),
             );
@@ -557,7 +578,7 @@ pub fn exit_node_view(
             return view(
                 "not_working",
                 Some(format!(
-                    "{} is not reachable, so public traffic is blocked. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off",
+                    "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off",
                     router.name
                 )),
             );
@@ -590,10 +611,7 @@ pub fn exit_node_view(
         );
     };
     if !outcome.installed {
-        let reason = outcome.problem.clone().unwrap_or_else(|| {
-            String::from("its routing is not in place yet. Run latchet status again in a moment")
-        });
-        return view("not_working", Some(reason));
+        return view("not_working", Some(not_installed_reason()));
     }
     let (others, all) = taken;
     if !others.is_empty() {
@@ -1913,7 +1931,7 @@ mod tests {
             "{line}"
         );
 
-        // Pinned router without an approved 0.0.0.0/0 route reports not_working (fail closed).
+        // Pinned router without an approved 0.0.0.0/0 route reports no_route (fail closed).
         let unapproved = exit_node_view(
             &pinned_a,
             Some("eu-gw"),
@@ -1928,6 +1946,67 @@ mod tests {
         let line = unapproved.status_line().expect("unapproved line");
         assert!(
             line.contains("eu-gw") && line.contains("0.0.0.0/0") && line.contains("blocked"),
+            "{line}"
+        );
+
+        // When IPv6 leaks outside the exit node, status clarifies that only public IPv4 is blocked.
+        let down_v6_leak = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            Some("eth0"),
+            &route_with("down"),
+        );
+        let line = down_v6_leak.status_line().expect("down v6 leak line");
+        assert!(
+            line.contains("public IPv4 traffic is blocked") && line.contains("eth0"),
+            "{line}"
+        );
+
+        // When the tunnel fails to start, status explicitly warns traffic goes out directly.
+        let no_tun = AccessView {
+            wanted: String::from("tun"),
+            mode: String::from("local-proxy"),
+            ..AccessView::default()
+        };
+        let tun_failed = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &no_tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(tun_failed.state, "not_working");
+        let line = tun_failed.status_line().expect("tun failed line");
+        assert!(line.contains("goes out directly"), "{line}");
+
+        // When socket mark or routing install fails, status warns traffic goes out directly
+        // even if the pinned router has no route yet.
+        let mark_failed = ExitOutcome {
+            wanted: true,
+            installed: false,
+            problem: Some(String::from(crate::sys::tun_bridge::exit::MARK_REFUSED)),
+        };
+        let failed_install = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &mark_failed,
+            &free,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(failed_install.state, "not_working");
+        let line = failed_install.status_line().expect("mark failed line");
+        assert!(
+            line.contains("goes out directly") && line.contains("CAP_NET_ADMIN"),
             "{line}"
         );
     }

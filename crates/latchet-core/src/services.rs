@@ -24,8 +24,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
+use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
-use latchet_proto::routes::ViaTarget;
+use latchet_proto::routes::{
+    decide_outside_route, is_default_route, FlowKind, HostPattern, RouteOut, RouteTarget, ViaTarget,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -137,6 +140,11 @@ pub trait ServiceHost: fmt::Debug + Send + Sync {
     /// Optional watch channel notifying when the node enters or leaves silent
     /// mode, so probe loops park without periodic timer wakeups.
     fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
+    /// Explicitly pinned exit router for default-route traffic, when set.
+    fn pinned_exit(&self) -> Option<NodeId> {
         None
     }
 }
@@ -1726,6 +1734,54 @@ async fn connect_direct(
     Ok(Box::new(stream))
 }
 
+/// Picks routers for a hostname proxy target when an exit router is pinned.
+///
+/// A narrower hostname route keeps its own routers. Otherwise, default-route
+/// (`0.0.0.0/0`) traffic uses only `pinned` (failing closed if offline, paused,
+/// or not permitted for `port`).
+fn decide_proxy_host_routers(
+    map: Option<&Netmap>,
+    routes: &[RouteOut],
+    host: &HostPattern,
+    port: u16,
+    pinned: NodeId,
+) -> Option<Vec<NodeId>> {
+    for route in routes {
+        if !route.admits(Proto::Tcp, port) {
+            continue;
+        }
+        let matches_host = route.targets.iter().any(|target| match target {
+            RouteTarget::Host(pattern) => pattern.matches(host.as_str()),
+            RouteTarget::Ip(_) | RouteTarget::Cidr(_) => false,
+        });
+        if matches_host {
+            return Some(route.routers().collect());
+        }
+    }
+    let online = map
+        .and_then(|map| map.peers.iter().find(|peer| peer.key == pinned))
+        .is_some_and(|peer| peer.online && !peer.paused);
+    if !online {
+        return None;
+    }
+    let permitted = routes.iter().any(|route| {
+        is_default_route(route)
+            && route.admits(Proto::Tcp, port)
+            && route.routers().any(|router| router == pinned)
+    });
+    permitted.then(|| vec![pinned])
+}
+
+fn pinned_exit_unavailable(host: &str, port: u16) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PeerUnreachable,
+        format!("The chosen exit router cannot reach {host}:{port}."),
+    )
+    .with_hint(
+        "Check latchet status or latchet exit-node list, or switch with latchet set exit-node auto.",
+    )
+}
+
 /// Resolves a proxy target and opens a session stream to it.
 ///
 /// An IP address must identify exactly one overlay peer or router. A visible
@@ -1742,7 +1798,22 @@ async fn connect_target(
         ));
     }
     let session = services.host.session()?;
+    let pinned = services.host.pinned_exit();
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if let Some(key) = pinned {
+            let (map, routes) = services
+                .host
+                .node_handle()
+                .map(|node| (node.netmap(), node.routes()))
+                .unwrap_or_default();
+            let outside =
+                decide_outside_route(map.as_deref(), &routes, ip, FlowKind::Tcp(port), Some(key))
+                    .ok_or_else(|| pinned_exit_unavailable(host, port))?;
+            return session
+                .dial_tcp_via_routers(outside.routers(), ViaTarget::Ip(ip), port)
+                .await
+                .map_err(ErrorObject::from);
+        }
         return session
             .dial_tcp_to(ip, port)
             .await
@@ -1759,6 +1830,27 @@ async fn connect_target(
         )
         .with_hint("Publish the service on a node, or ask an administrator to add a route for this target.")
     })?;
+    if let Some(key) = pinned {
+        let (map, routes) = services
+            .host
+            .node_handle()
+            .map(|node| (node.netmap(), node.routes()))
+            .unwrap_or_default();
+        let routers = match &via_target {
+            ViaTarget::Host(pattern) => {
+                decide_proxy_host_routers(map.as_deref(), &routes, pattern, port, key)
+            }
+            ViaTarget::Ip(ip) => {
+                decide_outside_route(map.as_deref(), &routes, *ip, FlowKind::Tcp(port), Some(key))
+                    .map(|route| route.routers().to_vec())
+            }
+        }
+        .ok_or_else(|| pinned_exit_unavailable(host, port))?;
+        return session
+            .dial_tcp_via_routers(&routers, via_target, port)
+            .await
+            .map_err(ErrorObject::from);
+    }
     session
         .dial_tcp_via_any(via_target, port)
         .await
@@ -2383,5 +2475,112 @@ mod tests {
 
         shutdown.send_replace(true);
         probe.abort();
+    }
+
+    #[test]
+    fn decide_proxy_host_routers_honors_pinned_exit_and_narrower_routes() {
+        use latchet_proto::identity::{NetworkId, NodeName};
+        use latchet_proto::netmap::{Network, Offers, Peer, RelayTicket, SelfNode};
+        use latchet_proto::policy::{AllowList, PortSpec};
+        use std::net::Ipv6Addr;
+
+        let gw_a = NodeId::from_bytes([0x11; 32]);
+        let gw_b = NodeId::from_bytes([0x22; 32]);
+        let corp_gw = NodeId::from_bytes([0x33; 32]);
+
+        let make_peer = |key: NodeId, name: &str, online: bool| Peer {
+            key,
+            name: NodeName::parse(name).unwrap(),
+            ip6: Ipv6Addr::LOCALHOST,
+            tags: Vec::new(),
+            shared: false,
+            endpoints: Vec::new(),
+            home_relay: None,
+            online,
+            paused: false,
+            offers: Offers::with_router(true),
+            allow_in: AllowList::default(),
+            allow_out: AllowList::default(),
+            services: Vec::new(),
+            lock: None,
+        };
+
+        let map = Netmap {
+            version: 1,
+            network: Network {
+                id: NetworkId::from_bytes([0x01; 16]),
+                suffix: String::from("example.internal"),
+            },
+            self_node: SelfNode {
+                key: NodeId::from_bytes([0x01; 32]),
+                name: NodeName::parse("client").unwrap(),
+                ip6: Ipv6Addr::LOCALHOST,
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![
+                make_peer(gw_a, "us-gw", true),
+                make_peer(gw_b, "eu-gw", true),
+                make_peer(corp_gw, "corp-gw", true),
+            ],
+            relays: Vec::new(),
+            relay_ticket: RelayTicket {
+                payload: String::from("e30"),
+                sig: String::from("AA"),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        let routes = vec![
+            RouteOut {
+                name: String::from("exit-a"),
+                via: gw_a,
+                standby: vec![],
+                targets: vec![RouteTarget::parse("0.0.0.0/0").unwrap()],
+                ports: AllowList::parse(vec![PortSpec::parse("tcp:443").unwrap()]).unwrap(),
+            },
+            RouteOut {
+                name: String::from("exit-b"),
+                via: gw_b,
+                standby: vec![],
+                targets: vec![RouteTarget::parse("0.0.0.0/0").unwrap()],
+                ports: AllowList::parse(vec![PortSpec::parse("tcp:443").unwrap()]).unwrap(),
+            },
+            RouteOut {
+                name: String::from("corp"),
+                via: corp_gw,
+                standby: vec![],
+                targets: vec![RouteTarget::parse("*.corp.internal").unwrap()],
+                ports: AllowList::parse(vec![PortSpec::parse("tcp:443").unwrap()]).unwrap(),
+            },
+        ];
+
+        let public_host = HostPattern::parse("example.com").unwrap();
+        let corp_host = HostPattern::parse("api.corp.internal").unwrap();
+
+        // Pinning gw_b routes public hostnames ONLY through gw_b, not the first route (gw_a).
+        assert_eq!(
+            decide_proxy_host_routers(Some(&map), &routes, &public_host, 443, gw_b),
+            Some(vec![gw_b])
+        );
+        // Narrower hostname route still goes through corp_gw even when gw_b is pinned.
+        assert_eq!(
+            decide_proxy_host_routers(Some(&map), &routes, &corp_host, 443, gw_b),
+            Some(vec![corp_gw])
+        );
+        // When pinned gw_b goes offline, public hostnames fail closed (no failover to gw_a).
+        let mut offline_map = map.clone();
+        offline_map.peers[1].online = false;
+        assert_eq!(
+            decide_proxy_host_routers(Some(&offline_map), &routes, &public_host, 443, gw_b),
+            None
+        );
     }
 }

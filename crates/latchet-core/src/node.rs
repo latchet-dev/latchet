@@ -875,6 +875,9 @@ struct Inner {
     data_plane: RwLock<Option<Arc<crate::dataplane::DataPlane>>>,
     /// The local service helpers, created when the peer network starts.
     service_helpers: OnceLock<Arc<Services>>,
+    /// Explicitly pinned exit router for default-route traffic (shared with
+    /// the loopback proxy so `latchet proxy` honors the chosen exit).
+    pinned_exit: RwLock<Option<NodeId>>,
     /// Whether the packet path runs on a dedicated thread.
     data_plane_thread: bool,
     /// Shutdown hook for the public ingress gateway, when started in gateway mode.
@@ -1050,6 +1053,10 @@ impl ServiceHost for ServiceNode {
 
     fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
         self.inner.upgrade().map(|inner| inner.silent.subscribe())
+    }
+
+    fn pinned_exit(&self) -> Option<NodeId> {
+        self.node().ok().and_then(|node| node.pinned_exit())
     }
 }
 
@@ -1526,6 +1533,7 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
+                pinned_exit: RwLock::new(None),
                 gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
@@ -2890,6 +2898,24 @@ impl Node {
     /// accident. Dropping the value stops the proxy.
     pub async fn proxy(&self) -> Result<crate::services::ProxyUrl, ErrorObject> {
         self.services()?.proxy().await
+    }
+
+    /// Sets or clears the explicitly pinned exit router for default-route traffic.
+    pub fn set_pinned_exit(&self, router: Option<NodeId>) {
+        *self
+            .inner
+            .pinned_exit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = router;
+    }
+
+    /// Returns the explicitly pinned exit router, if one is set.
+    pub fn pinned_exit(&self) -> Option<NodeId> {
+        *self
+            .inner
+            .pinned_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Starts the token protected proxy on a chosen port and token; see

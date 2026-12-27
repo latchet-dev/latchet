@@ -205,9 +205,13 @@ pub struct UpArgs {
     /// the local network, other VPNs and the daemon's own connections keep
     /// their path. Exit routes carry IPv4. On Linux, other IPv6 traffic is
     /// blocked while the exit node is on if the kernel supports IPv6 policy
-    /// routing; on macOS, IPv6 is not covered. Everything is removed when the
-    /// route goes away or the daemon stops. On Linux, change the daemon's
-    /// socket mark with --bypass-mark.
+    /// routing; on macOS, IPv6 is not covered. In automatic mode, exit routing
+    /// is removed when no approved exit route remains. When a specific exit
+    /// router is chosen, exit routing stays in place if that router goes
+    /// offline or loses its exit route, blocking public IPv4 traffic (and
+    /// public IPv6 on Linux with IPv6 policy routing) until it returns or you
+    /// switch or turn off exit-node. Everything is removed when the daemon
+    /// stops. On Linux, change the daemon's socket mark with --bypass-mark.
     #[arg(
         long,
         num_args = 0..=1,
@@ -4166,7 +4170,8 @@ fn set_saved(
             pending_restore = Some(manual_command);
         }
     }
-    let (exit_node_mode, exit_node_peer) = match saved.exit_node {
+    let pref = saved.exit_node_preference();
+    let (exit_node_mode, exit_node_peer) = match pref {
         state::ExitNodePreference::Off => (Some(String::from("off")), None),
         state::ExitNodePreference::Auto => (Some(String::from("auto")), None),
         state::ExitNodePreference::Pinned(key) => {
@@ -4176,7 +4181,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node.is_enabled(),
+        exit_node: pref.is_enabled(),
         exit_node_mode,
         exit_node_peer,
         gateway: saved.gateway,

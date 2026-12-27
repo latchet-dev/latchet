@@ -492,12 +492,12 @@ async fn the_exit_node_setting_is_explicit_saved_and_reported() {
     assert!(!refused.status.success());
     let text = String::from_utf8_lossy(&refused.stderr);
     assert!(text.contains("latchet set tun on"), "{text}");
-    assert!(!saved().exit_node.is_enabled());
+    assert!(!saved().exit_node);
     stop(child);
 
     let settings = cli_json(&state_dir, &["set", "exit-node", "on"]);
     assert_eq!(settings["exit_node"], true, "{settings}");
-    assert!(saved().exit_node.is_enabled());
+    assert!(saved().exit_node);
     let (child, status) = start();
     assert_eq!(status["settings"]["exit_node"], true, "{status}");
     assert_eq!(status["exit_node"]["state"], "not_working", "{status}");
@@ -507,7 +507,7 @@ async fn the_exit_node_setting_is_explicit_saved_and_reported() {
     let started = status["started_unix"].clone();
     let settings = cli_json(&state_dir, &["set", "exit-node", "off"]);
     assert_eq!(settings["exit_node"], false, "{settings}");
-    assert!(!saved().exit_node.is_enabled());
+    assert!(!saved().exit_node);
     let status = cli_json(&state_dir, &["status"]);
     assert_eq!(status["exit_node"]["state"], "off", "{status}");
     assert_eq!(status["started_unix"], started, "the node kept running");
@@ -521,7 +521,7 @@ async fn the_exit_node_setting_is_explicit_saved_and_reported() {
     assert!(!flag.status.success());
     let text = String::from_utf8_lossy(&flag.stderr);
     assert!(text.contains("--exit-node needs --tun"), "{text}");
-    assert!(!saved().exit_node.is_enabled());
+    assert!(!saved().exit_node);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -319,14 +319,16 @@ pub struct NodePreferences {
     pub relay: Option<bool>,
     /// The daemon sends this machine's traffic through an exit node when an
     /// approved route offers one.
-    #[serde(default, skip_serializing_if = "ExitNodePreference::is_off")]
-    pub exit_node: ExitNodePreference,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit_node: bool,
+    /// Pinned exit router node key when a specific exit node is chosen.
+    /// Absent when `exit_node` is off or in automatic mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_peer: Option<NodeId>,
 }
 
-/// How the daemon selects an exit node for default-route (`0.0.0.0/0`) traffic.
-///
-/// Legacy `node-config.json` files stored this as a boolean (`true` = `Auto`,
-/// `false` = `Off`), which this type still accepts on read.
+/// In-memory tri-state view of [`NodePreferences::exit_node`] and
+/// [`NodePreferences::exit_node_peer`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExitNodePreference {
     /// Do not send default-route traffic through an exit node.
@@ -358,58 +360,39 @@ impl ExitNodePreference {
     }
 }
 
-impl Serialize for ExitNodePreference {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Off => serializer.serialize_str("off"),
-            Self::Auto => serializer.serialize_str("auto"),
-            Self::Pinned(key) => serializer.serialize_str(&key.to_hex()),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ExitNodePreference {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ExitNodeVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ExitNodeVisitor {
-            type Value = ExitNodePreference;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a boolean, \"off\", \"auto\", \"on\", or a 64-character hex node key")
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(if value {
-                    ExitNodePreference::Auto
-                } else {
-                    ExitNodePreference::Off
-                })
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                match value {
-                    "off" => Ok(ExitNodePreference::Off),
-                    "auto" | "on" => Ok(ExitNodePreference::Auto),
-                    other => NodeId::from_hex(other)
-                        .map(ExitNodePreference::Pinned)
-                        .map_err(|_| {
-                            E::custom(format!(
-                                "invalid exit_node value {other:?}: expected \"off\", \"auto\", or a 64-character hex node key"
-                            ))
-                        }),
-                }
-            }
-        }
-
-        deserializer.deserialize_any(ExitNodeVisitor)
-    }
-}
-
 impl NodePreferences {
     /// Effective local peer-relay host preference (`true` when absent).
     pub fn relay_enabled(&self) -> bool {
         self.relay.unwrap_or(true)
+    }
+
+    /// Effective exit-node preference combining `exit_node` and `exit_node_peer`.
+    pub fn exit_node_preference(&self) -> ExitNodePreference {
+        if !self.exit_node {
+            ExitNodePreference::Off
+        } else if let Some(key) = self.exit_node_peer {
+            ExitNodePreference::Pinned(key)
+        } else {
+            ExitNodePreference::Auto
+        }
+    }
+
+    /// Updates `exit_node` and `exit_node_peer` to match `pref`.
+    pub fn set_exit_node_preference(&mut self, pref: ExitNodePreference) {
+        match pref {
+            ExitNodePreference::Off => {
+                self.exit_node = false;
+                self.exit_node_peer = None;
+            }
+            ExitNodePreference::Auto => {
+                self.exit_node = true;
+                self.exit_node_peer = None;
+            }
+            ExitNodePreference::Pinned(key) => {
+                self.exit_node = true;
+                self.exit_node_peer = Some(key);
+            }
+        }
     }
 }
 
@@ -1332,7 +1315,8 @@ mod tests {
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
             relay: Some(false),
-            exit_node: ExitNodePreference::Auto,
+            exit_node: true,
+            exit_node_peer: None,
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
@@ -1374,44 +1358,61 @@ mod tests {
     }
 
     #[test]
-    fn exit_node_preference_deserializes_legacy_booleans_and_tri_state() {
-        let legacy_true: NodePreferences =
+    fn exit_node_preference_keeps_boolean_format_for_downgrade_compatibility() {
+        let auto: NodePreferences =
             serde_json::from_str(r#"{"exit_node":true}"#).expect("legacy true");
-        assert_eq!(legacy_true.exit_node, ExitNodePreference::Auto);
-        assert!(legacy_true.exit_node.is_enabled());
-        assert_eq!(legacy_true.exit_node.pinned(), None);
+        assert_eq!(auto.exit_node_preference(), ExitNodePreference::Auto);
+        assert!(auto.exit_node);
+        assert_eq!(auto.exit_node_peer, None);
+        let auto_json: serde_json::Value = serde_json::to_value(auto).expect("encode auto as json");
+        assert_eq!(auto_json["exit_node"], serde_json::json!(true));
+        assert!(auto_json.get("exit_node_peer").is_none());
 
-        let legacy_false: NodePreferences =
+        let off: NodePreferences =
             serde_json::from_str(r#"{"exit_node":false}"#).expect("legacy false");
-        assert_eq!(legacy_false.exit_node, ExitNodePreference::Off);
-        assert!(legacy_false.exit_node.is_off());
-
-        let auto: NodePreferences = serde_json::from_str(r#"{"exit_node":"auto"}"#).expect("auto");
-        assert_eq!(auto.exit_node, ExitNodePreference::Auto);
-
-        let on: NodePreferences = serde_json::from_str(r#"{"exit_node":"on"}"#).expect("on");
-        assert_eq!(on.exit_node, ExitNodePreference::Auto);
-
-        let off: NodePreferences = serde_json::from_str(r#"{"exit_node":"off"}"#).expect("off");
-        assert_eq!(off.exit_node, ExitNodePreference::Off);
-
-        let key = NodeId::from_bytes([0x42; 32]);
-        let pinned_json = format!(r#"{{"exit_node":"{}"}}"#, key.to_hex());
-        let pinned: NodePreferences = serde_json::from_str(&pinned_json).expect("pinned");
-        assert_eq!(pinned.exit_node, ExitNodePreference::Pinned(key));
-        assert!(pinned.exit_node.is_enabled());
-        assert_eq!(pinned.exit_node.pinned(), Some(key));
-
-        let encoded = serde_json::to_string(&pinned).expect("encode pinned");
-        assert!(encoded.contains(&key.to_hex()), "{encoded}");
-        let decoded: NodePreferences = serde_json::from_str(&encoded).expect("decode pinned");
-        assert_eq!(decoded, pinned);
-
+        assert_eq!(off.exit_node_preference(), ExitNodePreference::Off);
         let encoded_off = serde_json::to_string(&off).expect("encode off");
         assert!(!encoded_off.contains("exit_node"), "{encoded_off}");
 
-        assert!(serde_json::from_str::<NodePreferences>(r#"{"exit_node":"not-a-key"}"#).is_err());
-        assert!(serde_json::from_str::<NodePreferences>(r#"{"exit_node":123}"#).is_err());
+        let key = NodeId::from_bytes([0x42; 32]);
+        let mut pinned = NodePreferences::default();
+        pinned.set_exit_node_preference(ExitNodePreference::Pinned(key));
+        assert!(pinned.exit_node);
+        assert_eq!(pinned.exit_node_peer, Some(key));
+        assert_eq!(
+            pinned.exit_node_preference(),
+            ExitNodePreference::Pinned(key)
+        );
+
+        let encoded = serde_json::to_string(&pinned).expect("encode pinned");
+        let parsed_val: serde_json::Value = serde_json::from_str(&encoded).expect("json value");
+        // Older daemons expect `exit_node` to be a boolean and ignore `exit_node_peer`.
+        assert_eq!(parsed_val["exit_node"], serde_json::json!(true));
+        assert_eq!(
+            parsed_val["exit_node_peer"],
+            serde_json::json!(key.to_hex())
+        );
+        let decoded: NodePreferences = serde_json::from_str(&encoded).expect("decode pinned");
+        assert_eq!(decoded, pinned);
+
+        // Turning exit_node off clears exit_node_peer, and a file with
+        // exit_node=false + stale exit_node_peer is still treated as Off.
+        let stale_off: NodePreferences = serde_json::from_str(&format!(
+            r#"{{"exit_node":false,"exit_node_peer":"{}"}}"#,
+            key.to_hex()
+        ))
+        .expect("stale off");
+        assert_eq!(stale_off.exit_node_preference(), ExitNodePreference::Off);
+
+        pinned.set_exit_node_preference(ExitNodePreference::Off);
+        assert!(!pinned.exit_node);
+        assert_eq!(pinned.exit_node_peer, None);
+
+        assert!(serde_json::from_str::<NodePreferences>(
+            r#"{"exit_node":true,"exit_node_peer":"bad"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NodePreferences>(r#"{"exit_node":"auto"}"#).is_err());
     }
 
     #[test]

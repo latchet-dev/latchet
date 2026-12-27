@@ -238,11 +238,15 @@ impl Change {
         match self {
             Change::Router(on) => preferences.router = on,
             Change::Tun(on) => preferences.tun = on,
-            Change::ExitNode(ExitNodeArg::Off) => preferences.exit_node = ExitNodePreference::Off,
-            Change::ExitNode(ExitNodeArg::Auto) => preferences.exit_node = ExitNodePreference::Auto,
+            Change::ExitNode(ExitNodeArg::Off) => {
+                preferences.set_exit_node_preference(ExitNodePreference::Off);
+            }
+            Change::ExitNode(ExitNodeArg::Auto) => {
+                preferences.set_exit_node_preference(ExitNodePreference::Auto);
+            }
             Change::ExitNode(ExitNodeArg::Peer(ref raw)) => {
                 if let Ok(key) = NodeId::from_hex(raw) {
-                    preferences.exit_node = ExitNodePreference::Pinned(key);
+                    preferences.set_exit_node_preference(ExitNodePreference::Pinned(key));
                 }
             }
             Change::Gateway(on) => preferences.gateway = on,
@@ -311,7 +315,7 @@ pub fn with_saved(options: &UpOptions, saved: &NodePreferences) -> UpOptions {
         effective.dns = true;
     }
     if effective.exit_node.is_none() {
-        effective.exit_node = ExitNodeArg::from_preference(saved.exit_node);
+        effective.exit_node = ExitNodeArg::from_preference(saved.exit_node_preference());
     }
     effective.gateway |= saved.gateway;
     effective
@@ -367,16 +371,21 @@ mod tests {
         };
         let after = Change::Tun(true).applied_to(before);
         assert!(after.router && after.tun && !after.gateway && after.local_proxy.is_none());
-        assert!(after.exit_node.is_off());
+        assert!(after.exit_node_preference().is_off());
         let after = Change::ExitNode(ExitNodeArg::Auto).applied_to(before);
-        assert!(after.router && after.exit_node == ExitNodePreference::Auto && !after.tun);
+        assert!(
+            after.router && after.exit_node_preference() == ExitNodePreference::Auto && !after.tun
+        );
         assert!(Change::ExitNode(ExitNodeArg::Off)
             .applied_to(after)
-            .exit_node
+            .exit_node_preference()
             .is_off());
         let key = NodeId::from_bytes([0x11; 32]);
         let pinned = Change::ExitNode(ExitNodeArg::Peer(key.to_hex())).applied_to(before);
-        assert_eq!(pinned.exit_node, ExitNodePreference::Pinned(key));
+        assert_eq!(
+            pinned.exit_node_preference(),
+            ExitNodePreference::Pinned(key)
+        );
     }
 
     #[test]

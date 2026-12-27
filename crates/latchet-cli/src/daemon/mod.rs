@@ -490,8 +490,8 @@ async fn run_session(
                     .map(latchet_core::state::ExitNodePreference::Pinned),
             };
             if let Some(pref) = next_pref {
-                if saved.exit_node != pref {
-                    saved.exit_node = pref;
+                if saved.exit_node_preference() != pref {
+                    saved.set_exit_node_preference(pref);
                     latchet_core::state::save_preferences(
                         &StateLocation::directory(options.state_dir.clone()),
                         &saved,
@@ -755,7 +755,11 @@ async fn run_session(
             }
         }
     };
-    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(initial_exit_mode));
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new_for_daemon(
+        initial_exit_mode,
+        (!options.ephemeral).then(|| state_dir.clone()),
+        node.clone(),
+    ));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -3428,7 +3432,7 @@ impl DaemonState {
         }
         if self.inner.persist {
             let mut after = self.saved_preferences()?;
-            after.exit_node = pref;
+            after.set_exit_node_preference(pref);
             let location = StateLocation::directory(self.inner.state_dir.clone());
             latchet_core::state::save_preferences(&location, &after)?;
         }

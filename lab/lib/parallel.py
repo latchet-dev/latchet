@@ -87,7 +87,7 @@ TOPOLOGIES = [
     ("abcdefjklmnop", "router_ni router_oi", "idle-probing"),
     ("abce", "node_a2", "router"),
     ("abce", "node_c2", "key-rotation"),
-    ("abd", "", "control-failover ingress tun-fakeip"),
+    ("abd", "", "control-failover exit-node-select ingress tun-fakeip"),
     ("abd", "node_a2", "udp-datagrams"),
     ("abde", "node_a2", "shutdown-delivery"),
     ("abde", "node_b2 proxy", "sdk-services"),

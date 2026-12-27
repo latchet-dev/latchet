@@ -40,7 +40,9 @@ the adapter when the daemon exits, even when it is killed. Windows TUN mode
 always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
 the exit node are not available.
 
-To send all other traffic through an exit node, run `latchet set exit-node on`; see
+To send all other traffic through an exit node, run `latchet set exit-node on`
+(or `latchet set exit-node <peer>` to pin a specific router from
+`latchet exit-node list`); see
 [Send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
 
 ## The local address block
