@@ -299,6 +299,7 @@ jobs:
         with:
           name: node-platform-${{ matrix.pkg_suffix }}
           path: dist/tarballs/*.tgz
+          if-no-files-found: error
 
   # The Go module carries its static libraries, so go get and go build need no
   # Rust. The assembled module is an artifact; publishing it to latchet-go is a
@@ -758,6 +759,34 @@ jobs:
           pattern: node-platform-*
           path: dist/node-platform
           merge-multiple: true
+      # A release is all eight platform packages or nothing: npm versions
+      # cannot be replaced once published.
+      - name: Check the complete set is present
+        run: |
+          set -euo pipefail
+          ls -1 dist/node-platform
+          shopt -s nullglob
+          tgzs=(dist/node-platform/*.tgz)
+          if [ "${#tgzs[@]}" -ne 8 ]; then
+            echo "expected 8 platform tarballs in dist/node-platform, found ${#tgzs[@]}"
+            exit 1
+          fi
+          version="$(node -p "require('./bindings/node/package.json').version")"
+          for suffix in linux-x64-gnu linux-arm64-gnu linux-riscv64-gnu linux-x64-musl darwin-x64 darwin-arm64 win32-x64-msvc win32-arm64-msvc; do
+            tgz="dist/node-platform/latchet-${suffix}-${version}.tgz"
+            if [ ! -f "$tgz" ] || [ ! -s "$tgz" ]; then
+              echo "missing or empty platform tarball: $tgz"
+              exit 1
+            fi
+            tar -xOzf "$tgz" package/package.json | node -e '
+              const p = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const [wantName, wantVersion, file] = process.argv.slice(1);
+              if (p.name !== wantName || p.version !== wantVersion) {
+                console.error(`${file}: expected ${wantName}@${wantVersion}, got ${p.name}@${p.version}`);
+                process.exit(1);
+              }
+            ' "latchet-${suffix}" "$version" "$tgz"
+          done
       # npm's name filter refuses latchet-win32-x64-msvc, so that addon ships
       # inside the main package instead; native.js loads it from beside itself.
       - name: Publish platform prebuild packages with OIDC provenance
