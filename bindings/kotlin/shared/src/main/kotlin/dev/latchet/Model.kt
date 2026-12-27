@@ -280,3 +280,35 @@ class LoopbackProxy internal constructor(
     // The URLs are credentials: keep them out of logs.
     override fun toString() = "LoopbackProxy(127.0.0.1:$port)"
 }
+
+/**
+ * A delegated child join key minted by a parent node.
+ *
+ * [token] is a credential: pass it to the child through an environment
+ * variable or a secret store, never through a log. [toString] redacts [token].
+ */
+data class ChildKey(
+    /** The complete join key for the child node. */
+    val token: String,
+    /** Parent-scoped identifier for this child key (for example `"k42"`), or null if omitted by an older server. */
+    val keyId: String? = null,
+    /** UNIX timestamp in seconds when the child node expires, or null when it does not expire. */
+    val expiresAt: Long? = null,
+) {
+    override fun toString(): String = "ChildKey(token=<redacted>, keyId=$keyId, expiresAt=$expiresAt)"
+
+    internal companion object {
+        fun parse(json: ByteArray): ChildKey {
+            try {
+                val obj = Json.parse(String(json, Charsets.UTF_8)).asObject()
+                return ChildKey(
+                    token = obj["token"].asText(),
+                    keyId = obj["key_id"] as? String,
+                    expiresAt = (obj["expires_at"] as? Number)?.toLong(),
+                )
+            } finally {
+                json.fill(0)
+            }
+        }
+    }
+}

@@ -118,6 +118,16 @@ async function useApi(): Promise<void> {
   await node.dialUdpVia('connector1', '10.20.0.7', '9300')
   const minted: string = await node.mintJoinToken(['db'], 60)
   void minted
+  const childKey = await node.mintChildKey(['db'], 60)
+  const childToken: string = childKey.token
+  const childKeyId: string | null = childKey.keyId
+  const childExpiresAt: number | null = childKey.expiresAt
+  void childToken
+  void childKeyId
+  void childExpiresAt
+  if (childKey.keyId !== null) {
+    await node.revokeChildKey(childKey.keyId)
+  }
   const udpSocket2: UdpSocket = udpSocket
   void udpSocket2
   await udpListener.close()

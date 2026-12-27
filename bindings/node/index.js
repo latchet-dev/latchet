@@ -9,6 +9,7 @@
 
 const { EventEmitter } = require('node:events')
 const { Duplex } = require('node:stream')
+const util = require('node:util')
 const { version } = require('./package.json')
 const native = require('./native.js')
 const commit = native.addonCommit()
@@ -16,6 +17,45 @@ const commit = native.addonCommit()
 const ERROR_SEPARATOR = '\u001f'
 const UNEXPECTED_ERROR_HINT =
   'This is a bug in the Node.js binding, not a network failure. Report it with the stack trace.'
+
+function wrapChildKey(raw) {
+  const key = {
+    token: raw.token,
+    keyId: raw.keyId ?? null,
+    expiresAt: raw.expiresAt ?? null,
+    toString() {
+      return `ChildKey { token: '<redacted>', keyId: ${JSON.stringify(this.keyId)}, expiresAt: ${this.expiresAt} }`
+    },
+    [util.inspect.custom]() {
+      return this.toString()
+    },
+  }
+  return Object.freeze(key)
+}
+
+function validateMintArgs(tags, ttlSeconds, maxUses) {
+  if (!Array.isArray(tags) || tags.length === 0) {
+    throw new LatchetError(
+      'invalid_argument',
+      'The tags must be a non-empty array of tag strings.',
+      "Pass a non-empty subset of the tags the node's delegation allows.",
+    )
+  }
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
+    throw new LatchetError(
+      'invalid_argument',
+      'The lifetime must be a whole number of seconds greater than zero.',
+      'Pass the lifetime of the child node, for example 600.',
+    )
+  }
+  if (!Number.isInteger(maxUses) || maxUses <= 0) {
+    throw new LatchetError(
+      'invalid_argument',
+      'maxUses must be a whole number greater than zero.',
+      'Pass 1 unless the join key should admit several nodes.',
+    )
+  }
+}
 
 /**
  * A failure reported by the SDK.
@@ -676,39 +716,50 @@ class Node {
   }
 
   /**
+   * Mints a narrower, shorter lived join key for a child node and returns its
+   * token, optional keyId, and optional expiresAt.
+   *
+   * Store keyId (for example "k42") to revoke an unused child key with
+   * revokeChildKey() if the child fails to boot or is cancelled. The token is
+   * a credential: pass it to the child in an environment variable or a secret
+   * store, never through a log.
+   */
+  async mintChildKey(tags, ttlSeconds, maxUses = 1) {
+    this.#assertOpen('mint a join key')
+    validateMintArgs(tags, ttlSeconds, maxUses)
+    const raw = await settle(this.#native.mintChildKey(tags, ttlSeconds, maxUses))
+    return wrapChildKey(raw)
+  }
+
+  /**
    * Mints a narrower, shorter lived join key for a child node.
    *
-   * Only a node whose join key carries a delegation scope can mint, and only
-   * inside that scope: the tags must be a non-empty subset of the allowed tags,
-   * ttlSeconds must not exceed the allowed lifetime and the node must stay
-   * below its child limit. The child token is ephemeral and cannot be delegated
-   * further. The token is a credential: pass it to the child in an environment
-   * variable or a secret store, never through a log.
+   * Prefer mintChildKey() when you need keyId for revocation or expiresAt for
+   * lifecycle tracking.
    */
   async mintJoinToken(tags, ttlSeconds, maxUses = 1) {
-    this.#assertOpen('mint a join key')
-    if (!Array.isArray(tags) || tags.length === 0) {
+    const key = await this.mintChildKey(tags, ttlSeconds, maxUses)
+    return key.token
+  }
+
+  /**
+   * Revokes an unused child join key previously minted by this node.
+   *
+   * Revoking a key blocks further joins with that key and frees its unused
+   * delegation slot immediately. Child nodes that already joined remain
+   * connected. Calling revokeChildKey() more than once for the same keyId
+   * succeeds idempotently.
+   */
+  async revokeChildKey(keyId) {
+    this.#assertOpen('revoke a child key')
+    if (typeof keyId !== 'string') {
       throw new LatchetError(
         'invalid_argument',
-        'The tags must be a non-empty array of tag strings.',
-        "Pass a non-empty subset of the tags the node's delegation allows.",
+        'Invalid child key identifier.',
+        'Pass the keyId returned by mintChildKey(), for example "k42".',
       )
     }
-    if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
-      throw new LatchetError(
-        'invalid_argument',
-        'The lifetime must be a whole number of seconds greater than zero.',
-        'Pass the lifetime of the child node, for example 600.',
-      )
-    }
-    if (!Number.isInteger(maxUses) || maxUses <= 0) {
-      throw new LatchetError(
-        'invalid_argument',
-        'maxUses must be a whole number greater than zero.',
-        'Pass 1 unless the join key should admit several nodes.',
-      )
-    }
-    return settle(this.#native.mintJoinToken(tags, ttlSeconds, maxUses))
+    return settle(this.#native.revokeChildKey(keyId))
   }
 
   /**

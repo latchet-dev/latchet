@@ -160,6 +160,11 @@ locally with `policy_denied`; a node whose router role is off refuses the stream
 ## Delegation
 
 ```python
+key = await node.mint_child_key(["agent"], 300, max_uses=1)
+if key.key_id is not None:
+    await node.revoke_child_key(key.key_id)
+
+# Token-only convenience wrapper (delegates to mint_child_key):
 token = await node.mint_join_token(["agent"], 300, max_uses=1)
 ```
 
@@ -168,7 +173,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in whole second
 and may not exceed the scope, and the number of live children is bounded. The
 child is ephemeral, cannot delegate further and disappears with this node. The
 token is a credential: pass it in the child's environment or a secret store,
-never on a command line, in a log or in a commit.
+never on a command line, in a log or in a commit. `repr(key)` and `str(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 

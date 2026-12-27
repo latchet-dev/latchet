@@ -3162,8 +3162,10 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
 
     let mut ipc_to_stdout = Box::pin(async move {
         let mut buf = Vec::new();
+        let mut saw_remote_eof = true;
         while let Some(n) = protocol::read_stream_chunk(&mut ipc_read, &mut buf).await? {
             if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
+                saw_remote_eof = false;
                 break;
             }
         }
@@ -3171,7 +3173,7 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
         if let Ok(result) = stdout_done_rx.await {
             result?;
         }
-        Ok::<_, std::io::Error>(ipc_read)
+        Ok::<_, std::io::Error>((ipc_read, saw_remote_eof))
     });
 
     let io_result = tokio::select! {
@@ -3179,8 +3181,13 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
             match res {
                 // Local stdin reached EOF and write EOF was propagated: keep
                 // `ipc_write` alive (so OwnedWriteHalf::drop does not send
-                // SHUT_WR prematurely) while reading remaining peer bytes.
-                Ok(_ipc_write) => ipc_to_stdout.await.map(|_| ()),
+                // SHUT_WR prematurely) while reading remaining peer bytes and
+                // waiting for the daemon to finish flushing to the peer.
+                Ok(_ipc_write) => match ipc_to_stdout.await {
+                    Ok((mut ipc_read, true)) => wait_for_daemon_close(&mut ipc_read).await,
+                    Ok((_, false)) => Ok(()),
+                    Err(error) => Err(error),
+                },
                 // If IPC write failed because the peer already closed cleanly,
                 // finish draining any remaining remote bytes and EOF frame.
                 Err(write_err) => match ipc_to_stdout.await {
@@ -3193,22 +3200,19 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
             match res {
                 // Peer closed its write half cleanly: finish sending all
                 // remaining stdin bytes while watching IPC in case the daemon
-                // or peer closes the connection completely.
-                Ok(mut ipc_read) => {
-                    use tokio::io::AsyncReadExt;
-                    let mut probe = [0u8; 1];
+                // or peer closes the connection completely. Once stdin finishes,
+                // wait for the daemon to close IPC after flushing the final
+                // upload bytes and shutdown to the peer.
+                Ok((mut ipc_read, true)) => {
                     tokio::select! {
-                        res = &mut stdin_to_ipc => res.map(|_| ()),
-                        closed = ipc_read.read(&mut probe) => match closed {
-                            Ok(0) => Ok(()),
-                            Ok(_) => Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "unexpected bytes after IPC stream EOF",
-                            )),
+                        res = &mut stdin_to_ipc => match res {
+                            Ok(_ipc_write) => wait_for_daemon_close(&mut ipc_read).await,
                             Err(error) => Err(error),
                         },
+                        closed = wait_for_daemon_close(&mut ipc_read) => closed,
                     }
                 }
+                Ok((_, false)) => Ok(()),
                 Err(read_err) => Err(read_err),
             }
         }
@@ -3221,6 +3225,27 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
         )
         .with_hint("Check that the peer and daemon are still running, then retry.")
     })
+}
+
+async fn wait_for_daemon_close(ipc_read: &mut crate::sys::socket::ReadHalf) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut probe = [0u8; 1];
+    match ipc_read.read(&mut probe).await {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected bytes after IPC stream EOF",
+        )),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // --- ping -------------------------------------------------------------------
