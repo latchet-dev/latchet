@@ -169,6 +169,14 @@ pub struct NodeStatusObject {
     pub peers: Vec<PeerStatusObject>,
 }
 
+/// A delegated child join key minted by a parent node.
+#[napi(object)]
+pub struct ChildKeyObject {
+    pub token: String,
+    pub key_id: Option<String>,
+    pub expires_at: Option<f64>,
+}
+
 /// UDP drop counters since the node started.
 #[napi(object)]
 pub struct NodeStatsObject {
@@ -728,14 +736,33 @@ impl NativeNode {
         self.node.peers().iter().map(peer_object).collect()
     }
 
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// its token, optional `key_id`, and optional `expires_at`.
+    #[napi]
+    pub async fn mint_child_key(
+        &self,
+        tags: Vec<String>,
+        ttl_secs: u32,
+        max_uses: Option<u32>,
+    ) -> napi::Result<ChildKeyObject> {
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let key = self
+            .node
+            .mint_child_key(
+                &tags,
+                std::time::Duration::from_secs(u64::from(ttl_secs)),
+                max_uses.unwrap_or(1),
+            )
+            .await
+            .map_err(|error| protocol_error(&error))?;
+        Ok(ChildKeyObject {
+            token: key.token,
+            key_id: key.key_id,
+            expires_at: key.expires_at.map(|ts| ts as f64),
+        })
+    }
+
     /// Mints a narrower, shorter lived join key for a child node.
-    ///
-    /// Only a node whose join key carries a delegation scope can mint, and only
-    /// inside that scope: the tags must be a non-empty subset of the allowed
-    /// tags, the lifetime must not exceed the allowed maximum and the node must
-    /// stay below its child limit. The child token is ephemeral and cannot be
-    /// delegated further. The token is a credential: pass it to the child in an
-    /// environment variable or a secret store, never through a log.
     #[napi]
     pub async fn mint_join_token(
         &self,
@@ -743,13 +770,16 @@ impl NativeNode {
         ttl_secs: u32,
         max_uses: Option<u32>,
     ) -> napi::Result<String> {
-        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.mint_child_key(tags, ttl_secs, max_uses)
+            .await
+            .map(|key| key.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    #[napi]
+    pub async fn revoke_child_key(&self, key_id: String) -> napi::Result<()> {
         self.node
-            .mint_join_token(
-                &tags,
-                std::time::Duration::from_secs(u64::from(ttl_secs)),
-                max_uses.unwrap_or(1),
-            )
+            .revoke_child_key(&key_id)
             .await
             .map_err(|error| protocol_error(&error))
     }

@@ -120,6 +120,24 @@ class UnitTest {
     }
 
     @Test
+    fun childKeyParsesRedactsAndZeroesSourceBuffer() {
+        val raw = """{"token":"latchet1.secret-child-token","key_id":"k42","expires_at":1700000000}""".toByteArray()
+        val key = ChildKey.parse(raw)
+        assertEquals("latchet1.secret-child-token", key.token)
+        assertEquals("k42", key.keyId)
+        assertEquals(1700000000L, key.expiresAt)
+        assertTrue(raw.all { it == 0.toByte() }, "source buffer should be zeroed")
+        assertFalse(key.toString().contains("secret-child-token"))
+        assertTrue(key.toString().contains("<redacted>"))
+        assertTrue(key.toString().contains("k42"))
+
+        val legacy = ChildKey.parse("""{"token":"latchet1.legacy","key_id":null,"expires_at":null}""".toByteArray())
+        assertEquals("latchet1.legacy", legacy.token)
+        assertEquals(null, legacy.keyId)
+        assertEquals(null, legacy.expiresAt)
+    }
+
+    @Test
     fun timeoutsAreClampedToWhatTheLibraryTakes() {
         assertEquals(1, timeoutMillis(kotlin.time.Duration.ZERO + kotlin.time.Duration.parse("1ms"), 5))
         assertEquals(MAX_TIMEOUT_MS, timeoutMillis(kotlin.time.Duration.parse("1h"), 5))

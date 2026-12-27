@@ -85,6 +85,8 @@ internal object Native {
     @JvmStatic external fun eventsNext(stream: Long, timeoutMs: Int): ByteArray?
     @JvmStatic external fun eventsFree(stream: Long)
     @JvmStatic external fun setPowerMode(node: Long, mode: Int)
+    @JvmStatic external fun mintChildKey(node: Long, tagsJson: ByteArray, ttlSecs: Int, maxUses: Int, timeoutMs: Int): ByteArray
+    @JvmStatic external fun revokeChildKey(node: Long, keyId: ByteArray, timeoutMs: Int)
     @JvmStatic external fun mintJoinToken(node: Long, tagsJson: ByteArray, ttlSecs: Int, maxUses: Int, timeoutMs: Int): ByteArray
 
     @JvmStatic external fun streamWaitClosed(stream: Long, timeoutMs: Int)

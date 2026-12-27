@@ -425,9 +425,9 @@ test('routes returns the compiled routes of the node', () => {
 test('mintJoinToken validates its arguments before minting', async () => {
   const calls = []
   const node = new Node({
-    mintJoinToken: async (tags, ttlSeconds, maxUses) => {
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
       calls.push({ tags, ttlSeconds, maxUses })
-      return 'latchet1.minted'
+      return { token: 'latchet1.minted', keyId: 'k1', expiresAt: 1700000000 }
     },
   })
   const token = await node.mintJoinToken(['db'], 60)
@@ -446,6 +446,46 @@ test('mintJoinToken validates its arguments before minting', async () => {
     (error) => error.code === 'invalid_argument',
   )
   assert.equal(calls.length, 1)
+})
+
+test('mintChildKey redacts token and revokeChildKey forwards keyId to native', async () => {
+  const mintedCalls = []
+  const revokedCalls = []
+  const node = new Node({
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
+      mintedCalls.push({ tags, ttlSeconds, maxUses })
+      return { token: 'latchet1.super-secret', keyId: 'k42', expiresAt: 1700000000 }
+    },
+    revokeChildKey: async (keyId) => {
+      revokedCalls.push(keyId)
+    },
+  })
+
+  const key = await node.mintChildKey(['agent'], 300)
+  assert.equal(key.token, 'latchet1.super-secret')
+  assert.equal(key.keyId, 'k42')
+  assert.equal(key.expiresAt, 1700000000)
+  assert.ok(!String(key).includes('super-secret'))
+  assert.ok(String(key).includes('<redacted>'))
+  assert.ok(String(key).includes('k42'))
+
+  // mintJoinToken delegates to mintChildKey.
+  const token = await node.mintJoinToken(['agent'], 300, 1)
+  assert.equal(token, 'latchet1.super-secret')
+  assert.equal(mintedCalls.length, 2)
+
+  // String keyId reaches native revokeChildKey (format validated in latchet-core).
+  await node.revokeChildKey('k42')
+  assert.deepEqual(revokedCalls, ['k42'])
+
+  // Non-string keyId is rejected before native call.
+  for (const bad of [null, undefined, 42]) {
+    await assert.rejects(
+      node.revokeChildKey(bad),
+      (error) => error.code === 'invalid_argument',
+    )
+  }
+  assert.deepEqual(revokedCalls, ['k42'])
 })
 
 test('withDeadline rejects when a phase stalls and passes a live one', async () => {

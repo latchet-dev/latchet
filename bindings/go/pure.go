@@ -605,7 +605,7 @@ func ffiSetPowerMode(id uint64, mode int32) *Error {
 	return nil
 }
 
-func ffiMint(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
+func ffiMintChildKey(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
 	node, failure := nodeOf(id)
 	if failure != nil {
 		return "", failure
@@ -614,7 +614,22 @@ func ffiMint(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS i
 	if err := json.Unmarshal([]byte(tagsJSON), &tags); err != nil {
 		return "", invalidArgument("The tags are not a list of strings.", "Pass plain tag strings.")
 	}
-	return within(timeoutMS, defaultTimeout, "Minting a join key", func(ctx context.Context) (string, *wire.Error) {
-		return node.Mint(ctx, tags, ttlSeconds, maxUses)
+	key, failure := within(timeoutMS, defaultTimeout, "Minting a join key", func(ctx context.Context) (engine.ChildKey, *wire.Error) {
+		return node.MintChildKey(ctx, tags, ttlSeconds, maxUses)
 	})
+	if failure != nil {
+		return "", failure
+	}
+	return jsonText(key), nil
+}
+
+func ffiRevokeChildKey(id uint64, keyID string, timeoutMS int32) *Error {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return failure
+	}
+	_, failure = within(timeoutMS, defaultTimeout, "Revoking a child join key", func(ctx context.Context) (struct{}, *wire.Error) {
+		return struct{}{}, node.RevokeChildKey(ctx, keyID)
+	})
+	return failure
 }

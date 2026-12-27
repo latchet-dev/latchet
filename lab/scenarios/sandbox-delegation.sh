@@ -14,6 +14,8 @@
 #   orchestrator-up                   the delegating node joins and serves
 #   refused-tag, refused-ttl, refused-limit
 #                                     out-of-scope requests are refused by code
+#   revoked-child-key, revoked-child-key-refused
+#                                     an explicitly revoked unused child key fails to join
 #   sandbox-up, sandbox-dialed        the minted token works end to end
 #   sandbox-cannot-delegate           a child token may not delegate further
 #   parent-child-view                 the admin view shows the relation and expiry
@@ -36,6 +38,7 @@ SECRETS="$LAB_SECRETS_DIR"
 ORCHESTRATOR_TOKEN="$SECRETS/orchestrator.token"
 PLAIN_TOKEN="$SECRETS/plain.token"
 CHILD_TOKEN="$SECRETS/child.token"
+REVOKED_TOKEN="$SECRETS/revoked.token"
 
 ok=true
 detail=""
@@ -49,7 +52,7 @@ cleanup() {
             'pkill -9 -f "[a]gent-orchestrator" >/dev/null 2>&1; pkill -9 -f "[a]gent-sandbox" >/dev/null 2>&1; true' \
             >/dev/null 2>&1 || true
     done
-    rm -f "$ORCHESTRATOR_TOKEN" "$PLAIN_TOKEN" "$CHILD_TOKEN"
+    rm -f "$ORCHESTRATOR_TOKEN" "$PLAIN_TOKEN" "$CHILD_TOKEN" "$REVOKED_TOKEN"
 }
 trap cleanup EXIT
 
@@ -161,8 +164,8 @@ plain_token="$(printf '%s' "$plain" | json_field token)"
 [ -n "$plain_token" ] || fail_step "plain-key" "$(printf '%s' "$plain" | head -c 300)"
 printf '%s' "$plain_token" > "$PLAIN_TOKEN"
 
-# 4. The orchestrator joins with the delegable key, mints and serves.
-lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/orchestrator.token) $EXAMPLE_IN_CONTAINER/agent-orchestrator --state /tmp/orchestrator --token-out /lab-secrets/child.token --port 9000 --tag agent --ttl 300 >/tmp/orchestrator.out 2>/tmp/orchestrator.log"
+# 4. The orchestrator joins with the delegable key, mints, revokes an unused key, and serves.
+lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/orchestrator.token) $EXAMPLE_IN_CONTAINER/agent-orchestrator --state /tmp/orchestrator --token-out /lab-secrets/child.token --revoked-token-out /lab-secrets/revoked.token --port 9000 --tag agent --ttl 300 >/tmp/orchestrator.out 2>/tmp/orchestrator.log"
 if wait_listed orchestrator && wait_text node_a /tmp/orchestrator.out '"step":"ready"' 90; then
     pass_step "orchestrator-up"
 else
@@ -171,13 +174,27 @@ else
     fail_step "orchestrator-up" "the orchestrator did not mint and serve"
 fi
 
-for step in refused-tag refused-ttl refused-limit; do
+for step in refused-tag refused-ttl refused-limit revoked-child-key; do
     if lab_compose exec -T node_a grep "\"step\":\"$step\"" /tmp/orchestrator.out 2>/dev/null | grep -q '"ok":true'; then
         pass_step "orchestrator-$step"
     else
         fail_step "$step" "$(lab_compose exec -T node_a cat /tmp/orchestrator.out 2>/dev/null | head -c 400 | tr '\n' ' ')"
     fi
 done
+
+# 4b. The explicitly revoked unused child key cannot join even while the parent is alive.
+[ -s "$REVOKED_TOKEN" ] || fail_step "revoked-child-key-refused" "the orchestrator wrote no revoked child token"
+lab_exec_detached node_c sh -c "LATCHET_JOIN=\$(cat /lab-secrets/revoked.token) $EXAMPLE_IN_CONTAINER/agent-sandbox --orchestrator orchestrator --port 9000 --name sandbox-revoked >/tmp/revoked.out 2>/tmp/revoked.log"
+deadline=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$deadline" ]; do
+    if lab_compose exec -T node_c grep -q '"step":"error"' /tmp/revoked.out 2>/dev/null; then break; fi
+    sleep 0.3
+done
+if lab_compose exec -T node_c grep '"step":"error"' /tmp/revoked.out 2>/dev/null | grep -q 'join_secret_revoked'; then
+    pass_step "revoked-child-key-refused"
+else
+    fail_step "revoked-child-key-refused" "$(lab_compose exec -T node_c cat /tmp/revoked.out 2>/dev/null | head -c 400 | tr '\n' ' ')"
+fi
 
 # 5. The sandbox joins with the minted token and reaches the orchestrator.
 deadline=$((SECONDS + 20))
