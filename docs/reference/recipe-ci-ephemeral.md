@@ -39,11 +39,11 @@ Every node an ephemeral-only key admits disappears shortly after it disconnects.
 
 On Latchet Cloud, a job can exchange a signed runner OIDC JWT for a single-use,
 ephemeral-only join key (valid for at most 300 seconds) instead of storing a
-static `LATCHET_JOIN` secret. Ask the network administrator to create a
+static `LATCHET_JOIN` secret. Ask an organization owner to create a
 network-scoped **OIDC trust rule** for your CI provider (`github_actions` or
-`gitlab_ci`) with exact claim matches (for example `repository` and `ref`) and
-the job's tag (for example `ci`). Note the trust rule ID
-(`LATCHET_OIDC_RULE_ID`).
+`gitlab_ci`) with exact claim matches (for example `repository_id` and `ref`,
+since repository names can be reused) and the job's tag (for example `ci`).
+Note the trust rule ID (`LATCHET_OIDC_RULE_ID`).
 
 In the CI job, request a signed runner OIDC JWT with the configured audience
 and exchange it before starting the unchanged Latchet SDK or CLI:
