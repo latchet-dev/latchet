@@ -372,6 +372,10 @@ jobs:
           mkdir -p "$D/web2"
           echo 'hello from the second db' > "$D/web2/index.html"
           (cd "$D/web2" && python3 -m http.server 18081 --bind 127.0.0.1 > "$D/web2.log" 2>&1 &)
+          # Python can take half a minute to start listening here, because it
+          # looks up the name of its address first.
+          for _ in $(seq 1 180); do curl -fsS http://127.0.0.1:18081/ >/dev/null 2>&1 && break; sleep 0.5; done
+          curl -fsS http://127.0.0.1:18081/ >/dev/null || { echo "::error::the second web server did not start"; exit 1; }
           "$BIN/latchet" up --state-dir "$D/db2" --name db --expose "18080 --target 127.0.0.1:18081" > "$D/db2.log" 2>&1 &
           sudo -E "$BIN/latchet" login --state-dir "$D/client"
           sudo "$BIN/latchet" status --state-dir "$D/client"
