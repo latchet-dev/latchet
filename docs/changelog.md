@@ -22,10 +22,17 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 - A self-hosted server whose disk fails in the middle of a save no longer answers
   from older data than it has on disk.
+- A connection through a subnet route no longer stalls for a few seconds right
+  after it starts, or again later. This happened when the router's own address
+  was inside the subnet it routes.
 
 ### Before you upgrade
 
 - Building the Rust crates from source needs Rust 1.91.
+- A router no longer passes on what it reaches through Latchet itself: other
+  subnet routes, an exit node, or a port it forwards for its own user. If nodes
+  reached a network through two routers in a row, give them the second route
+  directly.
 
 ## 0.2.7 (2026-12-26)
 
