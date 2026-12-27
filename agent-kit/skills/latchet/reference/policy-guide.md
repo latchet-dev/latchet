@@ -17,6 +17,9 @@ other's published ports right away. A network created through the hosted API
 starts with no rules. To tighten an open starting network, replace the document
 with least-privilege rules using the workflow below (or `admin policy propose`
 and `admin policy apply` under [Self-hosted](#self-hosted)).
+In the hosted panel, **Allow one by one** on the network's **Access** tab does
+this for you: it lists the access nodes have used, and only what you keep
+selected stays allowed.
 
 ## The document
 
