@@ -548,6 +548,12 @@ pub async fn login_command(
     };
     if let (Some(here), Some(key)) = (&here, &join) {
         only_name_given(&args)?;
+        // A key left in the environment looks like one given on purpose, so
+        // say what is about to happen before the key is used.
+        if !json_output {
+            let from_env = std::env::var(naming::JOIN_TOKEN_ENV).is_ok_and(|value| &value == key);
+            eprintln!("{}", joining_line(here, key, from_env));
+        }
         return join_running(&state_dir, here, key, args.name.as_deref(), json_output).await;
     }
     if join.is_some() || args.join_file.is_some() {
@@ -729,6 +735,28 @@ pub async fn login_command(
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
 }
 
+/// What is said before a join key adds a network. The key names its server,
+/// not its network: one server can have many.
+fn joining_line(here: &str, key: &str, from_env: bool) -> String {
+    let server = match JoinCredential::parse(key) {
+        Ok(JoinCredential::Token(token)) => token
+            .endpoints()
+            .first()
+            .map(|endpoint| format!(" of the server {}:{}", endpoint.host(), endpoint.port())),
+        Ok(JoinCredential::Short(short)) => Some(format!(" from {}", short.domain())),
+        Err(_) => None,
+    };
+    let source = if from_env {
+        format!(" in {}", naming::JOIN_TOKEN_ENV)
+    } else {
+        String::new()
+    };
+    format!(
+        "Adding another network with the join key{source}{}. This device stays in {here}.",
+        server.unwrap_or_default()
+    )
+}
+
 /// The networks the running daemon is in, as text, or none when no daemon
 /// runs or it is in no network.
 ///
@@ -738,15 +766,29 @@ async fn running_node(state_dir: &Path, with_key: bool) -> Result<Option<String>
     let networks = match crate::network_report::list(state_dir).await {
         Ok(networks) => networks,
         // What is wrong is reported by the check for a machine that is a node.
-        Err(error) if error.code == ErrorCode::VersionUnsupported => return Err(error),
-        Err(error) if with_key && sys::state_dir::has_registration(state_dir) => return Err(error),
-        Err(_) => return Ok(None),
+        Err(error) => return no_network_list(state_dir, with_key, error).map(|()| None),
     };
     let names: Vec<String> = networks
         .into_iter()
         .map(|network| network.network.suffix)
         .collect();
     Ok((!names.is_empty()).then(|| names.join(", ")))
+}
+
+/// Which failures to ask the daemon for its networks end the command.
+fn no_network_list(
+    state_dir: &Path,
+    with_key: bool,
+    error: ErrorObject,
+) -> Result<(), ErrorObject> {
+    match error.code {
+        // What is wrong is reported by the check for a machine that is a node.
+        ErrorCode::VersionUnsupported => Err(error),
+        // Without this, a key would be refused as if no daemon ran.
+        ErrorCode::PermissionDenied if with_key => Err(login_permission_error(state_dir)),
+        _ if with_key && sys::state_dir::has_registration(state_dir) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Refuses options that are about the whole device: joining another network
@@ -1673,5 +1715,34 @@ mod tests {
         let user_text = user_lines.join("\n");
         assert!(user_text.contains("/home/u/.latchet"), "{user_text}");
         assert!(user_text.contains(&sys::state_dir::user_start_command(true, user_dir)));
+    }
+
+    #[test]
+    fn a_key_without_access_to_the_daemon_asks_for_administrator_rights() {
+        let dir = Path::new("/nonexistent/latchet");
+        let denied = || ErrorObject::from_code(ErrorCode::PermissionDenied);
+        let error = no_network_list(dir, true, denied()).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.hint, login_permission_error(dir).hint);
+        no_network_list(dir, false, denied()).expect("a sign-in checks this later");
+        no_network_list(dir, true, ErrorObject::from_code(ErrorCode::NotRunning))
+            .expect("no daemon");
+    }
+
+    #[test]
+    fn what_is_said_before_a_key_adds_a_network_does_not_show_the_key() {
+        use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId};
+        let key = JoinToken::new(
+            ControlEndpoint::parse("control.example:7400").expect("endpoint"),
+            NodeId::from_bytes([1; 32]),
+            JoinSecret::parse("c2VjcmV0c2VjcmV0c2VjcmV0").expect("secret"),
+        )
+        .encode();
+        let line = joining_line("home-cat", &key, true);
+        assert_eq!(
+            line,
+            "Adding another network with the join key in LATCHET_JOIN of the server control.example:7400. This device stays in home-cat."
+        );
+        assert!(!joining_line("home-cat", &key, false).contains("LATCHET_JOIN"));
     }
 }

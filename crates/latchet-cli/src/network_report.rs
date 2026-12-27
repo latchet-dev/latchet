@@ -107,7 +107,8 @@ pub(crate) fn print<T: Default>(
                 println!("network {}", one.network.suffix);
                 match &one.answer {
                     Ok(view) => print(view),
-                    Err(error) => println!("{}", error.message),
+                    // Not part of the list, so a script reading it does not get it.
+                    Err(error) => eprintln!("{}", error.message),
                 }
             }
         }
