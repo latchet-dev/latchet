@@ -23,8 +23,9 @@ use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
-    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    DoctorSnapshot, EventView, EventsView, ExitNodeListView, ExposeView, ForwardView,
+    LocalProxyView, PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView,
+    StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -195,17 +196,26 @@ pub struct UpArgs {
     /// Send this machine's traffic through an exit node, and keep doing so at
     /// the next start (Linux and macOS, needs TUN mode).
     ///
-    /// Same as latchet set exit-node on. Takes effect while an approved route
-    /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
-    /// more specific route of this machine claims goes there: the local
-    /// network, other VPNs and the daemon's own connections keep their path.
-    /// Exit routes carry IPv4. On Linux, other IPv6 traffic is blocked while
-    /// the exit node is on if the kernel supports IPv6 policy routing; on
-    /// macOS, IPv6 is not covered. Everything is removed when the route goes
-    /// away or the daemon stops. On Linux, change the daemon's socket mark
-    /// with --bypass-mark.
-    #[arg(long, help_heading = "Access and networking")]
-    pub exit_node: bool,
+    /// Pass `--exit-node` (or `--exit-node=auto`) to pick an approved exit
+    /// router automatically, or `--exit-node=<peer>` to pin a specific exit
+    /// router by name or 64-character hex node key. Same as `latchet set
+    /// exit-node on` or `latchet set exit-node <peer>`. Takes effect while an
+    /// approved route through a router offers 0.0.0.0/0 to this node. Only
+    /// traffic that no more specific route of this machine claims goes there:
+    /// the local network, other VPNs and the daemon's own connections keep
+    /// their path. Exit routes carry IPv4. On Linux, other IPv6 traffic is
+    /// blocked while the exit node is on if the kernel supports IPv6 policy
+    /// routing; on macOS, IPv6 is not covered. Everything is removed when the
+    /// route goes away or the daemon stops. On Linux, change the daemon's
+    /// socket mark with --bypass-mark.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        value_name = "PEER",
+        help_heading = "Access and networking"
+    )]
+    pub exit_node: Option<String>,
 
     /// Serve the public ingress entries the network map assigns to this node.
     #[arg(long, help_heading = "Routing and relay")]
@@ -459,6 +469,12 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
+    /// Inspect approved exit nodes (0.0.0.0/0 routers) available to this node.
+    #[command(name = "exit-node")]
+    ExitNode {
+        #[command(subcommand)]
+        action: Option<ExitNodeCommand>,
+    },
     /// Read-only policy diagnostics from this node's network map.
     Policy {
         #[command(subcommand)]
@@ -483,8 +499,8 @@ pub enum Command {
         /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
-        /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
-        #[arg(value_name = "on|off")]
+        /// on or off; exit-node also takes auto, a peer name, or a node key; local-proxy also takes a loopback ADDRESS:PORT.
+        #[arg(value_name = "VALUE")]
         value: String,
     },
     /// Print the app proxy URL: a password in the URL, reaches all this node can.
@@ -767,6 +783,14 @@ pub enum ForwardAction {
     },
 }
 
+/// Subcommands for `latchet exit-node`.
+#[derive(Debug, Subcommand)]
+pub enum ExitNodeCommand {
+    /// List approved 0.0.0.0/0 exit routers with online state, active status, path, and RTT.
+    #[command(visible_alias = "ls")]
+    List,
+}
+
 /// The read-only policy diagnostic subcommands.
 #[derive(Debug, Subcommand)]
 pub enum PolicyCommand {
@@ -893,6 +917,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "expose",
             "forward",
             "routes",
+            "exit-node",
             "proxy",
             "local-proxy",
             "set",
@@ -1179,6 +1204,7 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Peers
         | Command::Services
         | Command::Routes
+        | Command::ExitNode { .. }
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
@@ -1417,8 +1443,11 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if *exit_node {
-        crate::daemon::settings::exit_node_supported()?;
+    if let Some(raw) = exit_node.as_deref() {
+        let parsed = crate::daemon::settings::ExitNodeArg::parse(raw)?;
+        if parsed.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
     }
     let dns_listen = *dns_listen;
     if (dns.is_some() || dns_listen.is_some()) && !tun {
@@ -1618,6 +1647,10 @@ pub(crate) async fn start_up(
         status_configmap,
         status_configmap_namespace,
     } = args;
+    let exit_node = exit_node
+        .as_deref()
+        .map(crate::daemon::settings::ExitNodeArg::parse)
+        .transpose()?;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let mut static_config =
         crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
@@ -2051,6 +2084,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::ExitNode { action } => match action.unwrap_or(ExitNodeCommand::List) {
+            ExitNodeCommand::List => {
+                let list: ExitNodeListView =
+                    protocol::call_typed_once(&state_dir, Method::ExitNodes, json!({})).await?;
+                print_exit_nodes(json, &list);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
         Command::LocalProxy {
             restore_system_proxy: true,
@@ -3914,10 +3955,23 @@ fn parse_target(text: &str) -> Result<(String, u16), ErrorObject> {
 fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     let on_off = |on: bool| if on { "on" } else { "off" };
     let local_proxy = settings.local_proxy.as_deref().unwrap_or("off");
+    let exit_node_owned;
+    let exit_node = match settings.exit_node_mode.as_deref() {
+        Some("pinned") => {
+            exit_node_owned = match settings.exit_node_peer.as_deref() {
+                Some(peer) => format!("pinned ({peer})"),
+                None => String::from("pinned"),
+            };
+            exit_node_owned.as_str()
+        }
+        Some("auto") => "auto",
+        Some("off") => "off",
+        _ => on_off(settings.exit_node),
+    };
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
-        ("exit-node", on_off(settings.exit_node)),
+        ("exit-node", exit_node),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -4095,8 +4149,11 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
-    if change == crate::daemon::settings::Change::ExitNode(true) {
-        crate::daemon::settings::exit_node_supported()?;
+    if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
+        if arg.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
+        let _ = arg.to_preference_offline()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
@@ -4109,10 +4166,19 @@ fn set_saved(
             pending_restore = Some(manual_command);
         }
     }
+    let (exit_node_mode, exit_node_peer) = match saved.exit_node {
+        state::ExitNodePreference::Off => (Some(String::from("off")), None),
+        state::ExitNodePreference::Auto => (Some(String::from("auto")), None),
+        state::ExitNodePreference::Pinned(key) => {
+            (Some(String::from("pinned")), Some(key.to_hex()))
+        }
+    };
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node,
+        exit_node: saved.exit_node.is_enabled(),
+        exit_node_mode,
+        exit_node_peer,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -4636,6 +4702,75 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
             view.node, view.port
         ),
     }
+}
+
+fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
+    if list.exit_nodes.is_empty() {
+        return String::from("no approved exit nodes available to this node");
+    }
+    let name_width = list
+        .exit_nodes
+        .iter()
+        .map(|router| router.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let mut out = String::new();
+    let selection = match (list.mode.as_str(), list.pinned.as_deref()) {
+        ("pinned", Some(target)) => {
+            let label = list
+                .exit_nodes
+                .iter()
+                .find(|router| router.pinned)
+                .map(|router| router.name.as_str())
+                .unwrap_or(target);
+            format!("pinned ({label})")
+        }
+        (mode, _) => mode.to_owned(),
+    };
+    out.push_str(&format!("selection {selection}\n"));
+    out.push_str(&format!(
+        "{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  KEY",
+        "NAME", "ONLINE", "ACTIVE", "PATH", "RTT"
+    ));
+    for router in &list.exit_nodes {
+        let online = if router.paused {
+            "paused"
+        } else if !router.router_enabled {
+            "off"
+        } else if router.online {
+            "yes"
+        } else {
+            "no"
+        };
+        let active = if router.active && router.pinned {
+            "yes*"
+        } else if router.active {
+            "yes"
+        } else if router.pinned {
+            "pinned"
+        } else {
+            "no"
+        };
+        let path = router.path.as_deref().unwrap_or("-");
+        let rtt = router
+            .rtt_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| String::from("-"));
+        out.push_str(&format!(
+            "\n{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  {}",
+            router.name, online, active, path, rtt, router.key
+        ));
+    }
+    out
+}
+
+fn print_exit_nodes(json: bool, list: &ExitNodeListView) {
+    if json {
+        print_json(list);
+        return;
+    }
+    println!("{}", format_exit_nodes_text(list));
 }
 
 fn print_routes(json: bool, routes: &[RouteView]) {
@@ -6674,7 +6809,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 25);
+        assert_eq!(registered.len(), 26);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -7325,5 +7460,134 @@ mod tests {
             Some(Path::new("latchet-doctor-report.json")),
         );
         assert_eq!(other_err.hint, "orig");
+    }
+
+    #[test]
+    fn exit_node_cli_flags_and_subcommands_parse() {
+        let parse = |argv: &[&str]| -> Cli {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            Cli::from_arg_matches(&matches).expect("from_arg_matches")
+        };
+
+        // Bare --exit-node defaults to "auto" on both `up` and `login`.
+        for sub in ["up", "login"] {
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+
+            let cli = parse(&["latchet", sub, "--exit-node", "--tun"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=eu-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(args.exit_node.as_deref(), Some("eu-gw"));
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node", "us-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(args.exit_node.as_deref(), Some("us-gw"));
+        }
+
+        // `latchet exit-node list`, `ls`, bare `exit-node`, and `--json`.
+        for argv in [
+            &["latchet", "exit-node", "list"][..],
+            &["latchet", "exit-node", "ls"][..],
+            &["latchet", "exit-node"][..],
+            &["latchet", "exit-node", "list", "--json"][..],
+        ] {
+            let cli = parse(argv);
+            assert!(matches!(cli.command, Command::ExitNode { .. }));
+        }
+
+        // `latchet set exit-node` accepts off/on/auto/peer.
+        for val in ["off", "on", "auto", "eu-gw"] {
+            let cli = parse(&["latchet", "set", "exit-node", val]);
+            match cli.command {
+                Command::Set { name, value } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exit_node_list_and_settings_text_render_selection_modes() {
+        let empty = ExitNodeListView {
+            mode: String::from("off"),
+            pinned: None,
+            exit_nodes: Vec::new(),
+        };
+        assert_eq!(
+            format_exit_nodes_text(&empty),
+            "no approved exit nodes available to this node"
+        );
+
+        let populated = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some("11".repeat(32)),
+            exit_nodes: vec![
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("eu-gw"),
+                    key: "11".repeat(32),
+                    online: true,
+                    paused: false,
+                    router_enabled: true,
+                    active: true,
+                    pinned: true,
+                    path: Some(String::from("direct")),
+                    rtt_ms: Some(14),
+                },
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("us-gw"),
+                    key: "22".repeat(32),
+                    online: false,
+                    paused: false,
+                    router_enabled: true,
+                    active: false,
+                    pinned: false,
+                    path: None,
+                    rtt_ms: None,
+                },
+            ],
+        };
+        let rendered = format_exit_nodes_text(&populated);
+        assert!(rendered.contains("selection pinned (eu-gw)"), "{rendered}");
+        assert!(rendered.contains("eu-gw"), "{rendered}");
+        assert!(rendered.contains("yes*"), "{rendered}");
+        assert!(rendered.contains("14ms"), "{rendered}");
+        assert!(rendered.contains("us-gw"), "{rendered}");
+
+        let pinned_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("pinned")),
+            exit_node_peer: Some(String::from("eu-gw")),
+            ..Default::default()
+        };
+        assert!(settings_text(&pinned_settings).contains("exit-node pinned (eu-gw)"));
+
+        let auto_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("auto")),
+            ..Default::default()
+        };
+        assert!(settings_text(&auto_settings).contains("exit-node auto"));
     }
 }

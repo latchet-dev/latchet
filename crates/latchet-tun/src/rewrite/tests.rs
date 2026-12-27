@@ -1610,3 +1610,95 @@ async fn public_ipv6_packets_are_rejected_immediately_with_adm_prohibited() {
     engine.ingest(&outbound_err, 1_003);
     assert!(collect(&mut engine, 1_003).is_empty());
 }
+
+#[tokio::test]
+async fn close_exit_flows_drops_only_default_route_flows() {
+    struct MixedExitHost;
+    impl RewriteHost for MixedExitHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            match address {
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(1, 1, 1, 1) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x11; 32])],
+                        target: v4.to_string(),
+                        exit: true,
+                    })
+                }
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(10, 20, 0, 5) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x22; 32])],
+                        target: v4.to_string(),
+                        exit: false,
+                    })
+                }
+                other => Some(RewriteTarget::Address(other)),
+            }
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(MixedExitHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+
+    // 1. Default-route TCP SYN (exit = true)
+    let exit_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41001)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
+        TCP_SYN,
+        1,
+        0,
+        &[],
+    );
+    engine.ingest(&exit_syn, 1_000);
+
+    // 2. Default-route UDP datagram (exit = true)
+    let exit_udp = build_udp_packet(
+        SocketAddr::from((NIC, 41002)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+        b"dns",
+    )
+    .expect("exit udp");
+    engine.ingest(&exit_udp, 1_000);
+
+    // 3. Narrower subnet-route TCP SYN (exit = false)
+    let subnet_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41003)),
+        SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5432)),
+        TCP_SYN,
+        2,
+        0,
+        &[],
+    );
+    engine.ingest(&subnet_syn, 1_000);
+
+    // 4. Direct peer TCP SYN (exit = false)
+    let direct_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41004)),
+        SocketAddr::from((REMOTE, REMOTE_PORT)),
+        TCP_SYN,
+        3,
+        0,
+        &[],
+    );
+    engine.ingest(&direct_syn, 1_000);
+
+    assert_eq!(engine.active_flows(), 4);
+    let closed = engine.close_exit_flows();
+    assert_eq!(closed, 2, "only the 2 default-route flows should close");
+    assert_eq!(
+        engine.active_flows(),
+        2,
+        "subnet and direct peer flows must remain active"
+    );
+}

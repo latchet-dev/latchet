@@ -19,9 +19,10 @@ use latchet_core::node::{Node, NodeEvent};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::names::network_prefix;
+use latchet_proto::policy::Proto;
 use latchet_tun::{lock_responder, LocalBlock};
 
-use super::exit::ExitNode;
+use super::exit::{decide_outside_route, ExitNode, FlowKind};
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
@@ -126,10 +127,12 @@ pub async fn start(
         }
     }
     let hosts_file = options.hosts_path.display().to_string();
+    let pinned = exit.pinned_watch();
     let network = Arc::new(NodePeerNetwork {
         node: node.clone(),
         block,
         names: OnceLock::new(),
+        pinned,
     });
     let bridge = match TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await
     {
@@ -354,6 +357,8 @@ struct NodePeerNetwork {
     /// The pinned peer names, set once the bridge is up; before that no
     /// address of the block stands for anything.
     names: OnceLock<Arc<LocalNames>>,
+    /// Watched pinned exit router `NodeId` (`None` in `Off`/`Auto` mode).
+    pinned: watch::Receiver<Option<NodeId>>,
 }
 
 impl NodePeerNetwork {
@@ -393,16 +398,60 @@ impl NodePeerNetwork {
 }
 
 impl PeerNetwork for NodePeerNetwork {
+    fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+        Some(self.pinned.clone())
+    }
+
+    fn is_exit_destination(&self, peer: IpAddr, port: u16, proto: Proto) -> bool {
+        let IpAddr::V4(v4) = peer else {
+            return false;
+        };
+        if self.block.contains(v4) {
+            return false;
+        }
+        let routes = self.node.routes();
+        let map = self.node.netmap();
+        let pinned = *self.pinned.borrow();
+        let kind = match proto {
+            Proto::Tcp => FlowKind::Tcp(port),
+            Proto::Udp => FlowKind::Udp(port),
+        };
+        decide_outside_route(map.as_deref(), &routes, v4, kind, pinned)
+            .is_some_and(|route| route.is_exit())
+    }
+
     fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
         let node = self.node.clone();
         let name = self.block_name(peer);
+        let pinned = *self.pinned.borrow();
         Box::pin(async move {
             let stream = match name? {
                 Some(name) => {
                     node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
-                None => node.dial_tcp_to_ip(peer, port).await,
+                None => match peer {
+                    IpAddr::V4(v4) => {
+                        let routes = node.routes();
+                        let map = node.netmap();
+                        let outside = decide_outside_route(
+                            map.as_deref(),
+                            &routes,
+                            v4,
+                            FlowKind::Tcp(port),
+                            pinned,
+                        )
+                        .ok_or_else(|| {
+                            io_failure(ErrorObject::new(
+                                ErrorCode::Forbidden,
+                                format!("No permitted exit or subnet route covers {v4}:{port}."),
+                            ))
+                        })?;
+                        node.dial_tcp_via_routers(outside.routers(), &v4.to_string(), port)
+                            .await
+                    }
+                    IpAddr::V6(_) => node.dial_tcp_to_ip(peer, port).await,
+                },
             }
             .map_err(io_failure)?;
             Ok(Box::new(stream) as Box<dyn PeerStream>)
@@ -412,13 +461,35 @@ impl PeerNetwork for NodePeerNetwork {
     fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
         let node = self.node.clone();
         let name = self.block_name(peer);
+        let pinned = *self.pinned.borrow();
         Box::pin(async move {
             let socket = match name? {
                 Some(name) => {
                     node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
-                None => node.dial_udp_to_ip(peer, port).await,
+                None => match peer {
+                    IpAddr::V4(v4) => {
+                        let routes = node.routes();
+                        let map = node.netmap();
+                        let outside = decide_outside_route(
+                            map.as_deref(),
+                            &routes,
+                            v4,
+                            FlowKind::Udp(port),
+                            pinned,
+                        )
+                        .ok_or_else(|| {
+                            io_failure(ErrorObject::new(
+                                ErrorCode::Forbidden,
+                                format!("No permitted exit or subnet route covers {v4}:{port}."),
+                            ))
+                        })?;
+                        node.dial_udp_via_routers(outside.routers(), &v4.to_string(), port)
+                            .await
+                    }
+                    IpAddr::V6(_) => node.dial_udp_to_ip(peer, port).await,
+                },
             }
             .map_err(io_failure)?;
             Ok(pipes_for(socket))
@@ -441,14 +512,19 @@ impl PeerNetwork for NodePeerNetwork {
         seq: u16,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
+        let pinned = *self.pinned.borrow();
         let (router, target_text) =
-            super::system::pick_icmp_router(&self.node, self.block, destination, host)?;
+            super::system::pick_icmp_router(&self.node, self.block, destination, host, pinned)?;
         let node = self.node.clone();
         Some(Box::pin(async move {
-            let outcome = node
-                .icmp_echo_via(router, &target_text, id, seq, payload)
-                .await
-                .map_err(io_failure)?;
+            let outcome = if pinned.is_some() {
+                node.icmp_echo_via_routers(&[router], &target_text, id, seq, payload)
+                    .await
+            } else {
+                node.icmp_echo_via(router, &target_text, id, seq, payload)
+                    .await
+            }
+            .map_err(io_failure)?;
             Ok(outcome.payload)
         }))
     }
@@ -458,11 +534,13 @@ impl PeerNetwork for NodePeerNetwork {
         destination: Ipv4Addr,
         host: Option<&str>,
     ) -> Option<latchet_tun::RoutedIcmpPath> {
-        super::system::routed_icmp_path_for(&self.node, self.names()?, destination, host)
+        let pinned = *self.pinned.borrow();
+        super::system::routed_icmp_path_for(&self.node, self.names()?, destination, host, pinned)
     }
 
     fn ping_exit(&self, destination: Ipv4Addr, host: Option<&str>) -> Option<PeerFuture<()>> {
-        super::system::ping_exit_for(&self.node, self.block, destination, host)
+        let pinned = *self.pinned.borrow();
+        super::system::ping_exit_for(&self.node, self.block, destination, host, pinned)
     }
 
     fn probe_routed(
@@ -474,11 +552,13 @@ impl PeerNetwork for NodePeerNetwork {
         ttl: u8,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
+        let pinned = *self.pinned.borrow();
         super::system::probe_routed_for(
             &self.node,
             self.block,
             destination,
             host,
+            pinned,
             (id, seq),
             ttl,
             payload,

@@ -120,7 +120,7 @@ pub struct UpOptions {
     pub bypass_mark: Option<u32>,
     /// Send the traffic no more specific route claims through the exit node a
     /// route offers, and keep doing so at the next start. Needs the TUN device.
-    pub exit_node: bool,
+    pub exit_node: Option<settings::ExitNodeArg>,
     /// Optional declarative config file watched for live reloads.
     pub config_file: Option<PathBuf>,
     /// Static declarative entries from CLI flags and environment variables.
@@ -472,21 +472,39 @@ async fn run_session(
                 }
             })?
     };
-    let flagged_exit = options.exit_node;
+    let flagged_exit = options.exit_node.clone();
     let options = &settings::with_saved(options, &saved);
-    if flagged_exit {
-        if !options.tun {
-            return Err(settings::exit_node_needs_tun());
+    if let Some(ref flagged) = flagged_exit {
+        if flagged.is_enabled() {
+            if !options.tun {
+                return Err(settings::exit_node_needs_tun());
+            }
+            mark_for_exit()?;
         }
-        mark_for_exit()?;
-        if !options.ephemeral && !saved.exit_node {
-            saved.exit_node = true;
-            latchet_core::state::save_preferences(
-                &StateLocation::directory(options.state_dir.clone()),
-                &saved,
-            )?;
+        if !options.ephemeral {
+            let next_pref = match flagged {
+                settings::ExitNodeArg::Off => Some(latchet_core::state::ExitNodePreference::Off),
+                settings::ExitNodeArg::Auto => Some(latchet_core::state::ExitNodePreference::Auto),
+                settings::ExitNodeArg::Peer(raw) => latchet_proto::identity::NodeId::from_hex(raw)
+                    .ok()
+                    .map(latchet_core::state::ExitNodePreference::Pinned),
+            };
+            if let Some(pref) = next_pref {
+                if saved.exit_node != pref {
+                    saved.exit_node = pref;
+                    latchet_core::state::save_preferences(
+                        &StateLocation::directory(options.state_dir.clone()),
+                        &saved,
+                    )?;
+                }
+            }
         }
-    } else if options.exit_node && options.tun {
+    } else if options
+        .exit_node
+        .as_ref()
+        .is_some_and(settings::ExitNodeArg::is_enabled)
+        && options.tun
+    {
         // A saved setting does not keep the node offline: it runs without the
         // exit node, and status says why.
         if let Err(error) = mark_for_exit() {
@@ -727,7 +745,17 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
-    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(options.exit_node));
+    let initial_exit_mode = match options.exit_node.as_ref() {
+        None | Some(settings::ExitNodeArg::Off) => tun_bridge::exit::ExitMode::Off,
+        Some(settings::ExitNodeArg::Auto) => tun_bridge::exit::ExitMode::Auto,
+        Some(settings::ExitNodeArg::Peer(raw)) => {
+            match latchet_proto::identity::NodeId::from_hex(raw) {
+                Ok(key) => tun_bridge::exit::ExitMode::Pinned(key),
+                Err(_) => tun_bridge::exit::ExitMode::PinnedName(raw.clone()),
+            }
+        }
+    };
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(initial_exit_mode));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -2320,10 +2348,15 @@ impl DaemonState {
                 self.unforward(params)
             }
             Method::Routes => value(route_views(&self.inner.node)),
+            Method::ExitNodes => value(view::exit_node_list_view(
+                &self.inner.node,
+                &self.inner.exit.mode(),
+                &self.inner.exit.outcome(),
+            )),
             Method::Set => {
                 let params: settings::SetParams = decode(params)?;
                 match settings::Change::parse(&params)? {
-                    settings::Change::ExitNode(on) => self.set_exit_node(on).await,
+                    settings::Change::ExitNode(target) => self.set_exit_node(target).await,
                     change => self.set_setting(change),
                 }
             }
@@ -3238,10 +3271,14 @@ impl DaemonState {
     fn settings_view(&self) -> Result<settings::SettingsView, ErrorObject> {
         let saved = self.saved_preferences()?;
         let declared = self.inner.declared.lock().expect("declared settings");
+        let exit_mode = self.inner.exit.mode();
+        let exit_node_peer = self.exit_mode_peer_label(&exit_mode);
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
             tun: self.inner.access.wants_tun(),
-            exit_node: self.inner.exit.wanted(),
+            exit_node: exit_mode.is_enabled(),
+            exit_node_mode: Some(exit_mode.label().to_owned()),
+            exit_node_peer,
             gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
             relay: self.inner.node.peer_relay_offer_host(),
@@ -3253,6 +3290,24 @@ impl DaemonState {
                 .expect("setting error")
                 .clone(),
         })
+    }
+
+    fn exit_mode_peer_label(&self, mode: &tun_bridge::exit::ExitMode) -> Option<String> {
+        match mode {
+            tun_bridge::exit::ExitMode::Pinned(key) => self
+                .inner
+                .node
+                .netmap()
+                .and_then(|map| {
+                    map.peers
+                        .iter()
+                        .find(|peer| peer.key == *key)
+                        .map(|peer| peer.name.as_str().to_owned())
+                })
+                .or_else(|| Some(key.to_hex())),
+            tun_bridge::exit::ExitMode::PinnedName(name) => Some(name.clone()),
+            tun_bridge::exit::ExitMode::Off | tun_bridge::exit::ExitMode::Auto => None,
+        }
     }
 
     fn saved_preferences(&self) -> Result<latchet_core::state::NodePreferences, ErrorObject> {
@@ -3277,6 +3332,7 @@ impl DaemonState {
             return value(json!({ "name": change.name(), "restart": false }));
         }
         if let settings::Change::Relay(on) = change {
+            let name = change.name();
             if self.inner.persist {
                 let before = self.saved_preferences()?;
                 let after = change.applied_to(before);
@@ -3288,7 +3344,7 @@ impl DaemonState {
             self.inner.peer_relay_host.set_local_enabled(on);
             self.inner.node.set_peer_relay_offer_host(on);
             *self.inner.setting_error.lock().expect("setting error") = None;
-            return value(json!({ "name": change.name(), "restart": false }));
+            return value(json!({ "name": name, "restart": false }));
         }
         if !self.inner.persist {
             return Err(ErrorObject::new(
@@ -3297,14 +3353,15 @@ impl DaemonState {
             )
             .with_hint("Start the node with the option instead, for example latchet up --tun."));
         }
+        let name = change.name();
         let before = self.saved_preferences()?;
-        let after = change.applied_to(before);
         // Saved as on but not running: start again to try the device once more.
         let require_tun =
             change == settings::Change::Tun(true) && self.inner.access.view().mode != "tun";
+        let after = change.applied_to(before);
         if after == before && !require_tun {
             *self.inner.setting_error.lock().expect("setting error") = None;
-            return value(json!({ "name": change.name(), "restart": false }));
+            return value(json!({ "name": name, "restart": false }));
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
@@ -3318,12 +3375,12 @@ impl DaemonState {
             tokio::time::sleep(SHUTDOWN_GRACE).await;
             let _ = shutdown.send(true);
         });
-        value(json!({ "name": change.name(), "restart": true }))
+        value(json!({ "name": name, "restart": true }))
     }
 
-    /// Switches the exit node on the running node: no connection is closed.
-    async fn set_exit_node(&self, on: bool) -> Result<Value, ErrorObject> {
-        let change = settings::Change::ExitNode(on);
+    /// Switches the exit node mode on the running node.
+    async fn set_exit_node(&self, target: settings::ExitNodeArg) -> Result<Value, ErrorObject> {
+        let change = settings::Change::ExitNode(target.clone());
         if self
             .inner
             .declared
@@ -3334,7 +3391,31 @@ impl DaemonState {
         {
             return Err(settings::declared_error(change.name()));
         }
-        if on {
+        let (mode, pref) = match &target {
+            settings::ExitNodeArg::Off => (
+                tun_bridge::exit::ExitMode::Off,
+                latchet_core::state::ExitNodePreference::Off,
+            ),
+            settings::ExitNodeArg::Auto => (
+                tun_bridge::exit::ExitMode::Auto,
+                latchet_core::state::ExitNodePreference::Auto,
+            ),
+            settings::ExitNodeArg::Peer(raw) => {
+                let Some(map) = self.inner.node.netmap() else {
+                    return Err(ErrorObject::new(
+                        ErrorCode::ControlUnavailable,
+                        "The node has not received a network map yet, so peer names cannot be resolved.",
+                    )
+                    .with_hint("Wait until latchet status shows registered, then try again."));
+                };
+                let (key, _name) = tun_bridge::exit::resolve_exit_router(&map, raw)?;
+                (
+                    tun_bridge::exit::ExitMode::Pinned(key),
+                    latchet_core::state::ExitNodePreference::Pinned(key),
+                )
+            }
+        };
+        if mode.is_enabled() {
             settings::exit_node_supported()?;
             if !self.inner.access.wants_tun() {
                 return Err(ErrorObject::new(
@@ -3346,12 +3427,13 @@ impl DaemonState {
             mark_for_exit()?;
         }
         if self.inner.persist {
-            let after = change.applied_to(self.saved_preferences()?);
+            let mut after = self.saved_preferences()?;
+            after.exit_node = pref;
             let location = StateLocation::directory(self.inner.state_dir.clone());
             latchet_core::state::save_preferences(&location, &after)?;
         }
         let bridge_runs = self.inner.access.view().mode == "tun";
-        self.inner.exit.set(on, bridge_runs).await;
+        self.inner.exit.set(mode, bridge_runs).await;
         *self.inner.setting_error.lock().expect("setting error") = None;
         value(json!({ "name": change.name(), "restart": false }))
     }
@@ -3360,8 +3442,10 @@ impl DaemonState {
     /// is asked where it sends traffic, because another program can take it
     /// at any time.
     async fn exit_node_view(&self) -> ExitNodeView {
-        let wanted = self.inner.exit.wanted();
+        let mode = self.inner.exit.mode();
+        let wanted = mode.is_enabled();
         let outcome = self.inner.exit.outcome();
+        let pinned_name = self.exit_mode_peer_label(&mode);
         let tun = self.inner.access.tun_view();
         let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
         let device = tun
@@ -3382,7 +3466,8 @@ impl DaemonState {
             None => Default::default(),
         };
         view::exit_node_view(
-            wanted,
+            &mode,
+            pinned_name.as_deref(),
             &self.inner.access.view(),
             &outcome,
             &taken,

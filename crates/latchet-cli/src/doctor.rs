@@ -3581,8 +3581,10 @@ mod tests {
         let mut snap = snapshot(registered(), Vec::new(), Vec::new());
         snap.status.exit_node = Some(crate::daemon::view::ExitNodeView {
             enabled: true,
+            mode: Some(String::from("auto")),
             state: String::from("partial"),
             router: Some(String::from("gw")),
+            pinned_key: None,
             reason: Some(String::from(
                 "public IPv6 traffic still leaves through eth0 outside the exit node",
             )),

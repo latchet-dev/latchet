@@ -103,10 +103,30 @@ pub enum RewriteTarget {
         /// The host name or address literal the router should dial.
         target: String,
     },
+    /// A target reached through an ordered list of router candidates.
+    ///
+    /// `exit` is `true` for default-route (`0.0.0.0/0`) flows so they can be
+    /// closed when the exit router selection changes without disturbing
+    /// narrower routes or direct peer connections.
+    ViaRouters {
+        /// Ordered router candidates to try.
+        routers: Vec<NodeId>,
+        /// The host name or address literal the router should dial.
+        target: String,
+        /// True when this flow uses the default exit route.
+        exit: bool,
+    },
     /// A custom name of the network: the node picks the target among the nodes
     /// the name points at when it connects, so the next connection follows a
     /// target that went away or a name that was moved.
     Name(String),
+}
+
+impl RewriteTarget {
+    /// True when this target routes through the default (`0.0.0.0/0`) exit.
+    pub fn is_exit(&self) -> bool {
+        matches!(self, Self::ViaRouters { exit: true, .. })
+    }
 }
 
 /// A bidirectional byte stream to one peer.
@@ -426,6 +446,8 @@ struct TcpFlow {
     listener_port: u16,
     /// True until the upstream dial succeeded and the kernel SYN was sent.
     connecting: bool,
+    /// True when this flow uses the default (`0.0.0.0/0`) exit route.
+    exit: bool,
     /// Stops the bridging task and closes the kernel socket with a reset.
     abort: mpsc::Sender<()>,
     last_active_ms: u64,
@@ -436,6 +458,8 @@ struct TcpFlow {
 struct UdpFlow {
     /// Datagrams on their way to the node association.
     to_network: mpsc::Sender<Vec<u8>>,
+    /// True when this flow uses the default (`0.0.0.0/0`) exit route.
+    exit: bool,
     /// Stops the association task.
     abort: mpsc::Sender<()>,
     last_active_ms: u64,
@@ -555,6 +579,41 @@ impl RewriteTerminator {
     /// True while any TCP/UDP flow or ICMP ping/probe is in flight.
     pub fn has_pending_work(&self) -> bool {
         self.active_flows() > 0 || self.probe_slots.in_flight() > 0
+    }
+
+    /// Aborts and removes all active default-route (`0.0.0.0/0`) TCP and UDP
+    /// flows while keeping narrower subnet routes and direct peer flows open.
+    pub fn close_exit_flows(&mut self) -> usize {
+        let tcp_keys: Vec<(SocketAddr, SocketAddr)> = self
+            .tcp
+            .iter()
+            .filter(|(_, flow)| flow.exit)
+            .map(|(key, _)| *key)
+            .collect();
+        let udp_keys: Vec<(SocketAddr, SocketAddr)> = self
+            .udp
+            .iter()
+            .filter(|(_, flow)| flow.exit)
+            .map(|(key, _)| *key)
+            .collect();
+        let closed = tcp_keys.len() + udp_keys.len();
+        for key in tcp_keys {
+            if let Some(flow) = self.tcp.remove(&key) {
+                self.tcp_by_identity
+                    .remove(&(flow.fake_ip, flow.app.port()));
+                self.used_identities.remove(&flow.fake_ip);
+                let _ = flow.abort.try_send(());
+            }
+        }
+        for key in udp_keys {
+            if let Some(flow) = self.udp.remove(&key) {
+                let _ = flow.abort.try_send(());
+            }
+        }
+        if closed > 0 {
+            self.clear_expiry_if_empty();
+        }
+        closed
     }
 
     /// Counters for the report: (TCP flows opened, UDP flows opened, dropped
@@ -1003,6 +1062,7 @@ impl RewriteTerminator {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
+        let is_exit = target.is_exit();
         let reset = header.tcp_reset(tcp, 0);
         runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -1154,6 +1214,7 @@ impl RewriteTerminator {
                 fake_ip,
                 listener_port,
                 connecting: true,
+                exit: is_exit,
                 abort,
                 last_active_ms: now_ms,
                 done_at: None,
@@ -1204,6 +1265,7 @@ impl RewriteTerminator {
             }
             return;
         };
+        let is_exit = target.is_exit();
         let (abort, mut abort_rx) = mpsc::channel::<()>(1);
         let message_tx = self.message_tx.clone();
         let dropped_messages = Arc::clone(&self.dropped_messages);
@@ -1273,6 +1335,7 @@ impl RewriteTerminator {
                 key,
                 UdpFlow {
                     to_network,
+                    exit: is_exit,
                     abort,
                     last_active_ms: now_ms,
                 },

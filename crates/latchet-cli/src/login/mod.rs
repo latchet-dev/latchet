@@ -587,7 +587,16 @@ pub async fn login_command(
         args.tun = true;
     }
     crate::cli::check_up_args(&args)?;
-    if args.exit_node && !args.tun {
+    let exit_node_arg = args
+        .exit_node
+        .as_deref()
+        .map(crate::daemon::settings::ExitNodeArg::parse)
+        .transpose()?;
+    if exit_node_arg
+        .as_ref()
+        .is_some_and(crate::daemon::settings::ExitNodeArg::is_enabled)
+        && !args.tun
+    {
         let saved = if args.ephemeral {
             state::NodePreferences::default()
         } else {
@@ -781,7 +790,7 @@ async fn register_for_installed_service(
     let location = StateLocation::directory(state_dir.clone());
     if args.router
         || args.tun
-        || args.exit_node
+        || args.exit_node.is_some()
         || args.gateway
         || args.local_proxy.is_some()
         || args.relay.is_some()
@@ -793,8 +802,9 @@ async fn register_for_installed_service(
         if args.tun {
             preferences.tun = true;
         }
-        if args.exit_node {
-            preferences.exit_node = true;
+        if let Some(raw) = args.exit_node.as_deref() {
+            let arg = crate::daemon::settings::ExitNodeArg::parse(raw)?;
+            preferences.exit_node = arg.to_preference_offline()?;
         }
         if args.gateway {
             preferences.gateway = true;
@@ -1328,7 +1338,7 @@ mod tests {
             router_cidrs: None,
             cross_org_dir: None,
             bypass_mark: None,
-            exit_node: false,
+            exit_node: None,
             join_file: None,
             config: None,
             expose: Vec::new(),
