@@ -65,7 +65,9 @@ pub fn gather(
         facts.nameservers = parse_nameservers(&text);
     }
     for host in control_hosts {
-        facts.control.extend(resolve_ipv4(host));
+        let found = resolve_ipv4(host);
+        facts.control.extend(&found);
+        facts.control_of.insert(host.clone(), found);
     }
     facts.fake_ip = match probe {
         FakeIp::Probe => fake_ip_probe().flatten(),

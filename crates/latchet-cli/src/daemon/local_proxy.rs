@@ -150,10 +150,30 @@ impl PrivateNames {
                     .filter(|name| view.ownership().has_name(network, &format!("*.{name}"))),
             );
             all.cidrs.extend(names.cidrs.into_iter().filter(|cidr| {
-                Ipv4Cidr::parse(cidr).is_ok_and(|cidr| {
-                    view.ownership().network_of_ipv4(cidr.network()) == Some(network)
-                })
+                Ipv4Cidr::parse(cidr).is_ok_and(|cidr| view.ownership().holds_route(network, cidr))
             }));
+        }
+        for (network, claims) in view.away() {
+            let ownership = view.ownership();
+            if ownership.holds_suffix(network) {
+                all.suffixes.push(claims.suffix.clone());
+            }
+            for name in &claims.names {
+                if !ownership.has_name(network, name) {
+                    continue;
+                }
+                match name.strip_prefix("*.") {
+                    Some(base) => all.wildcards.push(base.to_owned()),
+                    None => all.exact.push(name.clone()),
+                }
+            }
+            all.cidrs.extend(
+                claims
+                    .routes
+                    .iter()
+                    .filter(|cidr| ownership.holds_route(network, **cidr))
+                    .map(ToString::to_string),
+            );
         }
         all.sort();
         all
@@ -253,6 +273,10 @@ pub fn private_network(view: &View, host: &str) -> Option<usize> {
         Ok(ip) => view.ownership().network_of_ipv4(ip),
         Err(_) => view.ownership().network_of_name(host),
     };
+    // Not public while its network is away: the name would leak.
+    if let Some(away) = owner.filter(|owner| view.maps().all(|(index, _)| index != *owner)) {
+        return Some(away);
+    }
     let short = !host.trim_end_matches('.').contains('.');
     view.maps()
         .filter(|(network, _)| owner == Some(*network) || (short && *network == 0))
@@ -292,7 +316,6 @@ impl LocalProxyHost for DaemonLocalHost {
         let view = self.networks.current();
         match private_network(&view, host) {
             None => Destination::Public,
-            // Not public while its network is away: the name would leak.
             Some(network) => view
                 .node(network)
                 .map_or(Destination::Private, Destination::Through),

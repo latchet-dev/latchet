@@ -1520,6 +1520,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   subnet routes, an exit node, or a port it forwards for its own user. If nodes
   reached a network through two routers in a row, give them the second route
   directly.
+- A published port no longer leads to a target that this device itself reaches
+  through Latchet. Publish the port on the node that has the service.
 
 ## 0.2.7 (2026-12-26)
 

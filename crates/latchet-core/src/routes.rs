@@ -85,8 +85,26 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
 /// carried through the tunnel and answered, but the tunnel cannot run over
 /// itself.
 #[cfg(feature = "daemon")]
-pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
-    matches!(to.ip().to_canonical(), IpAddr::V4(ip) if enters_own_device(ip))
+pub fn enters_own_tunnel(to: SocketAddr) -> bool {
+    match to.ip().to_canonical() {
+        IpAddr::V4(ip) => !ip.is_loopback() && enters_own_device(ip),
+        IpAddr::V6(ip) => OWN_IPV6
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|own| own.octets()[..6] == ip.octets()[..6]),
+    }
+}
+
+/// The addresses of this host's own TUN device in its networks, each of which
+/// has the /48 around one.
+#[cfg(feature = "daemon")]
+static OWN_IPV6: RwLock<Vec<std::net::Ipv6Addr>> = RwLock::new(Vec::new());
+
+/// Names the IPv6 addresses this host's own TUN device has.
+#[cfg(feature = "daemon")]
+pub fn set_own_ipv6(addresses: Vec<std::net::Ipv6Addr>) {
+    *OWN_IPV6.write().unwrap_or_else(|error| error.into_inner()) = addresses;
 }
 
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
@@ -693,6 +711,19 @@ mod tests {
         let with_block = allowed();
         set_own_block(None);
         assert_eq!(with_block, ([false, true], 1));
+
+        #[cfg(feature = "daemon")]
+        {
+            let to = |text: &str| enters_own_tunnel(text.parse().unwrap());
+            set_own_ipv6(vec!["fd12:3456:789a::1".parse().unwrap()]);
+            let inside = (
+                to("[fd12:3456:789a:5::9]:443"),
+                to("[fd12:3456:789b::9]:443"),
+            );
+            set_own_ipv6(Vec::new());
+            assert_eq!(inside, (true, false));
+            assert!(!to("[fd12:3456:789a:5::9]:443"));
+        }
     }
 
     #[cfg(feature = "daemon")]

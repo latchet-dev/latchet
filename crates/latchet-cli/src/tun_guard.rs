@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 use latchet_core::node::Node;
 use latchet_core::state::StateLocation;
+use latchet_proto::identity::NetworkId;
 use latchet_proto::netmap::Netmap;
 use latchet_tun::{choose, Blocked, LocalBlock};
 
@@ -89,7 +90,7 @@ pub struct TunGuard {
     /// The control server's addresses from the last lookup that found any.
     /// The packet loop must never look the name up itself: with an exit node
     /// on, the answer may have to come through that very loop.
-    control: Mutex<Vec<Ipv4Addr>>,
+    control: Mutex<ControlAddresses>,
 }
 
 /// A block given up for another one, and why.
@@ -245,8 +246,7 @@ impl TunGuard {
             .state_dir
             .as_ref()
             .map(|directory| StateLocation::directory(directory.clone()));
-        let relays = view.relays();
-        let targets = ranges(&view.targets());
+        let (relays, targets) = block_claims(view);
         // The device does not exist yet, so no interface on the host is ours:
         // a device of the same name belongs to another daemon on this host,
         // and its block is as taken as anyone else's.
@@ -267,7 +267,7 @@ impl TunGuard {
             ..TunChecks::default()
         };
         let device = spec.device.clone();
-        let control = facts.as_ref().map(|facts| facts.control.clone());
+        let control = facts.as_ref().map(|facts| facts.control_of.clone());
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
         Ok(Arc::new(Self {
@@ -403,17 +403,24 @@ impl TunGuard {
         ) else {
             return ranges(&inputs.0);
         };
-        facts.control = self.control_addresses();
         let own = self.device_name();
         let mut allowed = Vec::new();
         let mut skipped = Vec::new();
         for (index, relays) in inputs.1.iter().enumerate() {
-            let of_network: Vec<Target> = inputs
+            facts.control = self.control_of(&view.control_hosts_up_to(index + 1));
+            let (inside, of_network): (Vec<Target>, Vec<Target>) = inputs
                 .0
                 .iter()
                 .filter(|target| target.network == index)
                 .cloned()
-                .collect();
+                .partition(|target| {
+                    // In one network the block makes way instead.
+                    view.is_shared() && crate::tun_check::overlaps(target.cidr, self.block.cidr())
+                });
+            skipped.extend(inside.iter().map(|target| Conflict {
+                range: format!("route target {}", target.cidr),
+                with: format!("the local addresses of this device ({})", self.block),
+            }));
             let (kept, conflicts) = partition_targets(
                 &ranges(&of_network),
                 relays,
@@ -451,7 +458,7 @@ impl TunGuard {
     /// carry them, or the tunnel would carry itself. The ones it cannot do
     /// without come first. It does not wait for a name lookup.
     pub fn transport_addresses(&self, view: &View) -> Vec<Ipv4Addr> {
-        let mut addresses = self.control_addresses();
+        let mut addresses = self.control_of(&view.control_hosts());
         addresses.extend(view.relays());
         addresses.extend(view.peer_endpoints());
         addresses
@@ -462,18 +469,29 @@ impl TunGuard {
         Arc::new(tests::bare_guard())
     }
 
-    fn control_addresses(&self) -> Vec<Ipv4Addr> {
-        self.control
-            .lock()
-            .map(|control| control.clone())
-            .unwrap_or_default()
+    /// The known addresses of control servers, in turn from each: where only
+    /// so many can be used, no network goes without.
+    fn control_of(&self, hosts: &[String]) -> Vec<Ipv4Addr> {
+        let Ok(known) = self.control.lock() else {
+            return Vec::new();
+        };
+        let lists: Vec<&Vec<Ipv4Addr>> = hosts.iter().filter_map(|host| known.get(host)).collect();
+        let most = lists.iter().map(|list| list.len()).max().unwrap_or(0);
+        (0..most)
+            .flat_map(|place| lists.iter().filter_map(move |list| list.get(place)))
+            .copied()
+            .collect()
     }
 
     /// Puts what a lookup found in front of what is known. A name server may
     /// hand out other addresses each time, and the open connection still uses
     /// an earlier one; a lookup that found nothing changes nothing.
-    fn learn_control(&self, found: Vec<Ipv4Addr>) {
-        if let Ok(mut known) = self.control.lock() {
+    fn learn_control(&self, found: ControlAddresses) {
+        let Ok(mut control) = self.control.lock() else {
+            return;
+        };
+        for (host, found) in found {
+            let known = control.entry(host).or_default();
             let most = found.len().max(MAX_CONTROL);
             let mut next = found;
             next.extend(known.iter());
@@ -560,7 +578,12 @@ impl TunGuard {
                     guard.lost.send_replace(Some(reason));
                     return;
                 }
-                if let Some(reason) = leak6 {
+                if let Some((network, reason)) = leak6 {
+                    if view.is_shared() {
+                        warn!(%network, %reason, "IPv6 traffic of a network does not enter the TUN device; IPv6 of this network is switched off for this run");
+                        networks.withdraw_ipv6(network);
+                        continue;
+                    }
                     warn!(%reason, "IPv6 traffic of the overlay does not enter the TUN device; IPv6 is switched off for this run");
                     guard
                         .ipv6_off
@@ -579,7 +602,7 @@ impl TunGuard {
             .lock()
             .map(|active| active.clone())
             .unwrap_or_default();
-        let relays = view.relays();
+        let (relays, targets) = block_claims(view);
         RoundInputs {
             device: self.device_name(),
             resolv_conf: self.spec.resolv_conf.clone(),
@@ -587,7 +610,8 @@ impl TunGuard {
             block: self.block,
             probes: egress_probes(self.block, &active),
             ipv6: view.ipv6().collect(),
-            targets: ranges(&view.targets()),
+            targets,
+            shared: view.is_shared(),
             takeover: takeover_for(self.block, relays.clone()),
             relays,
             resolver: own_resolver(&self.spec, self.block),
@@ -597,7 +621,20 @@ impl TunGuard {
     }
 }
 
-/// Most addresses of the control servers kept in mind, unless one lookup found
+/// What the network map claims of the addresses the local block could use, and
+/// so may move it: the relays and the routes. In several networks the maps
+/// have no say, or one network could take the block from the others.
+fn block_claims(view: &View) -> (Vec<Ipv4Addr>, Vec<(Ipv4Addr, u8)>) {
+    if view.is_shared() {
+        return Default::default();
+    }
+    (view.relays(), ranges(&view.targets()))
+}
+
+/// The addresses of each control server, by host name.
+type ControlAddresses = std::collections::HashMap<String, Vec<Ipv4Addr>>;
+
+/// Most addresses of a control server kept in mind, unless one lookup found
 /// more.
 const MAX_CONTROL: usize = 8;
 
@@ -614,8 +651,10 @@ struct RoundInputs {
     block: LocalBlock,
     probes: Vec<Ipv4Addr>,
     /// This device's address and its peers' in every network.
-    ipv6: Vec<(std::net::Ipv6Addr, Vec<std::net::Ipv6Addr>)>,
+    ipv6: Vec<(NetworkId, std::net::Ipv6Addr, Vec<std::net::Ipv6Addr>)>,
     targets: Vec<(Ipv4Addr, u8)>,
+    /// The device is in several networks.
+    shared: bool,
     takeover: Takeover,
     relays: Vec<Ipv4Addr>,
     resolver: Option<Ipv4Addr>,
@@ -631,10 +670,10 @@ struct Round {
     ipv6_disabled: Option<bool>,
     /// Why the block cannot be used any more, when something took it.
     lost: Option<String>,
-    /// Why the IPv6 overlay does not enter the device, when it does not.
-    leak6: Option<String>,
-    /// The control server's addresses, empty when the lookup failed.
-    control: Vec<Ipv4Addr>,
+    /// The network whose IPv6 traffic does not enter the device, and why.
+    leak6: Option<(NetworkId, String)>,
+    /// The addresses of the control servers, empty when the lookup failed.
+    control: ControlAddresses,
     /// The system resolver answers with fake-ip addresses.
     fake_ip: bool,
 }
@@ -665,12 +704,14 @@ fn round(inputs: &RoundInputs) -> Round {
         .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
     let mut leak6 = None;
     if checks_ipv6(inputs.check6, ipv6_disabled) {
-        for (own6, peers6) in &inputs.ipv6 {
+        for (network, own6, peers6) in &inputs.ipv6 {
             let egress6 = check_egress_v6(&inputs.device, *own6, peers6, &host_net::route_get_v6);
             if egress6.state != EgressState::NotChecked {
                 leak6 = leak6.or_else(|| {
                     egress6.leaks.first().map(|leak| {
-                        format!("traffic to {} leaves through {}", leak.address, leak.device)
+                        let reason =
+                            format!("traffic to {} leaves through {}", leak.address, leak.device);
+                        (*network, reason)
                     })
                 });
                 egress.checked += egress6.checked;
@@ -682,13 +723,21 @@ fn round(inputs: &RoundInputs) -> Round {
             }
         }
     }
-    let facts = host_net::gather(
+    let mut facts = host_net::gather(
         &inputs.resolv_conf,
         &inputs.control_hosts,
         Some(own),
         host_net::FakeIp::Remembered(&inputs.fake_ip),
     )
     .ok();
+    let control = facts
+        .as_mut()
+        .map(|facts| std::mem::take(&mut facts.control_of))
+        .unwrap_or_default();
+    // The operator of each network says where its control server is.
+    if let Some(facts) = facts.as_mut().filter(|_| inputs.shared) {
+        facts.control.clear();
+    }
     let conflicts = facts
         .as_ref()
         .map(|facts| check_takeover(&inputs.takeover, facts, &inputs.device, inputs.resolver))
@@ -704,7 +753,7 @@ fn round(inputs: &RoundInputs) -> Round {
         lost: taken.or(leaked),
         leak6,
         fake_ip: facts.as_ref().is_some_and(|facts| facts.fake_ip.is_some()),
-        control: facts.map(|facts| facts.control).unwrap_or_default(),
+        control,
     }
 }
 
@@ -739,7 +788,8 @@ where
     if first.lost.is_none() {
         second.lost = None;
     }
-    if first.leak6.is_none() {
+    let network = |round: &Round| round.leak6.as_ref().map(|(network, _)| *network);
+    if network(&first) != network(&second) {
         second.leak6 = None;
     }
     Some(second)
@@ -923,7 +973,7 @@ mod tests {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip: Default::default(),
-            control: Mutex::new(Vec::new()),
+            control: Mutex::default(),
         }
     }
 
@@ -932,13 +982,22 @@ mod tests {
     #[test]
     fn a_failed_lookup_keeps_the_control_addresses() {
         let guard = bare_guard();
-        let known = vec![Ipv4Addr::new(203, 0, 113, 9)];
-        guard.learn_control(known.clone());
-        guard.learn_control(Vec::new());
-        assert_eq!(guard.control_addresses(), known);
+        let hosts = ["a.example", "b.example"].map(String::from);
+        let learn = |host: &str, found: &[Ipv4Addr]| {
+            guard.learn_control([(host.to_owned(), found.to_vec())].into());
+        };
+        let known = Ipv4Addr::new(203, 0, 113, 9);
+        learn("a.example", &[known]);
+        learn("a.example", &[]);
+        assert_eq!(guard.control_of(&hosts), [known]);
         let other = Ipv4Addr::new(203, 0, 113, 8);
-        guard.learn_control(vec![other, other]);
-        assert_eq!(guard.control_addresses(), [other, known[0]]);
+        learn("a.example", &[other, other]);
+        assert_eq!(guard.control_of(&hosts), [other, known]);
+        // Many addresses of one server push out none of another.
+        let many: Vec<Ipv4Addr> = (0..64).map(|last| [198, 51, 100, last].into()).collect();
+        learn("b.example", &many);
+        assert_eq!(guard.control_of(&hosts)[..3], [other, many[0], known]);
+        assert_eq!(guard.control_of(&hosts[..1]), [other, known]);
     }
 
     /// A device that could not be given its IPv6 address is not checked for
@@ -1027,8 +1086,8 @@ mod tests {
             conflicts: Vec::new(),
             ipv6_disabled: None,
             lost: lost.map(str::to_owned),
-            leak6: leak6.map(str::to_owned),
-            control: Vec::new(),
+            leak6: leak6.map(|reason| (NetworkId::from_bytes([1; 16]), reason.to_owned())),
+            control: Default::default(),
             fake_ip: false,
         }
     }

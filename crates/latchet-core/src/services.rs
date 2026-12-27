@@ -542,6 +542,20 @@ impl LocalTarget {
     /// tried with Happy Eyeballs v2 (RFC 8305). The caller bounds the whole
     /// attempt.
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
+        let socket = self.connect_anywhere().await?;
+        // Behind the own TUN device is what the networks give this device, not
+        // the peers of the one the port is published in.
+        #[cfg(feature = "daemon")]
+        if crate::routes::enters_own_tunnel(socket.peer_addr()?) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::HostUnreachable,
+                "the target is reached through Latchet itself",
+            ));
+        }
+        Ok(socket)
+    }
+
+    async fn connect_anywhere(&self) -> std::io::Result<tokio::net::TcpStream> {
         let (host, port) = match self {
             Self::Addr(addr) => return crate::egress::connect_tcp(addr).await,
             Self::Name(host, port) => (host.as_str(), *port),

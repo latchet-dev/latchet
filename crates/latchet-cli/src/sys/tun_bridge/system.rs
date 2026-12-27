@@ -143,8 +143,10 @@ struct RouteState {
 impl RouteState {
     fn apply_view(&mut self, view: &View) {
         if self.names.has_ipv6() {
+            let own = view.own_ipv6();
             self.overlay_v6
-                .sync(self.runner.as_ref(), &self.device, &view.own_ipv6());
+                .sync(self.runner.as_ref(), &self.device, &own);
+            latchet_core::routes::set_own_ipv6(own);
         }
         let allowed = self.guard.allow_routes(view);
         let desired: Vec<RoutePlan> = allowed

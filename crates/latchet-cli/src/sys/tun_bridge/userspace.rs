@@ -258,6 +258,7 @@ impl Attached {
             }
             self.name_sync.update(set);
             if self.names.has_ipv6() {
+                latchet_core::routes::set_own_ipv6(view.own_ipv6());
                 self.bridge.update_ipv6(&view.own_ipv6());
             }
             let allowed = self.guard.allow_routes(&view);

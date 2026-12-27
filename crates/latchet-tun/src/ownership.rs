@@ -304,13 +304,12 @@ impl Ownership {
     /// The network that answers for a full name, if any does.
     ///
     /// The host name of a control plane has no owner: the device has to find
-    /// that host itself. The exception is a control plane that is a node of
-    /// another network the device is in.
+    /// that host itself. The exception is a control plane that is a node of a
+    /// network the device is in, which may be its own.
     pub fn network_of_name(&self, name: &str) -> Option<usize> {
         let name = normalize(name)?;
         if let Some(owner) = self.suffix_owner(&name) {
-            let own = self.control_hosts.get(owner)?.as_deref();
-            return (own != Some(&name)).then_some(owner);
+            return Some(owner);
         }
         if self.is_control_host(&name) {
             return None;
@@ -326,6 +325,15 @@ impl Ownership {
     pub fn network_of_ipv4(&self, address: Ipv4Addr) -> Option<usize> {
         let address = u32::from(address);
         self.route_owner(address, address)
+    }
+
+    /// Whether a route, as claimed, is in force for a network.
+    pub fn holds_route(&self, network: usize, cidr: Ipv4Cidr) -> bool {
+        self.network_of_ipv4(cidr.network()) == Some(network)
+            && !self
+                .refused
+                .iter()
+                .any(|refused| refused.network == network && refused.claim == Claim::Route(cidr))
     }
 
     /// The network an IPv6 address is in, if it is in one.
@@ -570,8 +578,19 @@ mod tests {
         let table = Ownership::resolve(&[first, second]);
         assert_eq!(
             owners(&table, &["hub.alpha-fox", "control.alpha-fox"]),
-            [Some(0), None]
+            [Some(0), Some(0)]
         );
+    }
+
+    #[test]
+    fn a_refused_route_is_not_in_force_where_a_smaller_one_is() {
+        let table = Ownership::resolve(&[
+            network("alpha-fox", &[], &["10.9.0.0/16"]),
+            network("beta-owl", &[], &["10.0.0.0/8", "10.0.0.0/16"]),
+        ]);
+        let holds = |text: &str| table.holds_route(1, Ipv4Cidr::parse(text).unwrap());
+        assert!(holds("10.0.0.0/16"));
+        assert!(!holds("10.0.0.0/8"));
     }
 
     #[test]

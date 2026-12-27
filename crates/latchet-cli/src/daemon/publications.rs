@@ -984,7 +984,10 @@ async fn run_udp_expose_association(
             _ = reply.closed() => return,
             payload = inbound.recv() => match payload {
                 Some(payload) => {
-                    if socket.send(&payload).await.is_err() {
+                    // Looked at each time: a route can appear while it is open.
+                    if latchet_core::routes::enters_own_tunnel(local)
+                        || socket.send(&payload).await.is_err()
+                    {
                         reply.record_drop(UdpDropReason::ReceiveDropped);
                         return;
                     }

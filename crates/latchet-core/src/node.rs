@@ -3634,6 +3634,20 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         debug!(version, "ignoring a network map that is not newer");
         return;
     }
+    // Only the suffix of a network can change. The id says which network this
+    // is, so another one would take what a different network has here.
+    let id = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id);
+    if id.is_some_and(|id| id != map.network.id) {
+        return on_netmap_rejected(
+            inner,
+            ErrorObject::new(
+                ErrorCode::NetmapInvalid,
+                "The network map is of another network than the one this node joined.",
+            ),
+        );
+    }
     // A locked node verifies the signed policy and every peer proof chain and
     // replaces the control plane's compiled view with its own before anything
     // else sees the map. A map that fails verification is not applied at all.

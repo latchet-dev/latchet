@@ -35,6 +35,8 @@ pub struct Member {
     dir: Option<PathBuf>,
     /// What it had when it last sent a map, until it sends one.
     saved: Option<Arc<Claims>>,
+    /// Its IPv6 addresses do not work on this host.
+    without_ipv6: bool,
 }
 
 impl Member {
@@ -56,6 +58,7 @@ impl Member {
             control_host,
             dir: dir.map(Path::to_path_buf),
             saved,
+            without_ipv6: false,
         }
     }
 }
@@ -77,6 +80,32 @@ struct Current {
     /// The network whose exit nodes may carry this machine's traffic.
     exit: Option<NetworkId>,
     view: Arc<View>,
+}
+
+impl Current {
+    /// Decides who owns what in the current maps.
+    fn decide(&self) -> View {
+        let entries = self
+            .members
+            .iter()
+            .map(|member| {
+                let map = member.node.as_ref().and_then(Node::netmap);
+                let before = self.view.held_suffix(member.id).or_else(|| {
+                    let saved = member.saved.as_deref()?;
+                    saved.held_suffix.then_some(saved.suffix.as_str())
+                });
+                let held_suffix = map
+                    .as_deref()
+                    .is_some_and(|map| before == Some(&map.network.suffix));
+                Entry {
+                    member: member.clone(),
+                    held_suffix,
+                    map,
+                }
+            })
+            .collect();
+        View::new(entries, self.exit)
+    }
 }
 
 impl Networks {
@@ -143,6 +172,15 @@ impl Networks {
         self.changed();
     }
 
+    /// Stops using the IPv6 addresses of one network for this run. The other
+    /// networks keep theirs.
+    pub fn withdraw_ipv6(&self, id: NetworkId) {
+        for member in &mut self.write().members {
+            member.without_ipv6 |= member.id == id;
+        }
+        self.changed();
+    }
+
     fn changed(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -169,30 +207,10 @@ impl Networks {
     pub fn refresh(&self) -> Arc<View> {
         let mut current = self.write();
         self.seen.store(*self.changes.borrow(), Ordering::Release);
-        let entries = current
-            .members
-            .iter()
-            .map(|member| {
-                let map = member.node.as_ref().and_then(Node::netmap);
-                let before = current.view.held_suffix(member.id).or_else(|| {
-                    let saved = member.saved.as_deref()?;
-                    saved.held_suffix.then_some(saved.suffix.as_str())
-                });
-                let held_suffix = map
-                    .as_deref()
-                    .is_some_and(|map| before == Some(&map.network.suffix));
-                Entry {
-                    member: member.clone(),
-                    held_suffix,
-                    map,
-                }
-            })
-            .collect();
-        let next = Arc::new(View::new(entries, current.exit));
+        let next = Arc::new(current.decide());
         current.view = Arc::clone(&next);
         next
     }
-
     /// What the last [refresh](Self::refresh) found.
     pub fn view(&self) -> Arc<View> {
         Arc::clone(&self.read().view)
@@ -238,7 +256,9 @@ impl Networks {
     /// Saves what each network has while the device is in several, so that no
     /// other network takes it while one is away.
     fn save_claims(&self) {
-        let view = self.current();
+        // Not put in force from here: the addresses that changed hands have to
+        // be taken back first.
+        let view = self.read().decide();
         if view.entries.len() < 2 {
             return;
         }
@@ -293,14 +313,18 @@ struct Entry {
 
 impl Entry {
     fn claims(&self) -> Claims {
-        match (&self.map, &self.member.saved) {
+        let mut claims = match (&self.map, &self.member.saved) {
             (Some(map), _) => Claims::from_map(map, &self.member.control_host, self.held_suffix),
             (None, Some(saved)) => Claims::clone(saved),
             (None, None) => Claims {
                 control_host: self.member.control_host.clone(),
                 ..Claims::default()
             },
+        };
+        if self.member.without_ipv6 {
+            claims.overlay_v6 = None;
         }
+        claims
     }
 }
 
@@ -359,6 +383,7 @@ impl View {
                         control_host: String::new(),
                         dir: None,
                         saved: None,
+                        without_ipv6: false,
                     },
                     held_suffix: false,
                     map: Some(Arc::new((*map).clone())),
@@ -386,8 +411,14 @@ impl View {
 
     /// The host names of the control planes.
     pub fn control_hosts(&self) -> Vec<String> {
+        self.control_hosts_up_to(self.entries.len())
+    }
+
+    /// The host names of the control planes of the first `count` networks.
+    pub fn control_hosts_up_to(&self, count: usize) -> Vec<String> {
         self.entries
             .iter()
+            .take(count)
             .map(|entry| entry.member.control_host.clone())
             .filter(|host| !host.is_empty())
             .collect()
@@ -418,6 +449,20 @@ impl View {
         &self.ownership
     }
 
+    /// Whether the device is in more than one network.
+    pub fn is_shared(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    /// What the networks that have sent no map yet had before.
+    pub fn away(&self) -> impl Iterator<Item = (usize, &Claims)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.map.is_none())
+            .filter_map(|(index, entry)| Some((index, entry.member.saved.as_deref()?)))
+    }
+
     /// Whether at least one network has sent a map.
     pub fn is_ready(&self) -> bool {
         self.entries.iter().any(|entry| entry.map.is_some())
@@ -443,9 +488,7 @@ impl View {
                         network,
                     })
             })
-            .filter(|target| {
-                self.ownership.network_of_ipv4(target.cidr.network()) == Some(target.network)
-            })
+            .filter(|target| self.ownership.holds_route(target.network, target.cidr))
             .collect()
     }
 
@@ -485,11 +528,12 @@ impl View {
 
     /// This device's address and the addresses of its peers in every network
     /// whose IPv6 range is in force.
-    pub fn ipv6(&self) -> impl Iterator<Item = (Ipv6Addr, Vec<Ipv6Addr>)> + '_ {
+    pub fn ipv6(&self) -> impl Iterator<Item = (NetworkId, Ipv6Addr, Vec<Ipv6Addr>)> + '_ {
         self.maps()
             .filter(|(index, _)| self.ownership.holds_ipv6(*index))
-            .map(|(_, map)| {
+            .map(|(index, map)| {
                 (
+                    self.entries[index].member.id,
                     map.self_node.ip6,
                     map.peers.iter().map(|peer| peer.ip6).collect(),
                 )
@@ -498,7 +542,7 @@ impl View {
 
     /// This device's IPv6 address in every network whose range is in force.
     pub fn own_ipv6(&self) -> Vec<Ipv6Addr> {
-        self.ipv6().map(|(own, _)| own).collect()
+        self.ipv6().map(|(_, own, _)| own).collect()
     }
 
     /// The routes whose host names are in force, for finding the router of a

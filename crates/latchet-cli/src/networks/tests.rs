@@ -18,6 +18,7 @@ fn fixture(byte: u8, suffix: &str, dir: Option<&Path>) -> Fixture {
         saved: dir
             .and_then(|dir| claims::load(dir, map.network.id, ""))
             .map(Arc::new),
+        without_ipv6: false,
     };
     Fixture { member, map }
 }
@@ -74,4 +75,53 @@ fn only_the_chosen_network_carries_the_other_traffic() {
     // One that was left hands its place to no other.
     let gone = view(&networks, Some(NetworkId::from_bytes([9; 16])));
     assert!(gone.node(gone.exit).is_none() && !gone.exit_offered());
+}
+
+#[test]
+fn a_network_without_ipv6_leaves_that_of_the_others() {
+    let mut first = fixture(1, "alpha-fox", None);
+    let second = fixture(2, "beta-owl", None);
+    let networks = |first: &Fixture| {
+        view(&[(first, true), (&second, true)], None)
+            .ipv6()
+            .map(|(network, _, _)| network)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(networks(&first), [first.member.id, second.member.id]);
+    first.member.without_ipv6 = true;
+    assert_eq!(networks(&first), [second.member.id]);
+}
+
+/// Before the server of a network answers, its names are not looked up in
+/// public.
+#[test]
+fn the_names_of_a_network_that_is_away_stay_private() {
+    use crate::daemon::local_proxy::{private_network, PrivateNames};
+    let mut first = fixture(1, "alpha-fox", None);
+    let second = fixture(2, "beta-owl", None);
+    first.member.saved = Some(Arc::new(Claims {
+        suffix: String::from("alpha-fox"),
+        held_suffix: true,
+        names: vec![
+            String::from("wiki.corp.example"),
+            String::from("*.lab.example"),
+        ],
+        routes: vec![Ipv4Cidr::parse("10.9.0.0/16").unwrap()],
+        ..Claims::default()
+    }));
+    let away = view(&[(&first, false), (&second, true)], None);
+    for host in [
+        "db.alpha-fox",
+        "wiki.corp.example",
+        "a.lab.example",
+        "10.9.1.2",
+    ] {
+        assert_eq!(private_network(&away, host), Some(0), "{host}");
+    }
+    assert_eq!(private_network(&away, "www.example.net"), None);
+    let names = PrivateNames::from_view(&away);
+    assert!(names.suffixes.contains(&String::from("alpha-fox")));
+    assert!(names.exact.contains(&String::from("wiki.corp.example")));
+    assert!(names.wildcards.contains(&String::from("lab.example")));
+    assert!(names.cidrs.contains(&String::from("10.9.0.0/16")));
 }

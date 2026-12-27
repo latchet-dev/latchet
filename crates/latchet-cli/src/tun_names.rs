@@ -255,6 +255,11 @@ fn network_names(
     // A node keeps its name when a custom name says the same.
     names.sort_unstable_by(|left, right| (&left.full, !left.node).cmp(&(&right.full, !right.node)));
     names.dedup_by(|left, right| left.full == right.full);
+    if !view.ownership().holds_ipv6(index) {
+        for name in &mut names {
+            name.address6 = None;
+        }
+    }
     names
 }
 

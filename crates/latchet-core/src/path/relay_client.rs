@@ -667,6 +667,18 @@ async fn backoff(config: &mut ClientConfig) -> bool {
     }
 }
 
+/// False for an address behind this host's own TUN device: a network would
+/// send the device to a host of another one there.
+fn outside_own_tunnel(addr: SocketAddr) -> bool {
+    #[cfg(feature = "daemon")]
+    return !crate::routes::enters_own_tunnel(addr);
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = addr;
+        true
+    }
+}
+
 /// Authenticates over UDP.
 async fn udp_authenticate(
     config: &mut ClientConfig,
@@ -681,6 +693,9 @@ async fn udp_authenticate(
             return Err(AuthFailure::Retry);
         }
         let addr = config.addrs[attempt as usize % config.addrs.len()];
+        if !outside_own_tunnel(addr) {
+            continue;
+        }
         let mut link = Link::udp(config.udp.clone(), addr);
         let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
         let hello = RelayMessage::Hello(Hello {
@@ -775,6 +790,7 @@ async fn tcp_authenticate(
     }
 
     let mut remaining = config.tcp_addrs.clone();
+    remaining.retain(|addr| outside_own_tunnel(*addr));
     while !remaining.is_empty() {
         if stopping(config) {
             return Err(AuthFailure::Retry);
@@ -1391,6 +1407,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                 if !proxy_egress && probe.is_none() && !addrs.is_empty() {
                     let addr = addrs[next_udp % addrs.len()];
                     next_udp = next_udp.wrapping_add(1);
+                    if !outside_own_tunnel(addr) {
+                        continue;
+                    }
                     let Some(nonce) = request_nonce() else { break Served::Ended; };
                     let hello = RelayMessage::Hello(Hello { nonce, node: credentials.local_id });
                     if let Ok(bytes) = hello.encode() {
