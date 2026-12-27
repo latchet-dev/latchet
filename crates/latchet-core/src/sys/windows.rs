@@ -425,8 +425,8 @@ pub fn pipe_client_is_administrator(pipe: &NamedPipeServer) -> io::Result<bool> 
         check_bool(ImpersonateNamedPipeClient(pipe.as_raw_handle()))?;
         let mut member = 0;
         // Without a token it checks the one this thread has now. An account
-        // that is an administrator but did not elevate has the group for
-        // refusals only, which does not count.
+        // that is an administrator but runs without those rights has the group
+        // for refusals only, which does not count.
         let checked =
             CheckTokenMembership(null_mut(), administrators.as_mut_ptr().cast(), &mut member);
         let error = io::Error::last_os_error();
@@ -547,6 +547,19 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
         io::ErrorKind::Unsupported,
         "socket marks are only supported on Linux",
     ))
+}
+
+/// Whether [bind_to_interface] works here.
+#[cfg(feature = "daemon")]
+pub(crate) const BINDS_TO_INTERFACE: bool = false;
+
+/// There is no exit routing on Windows that would need it.
+#[cfg(feature = "daemon")]
+pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
+    _socket: &S,
+    _index: u32,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Checks whether Windows unprivileged ICMP (`IcmpCreateFile`) is available.

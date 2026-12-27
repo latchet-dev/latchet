@@ -5,7 +5,6 @@
 //! address is decided by the ownership table, and the connection is then made
 //! by the node of the network that owns it, under that network's policy.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -598,15 +597,6 @@ impl View {
                 return relays;
             }
         }
-    }
-
-    /// The public endpoints of the peers of every network.
-    pub fn peer_endpoints(&self) -> Vec<Ipv4Addr> {
-        let mut seen = HashSet::new();
-        self.maps()
-            .flat_map(|(_, map)| crate::facts::peer_endpoints(map))
-            .filter(|address| seen.insert(*address))
-            .collect()
     }
 
     /// This device's address and the addresses of its peers in every network

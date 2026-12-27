@@ -54,6 +54,30 @@ pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(_socket: &S, _mark: u32) -> 
     ))
 }
 
+/// Whether [bind_to_interface] works here.
+#[cfg(feature = "daemon")]
+pub(crate) const BINDS_TO_INTERFACE: bool = cfg!(target_os = "macos");
+
+/// Keeps what a socket sends on one interface, whatever the routing table says;
+/// index zero undoes it.
+#[cfg(all(target_os = "macos", feature = "daemon"))]
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(socket: &S, index: u32) -> io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    let index = std::num::NonZeroU32::new(index);
+    if socket.local_addr()?.is_ipv6() {
+        socket.bind_device_by_index_v6(index)
+    } else {
+        socket.bind_device_by_index_v4(index)
+    }
+}
+
+/// The other systems keep the transport out of the tunnel by a socket mark or
+/// have no exit routing.
+#[cfg(all(not(target_os = "macos"), feature = "daemon"))]
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(_socket: &S, _index: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// Creates the directory and restricts it to the current user.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
@@ -537,6 +561,34 @@ fn parse_dgram_icmp_reply(packet: &[u8], expected_seq: u16) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod icmp_tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", feature = "daemon"))]
+    #[test]
+    fn a_socket_of_either_family_is_bound_to_an_interface_and_unbound() {
+        let index = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find(|interface| interface.is_loopback())
+            .and_then(|interface| interface.index)
+            .expect("loopback index");
+        for any in ["0.0.0.0:0", "[::]:0"] {
+            let socket = UdpSocket::bind(any).expect("bind");
+            let read = || {
+                let socket = socket2::SockRef::from(&socket);
+                if any.starts_with('[') {
+                    socket.device_index_v6()
+                } else {
+                    socket.device_index_v4()
+                }
+                .expect("index")
+                .map_or(0, u32::from)
+            };
+            bind_to_interface(&socket, index).expect("bound");
+            assert_eq!(read(), index);
+            bind_to_interface(&socket, 0).expect("unbound");
+            assert_eq!(read(), 0);
+        }
+    }
 
     #[cfg(feature = "daemon")]
     #[test]

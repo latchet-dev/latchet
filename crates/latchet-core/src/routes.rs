@@ -70,11 +70,20 @@ pub fn own_routes_version() -> u32 {
 /// itself. The system's routing table is asked instead of a copy of the
 /// installed routes, so the answer also holds for routes changed by others.
 pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
+    enters_device(ip, crate::egress::route_source)
+}
+
+fn enters_device(ip: Ipv4Addr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     own_block().is_some_and(|block| {
         block.contains(ip)
-            || crate::egress::route_source(SocketAddr::from((ip, 9)))
-                .is_some_and(|source| in_block(block, source))
+            || source(SocketAddr::from((ip, 9))).is_some_and(|source| in_block(block, source))
     })
+}
+
+/// True when what this host sends to an address goes into its own TUN device.
+#[cfg(feature = "daemon")]
+pub fn enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, crate::egress::route_source)
 }
 
 /// True when a datagram of the transport itself would go into this host's own
@@ -85,9 +94,14 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
 /// carried through the tunnel and answered, but the tunnel cannot run over
 /// itself.
 #[cfg(feature = "daemon")]
-pub fn enters_own_tunnel(to: SocketAddr) -> bool {
+pub(crate) fn transport_enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, crate::egress::transport_source)
+}
+
+#[cfg(feature = "daemon")]
+fn enters_tunnel(to: SocketAddr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     match to.ip().to_canonical() {
-        IpAddr::V4(ip) => !ip.is_loopback() && enters_own_device(ip),
+        IpAddr::V4(ip) => !ip.is_loopback() && enters_device(ip, source),
         IpAddr::V6(ip) => {
             crate::path::in_reserved_ipv6(ip)
                 || OWN_IPV6

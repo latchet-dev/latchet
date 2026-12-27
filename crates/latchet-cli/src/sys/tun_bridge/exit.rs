@@ -33,10 +33,12 @@
 //! macOS has neither socket marks nor policy rules. There the device gets
 //! `0.0.0.0/1` and `128.0.0.0/1`: together they cover everything, each is more
 //! specific than the default route, and every route more specific than them
-//! (the LAN, other VPNs) still wins. The addresses the daemon's own transport
-//! talks to (control plane, relays, peers' public endpoints) would then be
-//! routed into the device as well, so each one the default route carried gets a
-//! host route through the original gateway first. Those host routes outlive a
+//! (the LAN, other VPNs) still wins. The sockets of the paths and relays are
+//! bound to the interface of the default route. The control servers would still
+//! be routed into the device, so each address the default route carried gets a
+//! host route through the original gateway first. Relays and peers get none:
+//! every program would use such a route, and the networks name the addresses,
+//! so they could choose what leaves outside the exit node. Host routes outlive a
 //! crash of the daemon (the `/1` routes go with the device), so they are
 //! recorded in a file and the next start removes what the record lists.
 
@@ -65,8 +67,7 @@ pub const PREF_TUNNEL: u32 = 32710;
 /// Where macOS records the host routes that keep the transport out of the
 /// device. `/var/run` is emptied at boot, exactly when the routes are gone too.
 pub const BYPASS_RECORD: &str = "/var/run/latchet-exit-routes";
-/// Most transport addresses kept out of the device; the rest of a very large
-/// map reaches its peers through a relay.
+/// Most control server addresses kept out of the device.
 pub const MAX_BYPASS: usize = 64;
 /// The two halves of the address space that together replace the default route.
 const HALVES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
@@ -181,7 +182,14 @@ impl ExitNode {
         let mark = latchet_core::egress::bypass_mark().unwrap_or(super::EXIT_MARK);
         Self {
             switch,
-            rules: ExitRules::with_tool(crate::sys::tun::ROUTE_TOOL, device, mark, record, runner),
+            rules: ExitRules::with_tool(
+                crate::sys::tun::ROUTE_TOOL,
+                device,
+                mark,
+                record,
+                |_| Ok(()),
+                runner,
+            ),
         }
     }
 
@@ -321,11 +329,15 @@ fn valid_interface(name: &str) -> bool {
 struct Split {
     record: PathBuf,
     next_hop: Option<NextHop>,
+    /// The interface of the default route, which the transport is bound to.
+    interface: String,
     /// Host routes through the original next hop, in the order they were added.
     bypass: Vec<Ipv4Addr>,
     /// The transport addresses the host routes were last made for.
     transport: Vec<Ipv4Addr>,
 }
+
+type Bind = fn(Option<&str>) -> std::io::Result<()>;
 
 /// The exit node routing of one TUN device, installed while an exit route is
 /// offered.
@@ -342,6 +354,8 @@ pub struct ExitRules {
     /// was booted with `ipv6.disable=1` or lacks IPv6 policy routing).
     ipv6_installed: bool,
     split: Split,
+    /// macOS: binds the transport to an interface, or unbinds it.
+    bind: Bind,
     /// Why the routing that was asked for is not in place.
     problem: Option<String>,
 }
@@ -369,16 +383,18 @@ impl ExitRules {
             device,
             mark,
             PathBuf::from(BYPASS_RECORD),
+            latchet_core::egress::set_transport_interface,
             runner,
         )
     }
 
-    /// [ExitRules::new] with an explicit route tool and record file.
+    /// [ExitRules::new] with an explicit route tool, record file and binding.
     pub fn with_tool(
         tool: RouteTool,
         device: &str,
         mark: u32,
         record: PathBuf,
+        bind: Bind,
         runner: &dyn CommandRunner,
     ) -> Self {
         let mut rules = Self {
@@ -393,6 +409,7 @@ impl ExitRules {
                 record,
                 ..Split::default()
             },
+            bind,
             problem: None,
         };
         // The routing of a daemon that still runs is not a leftover.
@@ -451,8 +468,8 @@ impl ExitRules {
 
     /// Installs the routing when `wanted` and removes it otherwise.
     ///
-    /// `transport` lists the addresses the daemon itself talks to; on macOS
-    /// each one the default route carries keeps a path outside the device.
+    /// `transport` lists the addresses of the control servers; on macOS each
+    /// one the default route carries keeps a path outside the device.
     pub fn set(&mut self, wanted: bool, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
         if !wanted {
             self.problem = None;
@@ -521,15 +538,17 @@ impl ExitRules {
         if self.tool != RouteTool::Bsd || !self.installed {
             return false;
         }
-        let now = self.original_next_hop(runner);
-        now.is_some()
-            && (now != self.split.next_hop
-                || self
-                    .split
-                    .bypass
-                    .first()
-                    .and_then(|address| looked_up(*address, runner))
-                    .is_some_and(|route| self.in_tunnel_path(&route)))
+        self.original_route(runner)
+            .is_some_and(|(next_hop, interface)| {
+                Some(next_hop) != self.split.next_hop
+                    || interface != self.split.interface
+                    || self
+                        .split
+                        .bypass
+                        .first()
+                        .and_then(|address| looked_up(*address, runner))
+                        .is_some_and(|route| self.in_tunnel_path(&route))
+            })
     }
 
     /// True when the installed routing no longer does its job: on Linux
@@ -558,6 +577,11 @@ impl ExitRules {
     /// rule of one that is gone. Without a default route the rules stay: the
     /// link may come back with the same address.
     fn follow_addresses(&mut self, runner: &dyn CommandRunner) {
+        if self.tool == RouteTool::Bsd && self.installed {
+            // An adapter that was unplugged comes back as another interface of
+            // the same name.
+            let _ = (self.bind)(Some(&self.split.interface));
+        }
         if self.tool != RouteTool::Ip || !self.installed {
             return;
         }
@@ -796,7 +820,7 @@ impl ExitRules {
     }
 
     fn install_split(&mut self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
-        let Some(next_hop) = self.original_next_hop(runner) else {
+        let Some((next_hop, interface)) = self.original_route(runner) else {
             self.fail(String::from(
                 "this machine has no default route to keep the daemon's own traffic on",
             ));
@@ -813,6 +837,13 @@ impl ExitRules {
                 return;
             }
         }
+        if let Err(error) = (self.bind)(Some(&interface)) {
+            self.fail(format!(
+                "the daemon's own traffic could not be kept on {interface}: {error}"
+            ));
+            return;
+        }
+        self.split.interface = interface;
         self.split.next_hop = Some(next_hop);
         self.update_bypass(transport, runner);
         for half in HALVES {
@@ -836,23 +867,22 @@ impl ExitRules {
         );
     }
 
-    /// The next hop of the default route, unless it already is this device.
-    fn original_next_hop(&self, runner: &dyn CommandRunner) -> Option<NextHop> {
+    /// The next hop and interface of the default route, unless it already is
+    /// this device.
+    fn original_route(&self, runner: &dyn CommandRunner) -> Option<(NextHop, String)> {
         let output = runner
             .run("route", &strings(&["-n", "get", "-inet", "default"]))
             .ok()
             .filter(|output| output.success)?;
         let route = BsdRoute::parse(&output.stdout)?;
-        if route.interface.as_deref() == Some(self.device.as_str()) {
-            return None;
-        }
-        if let Some(gateway) = route.gateway.as_deref().and_then(|text| text.parse().ok()) {
-            return Some(NextHop::Gateway(gateway));
-        }
-        route
+        let interface = route
             .interface
-            .filter(|name| valid_interface(name))
-            .map(NextHop::Interface)
+            .filter(|name| valid_interface(name) && *name != self.device)?;
+        let next_hop = match route.gateway.as_deref().and_then(|text| text.parse().ok()) {
+            Some(gateway) => NextHop::Gateway(gateway),
+            None => NextHop::Interface(interface.clone()),
+        };
+        Some((next_hop, interface))
     }
 
     /// Adds a host route for every transport address the default route (or,
@@ -941,6 +971,11 @@ impl ExitRules {
             for address in std::mem::take(&mut self.split.bypass) {
                 let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
             }
+        }
+        // Last, or the transport would enter the device that still has the
+        // half routes.
+        if let Err(error) = (self.bind)(None) {
+            warn!(%error, "the daemon's own traffic stays on the interface it was bound to");
         }
         let _ = std::fs::remove_file(&self.split.record);
     }
@@ -1373,6 +1408,26 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// The interfaces the transport was bound to, in turn.
+        static BOUND: std::cell::RefCell<Vec<Option<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn bind(interface: Option<&str>) -> std::io::Result<()> {
+        BOUND.with_borrow_mut(|bound| bound.push(interface.map(str::to_owned)));
+        Ok(())
+    }
+
+    fn with_tool(
+        tool: RouteTool,
+        device: &str,
+        mark: u32,
+        record: PathBuf,
+        runner: &dyn CommandRunner,
+    ) -> ExitRules {
+        ExitRules::with_tool(tool, device, mark, record, bind, runner)
+    }
+
     fn take(recorder: &Recorder) -> Vec<String> {
         std::mem::take(&mut *recorder.calls.lock().expect("lock"))
     }
@@ -1389,7 +1444,7 @@ mod tests {
     }
 
     fn linux(recorder: &Recorder, mark: u32) -> ExitRules {
-        ExitRules::with_tool(
+        with_tool(
             RouteTool::Ip,
             "latchet0",
             mark,
@@ -2043,7 +2098,7 @@ mod tests {
             ],
             ..Recorder::default()
         };
-        let mut rules = ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
         assert!(take(&recorder).is_empty());
         let transport = [
             Ipv4Addr::new(10, 9, 120, 103),
@@ -2098,8 +2153,7 @@ mod tests {
             ],
             ..Recorder::default()
         };
-        let mut rules =
-            ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record_path("cloned"), &recorder);
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record_path("cloned"), &recorder);
         let transport = [
             Ipv4Addr::new(198, 18, 64, 202),
             Ipv4Addr::new(172, 20, 10, 21),
@@ -2130,8 +2184,7 @@ mod tests {
             ],
             ..Recorder::default()
         };
-        let mut rules =
-            ExitRules::with_tool(RouteTool::Ip, "latchet1", 7, record_path("held"), &recorder);
+        let mut rules = with_tool(RouteTool::Ip, "latchet1", 7, record_path("held"), &recorder);
         assert!(take(&recorder).is_empty());
         rules.set(true, &[], &recorder);
         assert!(!rules.installed());
@@ -2148,7 +2201,7 @@ mod tests {
             ],
             ..Recorder::default()
         };
-        let mut rules = ExitRules::with_tool(
+        let mut rules = with_tool(
             RouteTool::Ip,
             "latchet1",
             7,
@@ -2172,7 +2225,7 @@ mod tests {
             ..Recorder::default()
         };
         recorder.route_half("0.0.0.0/1", "utun3");
-        let mut rules = ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
         assert!(take(&recorder).is_empty());
         rules.set(true, &[], &recorder);
         assert!(!rules.installed());
@@ -2192,7 +2245,7 @@ mod tests {
         )
         .expect("record");
         let recorder = Recorder::default();
-        let rules = ExitRules::with_tool(RouteTool::Bsd, "utun7", 0, record.clone(), &recorder);
+        let rules = with_tool(RouteTool::Bsd, "utun7", 0, record.clone(), &recorder);
         assert!(!rules.installed());
         assert_eq!(
             take(&recorder),
@@ -2209,7 +2262,7 @@ mod tests {
     #[test]
     fn macos_without_a_default_route_installs_nothing() {
         let recorder = Recorder::default();
-        let mut rules = ExitRules::with_tool(
+        let mut rules = with_tool(
             RouteTool::Bsd,
             "utun5",
             0,
@@ -2231,7 +2284,7 @@ mod tests {
             lookups: vec![("default", DEFAULT_ROUTE), ("10.9.120.103", VIA_DEFAULT)],
             ..Recorder::default()
         };
-        let mut rules = ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
         rules.set(true, &[Ipv4Addr::new(10, 9, 120, 103)], &recorder);
         assert!(!rules.installed());
         let calls = take(&recorder);
@@ -2256,7 +2309,7 @@ mod tests {
             ..Recorder::default()
         };
         recorder.route_half("128.0.0.0/1", "utun7");
-        let mut rules = ExitRules::with_tool(
+        let mut rules = with_tool(
             RouteTool::Bsd,
             "utun5",
             0,
@@ -2298,7 +2351,7 @@ mod tests {
     fn mac_exit(tag: &str, wanted: bool, recorder: &Recorder) -> ExitNode {
         ExitNode {
             switch: Arc::new(ExitSwitch::new(wanted)),
-            rules: ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
+            rules: with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
         }
     }
 
@@ -2378,6 +2431,55 @@ mod tests {
         assert!(take(&recorder).contains(&String::from(
             "route -n add -inet -host 10.9.120.103 198.51.100.1"
         )));
+    }
+
+    /// The transport is on the interface of the default route before the
+    /// device gets the traffic, and until it has lost it.
+    #[test]
+    fn macos_binds_the_transport_to_the_interface_of_the_default_route() {
+        let mut recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record_path("bound"), &recorder);
+        let bound = || BOUND.with_borrow_mut(std::mem::take);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+        assert_eq!(bound(), [Some(String::from("en0"))]);
+        assert!(!rules.moved(&recorder));
+        recorder.lookups[0].1 =
+            "destination: default\n    gateway: 172.20.10.1\n  interface: en5\n";
+        assert!(
+            rules.moved(&recorder),
+            "the same gateway, another interface"
+        );
+        rules.withdraw(&recorder);
+        rules.set(true, &[], &recorder);
+        assert_eq!(bound(), [None, Some(String::from("en5"))]);
+        rules.set(false, &[], &recorder);
+        assert_eq!(bound(), [None]);
+    }
+
+    /// Unbound, the transport would enter the tunnel it carries.
+    #[test]
+    fn macos_does_not_use_the_exit_node_when_the_transport_cannot_be_bound() {
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let refuse = |_: Option<&str>| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Bsd,
+            "utun5",
+            0,
+            record_path("unbound"),
+            refuse,
+            &recorder,
+        );
+        rules.set(true, &[], &recorder);
+        assert!(!rules.installed());
+        assert!(rules.problem.is_some());
+        assert!(take(&recorder).is_empty());
     }
 
     /// systemd-networkd removes rules it did not add when it restarts.

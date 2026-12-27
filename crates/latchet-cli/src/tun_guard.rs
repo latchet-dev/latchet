@@ -531,15 +531,10 @@ impl TunGuard {
         self.wake.notify_one();
     }
 
-    /// The addresses the daemon's own transport talks to: the control plane,
-    /// the relays and the public endpoints of the peers. An exit node must not
-    /// carry them, or the tunnel would carry itself. The ones it cannot do
-    /// without come first. It does not wait for a name lookup.
+    /// The addresses of the control servers, which an exit node must not carry
+    /// or it would cut itself off. It does not wait for a name lookup.
     pub fn transport_addresses(&self, view: &View) -> Vec<Ipv4Addr> {
-        let mut addresses = self.control_of(&view.control_hosts());
-        addresses.extend(view.relays());
-        addresses.extend(view.peer_endpoints());
-        addresses
+        self.control_of(&view.control_hosts())
     }
 
     #[cfg(test)]

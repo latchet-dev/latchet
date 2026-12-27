@@ -671,7 +671,7 @@ async fn backoff(config: &mut ClientConfig) -> bool {
 /// send the device to a host of another one there.
 fn outside_own_tunnel(addr: SocketAddr) -> bool {
     #[cfg(feature = "daemon")]
-    return !crate::routes::enters_own_tunnel(addr);
+    return !crate::routes::transport_enters_own_tunnel(addr);
     #[cfg(not(feature = "daemon"))]
     {
         let _ = addr;

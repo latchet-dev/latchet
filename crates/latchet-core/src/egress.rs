@@ -6,6 +6,8 @@
 //! daemon reach the control server, relays and peers on the real network, or the
 //! tunnel would carry itself. The operator routes by a socket mark, so every
 //! socket the node opens for the outside world is marked here, in one place.
+//! macOS has no marks: there the sockets of the paths and relays are bound to
+//! the interface of the default route instead, see [set_transport_interface].
 //! Even without a mark, TCP connections use Happy Eyeballs v2 so a blackholed
 //! address family does not starve the other.
 
@@ -16,6 +18,9 @@ use std::pin::Pin;
 #[cfg(feature = "daemon")]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+#[cfg(feature = "daemon")]
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "daemon")]
@@ -92,9 +97,119 @@ pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
     Ok(())
 }
 
+/// The interface the sockets of the paths and relays are bound to, zero for
+/// none. Process wide for the same reason as [MARK].
+#[cfg(feature = "daemon")]
+static INTERFACE: AtomicU32 = AtomicU32::new(0);
+
+/// The path sockets open now. The lock is held while [INTERFACE] changes, so a
+/// socket opened meanwhile is bound by one of the two.
+#[cfg(feature = "daemon")]
+static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
+
+/// Keeps what the paths and relays send on one interface whatever the routing
+/// table says, or lets it follow the table again with `None`.
+///
+/// A host without socket marks calls this before it sends its traffic into the
+/// tunnel. A route around the tunnel for each relay and peer would do the same
+/// for the transport, but every program on the host would use those routes, and
+/// the networks choose the addresses. Sockets that carry the traffic of others
+/// (published services, routes, the proxy) are not bound.
+#[cfg(feature = "daemon")]
+pub fn set_transport_interface(name: Option<&str>) -> io::Result<()> {
+    let index = match name {
+        None => 0,
+        Some(name) => if_addrs::get_if_addrs()?
+            .into_iter()
+            .find(|interface| interface.name == name)
+            .and_then(|interface| interface.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?,
+    };
+    let mut sockets = PATH_SOCKETS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let before = INTERFACE.load(Ordering::SeqCst);
+    if index == before {
+        return Ok(());
+    }
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    crate::sys::bind_to_interface(&probe, index)?;
+    sockets.retain(|socket| socket.strong_count() > 0);
+    let open: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(Weak::upgrade).collect();
+    for socket in &open {
+        if let Err(error) = crate::sys::bind_to_interface(&**socket, index) {
+            for socket in &open {
+                let _ = crate::sys::bind_to_interface(&**socket, before);
+            }
+            return Err(error);
+        }
+    }
+    INTERFACE.store(index, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Binds a path socket to the interface in force, now and when it changes.
+pub(crate) fn keep_path_socket(socket: &Arc<UdpSocket>) -> io::Result<()> {
+    #[cfg(feature = "daemon")]
+    {
+        let mut sockets = PATH_SOCKETS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        bind_transport(&**socket)?;
+        sockets.retain(|socket| socket.strong_count() > 0);
+        sockets.push(Arc::downgrade(socket));
+    }
+    #[cfg(not(feature = "daemon"))]
+    let _ = socket;
+    Ok(())
+}
+
+#[cfg(feature = "daemon")]
+fn bind_transport<S: Markable>(socket: &S) -> io::Result<()> {
+    match INTERFACE.load(Ordering::SeqCst) {
+        0 => Ok(()),
+        index => crate::sys::bind_to_interface(socket, index),
+    }
+}
+
+/// Binds the socket of a relay connection to the interface that leads there
+/// now, so that the connection outlives the exit node being switched on.
+///
+/// The interface of the transport is only taken for a relay the tunnel would
+/// carry: one behind another interface (another VPN, this host itself) has no
+/// other way.
+#[cfg(feature = "daemon")]
+fn bind_to_way(socket: &TcpSocket, relay: SocketAddr) -> io::Result<()> {
+    if !crate::sys::BINDS_TO_INTERFACE {
+        return Ok(());
+    }
+    if crate::routes::enters_own_tunnel(relay) {
+        return bind_transport(socket);
+    }
+    let Some(source) = route_source(relay) else {
+        return Ok(());
+    };
+    let index = if_addrs::get_if_addrs()?
+        .into_iter()
+        .find(|interface| interface.ip() == source)
+        .and_then(|interface| interface.index);
+    index.map_or(Ok(()), |index| crate::sys::bind_to_interface(socket, index))
+}
+
+/// [route_source] as the paths and relays send: on their interface, when one
+/// is in force.
+pub(crate) fn transport_source(destination: SocketAddr) -> Option<IpAddr> {
+    source_of(destination, true)
+}
+
 /// The local address the host would send to `destination` from, without
 /// sending anything: connecting a UDP socket only asks the routing table.
+#[cfg(feature = "router")]
 pub(crate) fn route_source(destination: SocketAddr) -> Option<IpAddr> {
+    source_of(destination, false)
+}
+
+fn source_of(destination: SocketAddr, transport: bool) -> Option<IpAddr> {
     let bind = match destination {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -103,6 +218,12 @@ pub(crate) fn route_source(destination: SocketAddr) -> Option<IpAddr> {
     // Unmarked, a full tunnel would answer with the TUN address and look like a
     // network change.
     mark_socket(&socket).ok()?;
+    #[cfg(feature = "daemon")]
+    if transport && !destination.ip().is_loopback() {
+        bind_transport(&socket).ok()?;
+    }
+    #[cfg(not(feature = "daemon"))]
+    let _ = transport;
     socket.connect(destination).ok()?;
     let source = socket.local_addr().ok()?.ip();
     (!source.is_unspecified()).then_some(source)
@@ -134,16 +255,18 @@ where
         .map(|(stream, _)| stream)
 }
 
-/// Opens a TCP connection to one of the already resolved addresses using
-/// RFC 8305 (Happy Eyeballs v2), carrying the bypass mark when configured, and
-/// returns the exact winning candidate address from the input list.
-pub(crate) async fn connect_tcp_addrs_with_peer<I>(
-    addresses: I,
-) -> io::Result<(TcpStream, SocketAddr)>
-where
-    I: IntoIterator<Item = SocketAddr>,
-{
-    connect_tcp_addrs_vec(addresses.into_iter().collect()).await
+/// Opens a TCP connection to one of the addresses of a relay, on the interface
+/// of the transport, and returns the address that answered.
+pub(crate) async fn connect_relay(
+    addresses: Vec<SocketAddr>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let race: TcpRace = Box::pin(connect_addrs_with(
+        addresses,
+        &PREFERRED_FAMILY,
+        CONNECTION_ATTEMPT_DELAY,
+        |address| connect_one(address, true),
+    ));
+    race.await
 }
 
 type TcpRace = Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + Sync>>;
@@ -154,7 +277,7 @@ fn connect_tcp_addrs_vec(addresses: Vec<SocketAddr>) -> TcpRace {
         addresses,
         &PREFERRED_FAMILY,
         CONNECTION_ATTEMPT_DELAY,
-        connect_one,
+        |address| connect_one(address, false),
     ))
 }
 
@@ -381,7 +504,7 @@ where
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the name has no address")))
 }
 
-async fn connect_one(address: SocketAddr) -> io::Result<TcpStream> {
+async fn connect_one(address: SocketAddr, transport: bool) -> io::Result<TcpStream> {
     #[cfg(feature = "daemon")]
     {
         let socket = if address.is_ipv4() {
@@ -390,16 +513,32 @@ async fn connect_one(address: SocketAddr) -> io::Result<TcpStream> {
             TcpSocket::new_v6()?
         };
         mark_socket(&socket)?;
+        if transport {
+            bind_to_way(&socket, address)?;
+        }
         socket.connect(address).await
     }
     #[cfg(not(feature = "daemon"))]
-    TcpStream::connect(address).await
+    {
+        let _ = transport;
+        TcpStream::connect(address).await
+    }
 }
 
 /// Binds a UDP socket that carries the mark.
 pub async fn bind_udp<A: ToSocketAddrs>(address: A) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(address).await?;
     mark_socket(&socket)?;
+    Ok(socket)
+}
+
+/// [bind_udp] for a socket that talks to a relay.
+pub(crate) async fn bind_relay_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = bind_udp(address).await?;
+    #[cfg(feature = "daemon")]
+    if !address.ip().is_loopback() {
+        bind_transport(&socket)?;
+    }
     Ok(socket)
 }
 
@@ -676,7 +815,7 @@ mod tests {
             vec![v4_addr],
             &preferred,
             CONNECTION_ATTEMPT_DELAY,
-            connect_one,
+            |address| connect_one(address, false),
         )
         .await
         .expect("single v4 connects");
@@ -722,7 +861,7 @@ mod tests {
             Vec::new(),
             &preferred,
             CONNECTION_ATTEMPT_DELAY,
-            connect_one,
+            |address| connect_one(address, false),
         )
         .await
         .expect_err("empty list must fail");
@@ -731,7 +870,7 @@ mod tests {
         // Public connect_tcp and internal helpers work with a real single IPv4 address.
         let direct = connect_tcp(v4_addr).await.expect("public connect_tcp");
         assert_eq!(direct.peer_addr().expect("peer"), v4_addr);
-        let (with_peer, peer) = connect_tcp_addrs_with_peer([v4_addr])
+        let (with_peer, peer) = connect_relay(vec![v4_addr])
             .await
             .expect("connect_tcp_addrs_with_peer");
         assert_eq!(peer, v4_addr);

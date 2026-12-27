@@ -422,6 +422,51 @@ jobs:
           expect 'hello from db' http://db:18080/
           "$BIN/latchet" down --state-dir "$D/db2"
 
+          # With an exit node on, the transport still reaches a relay outside,
+          # and no other program gets a way around the exit node: the address
+          # of the relay leaves through it like any other. No relay answers at
+          # this address; what counts is where the packets go. The route has one
+          # port, so what this machine sends meanwhile is refused and does not
+          # go around in a circle through a node on the same machine.
+          FAR=1.1.1.1
+          PHYSICAL="$(route -n get -inet default | awk '/interface:/ {print $2}')"
+          leaves_by() { route -n get -inet "$1" | awk '/interface:/ {print $2}'; }
+          admin() { "$BIN/latchet-server" --json --data "$D/server" admin "$@"; }
+          sudo tcpdump -ni "$PHYSICAL" -w "$D/outside.pcap" "udp and dst host $FAR and dst port 7301" 2> "$D/tcpdump.log" &
+          "$BIN/latchet" set router on --state-dir "$D/db"
+          echo '{"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:db","targets":["0.0.0.0/0"],"ports":["tcp:8080"],"src":["*"]}]}' > "$D/policy.json"
+          ID="$(admin policy propose "$D/policy.json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')"
+          admin policy apply "$ID" --yes-i-reviewed "$ID"
+          for _ in $(seq 1 30); do
+            sudo "$BIN/latchet" routes --state-dir "$D/client" | grep -q '0\.0\.0\.0/0' && break
+            sleep 1
+          done
+          sudo "$BIN/latchet" set exit-node on --state-dir "$D/client"
+          TUNNEL="$(leaves_by 9.9.9.9)"
+          case "$TUNNEL" in utun*) ;; *) echo "::error::the exit node is not in use: 9.9.9.9 leaves by $TUNNEL"; exit 1 ;; esac
+          sudo tcpdump -ni "$TUNNEL" -w "$D/inside.pcap" "udp and dst host $FAR and dst port 7301" 2>> "$D/tcpdump.log" &
+          sleep 3
+          # The relay is listed only now, so every packet to it was sent with
+          # the exit node on.
+          admin relay add far d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a --udp "$FAR:7301" --region far
+          sleep 20
+          [ "$(leaves_by "$FAR")" = "$TUNNEL" ] || { route -n get -inet "$FAR"; echo "::error::the address of a relay has a way around the exit node"; exit 1; }
+          expect 'hello from db' "http://db.$SUFFIX:18080/"
+          sudo "$BIN/latchet" status --state-dir "$D/client"
+          sudo "$BIN/latchet" set exit-node off --state-dir "$D/client"
+          [ "$(leaves_by 9.9.9.9)" = "$PHYSICAL" ] || { echo "::error::the exit routing is left"; exit 1; }
+          expect 'hello from db' "http://db.$SUFFIX:18080/"
+          sudo pkill -INT tcpdump || true
+          sleep 1
+          # Only the client is bound; the other node on this machine sends into
+          # the tunnel, so the two are told apart by the source port.
+          PORT="$(sudo lsof -nP -a -iUDP -c latchet -p "$(pgrep -f 'latchet up --tun' | tail -1)" | awk '$NF ~ /^\*:/ {sub(/^\*:/, "", $NF); print $NF; exit}')"
+          sudo tcpdump -nr "$D/outside.pcap" | head -5
+          sudo tcpdump -nr "$D/outside.pcap" 2>/dev/null | grep -q "\.$PORT > $FAR" || { echo "::error::the transport did not reach the relay outside (port $PORT)"; exit 1; }
+          if sudo tcpdump -nr "$D/inside.pcap" 2>/dev/null | grep "\.$PORT > $FAR"; then
+            echo "::error::the transport entered its own tunnel"; exit 1
+          fi
+
           # Stopping removes everything.
           sudo "$BIN/latchet" down --state-dir "$D/client"
           "$BIN/latchet" down --state-dir "$D/db"

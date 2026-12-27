@@ -176,11 +176,11 @@ socket marks or policy rules, so the daemon works with routes alone:
   cover everything, and each is more specific than the default route, so the
   default route stays in place and every more specific route (the LAN, another
   VPN) still wins.
-- Before that, every address its own connections use (the control server, the
-  relays, the public addresses of peers) that the default route would carry
-  gets a host route through your original gateway, so the tunnel never carries
-  itself. Addresses on your LAN or behind another VPN keep their path and get
-  no host route.
+- Its own connections to peers and relays stay on the network interface of the
+  default route, so the tunnel never carries itself. A peer behind another
+  interface or another VPN is reached through a relay while the exit node is on.
+- The control server gets a host route through your original gateway, unless it
+  is on your LAN or behind another VPN.
 
 Replies to connections that someone on the internet opened to this machine's
 public address go through the exit node too, so those connections do not work
@@ -195,15 +195,15 @@ Check it:
 ```sh
 netstat -rn -f inet | grep utun   # 0/1, 128.0/1 and one entry per peer
 route -n get 203.0.113.9          # interface: utunN
-route -n get <relay address>      # your original gateway
+route -n get <control server>     # your original gateway
 curl https://example.com/         # the router's address, not yours
 ```
 
 When you turn the exit node off, the route goes away or the daemon stops, it
 removes the two halves and the host routes. If the daemon is killed, the halves go with the device, and the
 next start removes the host routes it recorded in `/var/run/latchet-exit-routes`.
-When you move to another network, the daemon sets the host routes again through the
-new gateway within a few seconds.
+When you move to another network, the daemon follows to the new
+interface and gateway within a few seconds.
 
 IPv6 is not covered on macOS either; turn it off for the network service while
 the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.

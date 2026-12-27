@@ -21,8 +21,13 @@
 #   logout-asks        logout without a network leaves nothing
 #   first-stream       a connection in the first network lived through all this
 #   first-away         with the first server down, a restarted device uses the
-#                      second network, and nothing of the first moves to it
+#                      second network, and nothing of the first moves to it or
+#                      leaves the device
 #   first-returns      the first network comes back on its own
+#   first-slow         a slow first server with many saved ports does not hold
+#                      up the second network
+#   exit               with the exit node of the first network on, the second
+#                      one gives no route to public addresses
 #   leave-first        leaving the first network gives its subnet to the second
 #   stream             a connection in the second network lived through that
 #   restart-alone      the device starts with the second network only
@@ -363,6 +368,17 @@ case "$now" in
     *) problems+=" states: $now" ;;
 esac
 [ "$(ask node_a "$SHARED_IP")" != second ] || problems+=" the subnet moved"
+# "Try again", not "no such name": the network is away. Its route stays, so
+# what is sent to its subnet does not go out in the clear.
+error="$(run_on node_a python3 -c '
+import socket, sys
+try:
+    print(socket.getaddrinfo(sys.argv[1], 80))
+except socket.gaierror as error:
+    print(error.errno == socket.EAI_AGAIN)' "db.$SUFFIX1" 2>&1 | tr -d '\r')"
+[ "$error" = True ] || problems+=" name of the first: $error"
+way="$(run_on node_a ip route get "$SHARED_IP" 2>&1 | head -1)"
+case "$way" in *" dev latchet"*) ;; *) problems+=" way to its subnet: $way" ;; esac
 both status --ready >/dev/null 2>&1 && problems+=" it says ready"
 both status --ready --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" the second is not ready"
 answer="$(both ping "db.$SUFFIX1" 2>&1)"
@@ -374,6 +390,71 @@ problems="$(wait_for "one registered two registered " 60 states
     wait_for first 30 ask node_a "db.$SUFFIX1"
     wait_for first 10 ask node_a "$SHARED_IP")"
 check first-returns "$problems"
+
+# --- A slow first server ------------------------------------------------------------------
+# One answer of the first server takes two seconds from here on. Saved ports are
+# published one by one, so all of them take much longer than the limit below.
+for port in 9101 9102 9103 9104 9105 9106; do
+    both expose add "$port" --network "$SUFFIX1" >/dev/null 2>&1
+done
+slow() { # add|del
+    run_on node_wan sh -c "tc qdisc del dev eth0 root 2>/dev/null
+        [ $1 = del ] || {
+            tc qdisc add dev eth0 root handle 1: prio priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
+            tc qdisc add dev eth0 parent 1:3 handle 30: netem delay 2000ms &&
+            tc filter add dev eth0 parent 1: protocol ip u32 match ip sport 7300 0xffff flowid 1:3
+        }"
+}
+saved_of_first() {
+    both --json expose list --network "$SUFFIX1" 2>/dev/null | python3 -c '
+import json, sys
+print(sum(str(one).count("910") > 0 for one in json.load(sys.stdin)))' 2>/dev/null
+}
+problems="$(slow add 2>&1)"
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+started=$SECONDS
+both expose add 9200 --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" the second could not publish"
+both expose del 9200 --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" or take it back"
+took=$((SECONDS - started))
+restored="$(saved_of_first)"
+[ "$took" -le 5 ] || problems+=" the second waited $took s"
+[ "$restored" != 6 ] || problems+=" everything was published at once, so nothing was slow"
+slow del
+problems+="$(wait_for 6 60 saved_of_first)"
+for port in 9101 9102 9103 9104 9105 9106; do
+    both expose del "$port" --network "$SUFFIX1" >/dev/null 2>&1
+done
+check first-slow "$problems"
+
+# --- Whose way out it is --------------------------------------------------------------------
+EXTRA='{"name": "extra", "via": "node:db", "src": ["*"], "targets": ["198.51.101.0/24"], "ports": ["*"]}'
+SHARED='{"name": "shared", "via": "node:db", "src": ["*"], "targets": ["198.51.100.0/24"], "ports": ["*"]}'
+EVERYTHING='{"name": "exit", "via": "node:db", "src": ["*"], "targets": ["0.0.0.0/0"], "ports": ["tcp:9"]}'
+routes_policy() { # ADMIN ROUTES
+    run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
+{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [], "routes": [$2]}
+EOF
+    apply_policy "$1"
+}
+given_up() {
+    both --json status --network "$SUFFIX2" 2>/dev/null | python3 -c '
+import json, sys
+print([[one["value"], one.get("reason")] for one in json.load(sys.stdin).get("inactive", [])
+       if one["value"].startswith("198.51.101.")])' 2>/dev/null
+}
+problems=""
+routes_policy admin1 "$SHARED, $EVERYTHING" || problems+=" policy of the first"
+routes_policy admin2 "$SHARED, $EXTRA" || problems+=" policy of the second"
+extra_on() { run_on node_a ip route get 198.51.101.7 2>/dev/null | grep -o 'dev latchet' ; }
+problems+="$(wait_for "dev latchet" 20 extra_on
+    wait_for "[]" 5 given_up)"
+both set exit-node on >/dev/null 2>&1 || problems+=" the exit node could not be set"
+problems+="$(wait_for "[['198.51.101.0/24', 'exit']]" 20 given_up
+    wait_for second 10 ask node_a "db.$SUFFIX2")"
+both set exit-node off >/dev/null 2>&1
+problems+="$(wait_for "[]" 20 given_up)"
+check exit "$problems"
 
 # --- Leave ------------------------------------------------------------------------------
 watch_stream /tmp/sev-stream2 "db.$SUFFIX2"
