@@ -1360,10 +1360,11 @@ latchet logout --network beta-owl                   # leave only this one
 latchet logout --all                                # leave every network and stop
 ```
 
-`--network` takes the network's suffix or its ID. `status`, `peers`, `services`
-and `routes` show every network without it. `expose`, `forward` and
-`set exit-node` use the network that was joined first, unless a forward names
-its target in full. `logout` asks for `--network` or `--all`. Joining or leaving
+`--network` takes the network's suffix, or its ID when two networks have the
+same suffix. `status`, `peers`, `services`
+and `routes` show every network without it. Adding or removing with `expose`
+and `forward`, and `set exit-node`, use the network that was joined first,
+unless a forward names its target in full. `logout` asks for `--network` or `--all`. Joining or leaving
 a network does not interrupt the others.
 
 A name or an address belongs to one network. When two networks claim the same,
@@ -1376,7 +1377,9 @@ the one joined first has it:
   on this device. Use node keys there.
 
 `latchet status` and `latchet doctor` list what does not work and which network
-has it. A network whose server is away keeps what it has. To change the order,
+has it. A network whose server is away keeps what it has. If its exit node was in
+use, public addresses stay unreachable until the network is back or you run
+`latchet set exit-node off`. To change the order,
 leave a network and join it again.
 
 Nodes of one network cannot reach another network through this device. Each
