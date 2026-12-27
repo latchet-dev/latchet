@@ -28,6 +28,10 @@
 #                      up the second network
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
+#   exit-away          with the first server down, a restarted device keeps what
+#                      the exit node carried, and the second network works
+#   exit-second        the exit node of the second network is not in the
+#                      settings, where an older release would look for it
 #   leave-first        leaving the first network gives its subnet to the second
 #   stream             a connection in the second network lived through that
 #   restart-alone      the device starts with the second network only
@@ -476,9 +480,44 @@ problems+="$(wait_for "dev latchet" 20 extra_on
 both set exit-node on >/dev/null 2>&1 || problems+=" the exit node could not be set"
 problems+="$(wait_for "[['198.51.101.0/24', 'exit']]" 20 given_up
     wait_for second 10 ask node_a "db.$SUFFIX2")"
-both set exit-node off >/dev/null 2>&1
-problems+="$(wait_for "[]" 20 given_up)"
 check exit "$problems"
+
+public_way() { run_on node_a ip route get 192.0.2.77 2>/dev/null | grep -o 'dev latchet'; }
+exit_state() {
+    both --json status --network "$SUFFIX2" 2>/dev/null | python3 -c '
+import json, sys
+exit = json.load(sys.stdin)["exit_node"]
+print(exit["state"], "is not connected" in (exit.get("reason") or ""))' 2>/dev/null
+}
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA run'; true" >/dev/null 2>&1
+restart_both
+problems="$(wait_for "dev latchet" 40 public_way
+    wait_for "not_working True" 10 exit_state
+    wait_for second 30 ask node_a "db.$SUFFIX2")"
+lab_control_run || problems+=" the first server did not start again"
+problems+="$(wait_for "one registered two registered " 60 states
+    wait_for first 30 ask node_a "db.$SUFFIX1")"
+[ "$(public_way)" = "dev latchet" ] || problems+=" the exit node is not used again"
+both set exit-node off >/dev/null 2>&1
+problems+="$(wait_for "[]" 20 given_up
+    wait_for "" 5 public_way)"
+check exit-away "$problems"
+
+problems=""
+both set exit-node on --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" it could not be set"
+run_on node_a cat "$STATE/node-config.json" | python3 -c '
+import json, sys
+sys.exit(1 if json.load(sys.stdin).get("exit_node") else 0)' || problems+=" it is in the settings"
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+chosen="$(both --json status 2>/dev/null | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["exit_node"]["enabled"])')"
+[ "$chosen" = True ] || problems+=" forgotten after a restart: $chosen"
+both set exit-node off >/dev/null 2>&1
+grep_exit="$(run_on node_a grep -c '"exit"' "$STATE/networks.json" | tr -d '\r')"
+[ "$grep_exit" = 0 ] || problems+=" still in the list after it was switched off"
+check exit-second "$problems"
 
 # --- Leave ------------------------------------------------------------------------------
 watch_stream /tmp/sev-stream2 "db.$SUFFIX2"
