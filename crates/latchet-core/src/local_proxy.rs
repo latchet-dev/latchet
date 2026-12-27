@@ -23,6 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::policy::Proto;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -173,7 +174,7 @@ impl Services {
             )
             .with_hint("Use 127.0.0.1:7378 or another loopback address."));
         }
-        let own = OwnPort::claim(addr.port());
+        let own = OwnPort::claim(Proto::Tcp, addr);
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,

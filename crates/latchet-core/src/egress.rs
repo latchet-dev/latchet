@@ -11,7 +11,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 #[cfg(feature = "daemon")]
 use std::sync::atomic::AtomicU32;
@@ -90,6 +90,22 @@ pub fn mark_socket<S: Markable>(socket: &S) -> io::Result<()> {
 #[cfg(not(feature = "daemon"))]
 pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
     Ok(())
+}
+
+/// The local address the host would send to `destination` from, without
+/// sending anything: connecting a UDP socket only asks the routing table.
+pub(crate) fn route_source(destination: SocketAddr) -> Option<IpAddr> {
+    let bind = match destination {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    // Unmarked, a full tunnel would answer with the TUN address and look like a
+    // network change.
+    mark_socket(&socket).ok()?;
+    socket.connect(destination).ok()?;
+    let source = socket.local_addr().ok()?.ip();
+    (!source.is_unspecified()).then_some(source)
 }
 
 /// Opens a TCP connection using RFC 8305 (Happy Eyeballs v2), carrying the

@@ -496,6 +496,10 @@ async fn serve_dns_on(
         }
     }
     for listen in addresses {
+        let own = latchet_core::own_ports::OwnPort::claim(
+            latchet_proto::policy::Proto::Udp,
+            listen.into(),
+        );
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
@@ -508,12 +512,16 @@ async fn serve_dns_on(
                         forward::own_addresses(listen, reserved),
                     )
                 });
-                listeners.push(tokio::spawn(serve_dns(
+                let serving = serve_dns(
                     socket,
                     Arc::clone(responder),
                     !listen.ip().is_loopback(),
                     forwarder,
-                )));
+                );
+                listeners.push(tokio::spawn(async move {
+                    let _own = own;
+                    serving.await;
+                }));
             }
             Err(error) => {
                 for listener in listeners {

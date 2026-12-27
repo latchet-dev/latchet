@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_core::node::Node;
+use latchet_core::own_ports::OwnPort;
 
 use latchet_core::services::{
     ExposeAllHandle, ExposeHandle, ForwardHandle, LocalTarget, ProxyUrl, UnixForwardHandle,
@@ -194,7 +195,7 @@ impl Forwarded {
 
     /// A loopback UDP forward that is not yet in the table. Dropping it stops
     /// the task and closes the socket.
-    pub fn udp(socket: UdpSocket, node: Node, peer: NodeId, view: &ForwardView) -> Self {
+    pub fn udp(listener: UdpForwardSocket, node: Node, peer: NodeId, view: &ForwardView) -> Self {
         Self {
             local: view.local.clone(),
             node: view.node.clone(),
@@ -206,7 +207,7 @@ impl Forwarded {
             _tcp: None,
             _unix: None,
             udp: Some(tokio::spawn(run_udp_forward(
-                socket,
+                listener,
                 node,
                 peer,
                 view.port,
@@ -561,7 +562,7 @@ impl Publications {
     /// Adds a UDP forward and keeps the loopback socket alive until daemon shutdown.
     pub fn add_udp_forward(
         &mut self,
-        socket: UdpSocket,
+        listener: UdpForwardSocket,
         node: Node,
         peer: NodeId,
         view: &ForwardView,
@@ -574,7 +575,7 @@ impl Publications {
             .with_hint("Stop one of the forwards first, then add this one."));
         }
         self.forwarded
-            .push(Forwarded::udp(socket, node, peer, view));
+            .push(Forwarded::udp(listener, node, peer, view));
         Ok(())
     }
 
@@ -797,10 +798,31 @@ fn proxy_view(proxy: &ProxyUrl) -> ProxyView {
     }
 }
 
+/// The local socket of a UDP forward, marked as this process's own.
+pub struct UdpForwardSocket {
+    socket: UdpSocket,
+    _own: OwnPort,
+}
+
+impl UdpForwardSocket {
+    /// Listens on the address the user named.
+    pub async fn bind(local: SocketAddr) -> Result<Self, ErrorObject> {
+        let own = OwnPort::claim(Proto::Udp, local);
+        let socket = UdpSocket::bind(local).await.map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not listen for UDP on {local}: {error}."),
+            )
+            .with_hint("Choose a free local UDP port.")
+        })?;
+        Ok(Self { socket, _own: own })
+    }
+}
+
 /// Each local source gets its own overlay association so replies have a socket
 /// address to return to, and dialing one association cannot block other sources.
 async fn run_udp_forward(
-    socket: UdpSocket,
+    listener: UdpForwardSocket,
     node: Node,
     peer: NodeId,
     port: u16,
@@ -808,6 +830,7 @@ async fn run_udp_forward(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    let UdpForwardSocket { socket, _own } = listener;
     let socket = Arc::new(socket);
     let mut buffer = vec![0; latchet_core::udp::MAX_PAYLOAD + 1];
     let mut associations: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();

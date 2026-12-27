@@ -208,6 +208,10 @@ def main():
             re.M,
         ):
             found[f"{rel} ({match[1]})"] = match[2]
+    for page in ("docs/changelog.md", "docs/zh/changelog.md"):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        listed = re.search(rf"^## {re.escape(expected)}(?=[ （])", text, re.M)
+        found[page] = expected if listed else None
     for path, version in sorted(found.items()):
         if version != expected:
             problems.append(f"{path}: {version!r}, expected {expected!r}")

@@ -26,4 +26,5 @@ A private network for your programs and machines, with no ports open to the inte
 
 [CLI](reference/cli.md) · [Error codes](reference/error-codes.md) ·
 [Protocol specification](spec/README.md) · [Threat model](threat-model.md) ·
-[Size and memory](resource-usage.md) · [Verify a download](verify.md)
+[Size and memory](resource-usage.md) · [Verify a download](verify.md) ·
+[Changelog](changelog.md)

@@ -47,7 +47,7 @@ latchet-server --data /var/lib/latchet run
 - [快速开始](docs/zh/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
 - [安装 SDK](docs/zh/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
 - [Agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
-- [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
+- [更新记录](docs/zh/changelog.md)、[校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
 - [各 SDK 内存占用](docs/resource-usage.md)（英文）。
 
 ## 目录与许可证

@@ -1,4 +1,4 @@
-<!-- source-sha256: dcea766b70a3f8090f2160baee1ce8f71514d5fd5d40bb3f6c0ddbaf9d9c0559 -->
+<!-- source-sha256: 66a4d2cf347ba63e42517f35c56132507bd8d027f39aed61c36efb8c027a3f81 -->
 # Latchet
 
 > Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -29,7 +29,7 @@
 
 - [安装 SDK](reference/install-sdk.md) · [CLI 参考](reference/cli.md) · [策略编写指南](reference/policy-guide.md) · [用自己的反向代理把私网里的 TCP/UDP 服务开放到公网](reference/recipe-public-tcp-udp.md)
 - [冷备控制面（自建服务端）](reference/cold-standby.md) · [错误码说明](reference/error-codes.md) · [故障排查](troubleshooting.md)
-- [校验发布包](verify.md) · [校验审批日志](audit.md) · [接口稳定性](stability.md) · [威胁模型](threat-model.md)
+- [校验发布包](verify.md) · [校验审批日志](audit.md) · [接口稳定性](stability.md) · [更新记录](changelog.md) · [威胁模型](threat-model.md)
 - [集成后体积与内存开销](resource-usage.md)：按语言和平台实测，接入 Latchet 后增加的体积，以及空闲和 100 条连接时增加的内存。
 - [共享节点](spec/sharing.md)：让另一个网络访问这个网络里的一个节点，只开放指定的端口。
 - [多副本服务](spec/multi-replica-services.md)：多个节点共用一个服务名。新连接会选取可用副本。
