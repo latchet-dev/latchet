@@ -32,10 +32,17 @@ bounds on the orchestrator's join key:
 
 ### Latchet Cloud
 
-The administrator creates a delegable join key via the REST API with an API
-token created with `keys:create`, `key_allow_delegation: true`, and
-`key_allowed_tags` covering the tags. Set `ORG` and `NETWORK` to the
-organization and network IDs:
+Open **Join keys** in the panel and create a new join key for the orchestrator.
+Under **Advanced: node lifetime and options**, enable **Allow sub-credentials**
+and set **Sub-credential tags** (for example `agent`), **Maximum sub-credential
+lifetime**, and **Maximum sub-nodes**. The panel asks the administrator to
+confirm their identity before issuing the key.
+
+To automate creating delegable join keys over the REST API instead, authenticate
+with an API token that has `keys:create`, `key_allow_delegation: true`, and
+`key_allowed_tags` covering the tags (the panel does not offer
+`key_allow_delegation` when creating a token, so that token must be created via
+the API). Set `ORG` and `NETWORK` to the organization and network IDs:
 
 ```sh
 response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
@@ -191,5 +198,5 @@ attempting second-hop delegation fails with `delegation_denied`.
 | `delegation_tag_denied` | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
 | `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
 | `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
-| the child disappears while the task is still running | the child TTL expired, or the orchestrator stopped or logged out | set the child TTL long enough for the task and keep the orchestrator connected |
+| the child disappears while the task is still running | the child TTL expired, or the orchestrator was removed or logged out | set the child TTL long enough for the task and avoid removing or logging out the orchestrator while children are running |
 | the key appeared in a log or a commit | it was passed as an argument or printed | remove the orchestrator to cascade-revoke its children and unused child keys, then issue a replacement key |
