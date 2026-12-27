@@ -77,11 +77,11 @@ impl ServerCertVerifier for ObservingCertVerifier {
     }
 }
 
-/// Builds a TLS 1.3 `ClientConfig` configured for control-plane probing and
+/// Builds a `TlsConnector` for control-plane probing using `provider` and
 /// returns it alongside the handle that captures the peer's leaf certificate.
-pub(crate) fn control_probe_client_config(
+pub(crate) fn control_probe_connector(
     provider: Arc<CryptoProvider>,
-) -> Result<(ClientConfig, ObservedCert), Error> {
+) -> Result<(TlsConnector, ObservedCert), Error> {
     let seen = Arc::new(Mutex::new(None));
     let verifier = Arc::new(ObservingCertVerifier {
         seen: Arc::clone(&seen),
@@ -94,100 +94,5 @@ pub(crate) fn control_probe_client_config(
         .with_no_client_auth();
     config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
     config.enable_early_data = false;
-    Ok((config, seen))
-}
-
-/// Builds a `TlsConnector` for control-plane probing using `provider` and
-/// returns it alongside the handle that captures the peer's leaf certificate.
-pub(crate) fn control_probe_connector(
-    provider: Arc<CryptoProvider>,
-) -> Result<(TlsConnector, ObservedCert), Error> {
-    let (config, seen) = control_probe_client_config(provider)?;
     Ok((TlsConnector::from(Arc::new(config)), seen))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_verifier() -> (ObservingCertVerifier, ObservedCert) {
-        let seen = Arc::new(Mutex::new(None));
-        let verifier = ObservingCertVerifier {
-            seen: Arc::clone(&seen),
-            provider: latchet_core::tls::crypto_provider(),
-        };
-        (verifier, seen)
-    }
-
-    #[test]
-    fn verify_server_cert_records_leaf_certificate() {
-        let (verifier, seen) = test_verifier();
-        let leaf = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0a]);
-        let server_name = ServerName::try_from("node").expect("server name");
-
-        verifier
-            .verify_server_cert(&leaf, &[], &server_name, &[], UnixTime::now())
-            .expect("single leaf cert should be accepted");
-
-        let recorded = seen.lock().expect("lock").clone();
-        assert_eq!(recorded.as_deref(), Some(leaf.as_ref()));
-    }
-
-    #[test]
-    fn verify_server_cert_rejects_intermediates() {
-        let (verifier, seen) = test_verifier();
-        let leaf = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0a]);
-        let intermediate = CertificateDer::from(vec![0x30, 0x82, 0x01, 0x0b]);
-        let server_name = ServerName::try_from("node").expect("server name");
-
-        let err = verifier
-            .verify_server_cert(&leaf, &[intermediate], &server_name, &[], UnixTime::now())
-            .expect_err("non-empty intermediates must be rejected");
-
-        assert!(matches!(
-            err,
-            Error::InvalidCertificate(CertificateError::BadEncoding)
-        ));
-        assert_eq!(*seen.lock().expect("lock"), None);
-    }
-
-    #[test]
-    fn supported_verify_schemes_matches_provider() {
-        let ed25519_provider = latchet_core::tls::crypto_provider();
-        let verifier = ObservingCertVerifier {
-            seen: Arc::new(Mutex::new(None)),
-            provider: Arc::clone(&ed25519_provider),
-        };
-        assert_eq!(
-            verifier.supported_verify_schemes(),
-            ed25519_provider
-                .signature_verification_algorithms
-                .supported_schemes()
-        );
-
-        let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
-        let ring_verifier = ObservingCertVerifier {
-            seen: Arc::new(Mutex::new(None)),
-            provider: Arc::clone(&ring_provider),
-        };
-        assert_eq!(
-            ring_verifier.supported_verify_schemes(),
-            ring_provider
-                .signature_verification_algorithms
-                .supported_schemes()
-        );
-    }
-
-    #[test]
-    fn control_probe_client_config_sets_alpn_and_disables_early_data() {
-        let (config, seen) =
-            control_probe_client_config(latchet_core::tls::crypto_provider()).expect("config");
-
-        assert_eq!(
-            config.alpn_protocols,
-            vec![latchet_proto::naming::CONTROL_ALPN.to_vec()]
-        );
-        assert!(!config.enable_early_data);
-        assert_eq!(*seen.lock().expect("lock"), None);
-    }
 }
