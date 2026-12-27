@@ -38,7 +38,10 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 3;
+
+/// Largest payload carried in a single chunk on an upgraded IPC stream.
+pub const MAX_STREAM_CHUNK: usize = 64 * 1024;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -140,6 +143,8 @@ pub enum Method {
     Doctor,
     /// Try one peer and port and classify the result.
     DialCheck,
+    /// Open a raw TCP stream to a peer port and upgrade the IPC connection.
+    Dial,
     /// Explain one access from this node's point of view.
     PolicyExplain,
     /// Validate a policy draft and diff it against this node's view.
@@ -176,6 +181,7 @@ impl Method {
             Method::Down => "down",
             Method::Doctor => "doctor",
             Method::DialCheck => "dial_check",
+            Method::Dial => "dial",
             Method::PolicyExplain => "policy_explain",
             Method::PolicyDraftCheck => "policy_draft_check",
             Method::RequestAccess => "request_access",
@@ -208,6 +214,7 @@ impl Method {
             "down" => Method::Down,
             "doctor" => Method::Doctor,
             "dial_check" => Method::DialCheck,
+            "dial" => Method::Dial,
             "policy_explain" => Method::PolicyExplain,
             "policy_draft_check" => Method::PolicyDraftCheck,
             "request_access" => Method::RequestAccess,
@@ -325,6 +332,56 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<
     Ok(payload)
 }
 
+/// Writes one or more length-prefixed data chunks to an upgraded IPC stream.
+///
+/// Upgraded streams use 4-byte big-endian chunk lengths with a zero-length
+/// frame signalling write-half EOF, so half-close works identically on Unix
+/// domain sockets and Windows named pipes.
+pub async fn write_stream_chunk<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> io::Result<()> {
+    for slice in data.chunks(MAX_STREAM_CHUNK) {
+        writer
+            .write_all(&(slice.len() as u32).to_be_bytes())
+            .await?;
+        writer.write_all(slice).await?;
+    }
+    writer.flush().await
+}
+
+/// Writes a zero-length EOF frame to signal clean write-half closure on an
+/// upgraded IPC stream.
+pub async fn write_stream_eof<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Result<()> {
+    writer.write_all(&0u32.to_be_bytes()).await?;
+    writer.flush().await
+}
+
+/// Reads one chunk from an upgraded IPC stream.
+///
+/// Returns `Ok(None)` when the peer sends the zero-length EOF frame, or
+/// `Ok(Some(len))` after reading `len` bytes into `buf`.
+pub async fn read_stream_chunk<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<usize>> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header).await?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > MAX_STREAM_CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the upgraded stream chunk length is out of range",
+        ));
+    }
+    buf.resize(length, 0);
+    reader.read_exact(buf).await?;
+    Ok(Some(length))
+}
+
 /// A client for the daemon socket of one state directory.
 pub struct Client {
     stream: socket::Stream,
@@ -435,6 +492,23 @@ pub async fn call_typed_once<T: serde::de::DeserializeOwned>(
 ) -> Result<T, ErrorObject> {
     let mut client = Client::connect(state_dir).await?;
     client.call_typed(method, params).await
+}
+
+/// Connects to the daemon, sends a `dial` request, validates the single JSON
+/// response frame, and returns the upgraded IPC stream on success.
+pub async fn dial_stream(
+    state_dir: &Path,
+    node: &str,
+    port: u16,
+) -> Result<(Value, socket::Stream), ErrorObject> {
+    let mut client = Client::connect(state_dir).await?;
+    let result = client
+        .call(
+            Method::Dial,
+            serde_json::json!({ "node": node, "port": port }),
+        )
+        .await?;
+    Ok((result, client.stream))
 }
 
 /// Decodes the daemon's answer, checking its version before its shape.
@@ -762,10 +836,15 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
-        let error = decode_response(body).expect_err("another version must be refused");
+        let next = LOCAL_PROTOCOL_VERSION + 1;
+        let body = format!(r#"{{"v":{next},"id":1,"result":{{"new_shape":true}},"extra":1}}"#);
+        let error = decode_response(body.as_bytes()).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 3"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("version {next}")),
+            "{}",
+            error.message
+        );
         assert!(
             error
                 .message

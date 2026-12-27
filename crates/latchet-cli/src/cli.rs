@@ -537,6 +537,19 @@ pub enum Command {
         #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
         count: u32,
     },
+    /// Pipe stdin and stdout to a peer TCP port through the running daemon.
+    ///
+    /// Works without TUN mode, persistent forwards, or local proxy ports, and
+    /// can be used directly as an OpenSSH ProxyCommand:
+    /// `ssh -o ProxyCommand="latchet nc %h %p" <peer>`.
+    Nc {
+        /// Peer node name, custom name, or node ID.
+        #[arg(value_name = "HOST")]
+        host: String,
+        /// Peer TCP port (1-65535).
+        #[arg(value_name = "PORT")]
+        port: u16,
+    },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
     /// Pass TARGET:PORT and --reason to submit a request; omit TARGET:PORT (or
@@ -892,6 +905,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "services",
             "expose",
             "forward",
+            "nc",
             "routes",
             "proxy",
             "local-proxy",
@@ -1106,6 +1120,7 @@ pub fn main() -> ExitCode {
         sys::malloc::limit_arenas(1);
     }
     let json = cli.json;
+    let stderr_only = matches!(cli.command, Command::Nc { .. });
     let starting = matches!(cli.command, Command::Up { .. });
     let retry_allowed = can_retry_with_sudo(&cli);
     let given_state_dir = cli.state_dir.clone();
@@ -1124,7 +1139,7 @@ pub fn main() -> ExitCode {
                 ErrorCode::IoError,
                 format!("The async runtime could not start: {error}."),
             );
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             return ExitCode::FAILURE;
         }
     };
@@ -1160,7 +1175,7 @@ pub fn main() -> ExitCode {
                     );
                 }
             }
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             if starting && start_cannot_succeed_by_retrying(error.code) {
                 return ExitCode::from(EXIT_WILL_NOT_RETRY);
             }
@@ -1319,9 +1334,17 @@ fn clap_error_message(error: &clap::Error) -> String {
 }
 
 fn print_error(json: bool, error: &ErrorObject) {
+    print_error_with_stderr_only(json, false, error);
+}
+
+fn print_error_with_stderr_only(json: bool, stderr_only: bool, error: &ErrorObject) {
     let error = &without_false_promise(without_deadline(error.clone()));
     if json {
-        println!("{}", error_json(error));
+        if stderr_only {
+            eprintln!("{}", error_json(error));
+        } else {
+            println!("{}", error_json(error));
+        }
         return;
     }
     eprintln!("error: {}", error.message);
@@ -2188,6 +2211,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             ping(&state_dir, node, count, json).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Nc { host, port } => {
+            nc(&state_dir, host, port).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Request {
             target,
             reason,
@@ -2729,6 +2756,116 @@ async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, Er
         }
         answer => answer,
     }
+}
+
+// --- nc ---------------------------------------------------------------------
+
+async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject> {
+    if port == 0 {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "Port 0 is not a valid port.")
+                .with_hint("Use a port from 1 to 65535."),
+        );
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidName, "The target host cannot be empty.")
+                .with_hint("Specify a peer name, custom name, or node ID."),
+        );
+    }
+
+    let (_result, stream) = protocol::dial_stream(state_dir, host, port).await?;
+    let (mut ipc_read, mut ipc_write) = tokio::io::split(stream);
+
+    // Read stdin on a dedicated OS thread (outside Tokio's blocking pool) so
+    // exiting after remote EOF never hangs `drop(runtime)` when stdin is still
+    // open (for example, an interactive terminal).
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = stdin_tx.blocking_send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Write stdout on a dedicated OS thread and wait for it to drain and flush
+    // before returning on clean remote EOF.
+    let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (stdout_done_tx, stdout_done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let result = (|| -> std::io::Result<()> {
+            while let Some(chunk) = stdout_rx.blocking_recv() {
+                stdout.write_all(&chunk)?;
+                stdout.flush()?;
+            }
+            stdout.flush()
+        })();
+        let _ = stdout_done_tx.send(result);
+    });
+
+    let mut stdin_to_ipc = Box::pin(async move {
+        while let Some(item) = stdin_rx.recv().await {
+            let chunk = item?;
+            protocol::write_stream_chunk(&mut ipc_write, &chunk).await?;
+        }
+        protocol::write_stream_eof(&mut ipc_write).await
+    });
+
+    let mut ipc_to_stdout = Box::pin(async move {
+        let mut buf = Vec::new();
+        while let Some(n) = protocol::read_stream_chunk(&mut ipc_read, &mut buf).await? {
+            if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
+                break;
+            }
+        }
+        drop(stdout_tx);
+        match stdout_done_rx.await {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        }
+    });
+
+    let io_result = tokio::select! {
+        res = &mut stdin_to_ipc => {
+            match res {
+                // Local stdin reached EOF and write EOF was propagated: keep
+                // reading until the peer finishes sending and closes its write half.
+                Ok(()) => ipc_to_stdout.await,
+                // If IPC write failed because the peer already closed cleanly,
+                // finish draining any remaining remote bytes and EOF frame.
+                Err(write_err) => match ipc_to_stdout.await {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(write_err),
+                },
+            }
+        }
+        res = &mut ipc_to_stdout => res,
+    };
+
+    io_result.map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The stream to {host}:{port} failed: {error}."),
+        )
+        .with_hint("Check that the peer and daemon are still running, then retry.")
+    })
 }
 
 // --- ping -------------------------------------------------------------------
@@ -6674,7 +6811,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 25);
+        assert_eq!(registered.len(), 26);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.

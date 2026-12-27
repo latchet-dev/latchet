@@ -9,28 +9,60 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{watch, Semaphore};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 
 use crate::daemon::protocol::{
-    self, frame_version, read_frame, version_mismatch, write_frame, Method, Request, Response,
-    LOCAL_PROTOCOL_VERSION, MAX_FRAME,
+    self, frame_version, read_frame, read_stream_chunk, version_mismatch, write_frame,
+    write_stream_chunk, write_stream_eof, Method, Request, Response, LOCAL_PROTOCOL_VERSION,
+    MAX_FRAME, MAX_STREAM_CHUNK,
 };
 use crate::sys::socket;
 
-/// Most client connections served at the same time.
+/// Most control RPC connections served at the same time.
 const MAX_CONNECTIONS: usize = 16;
+
+/// Most upgraded raw streams (`latchet nc`) active at the same time.
+pub const MAX_STREAMS: usize = 256;
+
+/// A bidirectional byte stream bridged after a daemon IPC stream upgrade.
+pub trait StreamIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> StreamIo for T {}
+
+/// Boxed remote stream returned by [Handler::handle_stream].
+pub type BoxedStream = Box<dyn StreamIo>;
 
 /// A boxed future returned by a handler.
 pub type HandlerFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ErrorObject>> + Send>>;
 
+/// A boxed future returned by a streaming handler.
+pub type StreamHandlerFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Value, BoxedStream), ErrorObject>> + Send>,
+>;
+
 /// What the socket server can ask of the daemon.
 pub trait Handler: Send + Sync + 'static {
     /// Executes one method call.
     fn handle(&self, method: Method, params: Value) -> HandlerFuture;
+
+    /// Executes a streaming method call, returning the JSON result frame and
+    /// the remote stream to bridge once the frame is sent.
+    fn handle_stream(&self, method: Method, _params: Value) -> StreamHandlerFuture {
+        Box::pin(async move {
+            Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "The daemon does not support streaming for {}.",
+                    method.as_str()
+                ),
+            ))
+        })
+    }
 }
 
 /// Serves requests until the shutdown flag is set.
@@ -43,7 +75,20 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let stream_slots = Arc::new(Semaphore::new(MAX_STREAMS));
     loop {
+        let permit = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            permit = Arc::clone(&slots).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let accepted = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -55,19 +100,18 @@ pub async fn serve(
         };
         match accepted {
             Ok(stream) => {
-                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                    debug!("refusing a daemon connection over the limit");
-                    continue;
-                };
                 let handler = Arc::clone(&handler);
+                let stream_slots = Arc::clone(&stream_slots);
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(handler, stream).await {
+                    if let Err(error) =
+                        handle_connection(handler, stream, permit, stream_slots).await
+                    {
                         debug!(%error, "daemon connection ended");
                     }
-                    drop(permit);
                 });
             }
             Err(error) => {
+                drop(permit);
                 debug!(%error, "daemon accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -79,6 +123,8 @@ pub async fn serve(
 async fn handle_connection(
     handler: Arc<dyn Handler>,
     mut stream: socket::Stream,
+    rpc_permit: OwnedSemaphorePermit,
+    stream_slots: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let body = match tokio::time::timeout(protocol::READ_TIMEOUT, read_frame(&mut stream)).await {
         Ok(framed) => match framed {
@@ -91,18 +137,92 @@ async fn handle_connection(
     if body.len() > MAX_FRAME {
         return Ok(());
     }
-    let response = respond(handler, &body).await;
-    let payload = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
-    write_frame(&mut stream, &payload).await
+    let request = match decode_request(&body) {
+        Ok(request) => request,
+        Err(response) => return write_response(&mut stream, &response).await,
+    };
+    let id = request.id;
+    let Some(method) = Method::parse(&request.method) else {
+        let response = unknown_method_response(id, &request.method);
+        return write_response(&mut stream, &response).await;
+    };
+    if method == Method::Dial {
+        let Ok(stream_permit) = stream_slots.try_acquire_owned() else {
+            let response = error_response(
+                id,
+                ErrorObject::new(
+                    ErrorCode::RateLimited,
+                    format!(
+                        "Too many active streams are open through this daemon (limit {MAX_STREAMS})."
+                    ),
+                )
+                .with_hint("Close an active latchet nc session and try again."),
+            );
+            return write_response(&mut stream, &response).await;
+        };
+        // Release the control RPC permit before dialing and streaming so
+        // concurrent `latchet nc` sessions never block `latchet status` or
+        // other control requests.
+        drop(rpc_permit);
+        match handler.handle_stream(method, request.params).await {
+            Ok((result, remote)) => {
+                let response = Response {
+                    v: LOCAL_PROTOCOL_VERSION,
+                    id,
+                    result: Some(result),
+                    error: None,
+                };
+                write_response(&mut stream, &response).await?;
+                let result = bridge_upgraded_stream(stream, remote).await;
+                drop(stream_permit);
+                return result;
+            }
+            Err(error) => {
+                let response = error_response(id, error);
+                let result = write_response(&mut stream, &response).await;
+                drop(stream_permit);
+                return result;
+            }
+        }
+    }
+    let response = execute_rpc(handler, id, method, request.params).await;
+    let result = write_response(&mut stream, &response).await;
+    drop(rpc_permit);
+    result
 }
 
-/// Answers one request frame.
-///
-/// The version is checked before the request is decoded: a command from
-/// another release may send a shape this daemon cannot read, and "you are
-/// talking to a daemon of another release" is the useful answer to that, not
-/// "invalid request". No method runs for such a frame.
-async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
+async fn write_response(stream: &mut socket::Stream, response: &Response) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(response).unwrap_or_else(|_| b"{}".to_vec());
+    write_frame(stream, &payload).await
+}
+
+fn error_response(id: u64, error: ErrorObject) -> Response {
+    Response {
+        v: LOCAL_PROTOCOL_VERSION,
+        id,
+        result: None,
+        error: Some(error.normalised()),
+    }
+}
+
+fn unknown_method_response(id: u64, method: &str) -> Response {
+    Response {
+        v: LOCAL_PROTOCOL_VERSION,
+        id,
+        result: None,
+        error: Some(
+            ErrorObject::new(
+                ErrorCode::UnknownMethod,
+                format!("The daemon has no method named {method}."),
+            )
+            .with_hint(
+                "Administration commands are only available on the control server's local admin socket.",
+            ),
+        ),
+    }
+}
+
+fn decode_request(body: &[u8]) -> Result<Request, Response> {
     let refuse = |error| Response {
         v: LOCAL_PROTOCOL_VERSION,
         id: 0,
@@ -111,48 +231,106 @@ async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
     };
     match frame_version(body) {
         Ok(Some(LOCAL_PROTOCOL_VERSION)) => {}
-        Ok(theirs) => return refuse(version_mismatch("The latchet command", theirs)),
+        Ok(theirs) => return Err(refuse(version_mismatch("The latchet command", theirs))),
         // Not a JSON object at all: no release of the command sends that.
-        Err(_) => return refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)),
+        Err(_) => return Err(refuse(ErrorObject::from_code(ErrorCode::InvalidRequest))),
     }
-    match serde_json::from_slice::<Request>(body) {
-        Ok(request) => answer(handler, request).await,
-        Err(_) => refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)),
-    }
+    serde_json::from_slice::<Request>(body)
+        .map_err(|_| refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)))
 }
 
-async fn answer(handler: Arc<dyn Handler>, request: Request) -> Response {
-    let id = request.id;
-    let Some(method) = Method::parse(&request.method) else {
-        return Response {
-            v: LOCAL_PROTOCOL_VERSION,
-            id,
-            result: None,
-            error: Some(
-                ErrorObject::new(
-                    ErrorCode::UnknownMethod,
-                    format!("The daemon has no method named {}.", request.method),
-                )
-                .with_hint(
-                    "Administration commands are only available on the control server's local admin socket.",
-                ),
-            ),
-        };
-    };
-    match handler.handle(method, request.params).await {
+async fn execute_rpc(
+    handler: Arc<dyn Handler>,
+    id: u64,
+    method: Method,
+    params: Value,
+) -> Response {
+    match handler.handle(method, params).await {
         Ok(result) => Response {
             v: LOCAL_PROTOCOL_VERSION,
             id,
             result: Some(result),
             error: None,
         },
-        Err(error) => Response {
-            v: LOCAL_PROTOCOL_VERSION,
-            id,
-            result: None,
-            error: Some(error.normalised()),
-        },
+        Err(error) => error_response(id, error),
     }
+}
+
+/// Bridges an upgraded IPC connection (length-and-EOF framed) with a raw peer
+/// TCP stream, preserving independent write-half EOF propagation in both
+/// directions on Unix and Windows alike.
+async fn bridge_upgraded_stream(ipc: socket::Stream, remote: BoxedStream) -> std::io::Result<()> {
+    let (mut ipc_read, mut ipc_write) = tokio::io::split(ipc);
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+
+    let mut ipc_to_remote = Box::pin(async move {
+        let mut buf = Vec::new();
+        loop {
+            match read_stream_chunk(&mut ipc_read, &mut buf).await? {
+                Some(n) => {
+                    remote_write.write_all(&buf[..n]).await?;
+                }
+                None => {
+                    let _ = remote_write.shutdown().await;
+                    return Ok::<(), std::io::Error>(());
+                }
+            }
+        }
+    });
+
+    let mut remote_to_ipc = Box::pin(async move {
+        let mut buf = vec![0u8; MAX_STREAM_CHUNK];
+        loop {
+            let n = remote_read.read(&mut buf).await?;
+            if n == 0 {
+                write_stream_eof(&mut ipc_write).await?;
+                return Ok::<(), std::io::Error>(());
+            }
+            write_stream_chunk(&mut ipc_write, &buf[..n]).await?;
+        }
+    });
+
+    tokio::select! {
+        res = &mut ipc_to_remote => {
+            match res {
+                // Clean client write-half EOF: keep forwarding remote -> client
+                // until the peer finishes sending and closes its write half.
+                Ok(()) => remote_to_ipc.await,
+                // Abrupt IPC disconnect or protocol error: tear down immediately.
+                Err(error) => Err(error),
+            }
+        }
+        res = &mut remote_to_ipc => {
+            match res {
+                // Clean peer write-half EOF: keep accepting client -> remote
+                // until the client closes IPC or sends its own EOF frame.
+                Ok(()) => {
+                    let _ = ipc_to_remote.await;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// Answers one request frame.
+///
+/// The version is checked before the request is decoded: a command from
+/// another release may send a shape this daemon cannot read, and "you are
+/// talking to a daemon of another release" is the useful answer to that, not
+/// "invalid request". No method runs for such a frame.
+#[cfg(test)]
+async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
+    let request = match decode_request(body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let id = request.id;
+    let Some(method) = Method::parse(&request.method) else {
+        return unknown_method_response(id, &request.method);
+    };
+    execute_rpc(handler, id, method, request.params).await
 }
 
 /// Decodes method parameters, reporting a stable invalid_params error.
@@ -187,11 +365,15 @@ mod tests {
     #[tokio::test]
     async fn a_request_in_another_version_is_refused_before_any_method_runs() {
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let next = LOCAL_PROTOCOL_VERSION + 1;
+        let newer_extra =
+            format!(r#"{{"v":{next},"id":5,"method":"status","params":{{}},"deadline_ms":100}}"#);
+        let newer_known = format!(r#"{{"v":{next},"id":5,"method":"down","params":{{}}}}"#);
         for body in [
             // A newer command, with a member this daemon does not know.
-            br#"{"v":3,"id":5,"method":"status","params":{},"deadline_ms":100}"#.as_slice(),
+            newer_extra.as_bytes(),
             // A newer command whose request this daemon could read.
-            br#"{"v":3,"id":5,"method":"down","params":{}}"#.as_slice(),
+            newer_known.as_bytes(),
             // A command from before the version was stated.
             br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
         ] {
@@ -225,7 +407,8 @@ mod tests {
 
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
-        let response = respond(handler.clone(), br#"{"v":2,"nonsense":true}"#).await;
+        let malformed = format!(r#"{{"v":{LOCAL_PROTOCOL_VERSION},"nonsense":true}}"#);
+        let response = respond(handler.clone(), malformed.as_bytes()).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
