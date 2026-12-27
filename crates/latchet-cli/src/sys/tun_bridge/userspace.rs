@@ -152,7 +152,10 @@ pub async fn start(
     let files = bridge.name_files();
     let view = networks.refresh();
     names.adopt(&view);
-    let initial = if view.is_ready() {
+    latchet_tun::lock_responder(&responder)
+        .mapping()
+        .begin_anywhere();
+    let initial = if view.is_known() {
         let (records, set) = tun_names::apply(&names, &view);
         names.switch(&networks, &view, &responder, records);
         set
@@ -254,7 +257,7 @@ impl Attached {
     /// and the exit rules.
     fn apply_map(&mut self) {
         let view = self.networks.refresh();
-        self.mapped |= view.is_ready();
+        self.mapped |= view.is_known();
         if self.mapped {
             let (records, set) = tun_names::apply(&self.names, &view);
             self.names
@@ -265,7 +268,11 @@ impl Attached {
                 self.bridge.update_ipv6(&view.own_ipv6());
             }
             let allowed = self.guard.allow_routes(&view);
-            if let Err(error) = self.bridge.update_routes(&allowed) {
+            let away = match self.names.has_ipv6() {
+                true => crate::tun::away_ipv6_routes(&view, self.bridge.device_name()),
+                false => Vec::new(),
+            };
+            if let Err(error) = self.bridge.update_routes(&allowed, away) {
                 warn!(%error, "the routed target routes could not be updated");
             }
             latchet_core::routes::own_routes_changed();
@@ -292,6 +299,7 @@ impl Attached {
         let guard = &self.guard;
         self.exit
             .apply(&view, |host| guard.knows_control(host), &SystemRunner);
+        self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
 }
@@ -316,6 +324,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                 attached
                     .exit
                     .check(&view, |host| guard.knows_control(host), &SystemRunner);
+                attached.exit.tell(&attached.networks);
                 latchet_core::routes::own_routes_changed();
             }
             changed = lost6.changed() => {

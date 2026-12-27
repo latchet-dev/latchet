@@ -2330,31 +2330,63 @@ async fn connect_transport_with(
     endpoint: ControlEndpoint,
 ) -> TransportResult {
     let host = endpoint.host();
-    let stream = match &params.proxy {
-        Some(proxy) => {
-            let target = TargetAddr::new(host, endpoint.port())
-                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
-            proxy
-                .connect(&target, CONNECT_TIMEOUT)
-                .await
-                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
-        }
-        None => tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            crate::egress::connect_control(host, endpoint.port()),
-        )
+    if let Some(proxy) = &params.proxy {
+        let target = TargetAddr::new(host, endpoint.port())
+            .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+        let stream = proxy
+            .connect(&target, CONNECT_TIMEOUT)
+            .await
+            .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+        return authenticate(&params, &endpoint, stream).await;
+    }
+    let parts = crate::egress::control_addresses(host, endpoint.port())
         .await
-        .map_err(|_| {
-            ConnectionError::Io(io::Error::new(
+        .map_err(ConnectionError::Io)?;
+    connect_parts(&params, &endpoint, parts).await
+}
+
+/// Tries the addresses of a control endpoint, one part after the other.
+async fn connect_parts(
+    params: &TransportParams,
+    endpoint: &ControlEndpoint,
+    parts: Vec<Vec<std::net::SocketAddr>>,
+) -> TransportResult {
+    let refused = |error| Err(ConnectionError::Io(error));
+    // The error of the last part counts. A wrong answer to the lookup must not
+    // look like a server with a new key, which would end the connection for
+    // good, while an address that is known to be right only does not answer.
+    let mut last = refused(io::Error::from(io::ErrorKind::NotFound));
+    for addresses in parts {
+        let connected =
+            tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_relay(addresses)).await;
+        last = match connected {
+            Ok(Ok((stream, address))) => {
+                let done = authenticate(params, endpoint, stream).await;
+                if done.is_ok() {
+                    crate::egress::prove_control(endpoint.host(), address.ip());
+                    return done;
+                }
+                done
+            }
+            Ok(Err(error)) => refused(error),
+            Err(_) => refused(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the control endpoint {endpoint} did not accept a connection within {} seconds",
                     CONNECT_TIMEOUT.as_secs()
                 ),
-            ))
-        })?
-        .map_err(ConnectionError::Io)?,
-    };
+            )),
+        };
+    }
+    last
+}
+
+/// Speaks TLS on a connection to a control endpoint and checks the server key.
+async fn authenticate(
+    params: &TransportParams,
+    endpoint: &ControlEndpoint,
+    stream: TcpStream,
+) -> TransportResult {
     stream.set_nodelay(true).ok();
 
     // While a rotation is in flight more than one server key is accepted, and
@@ -2373,7 +2405,7 @@ async fn connect_transport_with(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     let tls = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        connector.connect(ControlConfig::server_name_for(&endpoint), stream),
+        connector.connect(ControlConfig::server_name_for(endpoint), stream),
     )
     .await
     .map_err(|_| ConnectionError::HandshakeTimeout)?

@@ -106,7 +106,8 @@ async fn serve(networks: Arc<Networks>, socket: tokio::net::UdpSocket, mut respo
                     .collect(),
                 view.ownership(),
             );
-            responder.set_records(records.with_away(view.away_names()));
+            let records = records.with_away(view.away_names());
+            responder.set_records(records.with_away_short(&view.away_short_names()));
             answered = Some(view);
         }
         if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {

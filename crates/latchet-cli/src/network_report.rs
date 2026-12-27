@@ -165,6 +165,7 @@ pub(crate) fn inactive_text(inactive: &InactiveView) -> String {
         "suffix" => format!("names under {}", inactive.value),
         "route" => format!("route to {}", inactive.value),
         "ipv6" => String::from("IPv6 addresses"),
+        "more" => return format!("{} more", inactive.value),
         _ => inactive.value.clone(),
     };
     let why = match &inactive.owner {

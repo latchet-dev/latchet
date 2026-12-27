@@ -1259,6 +1259,33 @@ async fn a_changed_server_key_is_a_permanent_failure() {
     let _ = handle;
 }
 
+/// The lookup of a control server can go through the exit node of another
+/// network. A wrong answer must neither count as a new server key nor keep the
+/// node from the address that is known to work.
+#[tokio::test]
+async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
+    let behaviour = Arc::new(Behaviour::default());
+    let wrong = spawn_server_seeded(Arc::clone(&behaviour), &[9u8; 32]).await;
+    let right = spawn_server_seeded(Arc::clone(&behaviour), &[7u8; 32]).await;
+    let config = test_config(right);
+    let endpoint = config.endpoint.clone();
+    let params = ControlClient::new(config).transport_params();
+    let connect = |parts| connect_parts(&params, &endpoint, parts);
+    assert!(connect(vec![vec![wrong], vec![right]]).await.is_ok());
+    assert!(matches!(
+        connect(vec![vec![wrong]]).await,
+        Err(ConnectionError::ServerKeyChanged)
+    ));
+    // The right one only does not answer now.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = silent.local_addr().unwrap();
+    drop(silent);
+    assert!(matches!(
+        connect(vec![vec![wrong], vec![gone]]).await,
+        Err(ConnectionError::Io(_))
+    ));
+}
+
 #[tokio::test]
 async fn the_client_pins_the_announced_next_key() {
     // The server presents the key of seed 9; the node still pins the key of

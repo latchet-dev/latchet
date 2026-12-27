@@ -607,6 +607,15 @@ impl Records {
         self
     }
 
+    /// Adds the short names of the first network while it is not connected.
+    /// They exist, but have no address now.
+    pub fn with_away_short(mut self, names: &[&str]) -> Self {
+        for name in names.iter().filter_map(|name| mapping::normalize(name)) {
+            self.names.entry(name).or_insert(None);
+        }
+        self
+    }
+
     /// The custom names the records answer.
     pub fn custom_names(&self) -> &[NameEntry] {
         &self.custom

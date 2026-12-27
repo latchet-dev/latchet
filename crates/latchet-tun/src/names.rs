@@ -208,7 +208,8 @@ impl LocalNames {
                 .collect(),
             ownership,
         )
-        .with_away(view.away_names());
+        .with_away(view.away_names())
+        .with_away_short(&view.away_short_names());
         let records = if ip6 { records } else { records.without_v6() };
         let seen = read(&pinned, ip6, &records);
         (records, seen)
@@ -283,7 +284,7 @@ impl Default for Pace {
 
 impl Pace {
     /// Longest wait before the next update.
-    const LONGEST: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(5);
 
     /// Waits for a change that may be taken in now. The caller sees the latest
     /// state then, so changes in between cost nothing.

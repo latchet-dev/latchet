@@ -26,6 +26,8 @@ struct Saved {
     /// Whether the network had the suffix, and not only asked for it.
     held: bool,
     names: Vec<String>,
+    #[serde(default)]
+    nodes: Vec<String>,
     routes: Vec<Ipv4Cidr>,
     /// Whether it offered an exit node.
     #[serde(default)]
@@ -34,15 +36,22 @@ struct Saved {
 
 /// Writes what the network has.
 pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
-    let bytes = serde_json::to_vec(&Saved {
+    let mut saved = Saved {
         version: VERSION,
         network,
         suffix: claims.suffix.clone(),
         held: claims.held_suffix,
         names: claims.names.clone(),
+        nodes: claims.nodes.clone(),
         routes: claims.routes.clone(),
         exit: claims.exit,
-    })?;
+    };
+    let mut bytes = serde_json::to_vec(&saved)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        // The others take nothing of the network without them.
+        saved.nodes.clear();
+        bytes = serde_json::to_vec(&saved)?;
+    }
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("it is too large"));
     }
@@ -70,6 +79,7 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         suffix: saved.suffix,
         held_suffix: saved.held,
         names: saved.names,
+        nodes: saved.nodes,
         routes: saved.routes,
         exit: saved.exit,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),

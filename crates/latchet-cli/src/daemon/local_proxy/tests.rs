@@ -446,6 +446,7 @@ fn the_names_of_a_network_that_is_away_stay_private() {
             String::from("wiki.corp.example"),
             String::from("*.lab.example"),
         ],
+        nodes: vec![String::from("db")],
         routes: vec![Ipv4Cidr::parse("10.9.0.0/16").unwrap()],
         ..Claims::default()
     };
@@ -454,6 +455,8 @@ fn the_names_of_a_network_that_is_away_stay_private() {
         (NetworkId::from_bytes([2; 16]), "", Some(&second), None),
     ]);
     for host in [
+        "db",
+        "DB.",
         "db.alpha-fox",
         "wiki.corp.example",
         "a.lab.example",
@@ -461,10 +464,13 @@ fn the_names_of_a_network_that_is_away_stay_private() {
     ] {
         assert_eq!(private_network(&away, host), Some(0), "{host}");
     }
-    assert_eq!(private_network(&away, "www.example.net"), None);
+    for host in ["www.example.net", "nas"] {
+        assert_eq!(private_network(&away, host), None, "{host}");
+    }
     let names = PrivateNames::from_view(&away);
     assert!(names.suffixes.contains(&String::from("alpha-fox")));
     assert!(names.exact.contains(&String::from("wiki.corp.example")));
+    assert!(names.exact.contains(&String::from("db")));
     assert!(names.wildcards.contains(&String::from("lab.example")));
     assert!(names.cidrs.contains(&String::from("10.9.0.0/16")));
 }

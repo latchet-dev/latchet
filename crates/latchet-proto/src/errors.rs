@@ -637,13 +637,21 @@ pub struct ErrorObject {
 /// is repeated in every status until the server answers otherwise.
 const MAX_TEXT: usize = 4096;
 
+/// A control character, or one that reverses the order of what follows.
+fn is_unprintable(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn short_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let mut text = String::deserialize(deserializer)?;
     if text.len() > MAX_TEXT {
         let end = (0..=MAX_TEXT).rev().find(|end| text.is_char_boundary(*end));
         text.truncate(end.unwrap_or(0));
     }
-    Ok(text)
+    // It is printed to a terminal, which obeys control characters, also next
+    // to what is said about other networks.
+    Ok(text.replace(is_unprintable, " "))
 }
 
 impl ErrorObject {
@@ -701,6 +709,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "code": "io_error", "message": text }))
                 .expect("decode");
         assert_eq!(error.message, "é".repeat(MAX_TEXT / 2));
+
+        let sent = "{\"code\":\"node_limit\",\"message\":\"a\\u001b[2Jb\\n\\u009bc\\u202ed\"}";
+        let error: ErrorObject = serde_json::from_str(sent).unwrap();
+        assert_eq!(error.message, "a [2Jb  c d");
     }
 
     #[test]

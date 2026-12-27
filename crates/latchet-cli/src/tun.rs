@@ -818,8 +818,8 @@ pub enum RouteTool {
     Netsh,
 }
 
-/// Makes the installed routes equal to `desired`: removes the ones no longer
-/// wanted, then adds the missing ones.
+/// Makes the installed routes equal to `desired`: adds the missing ones, then
+/// removes the ones no longer wanted.
 ///
 /// A route that fails to install is logged and left out, so the next call
 /// tries it again.
@@ -839,15 +839,9 @@ fn sync_routes_with(
 ) {
     desired.sort_unstable_by_key(RoutePlan::cidr);
     desired.dedup();
-    installed.retain(|plan| {
-        if desired.contains(plan) {
-            return true;
-        }
-        if let Err(error) = plan.remove_with(tool, runner) {
-            warn!(route = %plan.cidr(), %error, "a route could not be removed");
-        }
-        false
-    });
+    let unwanted: Vec<RoutePlan> = installed
+        .extract_if(.., |plan| !desired.contains(plan))
+        .collect();
     for plan in desired {
         if installed.contains(&plan) {
             continue;
@@ -857,6 +851,28 @@ fn sync_routes_with(
             Err(error) => warn!(route = %plan.cidr(), %error, "a route could not be added"),
         }
     }
+    // Last: one of the new routes can take over a part of an old one, and what
+    // it carries must not leave another way in between.
+    for plan in unwanted {
+        if let Err(error) = plan.remove_with(tool, runner) {
+            warn!(route = %plan.cidr(), %error, "a route could not be removed");
+        }
+    }
+}
+
+/// The routes that keep traffic for the networks that are away on this
+/// machine. Each range comes in two halves: the address of a network that
+/// comes back brings a route for the whole range, and removing one of ours
+/// must not remove that one.
+pub fn away_ipv6_routes(view: &latchet_tun::networks::View, device: &str) -> Vec<RoutePlan> {
+    let halves = view.away_ipv6().into_iter().flat_map(|network| {
+        let mut upper = network.octets();
+        upper[6] = 0x80;
+        [network, Ipv6Addr::from(upper)]
+    });
+    halves
+        .filter_map(|half| RoutePlan::new_v6(half, OVERLAY_V6_PREFIX + 1, device).ok())
+        .collect()
 }
 
 /// Assigns an IPv6 overlay address to the TUN device without duplicate-address
@@ -2076,8 +2092,12 @@ impl TunBridge {
     /// make for a name. A catch-all (0.0.0.0/0) target is skipped on purpose:
     /// installing it would capture the control channel and the relay traffic
     /// too, so an exit route is used through the proxy instead.
-    pub fn update_routes(&self, targets: &[(Ipv4Addr, u8)]) -> Result<(), ErrorObject> {
-        let mut desired: Vec<RoutePlan> = Vec::new();
+    pub fn update_routes(
+        &self,
+        targets: &[(Ipv4Addr, u8)],
+        further: Vec<RoutePlan>,
+    ) -> Result<(), ErrorObject> {
+        let mut desired = further;
         for (address, prefix) in targets {
             if *prefix == 0 {
                 continue;
@@ -2438,7 +2458,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
     // bridge, because the kernel's own route for the device address is what ordinary traffic needs.
-    let _ = bridge.update_routes(&[]);
+    let _ = bridge.update_routes(&[], Vec::new());
     Ok(bridge)
 }
 
@@ -3844,8 +3864,8 @@ mod tests {
             [
                 "replace 10.235.0.2/32",
                 "replace 10.235.0.3/32",
-                "del 10.235.0.2/32",
-                "replace 10.235.0.4/32"
+                "replace 10.235.0.4/32",
+                "del 10.235.0.2/32"
             ]
         );
         let mut left: Vec<String> = installed.iter().map(RoutePlan::cidr).collect();
@@ -3965,8 +3985,8 @@ mod tests {
             [
                 "route -n add -inet -host 10.235.0.2 -interface utun5",
                 "route -n add -inet -host 10.235.0.3 -interface utun5",
-                "route -n delete -inet -host 10.235.0.2 -interface utun5",
                 "route -n add -inet -host 10.235.0.4 -interface utun5",
+                "route -n delete -inet -host 10.235.0.2 -interface utun5",
             ]
         );
     }

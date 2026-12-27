@@ -8,7 +8,7 @@
 //! has: nothing a later network's administrator or control plane sends can take
 //! a name or an address from it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use latchet_proto::ip::Ipv4Cidr;
@@ -37,6 +37,10 @@ pub struct Claims {
     pub held_suffix: bool,
     /// Its custom names and the host names of its routes, exact or `*.base`.
     pub names: Vec<String>,
+    /// The short names of its nodes, this device included. They are claimed
+    /// through the suffix and only tell a short name of the network that is
+    /// away from one of the local network.
+    pub nodes: Vec<String>,
     /// The address targets of its routes, without a catch-all.
     pub routes: Vec<Ipv4Cidr>,
     /// Whether it offers an exit node.
@@ -66,11 +70,19 @@ impl Claims {
             .collect();
         names.sort_unstable();
         names.dedup();
+        let own = std::iter::once(map.self_node.name.as_str());
+        let mut nodes: Vec<String> = own
+            .chain(map.named_peers().map(|peer| peer.name.as_str()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
         Self {
             control_host: control_host.to_owned(),
             suffix: map.network.suffix.clone(),
             held_suffix,
             names,
+            nodes,
             routes: ipv4_route_targets(routes)
                 .into_iter()
                 .filter(|(_, prefix)| *prefix != 0)
@@ -126,6 +138,10 @@ pub struct Ownership {
     suffixes: HashMap<String, usize>,
     exact: HashMap<String, usize>,
     wildcard: HashMap<String, usize>,
+    /// How many labels the names in `wildcard` have, one bit for each number.
+    /// A name has up to 127 parents, and only those of such a length are
+    /// looked up.
+    wildcard_labels: u128,
     /// Disjoint ranges between networks, sorted by first address.
     routes: Vec<(u32, u32, usize)>,
     overlay_v6: HashMap<[u8; 6], usize>,
@@ -140,7 +156,19 @@ fn parents(name: &str) -> impl Iterator<Item = &str> {
 }
 
 fn covers(suffix: &str, name: &str) -> bool {
-    name == suffix || parents(name).any(|parent| parent == suffix)
+    name.strip_suffix(suffix)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// A name read backwards: the names below one follow it in order.
+fn backwards(name: &str) -> String {
+    name.chars().rev().collect()
+}
+
+/// The bit of [Ownership::wildcard_labels] for a name: its number of dots.
+fn label_bit(name: &str) -> u128 {
+    let dots = name.bytes().filter(|byte| *byte == b'.').count();
+    1 << dots.min(127)
 }
 
 fn bounds(cidr: Ipv4Cidr) -> (u32, u32) {
@@ -246,8 +274,10 @@ impl Ownership {
     }
 
     fn take_names(&mut self, networks: &[Claims]) {
-        // For every name that has a claimed name below it, an owner of one.
-        let mut above: HashMap<String, usize> = HashMap::new();
+        // The names of the networks looked at, backwards. A server chooses
+        // names with many labels, so not every parent of each is kept.
+        let mut below: BTreeMap<String, usize> = BTreeMap::new();
+        let last = networks.len().saturating_sub(1);
         for (index, network) in networks.iter().enumerate() {
             let mut taken = Vec::new();
             for text in &network.names {
@@ -271,18 +301,16 @@ impl Ownership {
                     .suffix_owner(&name)
                     .or_else(|| wildcard.then(|| self.suffix_below(&name)).flatten())
                     .filter(|owner| *owner != index)
+                    .or_else(|| self.wildcard_above(&name))
                     .or_else(|| {
-                        parents(&name)
-                            .find_map(|parent| self.wildcard.get(parent))
-                            .copied()
-                    })
-                    .or_else(|| {
-                        if wildcard {
-                            self.wildcard.get(&name).or_else(|| above.get(&name))
-                        } else {
-                            self.exact.get(&name)
+                        if !wildcard {
+                            return self.exact.get(&name).copied();
                         }
-                        .copied()
+                        self.wildcard.get(&name).copied().or_else(|| {
+                            let base = backwards(&name) + ".";
+                            let (found, owner) = below.range(base.clone()..).next()?;
+                            found.starts_with(&base).then_some(*owner)
+                        })
                     });
                 match owner {
                     Some(owner) => self.refuse(index, Claim::Name(text.clone()), Some(owner)),
@@ -292,8 +320,11 @@ impl Ownership {
             // Added after the whole network was looked at: its own names may
             // overlap each other.
             for (name, wildcard) in taken {
-                for parent in parents(&name) {
-                    above.entry(parent.to_owned()).or_insert(index);
+                if index < last {
+                    below.entry(backwards(&name)).or_insert(index);
+                }
+                if wildcard {
+                    self.wildcard_labels |= label_bit(&name);
                 }
                 let names = if wildcard {
                     &mut self.wildcard
@@ -357,17 +388,17 @@ impl Ownership {
 
     /// The network that has the suffix of a full name in lower case.
     pub(crate) fn suffix_owner(&self, name: &str) -> Option<usize> {
-        std::iter::once(name)
-            .chain(parents(name))
-            .find_map(|part| self.suffixes.get(part))
-            .copied()
+        let mut suffixes = self.suffixes.iter();
+        suffixes
+            .find(|(suffix, _)| covers(suffix, name))
+            .map(|(_, owner)| *owner)
     }
 
     /// The owner of a suffix that a wildcard over `base` would reach into.
     fn suffix_below(&self, base: &str) -> Option<usize> {
         self.suffixes
             .iter()
-            .filter(|(suffix, _)| parents(suffix).any(|parent| parent == base))
+            .filter(|(suffix, _)| suffix.as_str() != base && covers(base, suffix))
             .map(|(_, owner)| *owner)
             .min()
     }
@@ -393,10 +424,17 @@ impl Ownership {
         if self.is_control_host(&name) {
             return None;
         }
-        self.exact.get(&name).copied().or_else(|| {
-            parents(&name)
-                .find_map(|parent| self.wildcard.get(parent))
-                .copied()
+        let exact = self.exact.get(&name).copied();
+        exact.or_else(|| self.wildcard_above(&name))
+    }
+
+    /// The owner of the closest wildcard over a name.
+    fn wildcard_above(&self, name: &str) -> Option<usize> {
+        let mut labels = name.bytes().filter(|byte| *byte == b'.').count();
+        parents(name).find_map(|parent| {
+            labels -= 1;
+            let some = self.wildcard_labels >> labels.min(127) & 1 == 1;
+            some.then(|| self.wildcard.get(parent)).flatten().copied()
         })
     }
 
@@ -482,6 +520,7 @@ mod tests {
             suffix: suffix.to_owned(),
             held_suffix: false,
             names: names.iter().map(|name| (*name).to_owned()).collect(),
+            nodes: Vec::new(),
             routes: routes
                 .iter()
                 .map(|text| Ipv4Cidr::parse(text).unwrap())
@@ -651,6 +690,34 @@ mod tests {
 
     /// The system would send the lookup of the control server here too, and
     /// the network could not connect any more.
+    /// A server chooses how many labels its names have.
+    #[test]
+    fn names_with_many_labels_cost_no_more_than_their_length() {
+        let deep = |tag: &str, count: usize| -> Vec<String> {
+            (0..count)
+                .map(|n| format!("{}{tag}{n:05}.example", "a.".repeat(110)))
+                .collect()
+        };
+        let (first, mut second) = (deep("x", 16_000), deep("y", 16_000));
+        second.push(format!("*.{}", &first[7][20..]));
+        second.push(String::from("*.free.example"));
+        fn names(names: &[String]) -> Vec<&str> {
+            names.iter().map(String::as_str).collect()
+        }
+        let started = std::time::Instant::now();
+        let table = Ownership::resolve(&[
+            network("alpha-fox", &names(&first), &[]),
+            network("beta-owl", &names(&second), &[]),
+        ]);
+        // With every parent of every name kept this took over 400 MB.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(table.network_of_name(&first[9]), Some(0));
+        assert_eq!(table.network_of_name(&second[9]), Some(1));
+        assert_eq!(table.network_of_name("db.free.example"), Some(1));
+        assert_eq!(table.refused().len(), 1);
+        assert_eq!(table.refused()[0].owner, Some(0));
+    }
+
     #[test]
     fn a_later_network_gets_no_name_above_an_earlier_control_plane() {
         let above = ["*.example", "alpha-fox.example", "*.alpha-fox.example"];
@@ -797,6 +864,7 @@ mod tests {
                     })
                     .collect();
                 networks.push(Claims {
+                    nodes: Vec::new(),
                     control_host,
                     suffix,
                     held_suffix: false,

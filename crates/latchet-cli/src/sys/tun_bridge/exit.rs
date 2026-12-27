@@ -53,7 +53,7 @@ use tracing::{info, warn};
 
 use crate::sys::host_net::{parse_netstat_routes, BsdRoute};
 use crate::tun::{CommandOutput, CommandRunner, RouteTool};
-use latchet_tun::networks::View;
+use latchet_tun::networks::{Networks, View};
 
 /// The routing table that holds the default route into the TUN device.
 pub const EXIT_TABLE: u32 = super::EXIT_MARK;
@@ -253,6 +253,15 @@ impl ExitNode {
         self.rules.set(active, runner);
         let away = (held && self.rules.installed()).then(|| String::from(AWAY));
         self.report(wanted, self.rules.problem.clone().or(away));
+    }
+
+    /// Tells the networks whether the exit node really carries the traffic.
+    /// While it does not, the routes of the others to public addresses stay in
+    /// use, or that traffic would leave outside of every network.
+    pub fn tell(&self, networks: &Networks) {
+        if self.switch.wanted() {
+            networks.set_exit_on(self.rules.installed());
+        }
     }
 
     /// Restores the machine's own routing when the bridge stops.

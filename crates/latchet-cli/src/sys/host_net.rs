@@ -64,11 +64,19 @@ pub fn gather(
     } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
-    for host in control_hosts {
-        let found = resolve_ipv4(host);
-        facts.control.extend(&found);
-        facts.control_of.insert(host.clone(), found);
-    }
+    // All at once: a name server that does not answer for one network must not
+    // add to the wait of the others.
+    std::thread::scope(|scope| {
+        let lookups: Vec<_> = control_hosts
+            .iter()
+            .map(|host| (host, scope.spawn(move || resolve_ipv4(host))))
+            .collect();
+        for (host, lookup) in lookups {
+            let found = lookup.join().unwrap_or_default();
+            facts.control.extend(&found);
+            facts.control_of.insert(host.clone(), found);
+        }
+    });
     facts.fake_ip = match probe {
         FakeIp::Probe => fake_ip_probe().flatten(),
         FakeIp::Remembered(probe) => probe.answer(

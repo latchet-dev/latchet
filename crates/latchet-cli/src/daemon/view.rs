@@ -48,7 +48,7 @@ pub struct NetworkStateView {
 /// network or the device itself has it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InactiveView {
-    /// suffix, name, route or ipv6.
+    /// suffix, name, route or ipv6, or more for the number of those left out.
     pub kind: String,
     /// The suffix, name or range.
     pub value: String,

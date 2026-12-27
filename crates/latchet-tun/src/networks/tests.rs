@@ -121,9 +121,10 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
             "*.apps.example".to_owned(),
             "*.wide.example".to_owned(),
         ],
+        nodes: vec!["db".to_owned()],
         routes: vec![cidr("10.9.0.0/16")],
         exit: false,
-        overlay_v6: None,
+        overlay_v6: Some([0xfd, 1, 2, 3, 4, 5]),
     }));
     let second = fixture(2, "office.example", None);
     let view = view(&[(&first, false), (&second, true)], None);
@@ -177,4 +178,80 @@ async fn a_new_decision_is_in_force_only_when_it_is_put_there() {
     assert_eq!(networks.view().first(), Some(id));
     networks.put_in_force(&next);
     assert_eq!(networks.view().first(), None);
+}
+
+/// Its short names exist without an address, so nobody else is asked for them.
+#[test]
+fn short_names_of_a_first_network_that_is_away_are_not_asked_elsewhere() {
+    use crate::dns::{Records, Responder, TYPE_A};
+
+    let mut first = fixture(1, "home.example", None);
+    let had = view(&[(&first, true)], None).entries[0].claims();
+    assert!(had
+        .nodes
+        .contains(&first.map.peers[0].name.as_str().to_owned()));
+    first.member.saved = Some(Arc::new(Claims {
+        held_suffix: true,
+        nodes: vec!["db".to_owned(), "localhost".to_owned()],
+        names: vec![
+            "api.home.example".to_owned(),
+            "wiki.corp.example".to_owned(),
+        ],
+        ..had
+    }));
+    let second = fixture(2, "office.example", None);
+    let away = view(&[(&first, false), (&second, true)], None);
+    assert_eq!(away.away_short_names(), ["db", "api"]);
+    assert_eq!(away.away_ipv6().len(), 1);
+    let here = view(&[(&first, true), (&second, true)], None);
+    assert!(here.away_short_names().is_empty() && here.away_ipv6().is_empty());
+    // Only the first network has short names.
+    let later = view(&[(&second, true), (&first, false)], None);
+    assert!(later.away_short_names().is_empty());
+
+    let records = Records::join(Vec::new(), away.ownership())
+        .with_away(away.away_names())
+        .with_away_short(&away.away_short_names());
+    let mut responder = Responder::for_block(crate::dns::block_fixture().0, 8, 1000);
+    responder.set_records(records);
+    let code = |name: &str| {
+        let answer = responder.answer(&crate::dns::tests::query(1, name, TYPE_A), 0);
+        answer.unwrap()[3] & 0x0f
+    };
+    assert_eq!((code("db"), code("api")), (0, 0));
+    assert!(responder.owns("db") && !responder.owns("nas"));
+    // Another machine of the local network is still found.
+    assert_eq!(code("nas"), 5);
+}
+
+/// The switch alone carries nothing: a network that offers no exit node must
+/// not leave the public addresses of the others without a way.
+#[test]
+fn an_exit_node_that_is_not_offered_takes_no_routes() {
+    let mut second = fixture(2, "office.example", None);
+    let route = |name: &str, target: &str| RouteOut {
+        name: name.to_owned(),
+        via: second.map.peers[0].key,
+        targets: vec![latchet_proto::routes::RouteTarget::parse(target).unwrap()],
+        ports: latchet_proto::policy::AllowList::canonicalise(Vec::new()),
+        standby: Vec::new(),
+    };
+    let (public, exit) = (route("shop", "203.0.113.0/24"), route("exit", "0.0.0.0/0"));
+    second.map.self_node.routes_out = Some(vec![public]);
+    let mut first = fixture(1, "home.example", None);
+    let targets = |first: &Fixture| {
+        let networks = [(first, true), (&second, true)];
+        let entries = networks
+            .iter()
+            .map(|(network, _)| Entry {
+                member: network.member.clone(),
+                held_suffix: false,
+                map: Some(Arc::new(network.map.clone())),
+            })
+            .collect();
+        View::new(entries, None, true).targets().len()
+    };
+    assert_eq!(targets(&first), 1);
+    first.map.self_node.routes_out = Some(vec![exit]);
+    assert_eq!(targets(&first), 0);
 }

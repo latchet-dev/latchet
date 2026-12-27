@@ -223,6 +223,19 @@ impl MappingTable {
         }
     }
 
+    /// Has the table begin somewhere in its range, not at the first address.
+    ///
+    /// Nothing is kept of it across a restart. An application that kept an
+    /// address would otherwise likely meet the name of another network there.
+    pub fn begin_anywhere(&self) {
+        use ring::rand::SecureRandom;
+        let mut random = [0; 4];
+        if ring::rand::SystemRandom::new().fill(&mut random).is_ok() {
+            let offset = u32::from_ne_bytes(random) % (usable_addresses(self.range) as u32).max(1);
+            self.lock().cursor = u32::from(self.range.network()).saturating_add(1 + offset);
+        }
+    }
+
     /// The address range mapped names come from.
     pub fn range(&self) -> Ipv4Cidr {
         self.range
@@ -480,6 +493,21 @@ fn usable_addresses(range: Ipv4Cidr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An application may keep an address longer than this table lives.
+    #[test]
+    fn a_new_table_does_not_give_out_the_addresses_of_the_last_one_again() {
+        let first = || {
+            let table = MappingTable::new(HOST_MAPPING_CIDR, 8, 60_000);
+            table.begin_anywhere();
+            table.bind("db.example", 0).unwrap()
+        };
+        let found: std::collections::HashSet<_> = (0..20).map(|_| first()).collect();
+        assert!(found.len() > 10);
+        assert!(found
+            .iter()
+            .all(|address| HOST_MAPPING_CIDR.contains(*address)));
+    }
 
     const NAME: &str = "db.corp.internal";
 

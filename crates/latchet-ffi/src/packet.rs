@@ -1308,6 +1308,7 @@ fn start_interface(
         .responder()
         .ok_or_else(|| FfiError::internal("The packet stack did not create its DNS responder."))?;
     let mapping = lock_responder(&resolver).mapping().clone();
+    mapping.begin_anywhere();
     let runtime = runtime()?;
     let _runtime = runtime.enter();
     let names = Names {

@@ -194,8 +194,10 @@ impl Networks {
     /// Says whether an exit node carries this machine's traffic. While one
     /// does, no other network gets a route to public addresses.
     pub fn set_exit_on(&self, on: bool) {
-        self.write().exit_on = on;
-        self.changed();
+        let before = std::mem::replace(&mut self.write().exit_on, on);
+        if before != on {
+            self.changed();
+        }
     }
 
     /// Stops using the IPv6 addresses of one network for this run. The other
@@ -418,10 +420,14 @@ impl View {
                 .unwrap_or(usize::MAX),
             None => 0,
         };
+        // When the network offers no exit node, nothing carries the public
+        // addresses the others would have to leave to it. One that is gone is
+        // something else: the choice stands until the user makes another one.
+        let used = exit_on && claims.get(exit).is_none_or(|claims| claims.exit);
         Self {
             exit,
             entries,
-            ownership: Ownership::resolve_with_exit(&claims, exit_on.then_some(exit)),
+            ownership: Ownership::resolve_with_exit(&claims, used.then_some(exit)),
         }
     }
 
@@ -548,6 +554,48 @@ impl View {
             .enumerate()
             .filter(|(_, entry)| entry.map.is_none())
             .filter_map(|(index, entry)| Some((index, entry.member.saved.as_deref()?)))
+    }
+
+    /// Whether anything is known of a network: its map, or what it had before
+    /// it went away. That is enough to keep its traffic on this device.
+    pub fn is_known(&self) -> bool {
+        self.is_ready() || self.away().next().is_some()
+    }
+
+    /// The short names of the first network while that one is away.
+    pub fn away_short_names(&self) -> Vec<&str> {
+        let Some((0, claims)) = self.away().next() else {
+            return Vec::new();
+        };
+        if !self.ownership.holds_suffix(0) {
+            return Vec::new();
+        }
+        let of_suffix = |name: &'_ String| {
+            let (short, suffix) = name.split_once('.')?;
+            (short != "*" && suffix.eq_ignore_ascii_case(&claims.suffix)).then_some(short.len())
+        };
+        let custom = claims.names.iter();
+        let custom = custom.filter_map(|name| Some(&name[..of_suffix(name)?]));
+        let nodes = claims.nodes.iter().map(String::as_str);
+        nodes
+            .chain(custom)
+            .filter(|name| *name != "localhost")
+            .collect()
+    }
+
+    /// The IPv6 ranges in force of the networks that are away.
+    pub fn away_ipv6(&self) -> Vec<Ipv6Addr> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| entry.map.is_none() && self.ownership.holds_ipv6(*index))
+            .map(|(_, entry)| {
+                let mut octets = [0; 16];
+                octets[..6]
+                    .copy_from_slice(&latchet_proto::names::network_prefix(&entry.member.id));
+                Ipv6Addr::from(octets)
+            })
+            .collect()
     }
 
     /// Whether at least one network has sent a map.

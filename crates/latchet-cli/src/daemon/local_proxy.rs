@@ -175,6 +175,8 @@ impl PrivateNames {
                     .map(ToString::to_string),
             );
         }
+        let short = view.away_short_names().into_iter();
+        all.exact.extend(short.map(str::to_ascii_lowercase));
         all.sort();
         all
     }
@@ -277,7 +279,12 @@ pub fn private_network(view: &View, host: &str) -> Option<usize> {
     if let Some(away) = owner.filter(|owner| view.maps().all(|(index, _)| index != *owner)) {
         return Some(away);
     }
-    let short = !host.trim_end_matches('.').contains('.');
+    let bare = host.trim_end_matches('.');
+    let short = !bare.contains('.');
+    let is_it = |name: &&str| name.eq_ignore_ascii_case(bare);
+    if short && view.away_short_names().iter().any(is_it) {
+        return Some(0);
+    }
     view.maps()
         .filter(|(network, _)| owner == Some(*network) || (short && *network == 0))
         .find(|(_, map)| is_private(map, host))

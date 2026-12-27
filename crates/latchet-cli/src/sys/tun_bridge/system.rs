@@ -138,6 +138,7 @@ struct RouteState {
     device: String,
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
+    networks: Arc<Networks>,
 }
 
 impl RouteState {
@@ -149,19 +150,23 @@ impl RouteState {
             latchet_core::routes::set_own_ipv6(own);
         }
         let allowed = self.guard.allow_routes(view);
-        let desired: Vec<RoutePlan> = allowed
+        let mut desired: Vec<RoutePlan> = allowed
             .into_iter()
             .filter_map(|(address, prefix)| {
                 RoutePlan::new(address, prefix, self.device.clone()).ok()
             })
             .filter(|plan| !self.routes.contains(plan))
             .collect();
+        if self.names.has_ipv6() {
+            desired.extend(tun::away_ipv6_routes(view, &self.device));
+        }
         tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
         self.exit
             .apply(view, |host| guard.knows_control(host), self.runner.as_ref());
+        self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
         self.guard.set_active(self.names.active());
         self.guard.recheck();
@@ -171,6 +176,7 @@ impl RouteState {
         let guard = &self.guard;
         self.exit
             .check(view, |host| guard.knows_control(host), self.runner.as_ref());
+        self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
 
@@ -413,10 +419,11 @@ pub async fn start_system(
     if let Err(error) = hosts.write(&[]) {
         warn!(%error, "the managed hosts block could not be written");
     }
+    lock_responder(&responder).mapping().begin_anywhere();
     let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
     names.adopt(&view);
-    let initial = if view.is_ready() {
+    let initial = if view.is_known() {
         let (records, set) = tun_names::apply(&names, &view);
         names.switch(&networks, &view, &responder, records);
         set
@@ -513,10 +520,11 @@ pub async fn start_system(
         device: device_name.clone(),
         guard: Arc::clone(&guard),
         names: Arc::clone(&names),
+        networks: Arc::clone(&networks),
     };
     // The route targets are routed before the bridge counts as started.
     let now = networks.refresh();
-    if now.is_ready() {
+    if now.is_known() {
         apply_names(&networks, &now, &responder, &names, &name_sync);
         route_state.apply_view(&now);
     }
@@ -1357,6 +1365,7 @@ mod tests {
                 device: String::from("latchet0"),
                 guard,
                 names,
+                networks: Networks::new(Vec::new(), None),
             },
             record,
         )

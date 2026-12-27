@@ -257,7 +257,7 @@ impl PinnedNames {
             if let Some(word) = words.iter().position(|word| *word != 0) {
                 let index =
                     (part * SAVED_WORDS + word) * WORD_BITS + words[word].trailing_zeros() as usize;
-                let _ = writeln!(out, "T {index} {}", retired_name(words));
+                let _ = writeln!(out, "T {index} {}", retired_name(part, words));
             }
         }
         out.into_bytes()
@@ -658,16 +658,18 @@ impl PinnedNames {
     }
 }
 
-/// The name that stands for retired slots in a saved table: their bits. Its
-/// middle label is longer than one of a real name can be.
-fn retired_name(words: &[u64]) -> String {
+/// The name that stands for retired slots in a saved table: which part of the
+/// table, so that no name comes twice, and their bits. The middle label is
+/// longer than one of a real name can be.
+fn retired_name(part: usize, words: &[u64]) -> String {
     let bits: String = words.iter().map(|word| format!("{word:016x}")).collect();
-    format!("retired.{bits}.invalid")
+    format!("retired-{part}.{bits}.invalid")
 }
 
 /// The bits in a name [retired_name] made.
 fn retired_words(name: &str) -> Option<Vec<u64>> {
-    let bits = name.strip_prefix("retired.")?.strip_suffix(".invalid")?;
+    let (_, bits) = name.strip_prefix("retired-")?.split_once('.')?;
+    let bits = bits.strip_suffix(".invalid")?;
     (bits.len() == SAVED_WORDS * 16).then_some(())?;
     let words = (0..SAVED_WORDS).map(|word| bits.get(word * 16..(word + 1) * 16));
     words

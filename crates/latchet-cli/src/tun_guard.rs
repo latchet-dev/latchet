@@ -418,6 +418,12 @@ impl TunGuard {
     ///
     /// The host is read again only when one of these changed.
     pub fn allow_routes(&self, view: &View) -> Vec<(Ipv4Addr, u8)> {
+        self.routes_for(view, false)
+    }
+
+    /// [allow_routes](Self::allow_routes), with the host read again when
+    /// `reread` is set: it may be on another local network by now.
+    fn routes_for(&self, view: &View, reread: bool) -> Vec<(Ipv4Addr, u8)> {
         let inputs = self.target_inputs(view);
         let unchecked = || {
             let networks = inputs.1.iter().enumerate();
@@ -431,12 +437,13 @@ impl TunGuard {
         if !self.facts_available {
             return unchecked();
         }
-        if let Ok(cache) = self.targets.lock() {
-            if let Some((seen, allowed)) = cache.as_ref() {
-                if *seen == inputs {
-                    return allowed.clone();
-                }
-            }
+        let known = match self.targets.lock() {
+            Ok(cache) => cache.clone().filter(|(seen, _)| *seen == inputs),
+            Err(_) => None,
+        };
+        let known = known.map(|(_, allowed)| allowed);
+        if let Some(known) = known.as_ref().filter(|_| !reread) {
+            return known.clone();
         }
         // The route targets are checked against the host's routes and
         // addresses only; the fake-ip answer plays no part, and its lookup
@@ -447,7 +454,7 @@ impl TunGuard {
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
-            return unchecked();
+            return known.unwrap_or_else(unchecked);
         };
         let own = self.device_name();
         let mut allowed = Vec::new();
@@ -477,8 +484,10 @@ impl TunGuard {
             allowed.extend(leave_out(kept, &servers.others));
             skipped.extend(conflicts);
         }
-        for conflict in &skipped {
-            warn!(conflict = %conflict.text(), "a route target was skipped because it conflicts with the host");
+        if known.as_ref() != Some(&allowed) {
+            for conflict in &skipped {
+                warn!(conflict = %conflict.text(), "a route target was skipped because it conflicts with the host");
+            }
         }
         if let Ok(mut checks) = self.checks.lock() {
             checks.skipped_routes = skipped;
@@ -570,26 +579,16 @@ impl TunGuard {
             .collect()
     }
 
-    /// Puts what a lookup found in front of what is known. A name server may
-    /// hand out other addresses each time, and the open connection still uses
-    /// an earlier one; a lookup that found nothing changes nothing.
+    /// Adds what a lookup found to what is known. A name server may hand out
+    /// other addresses each time, and the open connection still uses an earlier
+    /// one; a lookup that found nothing changes nothing.
     fn learn_control(&self, found: ControlAddresses) {
         let Ok(mut control) = self.control.lock() else {
             return;
         };
         for (host, found) in found {
-            let known = control.entry(host.clone()).or_default();
-            let mut next = found;
-            next.extend(known.iter());
-            let mut seen = Vec::new();
-            next.retain(|address| {
-                let new = !seen.contains(address);
-                seen.push(*address);
-                new
-            });
-            next.truncate(MAX_CONTROL);
-            *known = next;
-            latchet_core::egress::remember_control(&host, known.clone());
+            latchet_core::egress::remember_control(&host, &found);
+            latchet_core::egress::add_control(control.entry(host).or_default(), found);
         }
     }
 
@@ -616,7 +615,7 @@ impl TunGuard {
                     _ = tokio::time::sleep(MONITOR_PERIOD) => {}
                 }
                 let view = networks.view();
-                if !view.is_ready() {
+                if !view.is_known() {
                     continue;
                 }
                 let inputs = Arc::new(guard.round_inputs(&view));
@@ -643,8 +642,9 @@ impl TunGuard {
                 } = round;
                 let before = guard.allow_routes(&view);
                 guard.learn_control(control);
-                // A route that was allowed may hold a server found just now.
-                if guard.allow_routes(&view) != before {
+                // A route that was allowed may hold a server found just now, or
+                // clash with a local network the host has joined since.
+                if guard.routes_for(&view, true) != before {
                     networks.changed();
                 }
                 if egress.state == EgressState::Error {
@@ -725,10 +725,6 @@ fn block_claims(view: &View) -> (Vec<Ipv4Addr>, Vec<(Ipv4Addr, u8)>) {
 
 /// The addresses of each control server, by host name.
 type ControlAddresses = std::collections::HashMap<String, Vec<Ipv4Addr>>;
-
-/// Most addresses of a control server kept in mind. Each may split the routes
-/// of the other networks.
-const MAX_CONTROL: usize = 8;
 
 /// How long a conflict or leak must persist before it counts: a route that is
 /// being replaced or a lookup that raced with a link change shows up once and
@@ -1124,12 +1120,12 @@ mod tests {
         assert_eq!(guard.control_of(&hosts), [known]);
         let other = Ipv4Addr::new(203, 0, 113, 8);
         learn("a.example", &[other, other]);
-        assert_eq!(guard.control_of(&hosts), [other, known]);
+        assert_eq!(guard.control_of(&hosts), [known, other]);
         // Many addresses of one server push out none of another.
         let many: Vec<Ipv4Addr> = (0..64).map(|last| [198, 51, 100, last].into()).collect();
         learn("b.example", &many);
-        assert_eq!(guard.control_of(&hosts)[..3], [other, many[0], known]);
-        assert_eq!(guard.control_of(&hosts[..1]), [other, known]);
+        assert_eq!(guard.control_of(&hosts)[..3], [known, many[0], other]);
+        assert_eq!(guard.control_of(&hosts[..1]), [known, other]);
     }
 
     /// A device that could not be given its IPv6 address is not checked for

@@ -120,6 +120,10 @@ pub(super) struct Found {
     pub(super) exit_on: bool,
 }
 
+/// Most things of one network a status names as not working here. A server can
+/// ask for thousands, and one answer has a largest size.
+const MAX_INACTIVE: usize = 100;
+
 impl Found {
     /// Reads them, or none when the device is in at most one network.
     ///
@@ -145,6 +149,14 @@ impl Found {
         });
         let root = StateLocation::directory(state_dir.to_path_buf());
         let first = latchet_core::state::load(&root)?;
+        // An older release does not know the list, and the device may have
+        // joined a network of it once more. The new membership counts. Off the
+        // list, the earlier one is what a join that was cut short leaves: it is
+        // not used, and the next logout ends it on the server as well.
+        if let Some(saved) = &first {
+            list.networks
+                .retain(|further| further.id != saved.network.id);
+        }
         let exit_left = match list.exit {
             Some(id) => !list.networks.iter().any(|further| further.id == id),
             None => first.is_none(),
@@ -179,18 +191,6 @@ impl Found {
             return Ok(None);
         }
         let mut places = Vec::new();
-        // An older release does not know the list, and the device may have
-        // joined the same network once more with it.
-        if let Some(twice) = first
-            .as_ref()
-            .and_then(|saved| list.networks.iter().find(|n| n.id == saved.network.id))
-        {
-            tracing::warn!(
-                dir = %twice.path(state_dir).display(),
-                "this device joined one network twice; the second entry is not used"
-            );
-        }
-        let root_id = first.as_ref().map(|saved| saved.network.id);
         if let Some(saved) = first {
             places.push(Place {
                 id: saved.network.id,
@@ -198,9 +198,7 @@ impl Found {
                 root: true,
             });
         }
-        let further = list.networks.iter();
-        let further = further.filter(|further| Some(further.id) != root_id);
-        places.extend(further.map(|further| Place {
+        places.extend(list.networks.iter().map(|further| Place {
             id: further.id,
             path: further.path(state_dir),
             root: false,
@@ -829,7 +827,8 @@ impl Host {
             Ok(()) => true,
             Err(error) => error.code == ErrorCode::NotFound,
         };
-        if left && !self.inner.single {
+        // What an ephemeral node finds in the directory is not its own.
+        if left && self.inner.machine.persist {
             log_out_of_cut_short(&self.inner.machine.state_dir).await?;
         }
         told
@@ -1252,11 +1251,11 @@ impl Host {
             let place = places.iter().find(|place| place.id == *id)?;
             Some(self.label(place))
         };
-        Ok(view
-            .ownership()
-            .refused()
-            .iter()
-            .filter(|refused| ids.get(refused.network).copied() == wanted)
+        let refused = view.ownership().refused().iter();
+        let mut refused = refused.filter(|refused| ids.get(refused.network).copied() == wanted);
+        let mut inactive: Vec<InactiveView> = refused
+            .by_ref()
+            .take(MAX_INACTIVE)
             .map(|refused| {
                 let (kind, value) = match &refused.claim {
                     Claim::Suffix(suffix) => ("suffix", suffix.clone()),
@@ -1274,7 +1273,17 @@ impl Host {
                     }),
                 }
             })
-            .collect())
+            .collect();
+        let more = refused.count();
+        if more > 0 {
+            inactive.push(InactiveView {
+                kind: String::from("more"),
+                value: more.to_string(),
+                owner: None,
+                reason: None,
+            });
+        }
+        Ok(inactive)
     }
 
     async fn exit_node_view(&self) -> ExitNodeView {
@@ -1353,10 +1362,16 @@ impl Host {
             .find(|place| Some(place.id) == id)
             .filter(|place| !place.root)
             .map(|place| place.id);
+        let mut before = None;
         if !self.inner.single {
             let mut list = Joined::load(&machine.state_dir)?;
             if list.exit != through {
+                before = Some(list.clone());
                 list.exit = through;
+            }
+            // Written in the order in which a crash in between leaves one of
+            // the two exit nodes on, never none.
+            if through.is_some() && before.is_some() {
                 list.save(&machine.state_dir)?;
             }
         }
@@ -1365,11 +1380,22 @@ impl Host {
         self.inner.networks.set_exit_on(true);
         let on = machine.set_exit_node(true, through.is_some()).await;
         self.follow_exit();
+        if let Some(mut list) = before {
+            if through.is_none() && on.is_ok() {
+                list.exit = None;
+                list.save(&machine.state_dir)?;
+            } else if through.is_some() && on.is_err() {
+                list.save(&machine.state_dir)?;
+            }
+        }
         on
     }
 
     fn follow_exit(&self) {
-        let on = self.inner.machine.exit.wanted();
+        let exit = &self.inner.machine.exit;
+        let outcome = exit.outcome();
+        // Once the bridge acted on the switch, its result counts.
+        let on = exit.wanted() && (!outcome.wanted || outcome.installed);
         self.inner.networks.set_exit_on(on);
     }
 
@@ -1598,6 +1624,37 @@ mod tests {
 
         Joined::forget_exit(&root).unwrap();
         assert!(!Found::load(&root).unwrap().unwrap().exit_on);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An older release may have joined a network of the list once more.
+    #[test]
+    fn a_network_that_was_joined_again_is_left_as_a_whole() {
+        let root = std::env::temp_dir().join(format!("latchet-again-{}", std::process::id()));
+        let mut list = Joined::default();
+        for number in [2u8, 3] {
+            let further = Further {
+                id: NetworkId::from_bytes([number; 16]),
+                dir: number.to_string(),
+            };
+            std::fs::create_dir_all(further.path(&root)).unwrap();
+            std::fs::write(further.path(&root).join(naming::STATE_FILE), "{}").unwrap();
+            list.networks.push(further);
+        }
+        list.save(&root).unwrap();
+        let state = json!({
+            "version": latchet_core::state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "https://control.example",
+        });
+        std::fs::write(root.join(naming::STATE_FILE), state.to_string()).unwrap();
+        let found = Found::load(&root).unwrap().unwrap();
+        assert_eq!(found.places.len(), 2);
+        assert_eq!(Joined::load(&root).unwrap().networks.len(), 1);
+        assert_eq!(cut_short(&root).unwrap(), [root.join("networks/2")]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
