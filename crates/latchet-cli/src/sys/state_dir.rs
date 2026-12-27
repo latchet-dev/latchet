@@ -139,6 +139,38 @@ pub fn system_login_permission_hint() -> String {
     }
 }
 
+/// Actionable hint when `latchet doctor --report <path>` cannot access the
+/// system daemon socket. Suggests streaming the report to stdout under `sudo`
+/// so the caller's own shell creates the file with the caller's ownership.
+pub fn system_doctor_report_permission_hint(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        format!(
+            "Run: {} doctor --report - > {}",
+            sudo_latchet(),
+            shell_path(&path.display().to_string()),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        String::from(system_permission_hint())
+    }
+}
+
+#[cfg(unix)]
+fn shell_path(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')
+        });
+    if plain {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// Command that starts the installed system daemon on this machine.
 pub fn system_start_command() -> String {
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1309,5 +1341,27 @@ mod tests {
             },
         );
         assert!(others.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_doctor_report_permission_hint_suggests_stdout_redirect() {
+        let default_hint =
+            system_doctor_report_permission_hint(Path::new("latchet-doctor-report.json"));
+        assert_eq!(
+            default_hint,
+            format!(
+                "Run: {} doctor --report - > latchet-doctor-report.json",
+                sudo_latchet()
+            )
+        );
+        let spaced = system_doctor_report_permission_hint(Path::new("/tmp/my report.json"));
+        assert_eq!(
+            spaced,
+            format!(
+                "Run: {} doctor --report - > '/tmp/my report.json'",
+                sudo_latchet()
+            )
+        );
     }
 }
