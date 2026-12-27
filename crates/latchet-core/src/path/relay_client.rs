@@ -697,53 +697,45 @@ async fn udp_authenticate(
             continue;
         }
         let mut link = Link::udp(config.udp.clone(), addr);
-        let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let hello = RelayMessage::Hello(Hello {
-            nonce: hello_nonce,
-            node: credentials.local_id,
-        });
-        if link.send(&hello).await.is_err() {
-            continue;
-        }
-        let sent_at = Instant::now();
-        let deadline = sent_at + config.fallback.udp_handshake_timeout;
-        let Some(challenge) = wait_udp_challenge(config, deadline, deferred, hello_nonce).await
-        else {
-            debug!(relay = %config.id, %addr, "UDP HELLO went unanswered");
-            continue;
+        let outcome = {
+            let mut channel = HandshakeChannel::Udp {
+                link: &mut link,
+                actions: &mut config.actions,
+                deferred,
+            };
+            run_handshake_exchange(
+                &mut channel,
+                credentials,
+                &config.shutdown,
+                config.fallback.udp_handshake_timeout,
+                config.fallback.udp_handshake_timeout * 2,
+            )
+            .await
         };
-        let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let (auth, grant) = match build_auth(credentials, &challenge, auth_nonce) {
-            AuthBuild::Ready(message, grant) => (*message, grant),
-            AuthBuild::NoTicket => {
+        match outcome {
+            HandshakeOutcome::Authenticated {
+                auth_ok,
+                grant,
+                rtt,
+            } => return Ok(build_session(auth_ok, grant, link, rtt)),
+            HandshakeOutcome::ChallengeTimedOut => {
+                debug!(relay = %config.id, %addr, "UDP HELLO went unanswered");
+                continue;
+            }
+            HandshakeOutcome::NoAnswer => continue,
+            HandshakeOutcome::NoNonce => return Err(AuthFailure::Retry),
+            HandshakeOutcome::NoTicket => {
                 debug!(relay = %config.id, "no relay ticket yet");
                 return Err(AuthFailure::Retry);
             }
-            AuthBuild::BadTicket => {
+            HandshakeOutcome::BadTicket => {
                 debug!(relay = %config.id, "the relay ticket is not usable");
                 return Err(AuthFailure::Retry);
             }
-        };
-        if link.send(&auth).await.is_err() {
-            continue;
-        }
-        let rtt = sent_at.elapsed();
-        match wait_udp_auth(config, deferred, credentials, auth_nonce).await {
-            Some(Ok(auth_ok)) => {
-                return Ok(Session {
-                    grant,
-                    link,
-                    keepalive: keepalive_of(&auth_ok),
-                    observed: auth_ok.observed_addr,
-                    rtt: Some(rtt),
-                    replies: PendingReplies::default(),
-                })
-            }
-            Some(Err(code)) => {
+            HandshakeOutcome::Refused(code) => {
                 debug!(relay = %config.id, code = %code.name(), "the relay refused authentication");
                 return Err(AuthFailure::Retry);
             }
-            None => continue,
         }
     }
     Err(AuthFailure::Unanswered)
@@ -836,54 +828,47 @@ async fn tcp_authenticate(
 /// link. Returns `Ok(None)` when this link did not answer and the caller may
 /// try another address.
 async fn authenticate_tcp_link(
-    config: &mut ClientConfig,
+    config: &ClientConfig,
     credentials: &Credentials,
     mut link: TcpLink,
     addr: SocketAddr,
 ) -> Result<Option<Session>, AuthFailure> {
-    let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-    let hello = RelayMessage::Hello(Hello {
-        nonce: hello_nonce,
-        node: credentials.local_id,
-    });
-    if link.send(&hello).await.is_err() {
-        return Ok(None);
-    }
-    let sent_at = Instant::now();
-    let deadline = sent_at + config.fallback.udp_handshake_timeout;
-    let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await else {
-        debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
-        return Ok(None);
+    let outcome = {
+        let (writer, inbound) = link.parts_mut();
+        let mut channel = HandshakeChannel::Tcp { writer, inbound };
+        run_handshake_exchange(
+            &mut channel,
+            credentials,
+            &config.shutdown,
+            config.fallback.udp_handshake_timeout,
+            config.fallback.udp_handshake_timeout * 2,
+        )
+        .await
     };
-    let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-    let (auth, grant) = match build_auth(credentials, &challenge, auth_nonce) {
-        AuthBuild::Ready(message, grant) => (*message, grant),
-        AuthBuild::NoTicket => {
-            debug!(relay = %config.id, "no relay ticket yet");
-            return Err(AuthFailure::Retry);
-        }
-        AuthBuild::BadTicket => {
-            debug!(relay = %config.id, "the relay ticket is not usable");
-            return Err(AuthFailure::Retry);
-        }
-    };
-    if link.send(&auth).await.is_err() {
-        return Ok(None);
-    }
-    let rtt = sent_at.elapsed();
-    match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
-        Some(Ok(auth_ok)) => {
+    match outcome {
+        HandshakeOutcome::Authenticated {
+            auth_ok,
+            grant,
+            rtt,
+        } => {
             debug!(relay = %config.id, %addr, "relay TCP fallback session established");
-            Ok(Some(Session {
-                grant,
-                link: Link::Tcp(link),
-                keepalive: keepalive_of(&auth_ok),
-                observed: auth_ok.observed_addr,
-                rtt: Some(rtt),
-                replies: PendingReplies::default(),
-            }))
+            Ok(Some(build_session(auth_ok, grant, Link::Tcp(link), rtt)))
         }
-        Some(Err(code)) => {
+        HandshakeOutcome::ChallengeTimedOut => {
+            debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
+            Ok(None)
+        }
+        HandshakeOutcome::NoAnswer => Ok(None),
+        HandshakeOutcome::NoNonce => Err(AuthFailure::Retry),
+        HandshakeOutcome::NoTicket => {
+            debug!(relay = %config.id, "no relay ticket yet");
+            Err(AuthFailure::Retry)
+        }
+        HandshakeOutcome::BadTicket => {
+            debug!(relay = %config.id, "the relay ticket is not usable");
+            Err(AuthFailure::Retry)
+        }
+        HandshakeOutcome::Refused(code) => {
             debug!(
                 relay = %config.id,
                 code = %code.name(),
@@ -891,7 +876,18 @@ async fn authenticate_tcp_link(
             );
             Err(AuthFailure::Retry)
         }
-        None => Ok(None),
+    }
+}
+
+/// Builds an authenticated session from a verified AUTH_OK reply.
+fn build_session(auth_ok: AuthOk, grant: Grant, link: Link, rtt: Duration) -> Session {
+    Session {
+        grant,
+        link,
+        keepalive: keepalive_of(&auth_ok),
+        observed: auth_ok.observed_addr,
+        rtt: Some(rtt),
+        replies: PendingReplies::default(),
     }
 }
 
@@ -972,50 +968,70 @@ fn auth_reply(
     }
 }
 
-/// Waits for a CHALLENGE on the UDP action queue.
-async fn wait_udp_challenge(
-    config: &mut ClientConfig,
-    deadline: Instant,
-    deferred: &mut Deferred,
-    nonce: Nonce,
-) -> Option<Challenge> {
-    let mut shutdown = config.shutdown.clone();
-    let actions = &mut config.actions;
-    loop {
-        let message = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return None;
+type TcpWriter = tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
+
+/// The send/receive surface shared by UDP, TCP fallback, and inline TCP handshakes.
+enum HandshakeChannel<'a> {
+    Udp {
+        link: &'a mut Link,
+        actions: &'a mut mpsc::Receiver<Action>,
+        deferred: &'a mut Deferred,
+    },
+    Tcp {
+        writer: &'a mut TcpWriter,
+        inbound: &'a mut mpsc::Receiver<RelayMessage>,
+    },
+}
+
+impl HandshakeChannel<'_> {
+    async fn send(&mut self, message: &RelayMessage) -> io::Result<()> {
+        match self {
+            Self::Udp { link, .. } => link.send(message).await,
+            Self::Tcp { writer, .. } => send_frame(writer, message).await,
+        }
+    }
+
+    async fn next_message(&mut self) -> Option<RelayMessage> {
+        match self {
+            Self::Udp {
+                actions, deferred, ..
+            } => loop {
+                match actions.recv().await? {
+                    Action::Inbound(message) => return Some(message),
+                    Action::Send { message } => deferred.push(message),
+                    Action::NatProbe(_) => {}
                 }
-                continue;
-            }
-            action = actions.recv() => match action {
-                None => return None,
-                Some(Action::Inbound(message)) => message,
-                Some(Action::Send { message }) => {
-                    deferred.push(message);
-                    continue;
-                }
-                Some(Action::NatProbe(_)) => continue,
             },
-        };
-        if let Some(challenge) = challenge_reply(message, nonce) {
-            return Some(challenge);
+            Self::Tcp { inbound, .. } => inbound.recv().await,
         }
     }
 }
 
-/// Waits for AUTH_OK or AUTH_ERR on the UDP action queue.
-async fn wait_udp_auth(
-    config: &mut ClientConfig,
-    deferred: &mut Deferred,
-    credentials: &Credentials,
-    nonce: Nonce,
-) -> Option<Result<AuthOk, AuthErrCode>> {
-    let deadline = Instant::now() + config.fallback.udp_handshake_timeout * 2;
-    let mut shutdown = config.shutdown.clone();
-    let actions = &mut config.actions;
+/// Result of one HELLO / CHALLENGE / AUTH exchange.
+enum HandshakeOutcome {
+    Authenticated {
+        auth_ok: AuthOk,
+        grant: Grant,
+        rtt: Duration,
+    },
+    ChallengeTimedOut,
+    NoAnswer,
+    NoNonce,
+    NoTicket,
+    BadTicket,
+    Refused(AuthErrCode),
+}
+
+/// Waits for a matching reply on `channel` until `deadline` or `shutdown`.
+async fn wait_for_reply<T, F>(
+    channel: &mut HandshakeChannel<'_>,
+    deadline: Instant,
+    mut shutdown: watch::Receiver<bool>,
+    mut match_reply: F,
+) -> Option<T>
+where
+    F: FnMut(RelayMessage) -> Option<T>,
+{
     loop {
         let message = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return None,
@@ -1025,70 +1041,70 @@ async fn wait_udp_auth(
                 }
                 continue;
             }
-            action = actions.recv() => match action {
-                None => return None,
-                Some(Action::Inbound(message)) => message,
-                Some(Action::Send { message }) => {
-                    deferred.push(message);
-                    continue;
-                }
-                Some(Action::NatProbe(_)) => continue,
-            },
+            message = channel.next_message() => message?,
         };
-        if let Some(reply) = auth_reply(message, credentials, nonce) {
+        if let Some(reply) = match_reply(message) {
             return Some(reply);
         }
     }
 }
 
-/// Waits for a CHALLENGE on the TCP fallback.
-async fn wait_tcp_challenge(
-    config: &mut ClientConfig,
-    link: &mut TcpLink,
-    deadline: Instant,
-    nonce: Nonce,
-) -> Option<Challenge> {
-    let mut shutdown = config.shutdown.clone();
-    loop {
-        let message = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return None;
-                }
-                continue;
-            }
-            message = link.recv() => message?,
-        };
-        if let Some(challenge) = challenge_reply(message, nonce) {
-            return Some(challenge);
-        }
-    }
-}
-
-/// Waits for AUTH_OK or AUTH_ERR on the TCP fallback.
-async fn wait_tcp_auth(
-    config: &mut ClientConfig,
-    link: &mut TcpLink,
+/// Runs one HELLO, CHALLENGE, and AUTH exchange on `channel`.
+async fn run_handshake_exchange(
+    channel: &mut HandshakeChannel<'_>,
     credentials: &Credentials,
-    nonce: Nonce,
-) -> Option<Result<AuthOk, AuthErrCode>> {
-    let deadline = Instant::now() + config.fallback.udp_handshake_timeout * 2;
-    let mut shutdown = config.shutdown.clone();
-    loop {
-        let message = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return None;
-                }
-                continue;
-            }
-            message = link.recv() => message?,
-        };
-        if let Some(reply) = auth_reply(message, credentials, nonce) {
-            return Some(reply);
-        }
+    shutdown: &watch::Receiver<bool>,
+    challenge_timeout: Duration,
+    auth_timeout: Duration,
+) -> HandshakeOutcome {
+    let Some(hello_nonce) = request_nonce() else {
+        return HandshakeOutcome::NoNonce;
+    };
+    let hello = RelayMessage::Hello(Hello {
+        nonce: hello_nonce,
+        node: credentials.local_id,
+    });
+    if channel.send(&hello).await.is_err() {
+        return HandshakeOutcome::NoAnswer;
+    }
+    let sent_at = Instant::now();
+    let Some(challenge) = wait_for_reply(
+        channel,
+        sent_at + challenge_timeout,
+        shutdown.clone(),
+        |message| challenge_reply(message, hello_nonce),
+    )
+    .await
+    else {
+        return HandshakeOutcome::ChallengeTimedOut;
+    };
+    let Some(auth_nonce) = request_nonce() else {
+        return HandshakeOutcome::NoNonce;
+    };
+    let (auth, grant) = match build_auth(credentials, &challenge, auth_nonce) {
+        AuthBuild::Ready(message, grant) => (*message, grant),
+        AuthBuild::NoTicket => return HandshakeOutcome::NoTicket,
+        AuthBuild::BadTicket => return HandshakeOutcome::BadTicket,
+    };
+    if channel.send(&auth).await.is_err() {
+        return HandshakeOutcome::NoAnswer;
+    }
+    let rtt = sent_at.elapsed();
+    match wait_for_reply(
+        channel,
+        Instant::now() + auth_timeout,
+        shutdown.clone(),
+        |message| auth_reply(message, credentials, auth_nonce),
+    )
+    .await
+    {
+        Some(Ok(auth_ok)) => HandshakeOutcome::Authenticated {
+            auth_ok,
+            grant,
+            rtt,
+        },
+        Some(Err(code)) => HandshakeOutcome::Refused(code),
+        None => HandshakeOutcome::NoAnswer,
     }
 }
 
@@ -1206,94 +1222,27 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
     }
 }
 
-/// Waits for a CHALLENGE on an already established TCP link's inbound queue.
-async fn wait_challenge_parts(
-    inbound: &mut mpsc::Receiver<RelayMessage>,
-    deadline: Instant,
-    mut shutdown: watch::Receiver<bool>,
-    nonce: Nonce,
-) -> Option<Challenge> {
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return None;
-                }
-                continue;
-            }
-            message = inbound.recv() => {
-                let message = message?;
-                if let Some(challenge) = challenge_reply(message, nonce) {
-                    return Some(challenge);
-                }
-            }
-        }
-    }
-}
-
-/// Waits for AUTH_OK or AUTH_ERR on an already established TCP link.
-async fn wait_auth_parts(
-    inbound: &mut mpsc::Receiver<RelayMessage>,
-    deadline: Instant,
-    mut shutdown: watch::Receiver<bool>,
-    credentials: &Credentials,
-    nonce: Nonce,
-) -> Option<AuthOk> {
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return None;
-                }
-                continue;
-            }
-            message = inbound.recv() => {
-                if let Some(reply) = auth_reply(message?, credentials, nonce) {
-                    return reply.ok();
-                }
-            }
-        }
-    }
-}
-
 /// Re-runs HELLO, CHALLENGE and AUTH on the TCP link already in use.
 async fn tcp_reauth_inline(
     config: &ClientConfig,
-    writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    writer: &mut TcpWriter,
     inbound: &mut mpsc::Receiver<RelayMessage>,
 ) -> Option<(AuthOk, Grant)> {
     let credentials = credentials(config)?;
-    let hello_nonce = request_nonce()?;
-    let hello = RelayMessage::Hello(Hello {
-        nonce: hello_nonce,
-        node: credentials.local_id,
-    });
-    send_frame(writer, &hello).await.ok()?;
     let attempt = config.fallback.udp_handshake_timeout * 3;
-    let challenge = wait_challenge_parts(
-        inbound,
-        Instant::now() + attempt,
-        config.shutdown.clone(),
-        hello_nonce,
-    )
-    .await?;
-    let auth_nonce = request_nonce()?;
-    let (auth, grant) = match build_auth(&credentials, &challenge, auth_nonce) {
-        AuthBuild::Ready(message, grant) => (*message, grant),
-        _ => return None,
-    };
-    send_frame(writer, &auth).await.ok()?;
-    wait_auth_parts(
-        inbound,
-        Instant::now() + attempt,
-        config.shutdown.clone(),
+    let mut channel = HandshakeChannel::Tcp { writer, inbound };
+    match run_handshake_exchange(
+        &mut channel,
         &credentials,
-        auth_nonce,
+        &config.shutdown,
+        attempt,
+        attempt,
     )
     .await
-    .map(|ok| (ok, grant))
+    {
+        HandshakeOutcome::Authenticated { auth_ok, grant, .. } => Some((auth_ok, grant)),
+        _ => None,
+    }
 }
 
 /// Writes a drained batch of TCP relay messages in one coalesced write and
@@ -1473,14 +1422,12 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                                 config.path_layer.as_ref(),
                                             );
                                         }
-                                        break 'serve Served::Switched(Session {
-                                            grant: grant.clone(),
-                                            link: Link::udp(udp, current.addr),
-                                            keepalive: keepalive_of(&ok),
-                                            observed: ok.observed_addr,
-                                            rtt: Some(current.sent_at.elapsed()),
-                                            replies: PendingReplies::default(),
-                                        });
+                                        break 'serve Served::Switched(build_session(
+                                            ok,
+                                            grant.clone(),
+                                            Link::udp(udp, current.addr),
+                                            current.sent_at.elapsed(),
+                                        ));
                                     }
                                     Some(Err(code)) => {
                                         debug!(relay = %relay, code = %code.name(), "the UDP probe was refused");

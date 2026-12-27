@@ -660,7 +660,7 @@ pub enum Command {
         /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
-        /// Print and save a redacted diagnostic report (default: latchet-doctor-report.json).
+        /// Save a redacted diagnostic report to a file (or - for stdout) while displaying the normal summary (default: latchet-doctor-report.json).
         #[arg(
             long = "report",
             value_name = "PATH",
@@ -1220,20 +1220,23 @@ pub fn main() -> ExitCode {
 
 /// Read-only inspection commands eligible to re-run through `sudo`.
 fn can_retry_with_sudo(cli: &Cli) -> bool {
-    !cli.json
-        && cli.join.is_none()
-        && matches!(
-            &cli.command,
-            Command::Status { .. }
-                | Command::Peers { .. }
-                | Command::Services { .. }
-                | Command::Routes { .. }
-                | Command::Events { .. }
-                | Command::Admin {
-                    command: AdminCommand::Stats,
-                }
-                | Command::Doctor { report: None, .. }
-        )
+    if cli.json || cli.join.is_some() {
+        return false;
+    }
+    match &cli.command {
+        Command::Status { .. }
+        | Command::Peers { .. }
+        | Command::Services { .. }
+        | Command::Routes { .. }
+        | Command::Events { .. }
+        | Command::Admin {
+            command: AdminCommand::Stats,
+        } => true,
+        Command::Doctor { report, .. } => {
+            report.is_none() || report.as_deref() == Some(Path::new("-"))
+        }
+        _ => false,
+    }
 }
 
 /// Returns the argument list for re-running through `sudo` against the system
@@ -3078,7 +3081,7 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let outcome = run_with_slow_notice(
+    let outcome = match run_with_slow_notice(
         !json && std::io::stderr().is_terminal(),
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
@@ -3089,7 +3092,18 @@ async fn doctor(
             Ok::<_, ErrorObject>(outcome)
         },
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Err(doctor_permission_hint(
+                error,
+                state_dir,
+                sys::state_dir::system_state_dir().as_deref(),
+                report_path,
+            ));
+        }
+    };
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
 }
@@ -3116,6 +3130,29 @@ async fn append_network_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
         .checks
         .iter()
         .all(|check| check.verdict != Verdict::Fail);
+}
+
+/// Replaces the generic system-daemon permission hint with a stdout-redirected
+/// `sudo` command when `doctor --report <path>` needs root, so the caller's own
+/// shell creates the report file with the caller's ownership.
+fn doctor_permission_hint(
+    error: ErrorObject,
+    state_dir: &Path,
+    system_dir: Option<&Path>,
+    report_path: Option<&Path>,
+) -> ErrorObject {
+    let Some(path) = report_path else {
+        return error;
+    };
+    if error.code != ErrorCode::PermissionDenied || path == Path::new("-") {
+        return error;
+    }
+    let is_system_dir =
+        system_dir.is_some_and(|dir| dir == state_dir || sys::uninstall::same_file(state_dir, dir));
+    if !is_system_dir {
+        return error;
+    }
+    error.with_hint(sys::state_dir::system_doctor_report_permission_hint(path))
 }
 
 /// Adds the checks about the local proxy and other programs' proxies.
@@ -3499,8 +3536,18 @@ fn emit_doctor_output(
     report_path: Option<&Path>,
     outcome: &DoctorOutcome,
 ) -> Result<(), ErrorObject> {
+    let mut stdout = std::io::stdout().lock();
+    emit_doctor_output_to(json, report_path, outcome, &mut stdout)
+}
+
+fn emit_doctor_output_to(
+    json: bool,
+    report_path: Option<&Path>,
+    outcome: &DoctorOutcome,
+    out: &mut impl std::io::Write,
+) -> Result<(), ErrorObject> {
     let Some(path) = report_path else {
-        print_report(json, &outcome.report);
+        write_report(json, &outcome.report, out);
         return Ok(());
     };
     let diagnostic =
@@ -3511,15 +3558,15 @@ fn emit_doctor_output(
             format!("The diagnostic report could not be formatted: {error}."),
         )
     })?;
+    if path == Path::new("-") {
+        let _ = write!(out, "{rendered}");
+        return Ok(());
+    }
     if !json {
-        if let Some(notice) = &outcome.report.notice {
-            println!("Note: {notice}");
-        }
-        // Show the exact redacted content before saving so the user can inspect
-        // everything that would be shared.
-        println!("--- Diagnostic report (nothing is sent automatically) ---");
-        print!("{rendered}");
-        println!("--- End of diagnostic report ---");
+        // Print the human summary before touching the filesystem so a failed
+        // report write does not hide the diagnostic checks.
+        write_report(false, &outcome.report, out);
+        let _ = out.flush();
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -3545,18 +3592,17 @@ fn emit_doctor_output(
     })?;
     if json {
         let written: DiagnosticReport = serde_json::from_str(&rendered).unwrap_or(diagnostic);
-        print_json(&json!({
-            "ok": outcome.report.ok,
-            "report_path": path.display().to_string(),
-            "bytes": rendered.len(),
-            "report": written,
-        }));
-    } else {
-        println!(
-            "Saved diagnostic report to {} ({} bytes).",
-            path.display(),
-            rendered.len()
+        write_json(
+            out,
+            &json!({
+                "ok": outcome.report.ok,
+                "report_path": path.display().to_string(),
+                "bytes": rendered.len(),
+                "report": written,
+            }),
         );
+    } else {
+        let _ = writeln!(out, "report   saved to {}", path.display());
     }
     Ok(())
 }
@@ -4418,6 +4464,13 @@ fn print_forward_line(forward: &ForwardView) {
 }
 
 fn status_lines(status: &StatusView) -> Vec<String> {
+    status_lines_with_upgrade_command(status, crate::update::upgrade_command())
+}
+
+fn status_lines_with_upgrade_command(
+    status: &StatusView,
+    upgrade_cmd: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
@@ -4446,10 +4499,8 @@ fn status_lines(status: &StatusView) -> Vec<String> {
         lines.push(format!("notice   {notice}"));
     }
     if let Some(version) = &status.update_available {
-        match crate::update::installed_scope() {
-            Some(_) => lines.push(format!(
-                "update   {version} is available, run: latchet update"
-            )),
+        match upgrade_cmd {
+            Some(cmd) => lines.push(format!("update   {version} is available, run: {cmd}")),
             None => lines.push(format!("update   {version} is available")),
         }
     }
@@ -5478,12 +5529,12 @@ fn short_key(key: &str) -> String {
     key.chars().take(10).collect()
 }
 
-fn print_report(json: bool, report: &doctor::Report) {
+fn write_report(json: bool, report: &doctor::Report, out: &mut impl std::io::Write) {
     if json {
-        print_json(report);
+        write_json(out, report);
         return;
     }
-    print!("{}", format_report(report));
+    let _ = write!(out, "{}", format_report(report));
 }
 
 fn format_report(report: &doctor::Report) -> String {
@@ -5557,8 +5608,15 @@ fn format_report(report: &doctor::Report) -> String {
 }
 
 pub(crate) fn print_json<T: serde::Serialize>(value: &T) {
+    let mut stdout = std::io::stdout().lock();
+    write_json(&mut stdout, value);
+}
+
+fn write_json<T: serde::Serialize>(out: &mut impl std::io::Write, value: &T) {
     match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{text}"),
+        Ok(text) => {
+            let _ = writeln!(out, "{text}");
+        }
         Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
     }
 }
@@ -5796,6 +5854,40 @@ mod tests {
             lines.iter().any(|line| line == "relay    ineligible"),
             "expected aligned relay line in {lines:?}"
         );
+    }
+
+    #[test]
+    fn status_update_line_shows_upgrade_command_when_available() {
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        view.update_available = Some(String::from("0.2.8"));
+
+        for (cmd, expected) in [
+            (
+                Some("latchet update"),
+                "update   0.2.8 is available, run: latchet update",
+            ),
+            (
+                Some("brew upgrade latchet-dev/tap/latchet"),
+                "update   0.2.8 is available, run: brew upgrade latchet-dev/tap/latchet",
+            ),
+            (
+                Some("winget upgrade Latchet.Latchet"),
+                "update   0.2.8 is available, run: winget upgrade Latchet.Latchet",
+            ),
+            (None, "update   0.2.8 is available"),
+        ] {
+            let lines = status_lines_with_upgrade_command(&view, cmd);
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "expected {expected:?} in {lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -6375,6 +6467,16 @@ mod tests {
             Command::Doctor { connect, report } => {
                 assert_eq!(connect, vec![String::from("api:8000")]);
                 assert_eq!(report.as_deref(), Some(Path::new("/tmp/diag.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stdout_cli =
+            Cli::try_parse_from(["latchet", "doctor", "--report", "-"]).expect("stdout report");
+        match stdout_cli.command {
+            Command::Doctor { connect, report } => {
+                assert!(connect.is_empty());
+                assert_eq!(report.as_deref(), Some(Path::new("-")));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7381,8 +7483,11 @@ mod tests {
             ("events --follow", pd, tty, true, sys, true),
             ("admin stats", pd, tty, true, sys, true),
             ("doctor", pd, tty, true, sys, true),
+            ("doctor --report -", pd, tty, true, sys, true),
             (explicit, pd, tty, true, sys, true),
             ("doctor --report", pd, tty, true, sys, false),
+            ("doctor --report /tmp/out.json", pd, tty, true, sys, false),
+            ("--json doctor --report", pd, tty, true, sys, false),
             ("--join KEY doctor", pd, tty, true, sys, false),
             ("--json status", pd, tty, true, sys, false),
             ("down", pd, tty, true, sys, false),
@@ -7418,5 +7523,200 @@ mod tests {
             want.extend(raw);
             assert_eq!(got, retry.then_some(want), "case `{cmd}`");
         }
+    }
+
+    fn sample_doctor_outcome() -> DoctorOutcome {
+        let report = doctor::Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            access: None,
+            relays: vec![doctor::RelayProbeResult {
+                id: String::from("relay-eu"),
+                reachable: true,
+                rtt_ms: Some(24),
+            }],
+            checks: vec![
+                doctor::Check::ok("daemon", String::from("daemon is running")),
+                doctor::Check::warn(
+                    "udp",
+                    String::from("direct UDP blocked"),
+                    String::from("open UDP 41641 or rely on TCP relay"),
+                ),
+            ],
+        };
+        DoctorOutcome {
+            report,
+            snapshot: failure_snapshot(
+                Path::new("/tmp"),
+                &ErrorObject::new(ErrorCode::Internal, "test"),
+            ),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn emit_doctor_output_human_report_prints_summary_and_saved_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-doctor-human-report-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let report_file = dir.join("out.json");
+        let outcome = sample_doctor_outcome();
+
+        let mut out = Vec::new();
+        emit_doctor_output_to(false, Some(&report_file), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+
+        assert!(
+            stdout.contains("daemon     ok   daemon is running"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("udp        warn direct UDP blocked"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("fix: open UDP 41641 or rely on TCP relay"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Relays:"), "{stdout}");
+        assert!(stdout.contains("relay-eu reachable    24 ms"), "{stdout}");
+        assert!(
+            stdout.contains("Summary: 1 ok, 1 warn, 0 fail."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("report   saved to {}", report_file.display())),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("\"format\":"),
+            "human --report must not dump raw JSON to stdout: {stdout}"
+        );
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&report_file).expect("read saved report"),
+        )
+        .expect("valid json");
+        assert_eq!(saved["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn emit_doctor_output_dash_writes_raw_json_to_stdout_without_file() {
+        let outcome = sample_doctor_outcome();
+        let mut out = Vec::new();
+        emit_doctor_output_to(false, Some(Path::new("-")), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&stdout).expect("raw diagnostic JSON on stdout");
+        assert_eq!(parsed["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+        assert_eq!(parsed["mode"], "daemon");
+        assert!(
+            !Path::new("-").exists(),
+            "--report - must not create a file named `-`"
+        );
+    }
+
+    #[test]
+    fn emit_doctor_output_json_report_writes_file_and_envelope() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-doctor-json-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let report_file = dir.join("out.json");
+        let outcome = sample_doctor_outcome();
+
+        let mut out = Vec::new();
+        emit_doctor_output_to(true, Some(&report_file), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+        let envelope: serde_json::Value =
+            serde_json::from_str(&stdout).expect("json envelope on stdout");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["report_path"], report_file.display().to_string());
+        assert!(envelope["bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            envelope["report"]["format"],
+            doctor::DIAGNOSTIC_REPORT_FORMAT
+        );
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&report_file).expect("read saved report"),
+        )
+        .expect("valid json file");
+        assert_eq!(saved["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn emit_doctor_output_human_report_prints_summary_before_write_error() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-doctor-write-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let outcome = sample_doctor_outcome();
+
+        // Passing an existing directory as the report file path forces write_private to fail.
+        let mut out = Vec::new();
+        let err = emit_doctor_output_to(false, Some(&dir), &outcome, &mut out)
+            .expect_err("writing to directory must fail");
+        assert_eq!(err.code, ErrorCode::IoError);
+
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(
+            stdout.contains("Summary: 1 ok, 1 warn, 0 fail."),
+            "human summary must still be printed when file write fails: {stdout}"
+        );
+        assert!(
+            !stdout.contains("report   saved to"),
+            "failed write must not print saved path: {stdout}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn doctor_permission_hint_rewrites_system_file_report_hint() {
+        let sys = Path::new("/var/lib/latchet");
+        let other = Path::new("/tmp/latchet");
+        let base = ErrorObject::new(ErrorCode::PermissionDenied, "denied").with_hint("orig");
+
+        let rewritten = doctor_permission_hint(
+            base.clone(),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(
+            rewritten.hint,
+            sys::state_dir::system_doctor_report_permission_hint(Path::new(
+                "latchet-doctor-report.json"
+            ))
+        );
+
+        let dash = doctor_permission_hint(base.clone(), sys, Some(sys), Some(Path::new("-")));
+        assert_eq!(dash.hint, "orig");
+
+        let no_report = doctor_permission_hint(base.clone(), sys, Some(sys), None);
+        assert_eq!(no_report.hint, "orig");
+
+        let non_sys = doctor_permission_hint(
+            base.clone(),
+            other,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(non_sys.hint, "orig");
+
+        let other_err = doctor_permission_hint(
+            ErrorObject::new(ErrorCode::NotRunning, "stopped").with_hint("orig"),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(other_err.hint, "orig");
     }
 }
