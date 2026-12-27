@@ -29,6 +29,7 @@ pub mod block;
 pub mod dns;
 mod flow;
 pub mod mapping;
+pub mod ownership;
 mod packet;
 pub mod pinned;
 mod probe;
@@ -45,6 +46,7 @@ pub use mapping::{
     LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES, MAPPED_RANGES_CIDR,
     RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
 };
+pub use ownership::Ownership;
 pub use packet::IpPacketIo;
 pub use pinned::PinnedNames;
 pub use probe::{
