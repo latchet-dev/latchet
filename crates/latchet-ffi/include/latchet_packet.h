@@ -96,8 +96,10 @@ int32_t latchet_packet_open(const char * state_dir, latchet_packet_write write_f
  * The networks already on it keep their connections. The node only has to
  * have joined: one whose control server cannot be reached is added too, and
  * takes part once it has its first map. When two networks ask for the same
- * name or address, the one added first has it, so add them in the order the
- * device joined them. Read the configuration again afterwards.
+ * name or address, the one added or reserved first has it: reserve them with
+ * latchet_packet_reserve in the order the device joined them, and the order
+ * in which their nodes come up does not matter. Read the configuration again
+ * afterwards.
  *
  * Safety:
  *
@@ -109,7 +111,8 @@ int32_t latchet_packet_add(latchet_packet handle, latchet_node node, char ** out
  * Takes the network of a node off an interface.
  *
  * Its connections through the interface end; the other networks keep theirs.
- * The interface stays open, also without any network. The node keeps running:
+ * The interface stays open, also without any network. A network that is
+ * reserved waits in its place for the next node. The node keeps running:
  * close it yourself, or add it again later. A node that is not on the
  * interface is not an error.
  *
@@ -118,6 +121,44 @@ int32_t latchet_packet_add(latchet_packet handle, latchet_node node, char ** out
  * out_error must be null or writable for one string pointer.
  */
 int32_t latchet_packet_remove(latchet_packet handle, latchet_node node, char ** out_error);
+
+/*
+ * Keeps the place of a saved network on an interface.
+ *
+ * state_dir is the state directory of a node that joined the network. The
+ * node does not have to run. The network has the names and routes it had when
+ * it last sent a map, so no other network gets them, and traffic for them
+ * fails until its node is added. latchet_packet_add then puts the node in
+ * this place, and after latchet_packet_remove the network waits in it again.
+ *
+ * Reserve every network the device is in before you start the first node, in
+ * the order the device joined them, and each new one once it is saved. The
+ * call does nothing for a directory that is reserved already. It fails when
+ * the directory holds no joined network.
+ *
+ * Safety:
+ *
+ * state_dir must be a readable, NUL-terminated UTF-8 string of at most
+ * 64 KiB, and out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_reserve(latchet_packet handle, const char * state_dir, char ** out_error);
+
+/*
+ * Gives up the place latchet_packet_reserve kept for a network.
+ *
+ * Call it when the user leaves the network or its server ended the
+ * membership, not when the network cannot be reached. Pass the state_dir
+ * given to latchet_packet_reserve; the directory may be gone already. What
+ * the network had is then free for the others. A node of it that is still on
+ * the interface stays until latchet_packet_remove. A directory that is not
+ * reserved is not an error.
+ *
+ * Safety:
+ *
+ * state_dir must be a readable, NUL-terminated UTF-8 string of at most
+ * 64 KiB, and out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_release(latchet_packet handle, const char * state_dir, char ** out_error);
 
 /*
  * Feeds one inbound IP packet into the attached interface.

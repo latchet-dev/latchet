@@ -129,20 +129,30 @@ state directory.
 
 1. `latchet_packet_open()` starts an interface without any network. Give it the
    state directory of the network the device joined first.
-2. `latchet_packet_add()` adds the node of a network, and
+2. `latchet_packet_reserve()` keeps the place of a network the device joined,
+   from its state directory. Call it for every joined network, in the order they
+   were joined, before the first node starts.
+3. `latchet_packet_add()` adds the node of a network, and
    `latchet_packet_remove()` takes it off. The other networks keep their
    connections. The interface stays open until `latchet_packet_detach()`, also
    without any network.
-3. `latchet_packet_describe()` returns the configuration for the interface as a
+4. `latchet_packet_describe()` returns the configuration for the interface as a
    whole. It has the fields above and `networks`, with the `id`, `suffix`,
    `exit`, `address_v6`, `overlay_v6` and `refused` of each. Configure the IPv6
    address and range of every network that has them.
-4. `latchet_packet_changed()` waits on a worker thread until the configuration
+5. `latchet_packet_changed()` waits on a worker thread until the configuration
    may have changed.
 
-When two networks ask for the same name or address, the one added first has it,
-so add them in the order the device joined them. `refused` lists what a network
-did not get and the `owner` that has it.
+When two networks ask for the same name or address, the one reserved or added
+first has it. `refused` lists what a network did not get and the `owner` that
+has it.
+
+A reserved network whose node is not running, or has no map yet, keeps the names
+and routes it had last. Traffic for them fails on the device, so it does not
+reach another network or the internet. The node takes the place when it is
+added and gives it back when it is removed, so a node can be started again
+without losing anything. Call `latchet_packet_release()` when the user leaves
+the network or its server ended the membership.
 
 The default route belongs to one network: the first one, or the one chosen with
 `latchet_packet_choose_exit()`. If that network is taken off, nothing leaves
@@ -203,6 +213,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 
 - `latchet_packet_attach`
 - `latchet_packet_open`
+- `latchet_packet_reserve`
+- `latchet_packet_release`
 - `latchet_packet_add`
 - `latchet_packet_remove`
 - `latchet_packet_describe`

@@ -17,7 +17,9 @@
 //! the same node's connections would race. One interface can carry several
 //! networks, each with its own node: [latchet_packet_open] starts it without
 //! any, [latchet_packet_add] and [latchet_packet_remove] change them while it
-//! runs. [latchet_packet_attach] opens an interface with one node on it.
+//! runs. [latchet_packet_reserve] keeps the place of a network whose node is
+//! not running, and [latchet_packet_release] gives it up.
+//! [latchet_packet_attach] opens an interface with one node on it.
 //! Attaching reserves a bounded inbound
 //! queue ([PACKET_QUEUE] packets), a bounded event queue between the stack and
 //! the flow tasks, and the stack's own configured limits. Input that arrives
@@ -102,7 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node};
-use latchet_core::node::Target as CoreTarget;
+use latchet_core::node::{Node as CoreNode, Target as CoreTarget};
 use latchet_core::session::TcpStream as CoreTcpStream;
 use latchet_core::state::{self, StateLocation};
 use latchet_core::udp::UdpSocket as CoreUdpSocket;
@@ -695,6 +697,10 @@ struct Device {
     applied: Mutex<Vec<(NetworkId, u64)>>,
     /// Counts the changes of the maps, for a host that waits for the next one.
     revision: Mutex<(u64, Vec<(NetworkId, u64)>)>,
+    /// The networks that keep their place without a node, and the state
+    /// directory of each. Held while the networks on the interface change, so
+    /// a network never loses its place between two of those changes.
+    reserved: Mutex<Vec<(NetworkId, PathBuf)>>,
 }
 
 impl Device {
@@ -705,7 +711,14 @@ impl Device {
             names,
             applied: Mutex::default(),
             revision: Mutex::default(),
+            reserved: Mutex::default(),
         }
+    }
+
+    fn reserved(&self) -> std::sync::MutexGuard<'_, Vec<(NetworkId, PathBuf)>> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Puts the current maps in force, when they changed or `force` is set,
@@ -763,14 +776,15 @@ impl Device {
     }
 
     fn add(&self, node: &Node, network: NetworkId) {
-        let dir = node.runtime_unstable().state_dir().map(Path::to_path_buf);
-        let host = dir.as_deref().and_then(joined::control_host);
-        self.networks.add(Member::new(
-            Some(node.runtime_unstable().clone()),
-            network,
-            host.as_deref(),
-            dir.as_deref(),
-        ));
+        let core = node.runtime_unstable();
+        self.join(Some(core.clone()), network, core.state_dir());
+    }
+
+    /// Puts a network on the interface, or its node in the place it has.
+    fn join(&self, node: Option<CoreNode>, network: NetworkId, dir: Option<&Path>) {
+        let host = dir.and_then(joined::control_host);
+        self.networks
+            .add(Member::new(node, network, host.as_deref(), dir));
         self.refresh(true);
     }
 
@@ -1036,8 +1050,10 @@ pub unsafe extern "C" fn latchet_packet_open(
 /// The networks already on it keep their connections. The node only has to
 /// have joined: one whose control server cannot be reached is added too, and
 /// takes part once it has its first map. When two networks ask for the same
-/// name or address, the one added first has it, so add them in the order the
-/// device joined them. Read the configuration again afterwards.
+/// name or address, the one added or reserved first has it: reserve them with
+/// `latchet_packet_reserve` in the order the device joined them, and the order
+/// in which their nodes come up does not matter. Read the configuration again
+/// afterwards.
 ///
 /// # Safety
 ///
@@ -1054,23 +1070,22 @@ pub unsafe extern "C" fn latchet_packet_add(
         let state = packet_of(handle)?;
         let device = Arc::clone(state.device()?);
         let network = network_of(&node)?;
+        let reserved = device.reserved();
         {
             let registry = registry();
             if registry.packet_for(node_handle).is_some() {
                 return Err(already_attached());
             }
             let mut slots = state.slots();
-            if slots.iter().any(|slot| slot.network == Some(network)) {
-                return Err(FfiError::argument(
-                    "Another node on this interface is in the same network.",
-                    "Use one node per network.",
-                ));
+            let dir = node.runtime_unstable().state_dir();
+            let place = reserved.iter().find(|(id, _)| *id == network);
+            if slots.iter().any(|slot| slot.network == Some(network))
+                || place.is_some_and(|(_, own)| !dir.is_some_and(|dir| same_dir(dir, own)))
+            {
+                return Err(same_network());
             }
-            if slots.len() >= MAX_NETWORKS {
-                return Err(FfiError::unsupported(
-                    format!("An interface can carry {MAX_NETWORKS} networks."),
-                    "Take another network off first.",
-                ));
+            if place.is_none() {
+                check_room(&slots, &reserved)?;
             }
             slots.push(Slot::new(node_handle, Some(network), Some(node.clone())));
         }
@@ -1083,7 +1098,8 @@ pub unsafe extern "C" fn latchet_packet_add(
 /// Takes the network of a node off an interface.
 ///
 /// Its connections through the interface end; the other networks keep theirs.
-/// The interface stays open, also without any network. The node keeps running:
+/// The interface stays open, also without any network. A network that is
+/// reserved waits in its place for the next node. The node keeps running:
 /// close it yourself, or add it again later. A node that is not on the
 /// interface is not an error.
 ///
@@ -1099,16 +1115,167 @@ pub unsafe extern "C" fn latchet_packet_remove(
     call(out_error, || {
         let state = packet_of(handle)?;
         let device = Arc::clone(state.device()?);
+        let reserved = device.reserved();
         let taken = {
             let mut slots = state.slots();
             let place = slots.iter().position(|slot| slot.handle == node.raw());
             place.map(|place| slots.remove(place))
         };
         if let Some(network) = taken.and_then(|slot| slot.network) {
+            match reserved.iter().find(|(id, _)| *id == network) {
+                Some((_, dir)) => device.join(None, network, Some(dir)),
+                None => device.remove(network),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn same_network() -> FfiError {
+    FfiError::argument(
+        "Another node on this interface is in the same network.",
+        "Use one node per network.",
+    )
+}
+
+/// Whether two paths name the same directory, also when one goes through a link.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path);
+    a == b || matches!((real(a), real(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Refuses one more network than an interface can carry.
+fn check_room(slots: &[Slot], reserved: &[(NetworkId, PathBuf)]) -> Result<(), FfiError> {
+    let is_reserved = |slot: &&Slot| {
+        reserved
+            .iter()
+            .any(|(network, _)| slot.network == Some(*network))
+    };
+    let count = reserved.len() + slots.iter().filter(|slot| !is_reserved(slot)).count();
+    if count < MAX_NETWORKS {
+        return Ok(());
+    }
+    Err(FfiError::unsupported(
+        format!("An interface can carry {MAX_NETWORKS} networks."),
+        "Take another network off first.",
+    ))
+}
+
+/// Keeps the place of a saved network on an interface.
+///
+/// `state_dir` is the state directory of a node that joined the network. The
+/// node does not have to run. The network has the names and routes it had when
+/// it last sent a map, so no other network gets them, and traffic for them
+/// fails until its node is added. `latchet_packet_add` then puts the node in
+/// this place, and after `latchet_packet_remove` the network waits in it again.
+///
+/// Reserve every network the device is in before you start the first node, in
+/// the order the device joined them, and each new one once it is saved. The
+/// call does nothing for a directory that is reserved already. It fails when
+/// the directory holds no joined network.
+///
+/// # Safety
+///
+/// `state_dir` must be a readable, NUL-terminated UTF-8 string of at most
+/// `64 KiB`, and `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reserve(
+    handle: LatchetPacket,
+    state_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        // SAFETY: the caller guarantees the same contract.
+        let dir = unsafe { state_dir_in(state_dir) }?;
+        let saved = state::load(&StateLocation::directory(&dir))
+            .map_err(|error| FfiError::protocol(Error::new(error.code, error.message)))?
+            .ok_or_else(|| {
+                FfiError::argument(
+                    "state_dir holds no network this device joined.",
+                    "Pass the state directory of a node that was connected once.",
+                )
+            })?;
+        let network = saved.network.id;
+        let mut reserved = device.reserved();
+        if let Some((_, own)) = reserved.iter().find(|(id, _)| *id == network) {
+            return if same_dir(own, &dir) {
+                Ok(())
+            } else {
+                Err(same_network())
+            };
+        }
+        let running = {
+            let slots = state.slots();
+            let running = slots.iter().any(|slot| slot.network == Some(network));
+            if !running {
+                check_room(&slots, &reserved)?;
+            }
+            running
+        };
+        reserved.push((network, dir.clone()));
+        if !running {
+            let _runtime = runtime()?.enter();
+            device.join(None, network, Some(&dir));
+        }
+        Ok(())
+    })
+}
+
+/// Gives up the place `latchet_packet_reserve` kept for a network.
+///
+/// Call it when the user leaves the network or its server ended the
+/// membership, not when the network cannot be reached. Pass the `state_dir`
+/// given to `latchet_packet_reserve`; the directory may be gone already. What
+/// the network had is then free for the others. A node of it that is still on
+/// the interface stays until `latchet_packet_remove`. A directory that is not
+/// reserved is not an error.
+///
+/// # Safety
+///
+/// `state_dir` must be a readable, NUL-terminated UTF-8 string of at most
+/// `64 KiB`, and `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_release(
+    handle: LatchetPacket,
+    state_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        // SAFETY: the caller guarantees the same contract.
+        let dir = unsafe { state_dir_in(state_dir) }?;
+        let mut reserved = device.reserved();
+        let Some(place) = reserved.iter().position(|(_, own)| *own == dir) else {
+            return Ok(());
+        };
+        let (network, _) = reserved.remove(place);
+        let running = |slot: &Slot| slot.network == Some(network);
+        if !state.slots().iter().any(running) {
             device.remove(network);
         }
         Ok(())
     })
+}
+
+/// Reads a state directory that has to be given.
+///
+/// # Safety
+///
+/// `state_dir` must be null or a readable, NUL-terminated string.
+unsafe fn state_dir_in(state_dir: *const c_char) -> Result<PathBuf, FfiError> {
+    // SAFETY: the caller guarantees the same contract.
+    let dir = unsafe { optional_string_in(state_dir, "state_dir") }?;
+    dir.filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            FfiError::argument(
+                "state_dir must not be empty.",
+                "Pass the state directory of a joined network.",
+            )
+        })
 }
 
 /// Builds the packet stack of a reserved interface and starts its tasks.

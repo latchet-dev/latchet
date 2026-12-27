@@ -778,6 +778,11 @@ impl PacketTestEnv {
     }
 
     pub(super) async fn start_in(id: &str, suffix: &str) -> Self {
+        Self::start_at(id, suffix, None).await
+    }
+
+    /// With `dir`, the node keeps its state there.
+    pub(super) async fn start_at(id: &str, suffix: &str, dir: Option<&std::path::Path>) -> Self {
         let network = latchet_proto::netmap::Network {
             id: latchet_proto::identity::NetworkId::parse(id).expect("net id"),
             suffix: suffix.to_owned(),
@@ -809,17 +814,15 @@ impl PacketTestEnv {
         let secret =
             latchet_proto::identity::JoinSecret::parse("42424242424242424242424242424242").unwrap();
         let token = latchet_proto::identity::JoinToken::new(endpoint, server_key, secret).encode();
-        let node = tokio::time::timeout(
-            Duration::from_secs(5),
-            Node::builder()
-                .join_token(&token)
-                .ephemeral()
-                .name("client")
-                .build(),
-        )
-        .await
-        .expect("node build timeout")
-        .expect("node build");
+        let builder = Node::builder().join_token(&token).name("client");
+        let builder = match dir {
+            Some(dir) => builder.state_dir(dir),
+            None => builder.ephemeral(),
+        };
+        let node = tokio::time::timeout(Duration::from_secs(5), builder.build())
+            .await
+            .expect("node build timeout")
+            .expect("node build");
         let deadline = Instant::now() + Duration::from_secs(5);
         while node.runtime_unstable().routes().is_empty() {
             assert!(Instant::now() < deadline, "timed out waiting for routes");
