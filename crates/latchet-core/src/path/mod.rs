@@ -405,6 +405,10 @@ pub struct PathLayer {
     /// The address the UDP socket bound, for choosing the outbound family.
     local_udp: SocketAddr,
     socket: OnceLock<Arc<PeerSocket>>,
+    /// Serializes `update_netmap` so concurrent callers cannot compute and
+    /// apply deltas against a stale snapshot out of order. Never acquired on
+    /// the data-plane send or receive hot paths.
+    netmap_update: Mutex<()>,
     netmap: RwLock<Option<Arc<Netmap>>>,
     relays: Mutex<HashMap<RelayId, RelayHandle>>,
     peers: Mutex<HashMap<PeerKey, PeerPath>>,
@@ -1024,6 +1028,7 @@ impl PathLayer {
             udp,
             local_udp,
             socket: OnceLock::new(),
+            netmap_update: Mutex::new(()),
             netmap: RwLock::new(None),
             relays: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
@@ -1299,6 +1304,7 @@ impl PathLayer {
     /// Applies a new network map: peers, relays and the current ticket.
     pub fn update_netmap(&self, netmap: impl Into<Arc<Netmap>>) {
         let netmap: Arc<Netmap> = netmap.into();
+        let _netmap_guard = self.netmap_update.lock().expect("netmap update");
         debug!(
             relays = netmap.relays.len(),
             peers = netmap.peers.len(),
@@ -1316,6 +1322,7 @@ impl PathLayer {
         // If the source is not known yet, the answer is dropped and the whole
         // handshake waits one retransmission.
         self.index_relay_sources(&netmap);
+        let shared_relays = shared_relay_index(&netmap);
         let visible: Vec<NodeId> = netmap.peers.iter().map(|peer| peer.key).collect();
         let socket = self.socket();
         for peer in &netmap.peers {
@@ -1325,7 +1332,7 @@ impl PathLayer {
             let mut peers = self.peers.lock().expect("peer table");
             for peer in &netmap.peers {
                 let path = peers.entry(*peer.key.as_bytes()).or_default();
-                path.home_relay = home_relay_of(&netmap, peer).cloned();
+                path.home_relay = home_relay_with_shared(&shared_relays, peer).cloned();
                 path.shared = peer.shared;
             }
             let known: Vec<PeerKey> = peers.keys().copied().collect();
@@ -1342,6 +1349,12 @@ impl PathLayer {
         if !paused {
             self.ensure_relays(&netmap);
         }
+        // Pre-compute the peer delta and sanitize changed endpoints before
+        // locking `self.connected` and `self.direct` so direct QUIC packet
+        // forwarding does not stall behind unchanged peers.
+        let local_id = NodeId::from_slice(&self.local).expect("a node key is 32 bytes");
+        let prev_netmap = self.netmap.read().expect("netmap").clone();
+        let direct_delta = direct::NetmapDelta::between(local_id, prev_netmap.as_deref(), &netmap);
         {
             // Every peer gets its candidates and home relay refreshed, but only
             // peers with a connection are probed: probing the whole map would
@@ -1351,13 +1364,11 @@ impl PathLayer {
             let now = std::time::Instant::now();
             let connected = self.connected.lock().expect("connected peers");
             let mut direct = self.direct.lock().expect("direct path");
-            direct.on_netmap(now, &netmap);
+            direct.apply_netmap_delta(now, direct_delta);
             let mut out = Vec::new();
-            if !paused {
-                for peer in &netmap.peers {
-                    if connected.contains_key(peer.key.as_bytes()) {
-                        out.extend(direct.on_peer_active(now, peer.key));
-                    }
+            if !paused && !connected.is_empty() {
+                for &key in connected.keys() {
+                    out.extend(direct.on_peer_active(now, NodeId::from_bytes(key)));
                 }
             }
             drop(direct);
@@ -3691,12 +3702,34 @@ impl PathLayer {
     }
 }
 
+/// Indexes the relay ids marked as shared in a network map so per-peer home
+/// relay checks run in O(1) without scanning `netmap.relays`.
+pub(super) fn shared_relay_index(netmap: &Netmap) -> HashSet<&RelayId> {
+    netmap
+        .relays
+        .iter()
+        .filter(|relay| relay.shared)
+        .map(|relay| &relay.id)
+        .collect()
+}
+
+/// The relay a peer is reached through, using a pre-indexed shared relay set.
+/// A relay marked as shared serves only peers of another network, whatever a
+/// map says about one of this network.
+pub(super) fn home_relay_with_shared<'a>(
+    shared_relays: &HashSet<&RelayId>,
+    peer: &'a Peer,
+) -> Option<&'a RelayId> {
+    let home = peer.home_relay.as_ref()?;
+    (peer.shared || !shared_relays.contains(home)).then_some(home)
+}
+
 /// The relay a peer is reached through. A relay marked as shared serves only
 /// peers of another network, whatever a map says about one of this network.
+#[cfg(test)]
 fn home_relay_of<'a>(netmap: &'a Netmap, peer: &'a Peer) -> Option<&'a RelayId> {
-    let home = peer.home_relay.as_ref()?;
-    let foreign_only = |relay: &latchet_proto::netmap::Relay| relay.shared && relay.id == *home;
-    (peer.shared || !netmap.relays.iter().any(foreign_only)).then_some(home)
+    let shared_relays = shared_relay_index(netmap);
+    home_relay_with_shared(&shared_relays, peer)
 }
 
 /// Keepalive interval for a power mode given a NAT measurement and the relay's
@@ -5567,5 +5600,69 @@ mod tests {
         }
         assert!(entry_rx.try_recv().is_err());
         assert_eq!(layer.multihop_stats().packets_sent, 4);
+    }
+
+    #[tokio::test]
+    async fn update_netmap_applies_precomputed_delta_and_handles_concurrent_updates() {
+        let layer = layer_with_candidates();
+        let (mut map1, keys) = many_peers(4);
+        map1.peers[0].endpoints = vec![Endpoint {
+            addr: EndpointAddr::parse("198.51.100.10:4000").unwrap(),
+            kind: EndpointKind::Host,
+        }];
+        map1.peers[1].endpoints = vec![Endpoint {
+            addr: EndpointAddr::parse("198.51.100.11:4000").unwrap(),
+            kind: EndpointKind::Host,
+        }];
+        layer.update_netmap(map1.clone());
+
+        // Update only peer 0's endpoint and remove peer 3.
+        let mut map2 = map1.clone();
+        map2.version = 2;
+        map2.peers[0].endpoints = vec![Endpoint {
+            addr: EndpointAddr::parse("203.0.113.10:4100").unwrap(),
+            kind: EndpointKind::Host,
+        }];
+        map2.peers.pop();
+        layer.update_netmap(map2.clone());
+
+        {
+            let direct = layer.direct.lock().expect("direct path");
+            assert!(direct.path_to(keys[0]).is_some());
+            assert!(direct.path_to(keys[1]).is_some());
+            assert!(direct.path_to(keys[3]).is_none());
+        }
+
+        // Concurrent updates must be serialized so the stored netmap snapshot
+        // and DirectPath state always stay consistent.
+        let mut handles = Vec::new();
+        for v in 3..=10u64 {
+            let layer_clone = Arc::clone(&layer);
+            let mut m = map2.clone();
+            m.version = v;
+            m.peers[0].endpoints = vec![Endpoint {
+                addr: EndpointAddr::parse(&format!("203.0.113.10:{}", 4100 + v)).unwrap(),
+                kind: EndpointKind::Host,
+            }];
+            handles.push(std::thread::spawn(move || {
+                layer_clone.update_netmap(m);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("update thread");
+        }
+
+        let stored = layer
+            .netmap
+            .read()
+            .expect("netmap")
+            .clone()
+            .expect("stored netmap");
+        let expected_peers: HashSet<NodeId> = stored.peers.iter().map(|p| p.key).collect();
+        let direct = layer.direct.lock().expect("direct path");
+        for peer in &expected_peers {
+            assert!(direct.path_to(*peer).is_some());
+        }
+        assert!(direct.path_to(keys[3]).is_none());
     }
 }
