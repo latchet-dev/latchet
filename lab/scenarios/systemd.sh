@@ -158,7 +158,7 @@ install -m 0755 /latchet-target/x86_64-unknown-linux-gnu/release/latchet-relay /
 printf 'LATCHET_JOIN=%s\nLATCHET_DATA_PLANE_THREAD=%s\n' \
     "$(cat /lab-secrets/s45-join.token)" "$LATCHET_DATA_PLANE_THREAD" > /etc/latchet/join.env
 chown root:root /etc/latchet/join.env && chmod 0600 /etc/latchet/join.env
-printf 'LATCHET_SERVER_KEY=%s\nLATCHET_RELAY_ADVERTISE=%s.40:7301\n' "$(cat /lab-secrets/server.key)" "${LAB_NET_WAN:-172.30.0}" > /etc/latchet/relay.env
+printf 'LATCHET_RELAY_SERVER_KEY=%s\nLATCHET_RELAY_ADVERTISE=%s.40:7302\n' "$(cat /lab-secrets/server.key)" "${LAB_NET_WAN:-172.30.0}" > /etc/latchet/relay.env
 chmod 0600 /etc/latchet/relay.env
 install -m 0644 /latchet-packaging/systemd/latchet.service /etc/systemd/system/latchet.service
 install -m 0644 /latchet-packaging/systemd/latchet-server.service /etc/systemd/system/latchet-server.service
@@ -644,7 +644,7 @@ lab_compose exec -T systemd sh -c '
 # the same binary, as a host admin would, and hand it to the service user.
 if lab_compose exec -T systemd sh -c "
     rm -rf $STATE_SERVER
-    $SERVER --data $STATE_SERVER init --no-relay >/dev/null 2>&1
+    $SERVER --data $STATE_SERVER init >/dev/null 2>&1
     chown -R latchet-server:latchet-server $STATE_SERVER
     systemctl start latchet-server.service
 " \

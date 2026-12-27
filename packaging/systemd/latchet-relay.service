@@ -8,8 +8,8 @@
 #   install -m 0644 packaging/systemd/latchet-relay.service /etc/systemd/system/
 #   install -m 0755 bin/latchet-relay /usr/local/bin/
 #   install -m 0640 -o root -g latchet-relay /etc/latchet/relay.env
-#     # LATCHET_SERVER_KEY=<64 hex>, see the relay manual
-#     # LATCHET_RELAY_ADVERTISE=<reachable host:7301>
+#     # LATCHET_RELAY_SERVER_KEY=<64 hex>, see the relay manual
+#     # LATCHET_RELAY_ADVERTISE=<reachable host:7302>
 #   systemctl daemon-reload && systemctl enable --now latchet-relay
 
 [Unit]
@@ -33,15 +33,17 @@ UMask=0077
 # journald keeps them for registration into the network map.
 ExecStart=/usr/local/bin/latchet-relay run \
     --key-file /var/lib/latchet-relay/latchet-relay.key \
-    --listen 0.0.0.0:7301
+    --server-key ${LATCHET_RELAY_SERVER_KEY} \
+    --listen 0.0.0.0:7302 \
+    --advertise ${LATCHET_RELAY_ADVERTISE}
 
 # glibc keeps freed memory in up to eight arenas per core. Two are enough for
 # a relay and keep its resident memory low on hosts with many cores.
 Environment=MALLOC_ARENA_MAX=2
 
 # Server signing keys and any overrides:
-#   LATCHET_SERVER_KEY=64hex...
-#   LATCHET_RELAY_ADVERTISE=relay.example.net:7301
+#   LATCHET_RELAY_SERVER_KEY=64hex...
+#   LATCHET_RELAY_ADVERTISE=relay.example.net:7302
 EnvironmentFile=-/etc/latchet/relay.env
 
 KillMode=mixed
