@@ -60,7 +60,7 @@ pub fn own_routes_changed() {
 }
 
 /// The current count of [own_routes_changed].
-pub(crate) fn own_routes_version() -> u32 {
+pub fn own_routes_version() -> u32 {
     OWN_ROUTES.load(Ordering::Acquire)
 }
 
@@ -88,16 +88,20 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
 pub fn enters_own_tunnel(to: SocketAddr) -> bool {
     match to.ip().to_canonical() {
         IpAddr::V4(ip) => !ip.is_loopback() && enters_own_device(ip),
-        IpAddr::V6(ip) => OWN_IPV6
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .any(|own| own.octets()[..6] == ip.octets()[..6]),
+        IpAddr::V6(ip) => {
+            crate::path::in_reserved_ipv6(ip)
+                || OWN_IPV6
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .iter()
+                    .any(|own| own.octets()[..6] == ip.octets()[..6])
+        }
     }
 }
 
 /// The addresses of this host's own TUN device in its networks, each of which
-/// has the /48 around one.
+/// has the /48 around one. The prefix of the mapped names is the same on every
+/// device and not listed.
 #[cfg(feature = "daemon")]
 static OWN_IPV6: RwLock<Vec<std::net::Ipv6Addr>> = RwLock::new(Vec::new());
 
@@ -723,6 +727,8 @@ mod tests {
             set_own_ipv6(Vec::new());
             assert_eq!(inside, (true, false));
             assert!(!to("[fd12:3456:789a:5::9]:443"));
+            // Mapped names of any network have addresses in the fixed prefix.
+            assert!(to("[fd81:a0f3:8d5a:1::5]:443"));
         }
     }
 

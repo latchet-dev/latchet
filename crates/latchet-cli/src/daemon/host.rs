@@ -345,7 +345,7 @@ impl Host {
         loop {
             let started = tokio::select! {
                 _ = stop.changed() => return,
-                started = Node::start(self.node_config(place)) => started,
+                started = Node::start(self.node_config(place).with_network(place.id)) => started,
             };
             match started {
                 Ok(node) => {
@@ -393,12 +393,10 @@ impl Host {
     async fn open(&self, place: &Place, node: Node) {
         let machine = &self.inner.machine;
         let desired = place.root.then_some(&self.inner.first.desired);
-        let relay = desired.is_some_and(|desired| {
-            desired.relay.unwrap_or_else(|| {
-                machine
-                    .saved_preferences()
-                    .is_ok_and(|saved| saved.relay_enabled())
-            })
+        let relay = self.inner.first.desired.relay.unwrap_or_else(|| {
+            machine
+                .saved_preferences()
+                .is_ok_and(|saved| saved.relay_enabled())
         });
         let networks = Arc::clone(&self.inner.networks);
         networks.add(place.member(Some(node.clone()), true));
@@ -760,15 +758,27 @@ impl Host {
         for place in self.places().iter().filter(|place| !place.root) {
             self.unlist(place)?;
         }
+        for dir in cut_short(&self.inner.machine.state_dir)? {
+            joined::remove_dir(&dir)?;
+        }
         clear_device(&self.inner.machine.state_dir)
     }
 
     async fn log_out_of_all(&self) -> Result<(), ErrorObject> {
         let _changing = self.inner.changing.lock().await;
-        let root = self.inner.machine.state_dir.clone();
-        if !self.inner.single {
-            log_out_of_cut_short(&root).await?;
+        let told = self.log_out_of_listed().await;
+        let left = match &told {
+            Ok(()) => true,
+            Err(error) => error.code == ErrorCode::NotFound,
+        };
+        if left && !self.inner.single {
+            log_out_of_cut_short(&self.inner.machine.state_dir).await?;
         }
+        told
+    }
+
+    async fn log_out_of_listed(&self) -> Result<(), ErrorObject> {
+        let root = self.inner.machine.state_dir.clone();
         let places = self.places();
         if let ([place], Some(unit)) = (places.as_slice(), self.first_unit()) {
             if place.root {
@@ -1044,7 +1054,9 @@ impl Host {
                 }
                 value(events)
             }
-            Method::Settings => value(machine.settings_view(self.root_unit().as_ref())?),
+            Method::Settings => {
+                value(machine.settings_view(self.root_unit().as_ref(), &self.units())?)
+            }
             Method::LocalProxy => value(machine.access.local_proxy()),
             Method::Down => self.down(decode(params)?).await,
             Method::Set => self.set(&decode(params)?, named.as_deref()).await,
@@ -1054,7 +1066,9 @@ impl Host {
                     None => self.choose(method, named.as_deref(), &params)?.status(),
                 };
                 self.complete_status(&mut status, named.as_deref())?;
-                status.settings = machine.settings_view(self.root_unit().as_ref()).ok();
+                status.settings = machine
+                    .settings_view(self.root_unit().as_ref(), &self.units())
+                    .ok();
                 status.exit_node = Some(self.exit_node_view().await);
                 value(status)
             }
@@ -1145,6 +1159,15 @@ impl Host {
     ) -> Result<(), ErrorObject> {
         status.inactive = self.inactive(named)?;
         let Some(place) = self.away(named)? else {
+            // The device was given its view when it started. The networks may
+            // have changed since, and each has a prefix of its own.
+            let own = status.ip6.as_deref().map(str::parse::<std::net::Ipv6Addr>);
+            let shown = status.tun.as_mut().and_then(|tun| tun.ip6_prefix.as_mut());
+            if let (Some(Ok(own)), Some(shown)) = (own, shown) {
+                let mut octets = own.octets();
+                octets[6..].fill(0);
+                *shown = format!("{}/48", std::net::Ipv6Addr::from(octets));
+            }
             return Ok(());
         };
         let location = StateLocation::directory(place.path.clone());
@@ -1252,7 +1275,7 @@ impl Host {
                 )
                 .with_hint("Only exit-node takes a network: the one whose exit node is used."));
             }
-            return machine.set_setting(change, self.root_unit().as_ref());
+            return machine.set_setting(change, self.root_unit().as_ref(), &self.units());
         };
         if !on {
             return machine.set_exit_node(false).await;
@@ -1337,7 +1360,12 @@ fn changes_ports(method: Method) -> bool {
 /// Logs out of every network of a device whose daemon does not run. True when
 /// a server had removed the node already.
 pub(crate) async fn log_out_offline(state_dir: &Path) -> Result<bool, ErrorObject> {
+    let removed = log_out_of_listed_offline(state_dir).await?;
     log_out_of_cut_short(state_dir).await?;
+    Ok(removed)
+}
+
+async fn log_out_of_listed_offline(state_dir: &Path) -> Result<bool, ErrorObject> {
     let Some(found) = Found::load(state_dir)? else {
         return match log_out_saved(state_dir).await {
             Err(error) if error.code == ErrorCode::NotFound => Ok(true),
@@ -1396,21 +1424,24 @@ fn clear_device(state_dir: &Path) -> Result<(), ErrorObject> {
     latchet_core::state::clear_registration(&StateLocation::directory(state_dir.to_path_buf()))
 }
 
-/// Logs out the nodes of joins that were cut short, which no list has.
-async fn log_out_of_cut_short(state_dir: &Path) -> Result<(), ErrorObject> {
+/// The directories of joins that were cut short, which no list has.
+fn cut_short(state_dir: &Path) -> Result<Vec<PathBuf>, ErrorObject> {
     let list = Joined::load(state_dir)?;
-    for dir in joined::further_dirs(state_dir) {
-        if list
+    let mut dirs = joined::further_dirs(state_dir);
+    dirs.retain(|dir| {
+        !list
             .networks
             .iter()
-            .any(|further| further.path(state_dir) == dir)
-        {
-            continue;
-        }
-        match log_out_saved(&dir).await {
-            Err(error) if error.code != ErrorCode::NotFound => return Err(error),
-            _ => joined::remove_dir(&dir)?,
-        }
+            .any(|further| further.path(state_dir) == *dir)
+    });
+    Ok(dirs)
+}
+
+/// Logs out the nodes of joins that were cut short. Nothing uses them, so a
+/// server that cannot be told does not hold up the device.
+async fn log_out_of_cut_short(state_dir: &Path) -> Result<(), ErrorObject> {
+    for dir in cut_short(state_dir)? {
+        undo_join(&dir).await;
     }
     Ok(())
 }
@@ -1455,4 +1486,22 @@ fn cannot_tell_server(place: &Place) -> ErrorObject {
         ),
     )
     .with_hint("Try again when the network is connected.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server of a join that was cut short may be gone for good.
+    #[tokio::test]
+    async fn a_join_that_was_cut_short_does_not_keep_a_device_from_leaving() {
+        let root = std::env::temp_dir().join(format!("latchet-host-{}", std::process::id()));
+        let left = root.join("networks/2");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join(naming::STATE_FILE), "{").unwrap();
+        assert_eq!(cut_short(&root).unwrap(), std::slice::from_ref(&left));
+        assert!(!log_out_offline(&root).await.unwrap());
+        assert!(!left.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

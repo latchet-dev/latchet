@@ -3872,7 +3872,7 @@ fn local_block_self_addrs() -> impl Iterator<Item = Ipv4Addr> {
 }
 
 /// True when `ip` is inside the IPv6 prefix TUN mode keeps for itself.
-fn in_reserved_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) fn in_reserved_ipv6(ip: Ipv6Addr) -> bool {
     let cidr = latchet_proto::naming::LOCAL_RESERVED_IPV6_CIDR;
     let Some((base, len)) = cidr.split_once('/') else {
         return false;

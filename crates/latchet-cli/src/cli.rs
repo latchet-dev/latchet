@@ -1738,7 +1738,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let joined = installed.state == sys::state_dir::InstalledState::Running
                     && installed.registered != Some(false);
                 return Err(if joined && join.is_some() {
-                    error.with_hint("To join another network with this key as well, run LATCHET_JOIN=KEY latchet login. The node that is running stays in its network.")
+                    let command = if crate::sys::proxy_detect::powershell_default() {
+                        "$env:LATCHET_JOIN='KEY'; latchet login"
+                    } else {
+                        "LATCHET_JOIN=KEY latchet login"
+                    };
+                    error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
                 } else {
                     error
                 });

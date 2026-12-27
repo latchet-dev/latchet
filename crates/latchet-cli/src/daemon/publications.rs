@@ -979,15 +979,18 @@ async fn run_udp_expose_association(
     // A local IPv6 datagram can exceed the overlay limit. Leave enough room to
     // detect an oversized reply without forwarding a truncated prefix.
     let mut buffer = vec![0; usize::from(u16::MAX)];
+    let mut checked = None;
     loop {
         tokio::select! {
             _ = reply.closed() => return,
             payload = inbound.recv() => match payload {
                 Some(payload) => {
-                    // Looked at each time: a route can appear while it is open.
-                    if latchet_core::routes::enters_own_tunnel(local)
-                        || socket.send(&payload).await.is_err()
-                    {
+                    // Looked at again when a route appears while it is open.
+                    let routes = latchet_core::routes::own_routes_version();
+                    let inside = checked != Some(routes)
+                        && latchet_core::routes::enters_own_tunnel(local);
+                    checked = Some(routes);
+                    if inside || socket.send(&payload).await.is_err() {
                         reply.record_drop(UdpDropReason::ReceiveDropped);
                         return;
                     }

@@ -39,9 +39,9 @@ const MONITOR_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 /// The route targets last judged and the routes allowed.
 type TargetCache = (TargetInputs, Vec<(Ipv4Addr, u8)>);
 
-/// What a judgement depends on besides the host: the targets, and the relays
-/// of each network that has one.
-type TargetInputs = (Vec<Target>, Vec<Vec<Ipv4Addr>>);
+/// What a judgement depends on besides the host: the targets, and for each
+/// network that has one the relays and the control servers it must not hold.
+pub(crate) type TargetInputs = (Vec<Target>, Vec<(Vec<Ipv4Addr>, Vec<Ipv4Addr>)>);
 
 /// What one bridge asks the guard to protect.
 pub struct GuardSpec {
@@ -374,17 +374,12 @@ impl TunGuard {
     /// or an earlier one. One of a later network does not take it away: the
     /// order the device joined in decides that too.
     ///
-    /// The host is read again only when the targets or the relays changed.
+    /// The host is read again only when one of these changed.
     pub fn allow_routes(&self, view: &View) -> Vec<(Ipv4Addr, u8)> {
-        let targets = view.targets();
+        let inputs = self.target_inputs(view);
         if !self.facts_available {
-            return ranges(&targets);
+            return ranges(&inputs.0);
         }
-        let last = targets.iter().map(|target| target.network).max();
-        let relays: Vec<Vec<Ipv4Addr>> = last
-            .map(|last| (0..=last).map(|index| view.relays_up_to(index)).collect())
-            .unwrap_or_default();
-        let inputs = (targets, relays);
         if let Ok(cache) = self.targets.lock() {
             if let Some((seen, allowed)) = cache.as_ref() {
                 if *seen == inputs {
@@ -406,8 +401,8 @@ impl TunGuard {
         let own = self.device_name();
         let mut allowed = Vec::new();
         let mut skipped = Vec::new();
-        for (index, relays) in inputs.1.iter().enumerate() {
-            facts.control = self.control_of(&view.control_hosts_up_to(index + 1));
+        for (index, (relays, control)) in inputs.1.iter().enumerate() {
+            facts.control.clone_from(control);
             let (inside, of_network): (Vec<Target>, Vec<Target>) = inputs
                 .0
                 .iter()
@@ -443,6 +438,20 @@ impl TunGuard {
         allowed
     }
 
+    pub(crate) fn target_inputs(&self, view: &View) -> TargetInputs {
+        let targets = view.targets();
+        let last = targets.iter().map(|target| target.network).max();
+        let servers = |index| {
+            let mut control = self.control_of(&view.control_hosts_up_to(index + 1));
+            control.sort_unstable();
+            (view.relays_up_to(index), control)
+        };
+        let kept_out = last
+            .map(|last| (0..=last).map(servers).collect())
+            .unwrap_or_default();
+        (targets, kept_out)
+    }
+
     /// Schedules the egress check; the monitor runs it off the packet loop.
     pub fn recheck(&self) {
         if let Ok(mut checks) = self.checks.lock() {
@@ -467,6 +476,12 @@ impl TunGuard {
     #[cfg(test)]
     pub(crate) fn bare_for_test() -> Arc<Self> {
         Arc::new(tests::bare_guard())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_control(&self, control: &[(&str, Ipv4Addr)]) {
+        let found = control.iter().map(|(host, at)| ((*host).into(), vec![*at]));
+        self.learn_control(found.collect());
     }
 
     /// The known addresses of control servers, in turn from each: where only
@@ -554,7 +569,12 @@ impl TunGuard {
                     control,
                     fake_ip,
                 } = round;
+                let before = guard.allow_routes(&view);
                 guard.learn_control(control);
+                // A route that was allowed may hold a server found just now.
+                if guard.allow_routes(&view) != before {
+                    networks.changed();
+                }
                 if egress.state == EgressState::Error {
                     for leak in &egress.leaks {
                         error!(

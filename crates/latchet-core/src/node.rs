@@ -26,7 +26,7 @@ use latchet_proto::control::{
 };
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::identity::{ControlEndpoint, JoinToken, NetworkId, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
 use latchet_proto::netmap::{
     Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
@@ -566,6 +566,8 @@ pub struct NodeConfig {
     /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
     /// directory so CLI commands can tell them apart from a stopped daemon.
     pub daemon: bool,
+    /// See [NodeConfig::with_network].
+    pub network: Option<NetworkId>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -610,12 +612,21 @@ impl NodeConfig {
             data_plane_thread: false,
             hostname: None,
             daemon: false,
+            network: None,
         }
     }
 
     /// Marks this node as owned by the CLI daemon rather than an embedded SDK.
     pub fn with_daemon(mut self, daemon: bool) -> Self {
         self.daemon = daemon;
+        self
+    }
+
+    /// Names the network the saved identity belongs to. A server that says the
+    /// node is in another one is refused, so it cannot pass itself off as a
+    /// different network the device is in.
+    pub fn with_network(mut self, network: NetworkId) -> Self {
+        self.network = Some(network);
         self
     }
 
@@ -848,6 +859,8 @@ struct Inner {
     cross_org_dir: Option<PathBuf>,
     /// True when the first registration of this key still needs the join key.
     initial_secret: bool,
+    /// The network the saved identity belongs to, when the caller named it.
+    joined: Option<NetworkId>,
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
@@ -1505,6 +1518,7 @@ impl Node {
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
                 initial_secret: saved.is_none(),
+                joined: config.network,
                 connection,
                 registered: RwLock::new(None),
                 netmap: RwLock::new(None),
@@ -3553,6 +3567,16 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
 }
 
 fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    let known = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id)
+        .or(inner.joined);
+    if known.is_some_and(|id| id != result.network.id) {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server put this node in another network than the one it joined.",
+        ));
+    }
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }

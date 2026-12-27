@@ -542,7 +542,7 @@ pub async fn login_command(
     // Asked first: on a device that is in a network already, both a sign-in
     // and a join key add another one.
     let here = if env_file.is_none() && !args.ephemeral {
-        running_node(&state_dir).await?
+        running_node(&state_dir, join.is_some()).await?
     } else {
         None
     };
@@ -731,11 +731,15 @@ pub async fn login_command(
 
 /// The networks the running daemon is in, as text, or none when no daemon
 /// runs or it is in no network.
-async fn running_node(state_dir: &Path) -> Result<Option<String>, ErrorObject> {
+///
+/// With a join key, a node that is registered and does not answer is an error:
+/// only a running one can add the network.
+async fn running_node(state_dir: &Path, with_key: bool) -> Result<Option<String>, ErrorObject> {
     let networks = match crate::network_report::list(state_dir).await {
         Ok(networks) => networks,
         // What is wrong is reported by the check for a machine that is a node.
         Err(error) if error.code == ErrorCode::VersionUnsupported => return Err(error),
+        Err(error) if with_key && sys::state_dir::has_registration(state_dir) => return Err(error),
         Err(_) => return Ok(None),
     };
     let names: Vec<String> = networks

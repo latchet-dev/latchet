@@ -15,10 +15,12 @@ impl Machine {
 
     /// The saved settings, what declares them, and the last failed change.
     ///
-    /// `first` is the first network: only it has the router and relay roles.
+    /// `first` is the first network: only it has the router role. `units` are
+    /// the connected networks, which all share the relay setting.
     pub(super) fn settings_view(
         &self,
         first: Option<&DaemonState>,
+        units: &[DaemonState],
     ) -> Result<settings::SettingsView, ErrorObject> {
         let saved = self.saved_preferences()?;
         let declared = self.declared.lock().expect("declared settings");
@@ -28,7 +30,9 @@ impl Machine {
             exit_node: self.exit.wanted(),
             gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.access.local_proxy().address.clone(),
-            relay: first.is_some_and(|first| first.inner.node.peer_relay_offer_host()),
+            relay: units
+                .iter()
+                .any(|unit| unit.inner.node.peer_relay_offer_host()),
             declared: declared.clone(),
             error: self.setting_error.lock().expect("setting error").clone(),
         })
@@ -49,6 +53,7 @@ impl Machine {
         &self,
         change: settings::Change,
         first: Option<&DaemonState>,
+        units: &[DaemonState],
     ) -> Result<Value, ErrorObject> {
         let declared = self.declared.lock().expect("declared settings");
         if declared.iter().any(|name| name == change.name()) {
@@ -60,7 +65,6 @@ impl Machine {
             return value(json!({ "name": change.name(), "restart": false }));
         }
         if let settings::Change::Relay(on) = change {
-            let first = role_of(first)?;
             if self.persist {
                 let before = self.saved_preferences()?;
                 let after = change.applied_to(before);
@@ -69,8 +73,10 @@ impl Machine {
                     latchet_core::state::save_preferences(&location, &after)?;
                 }
             }
-            first.inner.peer_relay_host.set_local_enabled(on);
-            first.inner.node.set_peer_relay_offer_host(on);
+            for unit in units {
+                unit.inner.peer_relay_host.set_local_enabled(on);
+                unit.inner.node.set_peer_relay_offer_host(on);
+            }
             *self.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
@@ -205,12 +211,13 @@ impl Machine {
     }
 }
 
-/// The first network, for the roles only it has.
+/// The first network, for the role only it has.
 fn role_of(first: Option<&DaemonState>) -> Result<&DaemonState, ErrorObject> {
     first.ok_or_else(|| {
         ErrorObject::new(
             ErrorCode::ControlUnavailable,
-            "The first network of this device is not connected, and only it has this role.",
+            "Only the network this device joined first can have this role, and it is not connected.",
         )
+        .with_hint("If the device left that network, run latchet logout --all and join again.")
     })
 }

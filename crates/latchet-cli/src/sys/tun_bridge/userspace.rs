@@ -202,7 +202,7 @@ pub async fn start(
     let exit = ExitNode::new(exit, bridge.device_name(), &SystemRunner);
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
-    let attached = Attached {
+    let mut attached = Attached {
         networks,
         applied,
         bridge,
@@ -212,6 +212,7 @@ pub async fn start(
         responder,
         listeners,
         exit,
+        mapped: false,
     };
     // The route targets are routed before the bridge counts as started.
     attached.apply_map();
@@ -241,15 +242,18 @@ struct Attached {
     responder: Arc<std::sync::Mutex<latchet_tun::Responder>>,
     listeners: Vec<JoinHandle<()>>,
     exit: ExitNode,
+    /// A map was applied, so there may be something to take back.
+    mapped: bool,
 }
 
 impl Attached {
     /// Applies the current network map: the pinned table and the answerer
     /// records, the name files through the name task, the routed target routes
     /// and the exit rules.
-    fn apply_map(&self) {
+    fn apply_map(&mut self) {
         let view = self.networks.refresh();
-        if view.is_ready() {
+        self.mapped |= view.is_ready();
+        if self.mapped {
             let (records, set) = self.names.apply(&view);
             {
                 let mut responder = lock_responder(&self.responder);
@@ -274,7 +278,7 @@ impl Attached {
     /// Takes IPv6 off the device after the guard found its overlay leaking:
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
-    fn withdraw_ipv6(&self, reason: &str) {
+    fn withdraw_ipv6(&mut self, reason: &str) {
         self.bridge.withdraw_ipv6();
         self.names.withdraw_ipv6();
         lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);

@@ -181,7 +181,8 @@ impl Networks {
         self.changed();
     }
 
-    fn changed(&self) {
+    /// Has everything that follows the networks look at them again.
+    pub fn changed(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
     }
