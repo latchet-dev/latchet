@@ -35,7 +35,7 @@ use latchet_proto::routes::RouteOut;
 use latchet_tun::dns::{Domains, Responder};
 use latchet_tun::mapping::{
     relay_representative_ipv6, route_for_hostname, MappingTable, HOST_MAPPING_IPV6_NET,
-    HOST_MAPPING_IPV6_PREFIX,
+    HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
 };
 use latchet_tun::{
     Config as StackConfig, Event, IpPacketIo, LocalBlock, Stack, StackUpdate, TcpFlow, UdpFlow,
@@ -874,6 +874,42 @@ pub fn configure_ipv6_address(
 
 /// The prefix length the IPv6 overlay address is added with.
 pub const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// The prefix length [LOCAL_DEVICE_IPV6] is added with: it routes nothing.
+pub const DEVICE_V6_PREFIX: u8 = 128;
+
+/// The IPv6 addresses of this node on the device, one for each network.
+#[derive(Debug, Default)]
+pub struct OverlayAddresses {
+    on_device: Vec<Ipv6Addr>,
+}
+
+impl OverlayAddresses {
+    /// Makes the device carry exactly `wanted`. An address that could not be
+    /// added is tried again with the next network map.
+    pub fn sync(&mut self, runner: &dyn CommandRunner, device: &str, wanted: &[Ipv6Addr]) {
+        self.on_device.retain(|address| {
+            let kept = wanted.contains(address);
+            if !kept {
+                remove_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX);
+            }
+            kept
+        });
+        for address in wanted {
+            if self.on_device.contains(address) {
+                continue;
+            }
+            match configure_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX) {
+                Ok(()) => self.on_device.push(*address),
+                Err(error) => warn!(
+                    device = %device,
+                    %error,
+                    "the IPv6 address of a network could not be added to the TUN device"
+                ),
+            }
+        }
+    }
+}
 
 /// Takes the IPv6 overlay address off the device again; with it goes the
 /// connected route of its prefix. A failure is logged, not returned: the
@@ -1898,10 +1934,8 @@ pub struct TunOptions {
     /// The local address block: the device gets its adapter address and the
     /// whole block is routed into the device.
     pub block: LocalBlock,
-    /// Optional derived IPv6 overlay address of this node.
-    pub address_v6: Option<Ipv6Addr>,
-    /// Optional IPv6 overlay subnet (network address and prefix length).
-    pub overlay_v6: Option<(Ipv6Addr, u8)>,
+    /// The device carries IPv6; found out when it is created.
+    pub ipv6: bool,
     /// Interface MTU, which bounds the size of one packet.
     pub mtu: usize,
     /// The hosts file whose managed block names the peers.
@@ -1931,8 +1965,7 @@ impl TunOptions {
         Self {
             device_name: String::from(DEVICE_NAME),
             block,
-            address_v6: None,
-            overlay_v6: None,
+            ipv6: false,
             // RFC 8200 and Linux require at least a 1280-byte MTU to attach IPv6
             // addresses and routes to a TUN interface; TCP streams and fragmented
             // UDP datagrams run over smaller QUIC initial MTUs without issue.
@@ -1969,8 +2002,10 @@ pub struct TunBridge {
     closed: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cleaned: AtomicBool,
-    /// True when the stack and the device were given the IPv6 overlay.
+    /// True when the stack and the device carry IPv6.
     ipv6: bool,
+    /// This node's IPv6 address in each network.
+    overlay_v6: Mutex<OverlayAddresses>,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -2004,7 +2039,7 @@ impl TunBridge {
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
         let owner = reserved_ipv6_owner(&name);
-        give_device_ipv6(runner.as_ref(), &name, &mut options, owner);
+        options.ipv6 = give_device_ipv6(runner.as_ref(), &name, owner);
         start_with_io(device, name, options, network, runner).await
     }
 
@@ -2066,9 +2101,20 @@ impl TunBridge {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Takes IPv6 off the device: its overlay address and every IPv6 route.
+    /// Gives the device this node's IPv6 address in every network, and takes
+    /// off the ones of networks that are gone.
+    pub fn update_ipv6(&self, addresses: &[Ipv6Addr]) {
+        if self.ipv6 {
+            self.overlay_v6
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .sync(self.runner.as_ref(), &self.device_name, addresses);
+        }
+    }
+
+    /// Takes IPv6 off the device: its addresses and every IPv6 route.
     /// Failures are logged; what is left is removed with the device.
-    pub fn withdraw_ipv6(&self, address: Option<Ipv6Addr>) {
+    pub fn withdraw_ipv6(&self) {
         self.fixed_routes().retain(|plan| !plan.is_v6());
         let mut installed = self
             .extra_routes
@@ -2084,14 +2130,14 @@ impl TunBridge {
                 true
             }
         });
-        if let Some(address) = address {
-            remove_ipv6_address(
-                self.runner.as_ref(),
-                &self.device_name,
-                address,
-                OVERLAY_V6_PREFIX,
-            );
-        }
+        drop(installed);
+        self.update_ipv6(&[]);
+        remove_ipv6_address(
+            self.runner.as_ref(),
+            &self.device_name,
+            LOCAL_DEVICE_IPV6,
+            DEVICE_V6_PREFIX,
+        );
     }
 
     /// The hosts block and the resolver connection, for the name task.
@@ -2244,38 +2290,28 @@ pub fn reserved_ipv6_owner(device: &str) -> Option<String> {
         .filter(|owner| owner != device)
 }
 
-/// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
-/// when the device refuses it or `owner`, another device, routes the reserved
-/// range already, so the stack, the names and the leak check carry only what
-/// the device really has.
-fn give_device_ipv6(
-    runner: &dyn CommandRunner,
-    device: &str,
-    options: &mut TunOptions,
-    owner: Option<String>,
-) {
-    let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
-        return;
-    };
+/// Adds the device's own IPv6 address, and says whether the device carries
+/// IPv6: not when it refuses the address, or when `owner`, another device,
+/// routes the reserved range already.
+pub fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, owner: Option<String>) -> bool {
     if let Some(owner) = owner {
         warn!(
             device = %device,
             %owner,
             "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
         );
-        options.address_v6 = None;
-        options.overlay_v6 = None;
-        return;
+        return false;
     }
-    if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
+    if let Err(error) = configure_ipv6_address(runner, device, LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX)
+    {
         warn!(
             device = %device,
             %error,
-            "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
+            "an IPv6 address could not be added to the TUN device; continuing with IPv4 only"
         );
-        options.address_v6 = None;
-        options.overlay_v6 = None;
+        return false;
     }
+    true
 }
 
 async fn start_with_io<IO: IpPacketIo + 'static>(
@@ -2322,7 +2358,9 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // no resolver, and a container may query it on the extra address.
     let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
-    stack_config.overlay_v6 = options.overlay_v6;
+    stack_config.overlay_v6 = options
+        .ipv6
+        .then_some((LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX));
     let stack = match Stack::new(stack_config) {
         Ok(stack) => stack,
         Err(error) => {
@@ -2344,7 +2382,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // into the device, or a local application would send the connection to its
     // ordinary network.
     let mut fixed_routes: Vec<RoutePlan> = Vec::new();
-    if options.overlay_v6.is_some() {
+    if options.ipv6 {
         if let Ok(plan) = RoutePlan::new_v6(
             HOST_MAPPING_IPV6_NET,
             HOST_MAPPING_IPV6_PREFIX,
@@ -2394,7 +2432,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed,
         tasks: Mutex::new(vec![packet_loop, supervisor]),
         cleaned: AtomicBool::new(false),
-        ipv6: options.overlay_v6.is_some(),
+        ipv6: options.ipv6,
+        overlay_v6: Mutex::default(),
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
@@ -4574,10 +4613,6 @@ mod tests {
     /// does not have.
     #[tokio::test]
     async fn a_device_that_refuses_ipv6_leaves_the_bridge_without_it() {
-        let net6: Ipv6Addr = "fd88:833a:6602::".parse().expect("prefix");
-        let own6: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128"
-            .parse()
-            .expect("address");
         for refused in [true, false] {
             let dir = temp_dir();
             let hosts_path = dir.join("hosts");
@@ -4586,9 +4621,7 @@ mod tests {
             *runner.failing.lock().expect("runner lock") = refused;
             let mut options = TunOptions::new(test_block());
             options.hosts_path = hosts_path;
-            options.address_v6 = Some(own6);
-            options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
-            give_device_ipv6(runner.as_ref(), "test0", &mut options, None);
+            options.ipv6 = give_device_ipv6(runner.as_ref(), "test0", None);
             *runner.failing.lock().expect("runner lock") = false;
             let (io, _app) = packet_pair();
             let (network, ..) = fake_network();
@@ -4606,20 +4639,29 @@ mod tests {
     #[test]
     fn a_reserved_ipv6_range_routed_by_another_device_leaves_ipv6_off() {
         let runner = FakeRunner::default();
-        let mut options = TunOptions::new(test_block());
-        options.address_v6 = Some("fd88:833a:6602::1".parse().expect("address"));
-        options.overlay_v6 = Some((
-            "fd88:833a:6602::".parse().expect("prefix"),
-            OVERLAY_V6_PREFIX,
-        ));
-        give_device_ipv6(
-            &runner,
-            "latchet1",
-            &mut options,
-            Some(String::from("latchet0")),
-        );
-        assert_eq!((options.address_v6, options.overlay_v6), (None, None));
+        let owner = Some(String::from("latchet0"));
+        assert!(!give_device_ipv6(&runner, "latchet1", owner));
         assert!(runner.calls().is_empty());
+    }
+
+    /// The connections of one network stay when another one comes or goes, so
+    /// only what changed is touched.
+    #[test]
+    fn the_device_carries_one_ipv6_address_for_each_network() {
+        let runner = FakeRunner::default();
+        let [a, b] = ["fd88:833a:6602::1", "fd99:1:2::1"].map(|text| text.parse().expect("ip"));
+        let mut addresses = OverlayAddresses::default();
+        addresses.sync(&runner, "test0", &[a]);
+        addresses.sync(&runner, "test0", &[a, b]);
+        assert_eq!(runner.calls().len(), 2);
+        addresses.sync(&runner, "test0", &[b]);
+        assert_eq!(runner.calls().len(), 3);
+        // One the device refused is tried again.
+        *runner.failing.lock().expect("runner lock") = true;
+        addresses.sync(&runner, "test0", &[a, b]);
+        *runner.failing.lock().expect("runner lock") = false;
+        addresses.sync(&runner, "test0", &[a, b]);
+        assert_eq!(runner.calls().len(), 5);
     }
 
     struct TestBridge {
@@ -5167,10 +5209,7 @@ options edns0
         let table = Arc::new(RouteTable::default());
         let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path;
-        options.overlay_v6 = Some((
-            overlay_v6_network([0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a]),
-            OVERLAY_V6_PREFIX,
-        ));
+        options.ipv6 = true;
         let bridge = start_with_io(
             io,
             String::from("test0"),

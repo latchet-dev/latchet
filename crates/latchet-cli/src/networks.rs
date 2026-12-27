@@ -274,6 +274,11 @@ impl View {
             })
     }
 
+    /// This device's IPv6 address in every network whose range is in force.
+    pub fn own_ipv6(&self) -> Vec<Ipv6Addr> {
+        self.ipv6().map(|(own, _)| own).collect()
+    }
+
     /// The routes whose host names are in force, for finding the router of a
     /// mapped name.
     pub fn host_routes(&self) -> Vec<RouteOut> {

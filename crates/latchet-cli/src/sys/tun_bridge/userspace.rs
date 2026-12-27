@@ -121,10 +121,7 @@ pub async fn start(
     let view = networks.refresh();
     if let Some((_, map)) = view.maps().next() {
         {
-            let v6 = map.self_node.ip6;
             let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
-            options.address_v6 = Some(v6);
-            options.overlay_v6 = Some((net6, tun::OVERLAY_V6_PREFIX));
             overlay6_cidr = Some(format!("{net6}/48"));
         }
     }
@@ -261,6 +258,9 @@ impl Attached {
             let (records, set) = self.names.apply(&view);
             lock_responder(&self.responder).set_records(records);
             self.name_sync.update(set);
+            if self.names.has_ipv6() {
+                self.bridge.update_ipv6(&view.own_ipv6());
+            }
             let allowed = self.guard.allow_routes(&view);
             if let Err(error) = self.bridge.update_routes(&allowed) {
                 warn!(%error, "the routed target routes could not be updated");
@@ -275,8 +275,7 @@ impl Attached {
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
     fn withdraw_ipv6(&self, reason: &str) {
-        let address = self.networks.view().ipv6().next().map(|(own, _)| own);
-        self.bridge.withdraw_ipv6(address);
+        self.bridge.withdraw_ipv6();
         self.names.withdraw_ipv6();
         lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);
         self.apply_map();

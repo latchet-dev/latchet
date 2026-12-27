@@ -92,6 +92,12 @@ pub const RELAY_ROUTE_IPV6_NET: Ipv6Addr =
 /// Prefix length of [RELAY_ROUTE_IPV6_NET].
 pub const RELAY_ROUTE_IPV6_PREFIX: u8 = 64;
 
+/// The IPv6 address the TUN device always has, where the local kernel listens.
+///
+/// The address of a network comes and goes with the network; connections of
+/// the others must not depend on it.
+pub const LOCAL_DEVICE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd81, 0xa0f3, 0x8d5a, 4, 0, 0, 0, 1);
+
 /// True when `address` lies inside [HOST_MAPPING_IPV6_NET]/[HOST_MAPPING_IPV6_PREFIX].
 pub const fn is_host_mapping_v6(address: Ipv6Addr) -> bool {
     let octets = address.octets();

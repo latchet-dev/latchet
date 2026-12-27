@@ -11,7 +11,7 @@
 //! bridge. Windows does not start this mode (see `sys::tun::SYSTEM_STACK`).
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,11 +31,11 @@ use latchet_tun::mapping::{
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
 use latchet_tun::rewrite::PeerStream;
-use latchet_tun::LocalBlock;
 use latchet_tun::{
     lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
     UdpAssociation,
 };
+use latchet_tun::{LocalBlock, LOCAL_DEVICE_IPV6};
 
 use super::exit::{ExitClock, ExitNode};
 use super::{Attachment, StartFailure, TunSettings};
@@ -131,6 +131,8 @@ struct RouteState {
     routes: Vec<RoutePlan>,
     /// Routes that follow the network map: the route targets.
     map_routes: Vec<RoutePlan>,
+    /// This node's IPv6 address in each network.
+    overlay_v6: tun::OverlayAddresses,
     exit: ExitNode,
     runner: Arc<dyn CommandRunner>,
     device: String,
@@ -140,6 +142,10 @@ struct RouteState {
 
 impl RouteState {
     fn apply_view(&mut self, view: &View) {
+        if self.names.has_ipv6() {
+            self.overlay_v6
+                .sync(self.runner.as_ref(), &self.device, &view.own_ipv6());
+        }
         let allowed = self.guard.allow_routes(view);
         let desired: Vec<RoutePlan> = allowed
             .into_iter()
@@ -172,7 +178,7 @@ impl RouteState {
         latchet_core::routes::own_routes_changed();
     }
 
-    fn withdraw_ipv6(&mut self, address: Option<Ipv6Addr>, view: &View) {
+    fn withdraw_ipv6(&mut self, view: &View) {
         self.routes.retain(|plan| {
             if plan.is_v6() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -183,14 +189,14 @@ impl RouteState {
                 true
             }
         });
-        if let Some(address) = address {
-            tun::remove_ipv6_address(
-                self.runner.as_ref(),
-                &self.device,
-                address,
-                tun::OVERLAY_V6_PREFIX,
-            );
-        }
+        self.overlay_v6
+            .sync(self.runner.as_ref(), &self.device, &[]);
+        tun::remove_ipv6_address(
+            self.runner.as_ref(),
+            &self.device,
+            LOCAL_DEVICE_IPV6,
+            tun::DEVICE_V6_PREFIX,
+        );
         self.apply_view(view);
     }
 
@@ -209,7 +215,7 @@ impl RouteState {
 struct PendingWork {
     view: Option<Arc<View>>,
     exit_check: bool,
-    withdraw_v6: Option<Option<Ipv6Addr>>,
+    withdraw_v6: bool,
 }
 
 /// Route and exit-node reconciliation runs off the packet loop, one pass at a time.
@@ -224,11 +230,11 @@ impl RouteWork {
         let Self::Idle(mut state) = self else {
             return self;
         };
-        if let Some(address) = pending.withdraw_v6.take() {
+        if std::mem::take(&mut pending.withdraw_v6) {
             let view = pending.view.take().unwrap_or_else(current);
             pending.exit_check = false;
             return Self::Running(tokio::task::spawn_blocking(move || {
-                state.withdraw_ipv6(address, &view);
+                state.withdraw_ipv6(&view);
                 state
             }));
         }
@@ -354,63 +360,39 @@ pub async fn start_system(
     let applied = networks.applied();
     let view = networks.refresh();
     let first = view.maps().next().map(|(_, map)| map);
-    let mut address_v6 = None;
-    let mut overlay6_cidr = None;
-    let owner = tun::reserved_ipv6_owner(&device_name);
-    if let Some(owner) = &owner {
-        warn!(
-            device = %device_name,
-            %owner,
-            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
-        );
-    }
-    if let Some(map) = first.filter(|_| owner.is_none()) {
-        {
-            let v6 = map.self_node.ip6;
-            let prefix_bytes = network_prefix(&map.network.id);
-            let net6 = tun::overlay_v6_network(prefix_bytes);
-            match tun::configure_ipv6_address(
-                runner.as_ref(),
-                &device_name,
-                v6,
-                tun::OVERLAY_V6_PREFIX,
-            ) {
-                Ok(()) => {
-                    guard.set_ipv6(true);
-                    address_v6 = Some(v6);
-                    overlay6_cidr = Some(format!("{net6}/48"));
-                    for (range6, prefix6) in [
-                        (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
-                        (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
-                    ] {
-                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
-                            .map(RoutePlan::with_bypass_rule)
-                            .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
-                        {
-                            match plan.add(runner.as_ref()) {
-                                Ok(()) => routes.push(plan),
-                                Err(error) => {
-                                    warn!(route = %plan.cidr(), %error, "a reserved IPv6 range route could not be added")
-                                }
-                            }
-                        }
+    let overlay6_cidr = first.map(|map| {
+        let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
+        format!("{net6}/48")
+    });
+    let ipv6 = tun::give_device_ipv6(
+        runner.as_ref(),
+        &device_name,
+        tun::reserved_ipv6_owner(&device_name),
+    );
+    if ipv6 {
+        for (range6, prefix6) in [
+            (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
+            (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
+        ] {
+            if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
+                .map(RoutePlan::with_bypass_rule)
+                .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
+            {
+                match plan.add(runner.as_ref()) {
+                    Ok(()) => routes.push(plan),
+                    Err(error) => {
+                        warn!(route = %plan.cidr(), %error, "a reserved IPv6 range route could not be added")
                     }
-                }
-                Err(error) => {
-                    warn!(
-                        device = %device_name,
-                        %error,
-                        "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
-                    );
                 }
             }
         }
     }
+    guard.set_ipv6(ipv6);
     let names = Arc::new(LocalNames::new(
         block,
         guard.seed(),
         &guard.state_location(),
-        address_v6.is_some(),
+        ipv6,
     ));
     let responder = Arc::new(Mutex::new(Responder::for_block(
         block,
@@ -473,6 +455,7 @@ pub async fn start_system(
     };
     let mut config = RewriteConfig::new(block.self_addr());
     config.mtu = options.mtu;
+    let address_v6 = ipv6.then_some(LOCAL_DEVICE_IPV6);
     config.nic_address_v6 = address_v6;
     config.listen_address_v6 = address_v6;
     config.flow_identity_base = block.flow_identities().network();
@@ -504,7 +487,7 @@ pub async fn start_system(
         device: device_name.clone(),
         local_block: block.to_string(),
         dns_address: block.dns().to_string(),
-        ip6_prefix: overlay6_cidr,
+        ip6_prefix: overlay6_cidr.filter(|_| ipv6),
         hosts_file: options.hosts_path.display().to_string(),
         mode: String::from("system-stack"),
         dns: match (dns, dns_connection) {
@@ -529,6 +512,7 @@ pub async fn start_system(
     let mut route_state = RouteState {
         routes,
         map_routes: Vec::new(),
+        overlay_v6: Default::default(),
         exit,
         runner: Arc::clone(&runner),
         device: device_name.clone(),
@@ -696,7 +680,7 @@ fn withdraw_ipv6_names(
     resources.names.withdraw_ipv6();
     lock_files(&resources.files).withdraw_ipv6(reason);
     let view = networks.view();
-    pending.withdraw_v6 = Some(view.ipv6().next().map(|(own, _)| own));
+    pending.withdraw_v6 = true;
     apply_names(&view, responder, &resources.names, &resources.name_sync);
     pending.view = Some(view);
 }
@@ -1361,6 +1345,7 @@ mod tests {
             RouteState {
                 routes: Vec::new(),
                 map_routes: Vec::new(),
+                overlay_v6: Default::default(),
                 exit,
                 runner,
                 device: String::from("latchet0"),
