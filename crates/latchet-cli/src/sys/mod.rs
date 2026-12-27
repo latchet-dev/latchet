@@ -11,6 +11,7 @@ pub mod local_forward;
 pub mod private_file;
 pub mod proxy_detect;
 pub mod resolver;
+pub mod service;
 // Unsafe code of the crate: the glibc allocator ceiling and trim calls here,
 // the wintun.dll calls of the Windows TUN device in `tun`, and the Windows
 // WinINet settings notification in `system_proxy`.
