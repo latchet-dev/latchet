@@ -693,7 +693,11 @@ fn apply_names(
     name_sync: &NameSync,
 ) {
     let (records, set) = names.apply(view);
-    lock_responder(responder).set_records(records);
+    {
+        let mut responder = lock_responder(responder);
+        names.forget_moved(view, responder.mapping());
+        responder.set_records(records);
+    }
     name_sync.update(set);
 }
 

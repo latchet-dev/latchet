@@ -256,7 +256,11 @@ impl Attached {
         let view = self.networks.refresh();
         if view.is_ready() {
             let (records, set) = self.names.apply(&view);
-            lock_responder(&self.responder).set_records(records);
+            {
+                let mut responder = lock_responder(&self.responder);
+                self.names.forget_moved(&view, responder.mapping());
+                responder.set_records(records);
+            }
             self.name_sync.update(set);
             if self.names.has_ipv6() {
                 self.bridge.update_ipv6(&view.own_ipv6());

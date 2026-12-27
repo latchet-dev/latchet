@@ -19,9 +19,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use latchet_core::state::{LocalNamesWriter, StateLocation};
+use latchet_proto::identity::NetworkId;
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
-use latchet_tun::{LocalBlock, PinnedNames};
+use latchet_tun::{LocalBlock, MappingTable, Ownership, PinnedNames};
 
 use crate::networks::View;
 use crate::sys::proxy_detect::SystemProxy;
@@ -278,6 +279,33 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
     PinnedNames::restore(block, seed, saved)
 }
 
+/// Which network owns a name, by network id: the place in the join order
+/// changes when an earlier network is left.
+#[derive(Default)]
+struct Owners {
+    ownership: Ownership,
+    networks: Vec<Option<NetworkId>>,
+}
+
+impl Owners {
+    fn of(view: &View) -> Self {
+        let mut networks = Vec::new();
+        for (index, map) in view.maps() {
+            networks.resize(index + 1, None);
+            networks[index] = Some(map.network.id);
+        }
+        Self {
+            ownership: view.ownership().clone(),
+            networks,
+        }
+    }
+
+    fn of_name(&self, name: &str) -> Option<NetworkId> {
+        let index = self.ownership.network_of_name(name)?;
+        *self.networks.get(index)?
+    }
+}
+
 /// The peer names of one bridge and where they point on this host.
 pub struct LocalNames {
     block: LocalBlock,
@@ -287,6 +315,8 @@ pub struct LocalNames {
     ip6: std::sync::atomic::AtomicBool,
     /// Saves the table after a change, when the node has a state directory.
     writer: Option<LocalNamesWriter>,
+    /// Who owned the names at the last [forget_moved](Self::forget_moved).
+    owners: Mutex<Owners>,
 }
 
 impl LocalNames {
@@ -299,6 +329,7 @@ impl LocalNames {
             pinned: Mutex::new(restore_pinned(location, block, seed)),
             ip6: std::sync::atomic::AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
+            owners: Mutex::default(),
         }
     }
 
@@ -332,12 +363,20 @@ impl LocalNames {
     pub fn apply(&self, view: &View) -> (Records, NameSet) {
         let mut pinned = self.pinned();
         let ownership = view.ownership();
-        let names: Vec<String> = view
+        let names: Vec<(String, NetworkId)> = view
             .maps()
             .filter(|(index, _)| ownership.holds_suffix(*index))
-            .flat_map(|(_, map)| peer_names(map))
+            .flat_map(|(_, map)| {
+                peer_names(map)
+                    .into_iter()
+                    .map(|name| (name, map.network.id))
+            })
             .collect();
-        pinned.sync(names.iter().map(String::as_str));
+        pinned.sync_owned(
+            names
+                .iter()
+                .map(|(name, network)| (name.as_str(), Some(*network))),
+        );
         if let Some(writer) = &self.writer {
             if let Some(bytes) = pinned.take_unsaved() {
                 writer.save(bytes);
@@ -365,6 +404,21 @@ impl LocalNames {
             over_limit: plan.over_limit,
         };
         (records, set)
+    }
+
+    /// Drops the mapped addresses of names another network owns now, so an
+    /// address an application kept does not lead into that network. Call it
+    /// before the answerer gets the new records.
+    pub fn forget_moved(&self, view: &View, mapping: &MappingTable) {
+        let mut before = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Owners::of(view);
+        if before.networks.len() > 1 || now.networks.len() > 1 {
+            mapping.retain(|name| before.of_name(name) == now.of_name(name));
+        }
+        *before = now;
     }
 
     /// The live peer name behind a pinned address.
@@ -1202,6 +1256,42 @@ mod tests {
         assert!(set.over_limit);
         let own_b = second.self_node.name.with_suffix("beta-owl");
         assert!(set.hosts.iter().any(|(_, name)| *name == own_b));
+    }
+
+    /// Leaving a network hands its names to the next one that has them. An
+    /// address an application resolved before must not lead there.
+    #[test]
+    fn a_mapped_name_that_moves_to_another_network_loses_its_address() {
+        let shared = "db.corp.example";
+        let with_route = |id: u8, suffix: &str, host: &str| {
+            let mut map = map();
+            map.network.id = latchet_proto::identity::NetworkId::from_bytes([id; 16]);
+            map.network.suffix = suffix.to_owned();
+            map.self_node.routes_out = Some(vec![latchet_proto::routes::RouteOut {
+                name: String::from("corp"),
+                via: map.peers[0].key,
+                targets: vec![latchet_proto::routes::RouteTarget::parse(host).expect("host")],
+                ports: Default::default(),
+                standby: Vec::new(),
+            }]);
+            map
+        };
+        let first = with_route(1, "alpha-fox", shared);
+        let second = with_route(2, "beta-owl", shared);
+        let other = with_route(3, "gamma-elk", "wiki.corp.example");
+        let names = LocalNames::new(block(), [7; 16], &StateLocation::Memory, true);
+        let mapping = MappingTable::new(block().dynamic(), 16, 300_000);
+        names.forget_moved(&View::of_all(&[&first, &second, &other]), &mapping);
+        let old = mapping.bind(shared, 0).expect("address");
+        let wiki = mapping.bind("wiki.corp.example", 0).expect("address");
+        names.forget_moved(&View::of_all(&[&second, &other]), &mapping);
+        assert_eq!(mapping.lookup(old, 1), None);
+        assert_ne!(mapping.bind(shared, 1), Some(old));
+        assert_eq!(
+            mapping.lookup(wiki, 1).as_deref(),
+            Some("wiki.corp.example"),
+            "a name that stays keeps its address"
+        );
     }
 
     use std::path::PathBuf;

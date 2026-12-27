@@ -17,8 +17,10 @@
 //! nobody who only knows the names can pick one that lands on a given slot.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
+
+use latchet_proto::identity::NetworkId;
 
 use crate::block::LocalBlock;
 use crate::mapping;
@@ -72,6 +74,8 @@ struct Slot {
     /// Set while the name is absent from the network map: the order the
     /// tombstone was made in, oldest first.
     tombstone: Option<u64>,
+    /// The network the name belonged to when it was last live, if known.
+    owner: Option<NetworkId>,
 }
 
 /// The name to address table of one node.
@@ -244,6 +248,7 @@ impl PinnedNames {
                 Slot {
                     name: name.to_owned(),
                     tombstone,
+                    owner: None,
                 },
             );
             table.by_name.insert(name.to_owned(), index);
@@ -266,7 +271,18 @@ impl PinnedNames {
         self.len() == 0
     }
 
-    /// Makes the table hold exactly `names` as live names.
+    /// Makes the table hold exactly `names` as live names, whatever network
+    /// they belong to.
+    /// See [sync_owned](Self::sync_owned).
+    pub fn sync<'a, I>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.sync_owned(names.into_iter().map(|name| (name, None)));
+    }
+
+    /// Makes the table hold exactly `names` as live names, each with the
+    /// network it belongs to.
     ///
     /// Names are full names (`db.<suffix>`); case and a trailing dot do not
     /// matter, and a name that is not a valid host name is left out. The first
@@ -274,30 +290,43 @@ impl PinnedNames {
     /// so the result does not depend on the order the caller passes. Later calls
     /// never move a live name: a name that is gone becomes a tombstone, a name
     /// that comes back takes its old slot, and a new name takes a free slot.
-    pub fn sync<'a, I>(&mut self, names: I)
+    ///
+    /// A name that now belongs to another network is a new name. Its old
+    /// address leads nowhere from then on, so an application that kept it does
+    /// not reach a machine of the other network.
+    pub fn sync_owned<'a, I>(&mut self, names: I)
     where
-        I: IntoIterator<Item = &'a str>,
+        I: IntoIterator<Item = (&'a str, Option<NetworkId>)>,
     {
-        let wanted: HashSet<String> = names.into_iter().filter_map(mapping::normalize).collect();
+        let mut wanted: HashMap<String, Option<NetworkId>> = HashMap::new();
+        for (name, owner) in names {
+            if let Some(name) = mapping::normalize(name) {
+                wanted.entry(name).or_insert(owner);
+            }
+        }
         let gone: Vec<String> = self
             .slots
             .values()
-            .filter(|slot| slot.tombstone.is_none() && !wanted.contains(&slot.name))
+            .filter(|slot| slot.tombstone.is_none() && !wanted.contains_key(&slot.name))
             .map(|slot| slot.name.clone())
             .collect();
         for name in gone {
             self.bury(&name);
         }
         let mut new = Vec::new();
-        for name in wanted {
-            match self.by_name.get(&name).copied() {
-                Some(index) => self.revive(index),
-                None => new.push((self.first_slot(&name), name)),
+        for (name, owner) in wanted {
+            if let Some(index) = self.by_name.get(&name).copied() {
+                if self.belongs_to(index, owner) {
+                    self.revive(index, owner);
+                    continue;
+                }
+                self.retire(index);
             }
+            new.push((self.first_slot(&name), name, owner));
         }
-        new.sort_unstable();
-        for (first, name) in new {
-            self.insert(first, name);
+        new.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (first, name, owner) in new {
+            self.insert(first, name, owner);
         }
     }
 
@@ -382,8 +411,29 @@ impl PinnedNames {
         self.revision += 1;
     }
 
-    fn revive(&mut self, index: u16) {
+    /// False when the slot's name is known to belong to another network.
+    fn belongs_to(&self, index: u16, owner: Option<NetworkId>) -> bool {
+        let known = self.slots.get(&index).and_then(|slot| slot.owner);
+        known.is_none() || owner.is_none() || known == owner
+    }
+
+    /// Turns a slot into a tombstone no name comes back to. It is saved like
+    /// any other tombstone, under a name no network can have.
+    fn retire(&mut self, index: u16) {
+        let Some(slot) = self.slots.get_mut(&index) else {
+            return;
+        };
+        let retired = format!("retired-{index}.invalid");
+        let old = std::mem::replace(&mut slot.name, retired.clone());
+        self.by_name.remove(&old);
+        self.by_name.insert(retired.clone(), index);
+        self.revision += 1;
+        self.bury(&retired);
+    }
+
+    fn revive(&mut self, index: u16, owner: Option<NetworkId>) {
         if let Some(slot) = self.slots.get_mut(&index) {
+            slot.owner = owner.or(slot.owner);
             if let Some(age) = slot.tombstone.take() {
                 self.tombstones.remove(&age);
                 self.revision += 1;
@@ -403,7 +453,7 @@ impl PinnedNames {
         true
     }
 
-    fn insert(&mut self, first: u16, name: String) {
+    fn insert(&mut self, first: u16, name: String, owner: Option<NetworkId>) {
         while self.slots.len() >= MAX_REMEMBERED && self.reclaim_oldest() {}
         if self.slots.len() >= MAX_REMEMBERED {
             // Every remembered name is live. A saved table with more than the
@@ -419,6 +469,7 @@ impl PinnedNames {
                 vacant.insert(Slot {
                     name: name.clone(),
                     tombstone: None,
+                    owner,
                 });
                 self.by_name.insert(name, index);
                 self.revision += 1;
@@ -470,6 +521,7 @@ fn seed_fingerprint(seed: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     const SEED: [u8; 16] = [7; 16];
 
@@ -514,6 +566,35 @@ mod tests {
         lower.sync(["node-1.latchet.internal"]);
         assert!(upper.address_of("node-1.latchet.internal").is_some());
         assert_eq!(snapshot(&upper), snapshot(&lower));
+    }
+
+    #[test]
+    fn a_name_that_moves_to_another_network_leaves_its_address_behind() {
+        let [a, b] = [1, 2].map(|id| Some(NetworkId::from_bytes([id; 16])));
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync_owned([("db.corp.example", a), ("web.corp.example", a)]);
+        let db = table.address_of("db.corp.example").expect("address");
+        let web = table.address_of("web.corp.example").expect("address");
+        // Gone for a while and back in the same network: the same address.
+        table.sync_owned([("web.corp.example", a)]);
+        table.sync_owned([("db.corp.example", a), ("web.corp.example", a)]);
+        assert_eq!(table.address_of("db.corp.example"), Some(db));
+        // Now the other network owns it, with and without a gap in between.
+        for gap in [false, true] {
+            let mut table = table.clone();
+            if gap {
+                table.sync_owned([("web.corp.example", a)]);
+            }
+            table.sync_owned([("db.corp.example", b), ("web.corp.example", a)]);
+            let moved = table.address_of("db.corp.example").expect("address");
+            assert_ne!(moved, db);
+            assert_eq!(table.name_of(db), None);
+            assert_eq!(table.address_of("web.corp.example"), Some(web));
+            // The old address stays out of use after a restart, too.
+            let restored = PinnedNames::decode(block(0), SEED, &table.encode()).expect("saved");
+            assert_eq!(restored.name_of(db), None);
+            assert_eq!(restored.address_of("db.corp.example"), Some(moved));
+        }
     }
 
     #[test]

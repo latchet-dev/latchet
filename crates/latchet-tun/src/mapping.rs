@@ -319,6 +319,24 @@ impl MappingTable {
         }
     }
 
+    /// Drops the mappings of the names `keep` refuses.
+    ///
+    /// The allocator goes on from where it was, so a dropped address is given
+    /// to another name only once the whole range has been used.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let Inner {
+            entries, by_name, ..
+        } = &mut *inner;
+        entries.retain(|_, entry| {
+            let kept = keep(&entry.name);
+            if !kept {
+                by_name.remove(&entry.name);
+            }
+            kept
+        });
+    }
+
     /// Drops every mapping that has expired.
     pub fn sweep(&self, now_ms: u64) {
         self.lock().expire(now_ms);
