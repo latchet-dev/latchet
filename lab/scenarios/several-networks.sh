@@ -158,7 +158,7 @@ start_server2 || { fail_step second-server "it did not start"; exit 1; }
 admin1 suffix set "$SUFFIX1" >/dev/null && admin2 suffix set "$SUFFIX2" >/dev/null || { fail_step suffix "it was not set"; exit 1; }
 run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
 {"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [],
- "routes": [{"name": "shared", "via": "tag:db", "src": ["*"],
+ "routes": [{"name": "shared", "via": "node:db", "src": ["*"],
    "targets": ["198.51.100.0/24"], "ports": ["*"]}]}
 EOF
 apply_policy admin1 || { fail_step policy "the first network"; exit 1; }
@@ -318,7 +318,7 @@ both set router on >/dev/null 2>&1
 run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
 {"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [],
  "routes": [
-  {"name": "shared", "via": "tag:db", "src": ["tag:client"], "targets": ["198.51.100.0/24"], "ports": ["*"]},
+  {"name": "shared", "via": "node:db", "src": ["tag:client"], "targets": ["198.51.100.0/24"], "ports": ["*"]},
   {"name": "through", "via": "node:both1", "src": ["tag:db"],
    "targets": ["$LATCHET_LAB_WAN_IP/32", "$second_address/32", "db.$SUFFIX2"], "ports": ["*"]}]}
 EOF

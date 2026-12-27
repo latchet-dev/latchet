@@ -337,6 +337,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<
     Ok(payload)
 }
 
+/// The oldest version whose daemon still understands a request to stop. A new
+/// release has to be able to stop the daemon it replaces.
+const OLDEST_THAT_STOPS: u32 = 2;
+
 /// A client for the daemon socket of one state directory.
 pub struct Client {
     stream: socket::Stream,
@@ -357,10 +361,19 @@ impl Client {
 
     /// Sends one request and waits for its answer.
     pub async fn call(&mut self, method: Method, params: Value) -> Result<Value, ErrorObject> {
+        self.call_as(LOCAL_PROTOCOL_VERSION, method, params).await
+    }
+
+    async fn call_as(
+        &mut self,
+        version: u32,
+        method: Method,
+        params: Value,
+    ) -> Result<Value, ErrorObject> {
         let id = self.next_id;
         self.next_id += 1;
         let request = Request {
-            v: LOCAL_PROTOCOL_VERSION,
+            v: version,
             id,
             method: method.as_str().to_owned(),
             params,
@@ -377,7 +390,7 @@ impl Client {
         };
         let response =
             match tokio::time::timeout(CALL_TIMEOUT, call).await {
-                Ok(Ok(body)) => decode_response(&body)?,
+                Ok(Ok(body)) => decode_response(version, &body)?,
                 Ok(Err(error)) => return Err(io_error(error)),
                 Err(_) => return Err(ErrorObject::new(
                     ErrorCode::Timeout,
@@ -436,7 +449,23 @@ pub async fn call_once(
     params: Value,
 ) -> Result<Value, ErrorObject> {
     let mut client = Client::connect(state_dir).await?;
-    client.call(method, params).await
+    if method != Method::Down {
+        return client.call(method, params).await;
+    }
+    match client.call(method, params.clone()).await {
+        Err(error) if error.code == ErrorCode::VersionUnsupported => {
+            let mut client = Client::connect(state_dir).await?;
+            // Its own words when it is not of that version either.
+            client
+                .call_as(OLDEST_THAT_STOPS, method, params)
+                .await
+                .map_err(|again| match again.code {
+                    ErrorCode::VersionUnsupported => error,
+                    _ => again,
+                })
+        }
+        answer => answer,
+    }
 }
 
 /// One typed call on a fresh connection.
@@ -454,7 +483,7 @@ pub async fn call_typed_once<T: serde::de::DeserializeOwned>(
 /// A daemon of another version that noticed the mismatch itself answers with
 /// its own explanation, which is passed on. One that did not (it answered in
 /// a shape this side may not be able to read) is reported from here.
-fn decode_response(body: &[u8]) -> Result<Response, ErrorObject> {
+fn decode_response(version: u32, body: &[u8]) -> Result<Response, ErrorObject> {
     let unreadable = || {
         ErrorObject::new(
             ErrorCode::IoError,
@@ -462,7 +491,7 @@ fn decode_response(body: &[u8]) -> Result<Response, ErrorObject> {
         )
     };
     let theirs = frame_version(body).map_err(|_| unreadable())?;
-    if theirs != Some(LOCAL_PROTOCOL_VERSION) {
+    if theirs != Some(version) {
         if let Ok(response) = serde_json::from_slice::<Response>(body) {
             if let Some(error) = response.error {
                 if error.code == ErrorCode::VersionUnsupported {
@@ -775,7 +804,8 @@ mod tests {
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
         let body = br#"{"v":4,"id":1,"result":{"new_shape":true},"extra":1}"#;
-        let error = decode_response(body).expect_err("another version must be refused");
+        let error = decode_response(LOCAL_PROTOCOL_VERSION, body)
+            .expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
         assert!(error.message.contains("version 4"), "{}", error.message);
         assert!(
@@ -819,7 +849,8 @@ mod tests {
     #[test]
     fn an_answer_without_a_version_is_reported_as_a_version_mismatch() {
         let body = br#"{"id":1,"result":{}}"#;
-        let error = decode_response(body).expect_err("a missing version must be refused");
+        let error = decode_response(LOCAL_PROTOCOL_VERSION, body)
+            .expect_err("a missing version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
         assert!(error.hint.contains("latchet up"));
     }
@@ -837,7 +868,7 @@ mod tests {
             )),
         };
         let body = serde_json::to_vec(&theirs).expect("encode");
-        let error = decode_response(&body).expect_err("the daemon refused");
+        let error = decode_response(LOCAL_PROTOCOL_VERSION, &body).expect_err("the daemon refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
         assert!(error.message.starts_with("The latchet command"));
     }
@@ -852,7 +883,7 @@ mod tests {
             error: None,
         };
         let body = serde_json::to_vec(&ours).expect("encode");
-        let response = decode_response(&body).expect("decode");
+        let response = decode_response(LOCAL_PROTOCOL_VERSION, &body).expect("decode");
         assert_eq!(response.id, 7);
         assert_eq!(frame_version(br#"{"id":1}"#), Ok(None));
         assert_eq!(frame_version(br#"{"v":3}"#), Ok(Some(3)));
@@ -860,7 +891,9 @@ mod tests {
         assert_eq!(frame_version(b"not json"), Err(NotAFrame));
         assert_eq!(frame_version(br#"[1,2]"#), Err(NotAFrame));
         assert_eq!(
-            decode_response(b"not json").expect_err("garbage").code,
+            decode_response(LOCAL_PROTOCOL_VERSION, b"not json")
+                .expect_err("garbage")
+                .code,
             ErrorCode::IoError
         );
     }

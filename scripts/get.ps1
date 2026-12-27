@@ -1123,7 +1123,9 @@ switch ($Operation) {
             $json = & $exe status --state-dir $state --json 2>$null
             if ($LASTEXITCODE -eq 0) {
                 $status = $json | ConvertFrom-Json
-                if ($status.control.state -eq 'registered') {
+                # networks: only there when the device is in several.
+                $states = @($status) + @($status.networks | Where-Object { $_ }) | ForEach-Object { $_.control.state }
+                if ($states -contains 'registered') {
                     $result = @{ configured = $true; connected = $true; name = $status.name; access = $status.access } | ConvertTo-Json -Compress
                     break
                 }

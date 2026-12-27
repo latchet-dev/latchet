@@ -103,6 +103,23 @@ impl Machine {
     /// Switches the exit node on the running node: no connection is closed.
     pub(super) async fn set_exit_node(&self, on: bool) -> Result<Value, ErrorObject> {
         let change = settings::Change::ExitNode(on);
+        self.refuse_declared(change)?;
+        if on {
+            self.prepare_exit_node()?;
+        }
+        self.apply_exit_node(on).await?;
+        *self.setting_error.lock().expect("setting error") = None;
+        value(json!({ "name": change.name(), "restart": false }))
+    }
+
+    /// Does what has to work before the exit node can be switched on.
+    pub(super) fn prepare_exit_node(&self) -> Result<(), ErrorObject> {
+        self.refuse_declared(settings::Change::ExitNode(true))?;
+        self.check_exit_node()?;
+        mark_for_exit()
+    }
+
+    fn refuse_declared(&self, change: settings::Change) -> Result<(), ErrorObject> {
         if self
             .declared
             .lock()
@@ -112,17 +129,11 @@ impl Machine {
         {
             return Err(settings::declared_error(change.name()));
         }
-        if on {
-            self.check_exit_node()?;
-            mark_for_exit()?;
-        }
-        self.apply_exit_node(on).await?;
-        *self.setting_error.lock().expect("setting error") = None;
-        value(json!({ "name": change.name(), "restart": false }))
+        Ok(())
     }
 
     /// Whether this machine can use an exit node at all.
-    pub(super) fn check_exit_node(&self) -> Result<(), ErrorObject> {
+    fn check_exit_node(&self) -> Result<(), ErrorObject> {
         settings::exit_node_supported()?;
         if self.access.wants_tun() {
             return Ok(());
@@ -135,8 +146,13 @@ impl Machine {
     }
 
     /// Stops using the exit node of a network the device is not in any more.
-    pub(super) async fn switch_exit_off(&self) -> Result<(), ErrorObject> {
-        self.apply_exit_node(false).await
+    pub(super) async fn switch_exit_off(&self) {
+        if let Err(error) = self.apply_exit_node(false).await {
+            // The next start finds the network gone and saves it then.
+            tracing::warn!(error = %error.message, "that the exit node is off could not be saved");
+            let bridge_runs = self.access.view().mode == "tun";
+            self.exit.set(false, bridge_runs).await;
+        }
     }
 
     async fn apply_exit_node(&self, on: bool) -> Result<(), ErrorObject> {

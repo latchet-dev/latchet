@@ -122,7 +122,9 @@ impl Found {
     /// Reads them, or none when the device is in at most one network.
     ///
     /// A listed network without a registration was being left when the daemon
-    /// stopped, so it is taken off the list.
+    /// stopped, so it is taken off the list. When the exit node was used
+    /// through a network that is gone, it is switched off: another network
+    /// never gets the traffic of this machine without being asked for.
     pub(super) fn load(state_dir: &Path) -> Result<Option<Self>, ErrorObject> {
         let mut list = Joined::load(state_dir)?;
         let count = list.networks.len();
@@ -135,8 +137,21 @@ impl Found {
             }
             there
         });
+        let root = StateLocation::directory(state_dir.to_path_buf());
+        let first = latchet_core::state::load(&root)?;
+        let exit_left = match list.exit {
+            Some(id) => !list.networks.iter().any(|further| further.id == id),
+            None => first.is_none(),
+        };
+        if exit_left && count > 0 {
+            save_exit_off(state_dir)?;
+            // No network has this id, so none is used before one is chosen.
+            list.exit = Some(NetworkId::from_bytes([0; 16]));
+        }
         if list.networks.len() != count {
-            list.save(state_dir)?;
+            let mut saved = list.clone();
+            saved.exit = saved.exit.filter(|_| !exit_left);
+            saved.save(state_dir)?;
             for path in gone {
                 joined::remove_dir(&path)?;
             }
@@ -157,8 +172,7 @@ impl Found {
             return Ok(None);
         }
         let mut places = Vec::new();
-        let root = StateLocation::directory(state_dir.to_path_buf());
-        if let Some(saved) = latchet_core::state::load(&root)? {
+        if let Some(saved) = first {
             places.push(Place {
                 id: saved.network.id,
                 path: state_dir.to_path_buf(),
@@ -488,6 +502,8 @@ impl Host {
             )
             .with_hint("Use a join key of another network."));
         }
+        // An entry that could not be taken off when the device left.
+        list.networks.retain(|further| further.id != network.id);
         list.networks.push(Further {
             id: network.id,
             dir,
@@ -523,10 +539,6 @@ impl Host {
         let Some(place) = places.iter().find(|place| place.id == id).cloned() else {
             return Err(unknown_network(&params.network));
         };
-        if places.len() == 1 {
-            drop(changing);
-            return self.down(DownParams { logout: true }).await;
-        }
         let unit = self.unit_of(id);
         if let (Some(unit), false) = (&unit, params.forget) {
             // Asked while it is not connected, the node would stop and still
@@ -534,6 +546,10 @@ impl Host {
             if !unit.inner.node.status().state.is_registered() {
                 return Err(cannot_tell_server(&place));
             }
+        }
+        if places.len() == 1 {
+            drop(changing);
+            return self.stop(true, params.forget).await;
         }
         self.stop_starting(id).await;
         let told = match &unit {
@@ -565,7 +581,7 @@ impl Host {
         // Never handed to the exit node of another network: the user did not
         // pick that one.
         if self.inner.networks.view().exit_network() == Some(place.id) && machine.exit.wanted() {
-            machine.switch_exit_off().await?;
+            machine.switch_exit_off().await;
         }
         let entry = {
             let mut entries = self.entries();
@@ -594,14 +610,7 @@ impl Host {
 
     /// Takes a further network off the list, then removes its files.
     fn unlist(&self, place: &Place) -> Result<(), ErrorObject> {
-        let root = &self.inner.machine.state_dir;
-        let mut list = Joined::load(root)?;
-        list.networks.retain(|further| further.id != place.id);
-        if list.exit == Some(place.id) {
-            list.exit = None;
-        }
-        list.save(root)?;
-        joined::remove_dir(&place.path)
+        unlist(&self.inner.machine.state_dir, place)
     }
 
     fn set_away(&self, place: &Place) {
@@ -709,24 +718,47 @@ impl Host {
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
+        self.stop(params.logout, false).await
+    }
+
+    /// Stops the daemon. `forget` drops what is saved here even when a server
+    /// cannot be told.
+    async fn stop(&self, logout: bool, forget: bool) -> Result<Value, ErrorObject> {
         let machine = &self.inner.machine;
         // Restore any system proxy before replying so callers (and browsers)
         // observe the restored state immediately when `latchet down` returns.
         machine.access.restore_system_proxy().await;
-        let result = if params.logout {
+        let mut result = if logout {
             self.log_out_of_all().await
         } else {
             Ok(())
         };
+        if let (Err(error), true) = (&result, forget) {
+            if error.code != ErrorCode::NotFound {
+                tracing::warn!(error = %error.message, "the server was not told that this device left");
+                result = self.forget_all();
+            }
+        }
         machine.stop_soon();
         result?;
         // Say so explicitly: an ephemeral node logging out leaves an older
         // persistent registration in the same directory, which must stay.
-        value(json!({ "stopped": true, "logged_out": params.logout }))
+        value(json!({ "stopped": true, "logged_out": logout }))
+    }
+
+    fn forget_all(&self) -> Result<(), ErrorObject> {
+        for place in self.places().iter().filter(|place| !place.root) {
+            self.unlist(place)?;
+        }
+        clear_device(&self.inner.machine.state_dir)
     }
 
     async fn log_out_of_all(&self) -> Result<(), ErrorObject> {
         let _changing = self.inner.changing.lock().await;
+        let root = self.inner.machine.state_dir.clone();
+        if !self.inner.single {
+            log_out_of_cut_short(&root).await?;
+        }
         let places = self.places();
         if let ([place], Some(unit)) = (places.as_slice(), self.first_unit()) {
             if place.root {
@@ -764,8 +796,7 @@ impl Host {
             return Err(error);
         }
         // The settings of the device go with its last network.
-        let root = self.inner.machine.state_dir.clone();
-        latchet_core::state::clear_registration(&StateLocation::directory(root))?;
+        clear_device(&root)?;
         gone.map_or(Ok(()), Err)
     }
 
@@ -1220,20 +1251,21 @@ impl Host {
             Some(text) => Some(self.find(text)?),
             None => places.first().map(|place| place.id),
         };
-        machine.check_exit_node()?;
-        if places.len() > 1 {
-            let through = places
-                .iter()
-                .find(|place| Some(place.id) == id)
-                .filter(|place| !place.root)
-                .map(|place| place.id);
+        // All that can refuse, before anything of the choice is kept.
+        machine.prepare_exit_node()?;
+        let through = places
+            .iter()
+            .find(|place| Some(place.id) == id)
+            .filter(|place| !place.root)
+            .map(|place| place.id);
+        if !self.inner.single {
             let mut list = Joined::load(&machine.state_dir)?;
             if list.exit != through {
                 list.exit = through;
                 list.save(&machine.state_dir)?;
             }
-            self.inner.networks.set_exit(id);
         }
+        self.inner.networks.set_exit(id);
         machine.set_exit_node(true).await
     }
 
@@ -1293,8 +1325,12 @@ fn changes_ports(method: Method) -> bool {
 /// Logs out of every network of a device whose daemon does not run. True when
 /// a server had removed the node already.
 pub(crate) async fn log_out_offline(state_dir: &Path) -> Result<bool, ErrorObject> {
+    log_out_of_cut_short(state_dir).await?;
     let Some(found) = Found::load(state_dir)? else {
-        return Ok(false);
+        return match log_out_saved(state_dir).await {
+            Err(error) if error.code == ErrorCode::NotFound => Ok(true),
+            told => told.map(|()| false),
+        };
     };
     let (mut removed, mut failed) = (false, None);
     for place in &found.places {
@@ -1307,21 +1343,64 @@ pub(crate) async fn log_out_offline(state_dir: &Path) -> Result<bool, ErrorObjec
             }
         }
         if !place.root {
-            let mut list = Joined::load(state_dir)?;
-            list.networks.retain(|further| further.id != place.id);
-            list.save(state_dir)?;
-            joined::remove_dir(&place.path)?;
+            unlist(state_dir, place)?;
         }
     }
     match failed {
         Some(error) => Err(error),
         None => {
-            latchet_core::state::clear_registration(&StateLocation::directory(
-                state_dir.to_path_buf(),
-            ))?;
+            clear_device(state_dir)?;
             Ok(removed)
         }
     }
+}
+
+/// Takes a further network off the list, then removes its files. The exit
+/// node goes off first when it is used through that network: without the entry
+/// the setting would mean the first network.
+fn unlist(state_dir: &Path, place: &Place) -> Result<(), ErrorObject> {
+    let mut list = Joined::load(state_dir)?;
+    list.networks.retain(|further| further.id != place.id);
+    if list.exit == Some(place.id) {
+        save_exit_off(state_dir)?;
+        list.exit = None;
+    }
+    list.save(state_dir)?;
+    joined::remove_dir(&place.path)
+}
+
+fn save_exit_off(state_dir: &Path) -> Result<(), ErrorObject> {
+    let location = StateLocation::directory(state_dir.to_path_buf());
+    let mut saved = latchet_core::state::load_preferences(&location)?;
+    if !saved.exit_node {
+        return Ok(());
+    }
+    saved.exit_node = false;
+    latchet_core::state::save_preferences(&location, &saved)
+}
+
+/// Removes the identity and the settings of a device that is in no network.
+fn clear_device(state_dir: &Path) -> Result<(), ErrorObject> {
+    latchet_core::state::clear_registration(&StateLocation::directory(state_dir.to_path_buf()))
+}
+
+/// Logs out the nodes of joins that were cut short, which no list has.
+async fn log_out_of_cut_short(state_dir: &Path) -> Result<(), ErrorObject> {
+    let list = Joined::load(state_dir)?;
+    for dir in joined::further_dirs(state_dir) {
+        if list
+            .networks
+            .iter()
+            .any(|further| further.path(state_dir) == dir)
+        {
+            continue;
+        }
+        match log_out_saved(&dir).await {
+            Err(error) if error.code != ErrorCode::NotFound => return Err(error),
+            _ => joined::remove_dir(&dir)?,
+        }
+    }
+    Ok(())
 }
 
 /// Logs out a network whose node does not run.
