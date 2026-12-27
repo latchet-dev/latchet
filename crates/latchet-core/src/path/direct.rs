@@ -422,8 +422,6 @@ struct PendingProbe {
 #[derive(Debug)]
 struct CandidateState {
     addr: EndpointAddr,
-    #[allow(dead_code)]
-    kind: EndpointKind,
     status: CandidateStatus,
     /// Smoothed round trip time in milliseconds, once measured.
     srtt_ms: Option<u32>,
@@ -474,10 +472,9 @@ struct CandidateState {
 }
 
 impl CandidateState {
-    fn new(addr: EndpointAddr, kind: EndpointKind, now: Instant) -> Self {
+    fn new(addr: EndpointAddr, now: Instant) -> Self {
         Self {
             addr,
-            kind,
             status: CandidateStatus::Unknown,
             srtt_ms: None,
             last_probe: None,
@@ -905,7 +902,7 @@ impl DirectPath {
                 self.unindex_candidate(key, addr);
             }
             for endpoint in &endpoints {
-                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+                self.ensure_candidate(&mut state, endpoint.addr, now);
             }
             if relay_changed && self.probes(&state) {
                 // A new home relay means the old relay path is gone; asking the
@@ -1119,7 +1116,7 @@ impl DirectPath {
             .unwrap_or_else(|| PeerState::new(peer, now));
         state.home_relay = home_relay;
         for endpoint in &endpoints {
-            self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+            self.ensure_candidate(&mut state, endpoint.addr, now);
         }
         if !state.active {
             state.active = true;
@@ -2473,15 +2470,14 @@ impl DirectPath {
             let endpoints = map_peer.endpoints.clone();
             state.home_relay = map_peer.home_relay.clone();
             for endpoint in &endpoints {
-                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+                self.ensure_candidate(&mut state, endpoint.addr, now);
             }
         }
         // A CALLME means the peer has no direct path to us, so ours to it may
         // be one-sided or gone too.
         self.suspect_selected(&mut state, now, out);
         for offered in &callme.candidates {
-            let Some(index) = self.ensure_candidate(&mut state, offered.addr, offered.kind, now)
-            else {
+            let Some(index) = self.ensure_candidate(&mut state, offered.addr, now) else {
                 continue;
             };
             let due = {
@@ -2524,8 +2520,7 @@ impl DirectPath {
             .candidates
             .iter()
             .any(|candidate| candidate.addr == source);
-        if let Some(index) = self.ensure_candidate(&mut state, source, EndpointKind::Reflexive, now)
-        {
+        if let Some(index) = self.ensure_candidate(&mut state, source, now) {
             if !known {
                 self.stats.learned_candidates += 1;
             }
@@ -2553,7 +2548,6 @@ impl DirectPath {
         &mut self,
         state: &mut PeerState,
         addr: EndpointAddr,
-        kind: EndpointKind,
         now: Instant,
     ) -> Option<usize> {
         if !usable(addr) {
@@ -2567,7 +2561,7 @@ impl DirectPath {
             return Some(index);
         }
         if state.candidates.len() < MAX_CANDIDATES {
-            state.candidates.push(CandidateState::new(addr, kind, now));
+            state.candidates.push(CandidateState::new(addr, now));
             return Some(state.candidates.len() - 1);
         }
         let selected = state.selected;
@@ -2609,7 +2603,7 @@ impl DirectPath {
                     .map(|(index, _)| index)
             })?;
         let dropped = state.candidates[replacement].addr;
-        state.candidates[replacement] = CandidateState::new(addr, kind, now);
+        state.candidates[replacement] = CandidateState::new(addr, now);
         state.pending.retain(|probe| probe.addr != dropped);
         self.unindex_candidate(state.key, dropped);
         Some(replacement)

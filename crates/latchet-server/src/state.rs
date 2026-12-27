@@ -6453,7 +6453,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: RevokeChildKeyParams,
     ) -> Result<(), ErrorObject> {
-        Server::revoke_child_key(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::revoke_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::revoke_child_key(self, key, params)
+        }
     }
 
     async fn request_access(
@@ -8573,6 +8579,66 @@ mod tests {
                 .iter()
                 .any(|node| node.id == NodeId::from_bytes(key(4))),
             "revoking a child key must not remove already-joined live nodes"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn handler_revoke_child_key_offloads_blocking_commit() {
+        use crate::control::Handler;
+        use std::sync::mpsc;
+
+        let (directory, _report) = initialized("revoke-child-key-offload");
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.expect("key_id");
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_server = Arc::clone(&server);
+        let holder = std::thread::spawn(move || {
+            let _commit = holder_server.lock_commit_gate();
+            acquired_tx.send(()).expect("signal commit_gate held");
+            release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        acquired_rx.recv().expect("commit_gate acquired");
+
+        // On the single-threaded runtime, this task can only run while
+        // Handler::revoke_child_key is suspended on spawn_blocking.
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = release_tx.send(());
+        });
+
+        let result = Handler::revoke_child_key(
+            server.as_ref(),
+            key(1),
+            RevokeChildKeyParams {
+                key_id: key_id.clone(),
+            },
+        )
+        .await;
+        releaser.await.expect("releaser task");
+        let released_by_sibling = holder.join().expect("holder thread");
+
+        assert!(
+            released_by_sibling,
+            "Handler::revoke_child_key blocked the Tokio worker thread while waiting on commit_gate"
+        );
+        assert!(result.is_ok(), "revoke_child_key failed: {result:?}");
+        let parsed_id = RevokeChildKeyParams { key_id }.parse_id().expect("id");
+        assert!(
+            server
+                .lock()
+                .join_keys
+                .iter()
+                .any(|record| record.id == parsed_id && record.revoked),
+            "child key must be marked revoked"
         );
         let _ = fs::remove_dir_all(&directory);
     }
