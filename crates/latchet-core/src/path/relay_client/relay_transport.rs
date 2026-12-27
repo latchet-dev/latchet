@@ -166,9 +166,14 @@ impl TcpLink {
         send_encoded_frame(&mut self.writer, message).await
     }
 
-    /// The next message from the relay, or None when the connection is gone.
-    pub(crate) async fn recv(&mut self) -> Option<RelayMessage> {
-        self.inbound.recv().await
+    /// Borrows the writer and inbound queue for an in-place handshake exchange.
+    pub(crate) fn parts_mut(
+        &mut self,
+    ) -> (
+        &mut WriteHalf<TlsStream<TcpStream>>,
+        &mut mpsc::Receiver<RelayMessage>,
+    ) {
+        (&mut self.writer, &mut self.inbound)
     }
 
     /// Splits the link so the session loop can read and write independently.
