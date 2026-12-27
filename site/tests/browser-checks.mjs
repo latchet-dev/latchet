@@ -136,6 +136,68 @@ await check('choosing English in the language selector is remembered', async () 
   await c.close();
 });
 
+await check('clicking a[data-lang="en"] in a stale zh banner persists English and stops redirect loop', async () => {
+  const c = await context({ locale: 'zh-CN' });
+  const page = await c.newPage();
+  await page.route('**/zh/quickstart', async (route) => {
+    const response = await route.fetch();
+    const html = await response.text();
+    const banner =
+      '<div class="sl-banner" data-pagefind-ignore><span data-stale-translation="true">' +
+      '\u6b64\u9875\u9762\u57fa\u4e8e\u8f83\u65e9\u7684\u82f1\u6587\u7248\u672c\u3002' +
+      '<a href="/quickstart" data-lang="en">\u67e5\u770b\u82f1\u6587\u6700\u65b0\u7248</a>\u3002</span></div>';
+    await route.fulfill({ response, body: html.replace('<main', banner + '<main') });
+  });
+  await page.goto(base + '/zh/quickstart', { waitUntil: 'networkidle' });
+  assert.equal(await page.evaluate(() => localStorage.getItem('latchet-docs-lang')), null);
+  // Clicking an element with an unrecognized or empty data-lang value must be ignored
+  await page.evaluate(() => {
+    const ignored = document.createElement('button');
+    ignored.type = 'button';
+    ignored.setAttribute('data-lang', 'fr');
+    ignored.id = 'test-ignored-lang';
+    document.body.appendChild(ignored);
+    ignored.click();
+    ignored.remove();
+  });
+  assert.equal(await page.evaluate(() => localStorage.getItem('latchet-docs-lang')), null);
+  await page.locator('a[data-lang="en"]').click();
+  await page.waitForURL((u) => u.pathname === '/quickstart');
+  await page.waitForLoadState('networkidle');
+  assert.equal(new URL(page.url()).pathname, '/quickstart');
+  assert.equal(await page.evaluate(() => localStorage.getItem('latchet-docs-lang')), 'en');
+  // Subsequent English navigation stays on English
+  await page.goto(base + '/spec/relay', { waitUntil: 'networkidle' });
+  assert.equal(new URL(page.url()).pathname, '/spec/relay');
+  // Switching back to Chinese in the selector persists zh again
+  await page.locator('starlight-lang-select select').first().selectOption({ label: '\u7b80\u4f53\u4e2d\u6587' });
+  await page.waitForURL((u) => u.pathname === '/zh/spec/relay');
+  assert.equal(await page.evaluate(() => localStorage.getItem('latchet-docs-lang')), 'zh');
+  await c.close();
+
+  // Storage disabled: clicking a[data-lang="en"] must not throw an uncaught error or block navigation
+  const cNoStorage = await context({ locale: 'en-US' });
+  const pNoStorage = await cNoStorage.newPage();
+  const pageErrors = [];
+  await pNoStorage.goto(base + '/zh/quickstart', { waitUntil: 'networkidle' });
+  pNoStorage.on('pageerror', (err) => pageErrors.push(err));
+  await pNoStorage.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new DOMException('storage disabled', 'SecurityError');
+    };
+    const a = document.createElement('a');
+    a.href = '/quickstart';
+    a.setAttribute('data-lang', 'en');
+    a.textContent = 'English';
+    document.querySelector('main').prepend(a);
+  });
+  await pNoStorage.locator('a[data-lang="en"]').click();
+  await pNoStorage.waitForURL((u) => u.pathname === '/quickstart');
+  assert.equal(new URL(pNoStorage.url()).pathname, '/quickstart');
+  assert.deepEqual(pageErrors, []);
+  await cNoStorage.close();
+});
+
 for (const scheme of ['light', 'dark']) {
   await check('theme follows the system by default (' + scheme + ')', async () => {
     const c = await context({ colorScheme: scheme });
