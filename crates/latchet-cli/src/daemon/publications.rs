@@ -473,7 +473,7 @@ impl Publications {
         overlay_port: u16,
         local: LocalTarget,
     ) -> Result<(), ErrorObject> {
-        if self.exposed.len() >= MAX_EXPOSE {
+        if self.exposed.len() + self.udp.len() >= MAX_EXPOSE {
             return Err(ErrorObject::new(
                 ErrorCode::ResourceLimit,
                 format!("This daemon already publishes {MAX_EXPOSE} ports."),

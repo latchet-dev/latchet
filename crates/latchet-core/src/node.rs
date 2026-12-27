@@ -1246,6 +1246,9 @@ async fn resolve_short_key(
         }
     }
     let proxy = proxy_settings(config)?;
+    if let Some(proxy) = &proxy {
+        proxy.reserve(&[]);
+    }
     crate::discovery::resolve(key, proxy.as_ref())
         .await
         .map(Some)
@@ -1469,6 +1472,9 @@ impl Node {
         // same proxy and a malformed setting fails the start instead of one
         // reconnect attempt.
         let proxy = proxy_settings(&config)?.map(Arc::new);
+        if let Some(proxy) = &proxy {
+            proxy.reserve(&lock(&join.endpoints));
+        }
 
         if let Some(hostname) = &config.hostname {
             if hostname.is_empty()
@@ -3374,6 +3380,9 @@ fn startup_timeout_error(
         )
         .with_hint("Wait a minute and start the node again.");
     }
+    if last == Some(ErrorCode::ServerKeyChanged) {
+        return crate::control::server_key_changed();
+    }
     let unreached = matches!(
         last,
         None | Some(ErrorCode::ControlUnavailable | ErrorCode::Timeout)
@@ -4878,6 +4887,17 @@ mod tests {
             );
             assert!(!error.hint.contains("join key"), "{}", error.hint);
         }
+    }
+
+    #[test]
+    fn a_start_that_met_another_server_key_says_so() {
+        let error = startup_timeout_error(
+            Some(ErrorCode::ServerKeyChanged),
+            None,
+            Some("s.example:7300"),
+        );
+        assert_eq!(error.code, ErrorCode::ServerKeyChanged);
+        assert!(error.message.contains("key"), "{}", error.message);
     }
 
     #[test]

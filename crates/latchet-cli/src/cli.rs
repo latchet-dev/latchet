@@ -5184,6 +5184,9 @@ fn control_text(control: &ControlView) -> String {
     match control.state.as_str() {
         "registered" => String::from("registered"),
         "connecting" => String::from("connecting"),
+        "reconnecting" if control.has_other_key() => {
+            String::from("reconnecting: the server has another key now")
+        }
         "reconnecting" => match control.attempt {
             Some(attempt) => format!("reconnecting (attempt {attempt})"),
             None => String::from("reconnecting"),

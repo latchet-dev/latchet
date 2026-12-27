@@ -180,6 +180,8 @@ pub enum Why {
 pub struct Ownership {
     /// By network, in join order.
     control_hosts: Vec<Option<String>>,
+    /// The outbound proxies, when there are several networks.
+    proxies: Vec<String>,
     suffixes: HashMap<String, usize>,
     exact: HashMap<String, usize>,
     wildcard: HashMap<String, usize>,
@@ -331,6 +333,12 @@ impl Ownership {
                 .collect(),
             ..Self::default()
         };
+        if networks.len() > 1 {
+            // The user chose the outbound proxy. It leads to every control
+            // server and is sent a password.
+            let proxies = latchet_core::egress::proxy_hosts();
+            table.proxies = proxies.iter().filter_map(|host| normalize(host)).collect();
+        }
         table.take_suffixes(networks);
         table.take_names(networks);
         table.take_addresses(networks, exit);
@@ -365,6 +373,12 @@ impl Ownership {
                 let Some(suffix) = normalize(&network.suffix) else {
                     continue;
                 };
+                if index > 0 && self.covers_proxy(&suffix)
+                    || (networks.len() > 1 && covers("localhost", &suffix))
+                {
+                    self.refuse(index, Claim::Suffix(suffix), None);
+                    continue;
+                }
                 let overlapping = self
                     .suffixes
                     .iter()
@@ -398,7 +412,8 @@ impl Ownership {
                 let Some((name, wildcard)) = name_claim(text) else {
                     continue;
                 };
-                if !wildcard && self.is_control_host(&name) {
+                if !wildcard && self.is_control_host(&name) || index > 0 && self.covers_proxy(&name)
+                {
                     self.refuse(index, Claim::Name(text.clone()), None);
                     continue;
                 }
@@ -533,8 +548,14 @@ impl Ownership {
             .min()
     }
 
+    /// Whether a proxy has this name or one below it. The first network may
+    /// have the names around it, as it has on its own.
+    fn covers_proxy(&self, base: &str) -> bool {
+        self.proxies.iter().any(|host| covers(base, host))
+    }
+
     fn is_control_host(&self, name: &str) -> bool {
-        self.control_hosts.iter().flatten().any(|host| host == name)
+        self.control_hosts().any(|host| host == name)
     }
 
     /// The network that answers for a full name, if any does.
@@ -607,9 +628,11 @@ impl Ownership {
         self.overlay_v6.values().any(|owner| *owner == network)
     }
 
-    /// The control plane host names, which nothing here may answer for.
+    /// The host names of the control planes and of the proxies that lead to
+    /// them, which nothing here may answer for.
     pub fn control_hosts(&self) -> impl Iterator<Item = &str> {
-        self.control_hosts.iter().flatten().map(String::as_str)
+        let hosts = self.control_hosts.iter().flatten();
+        hosts.chain(&self.proxies).map(String::as_str)
     }
 
     /// The claims that are not in force.
@@ -1189,5 +1212,37 @@ mod tests {
         let table = Ownership::resolve(&[network("one", &["*.corp.example"], &[])]);
         assert_eq!(table.network_of_name("My_App.corp.example."), Some(0));
         assert_eq!(table.network_of_name("my_app.other.example"), None);
+    }
+
+    /// The proxy is sent a password and leads to every control server.
+    #[test]
+    fn a_later_network_gets_no_name_of_the_outbound_proxy() {
+        let proxy = "proxy.corp-net.invalid";
+        latchet_core::egress::use_proxy(proxy, []);
+        let named = |suffix: &str, names: &[&str]| Claims {
+            suffix: suffix.to_owned(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Claims::default()
+        };
+        let first = named("a.example", &["*.corp-net.invalid"]);
+        for claims in [
+            named("b.example", &[proxy]),
+            named("b.example", &["*.corp-net.invalid"]),
+            named("b.example", &["*.proxy.corp-net.invalid"]),
+            named("corp-net.invalid", &[]),
+        ] {
+            let alone = named("a.example", &[]);
+            let table = Ownership::resolve(&[alone, claims.clone()]);
+            assert_eq!(table.network_of_name(proxy), None, "{claims:?}");
+            assert_eq!(table.refused().len(), 1, "{claims:?}");
+        }
+        // The first network keeps the names around it, not the name itself.
+        let table = Ownership::resolve(&[first, named("b.example", &[])]);
+        assert_eq!(table.network_of_name("wiki.corp-net.invalid"), Some(0));
+        assert_eq!(table.network_of_name(proxy), None);
+        assert!(table.control_hosts().any(|host| host == proxy));
+        // Neither may this device itself be named by a network.
+        let table = Ownership::resolve(&[named("a.example", &[]), named("app.localhost", &[])]);
+        assert!(!table.holds_suffix(1));
     }
 }

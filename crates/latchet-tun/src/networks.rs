@@ -485,7 +485,7 @@ impl View {
                 .map(|(id, control_host, map, saved)| Entry {
                     member: Member {
                         node: None,
-                        node_id: None,
+                        node_id: map.map(|map| map.self_node.key),
                         id: *id,
                         control_host: (*control_host).to_owned(),
                         dir: None,

@@ -1510,6 +1510,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   server of the same version.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
+- `latchet update` on an installation made by Homebrew or WinGet shows the command
+  of that package manager.
 - Kubernetes operator: with a hosted network, every proxy it starts joins with a
   key of its own.
 

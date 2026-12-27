@@ -50,7 +50,8 @@ pub(crate) struct Servers {
     /// Its own relays and control servers. A route that holds one is skipped.
     relays: Vec<Ipv4Addr>,
     control: Vec<Ipv4Addr>,
-    /// Those of other networks, which its routes leave out one by one.
+    /// Those of other networks and where it looks for its own, which its routes
+    /// leave out one by one.
     others: Vec<Ipv4Addr>,
 }
 
@@ -276,7 +277,7 @@ impl TunGuard {
         let fake_ip = Arc::new(host_net::FakeIpProbe::default());
         let probe = !latchet_core::egress::several_networks() && probe_is_ours(view);
         let probe = probe.then(|| Arc::clone(&fake_ip));
-        let mut facts = read_facts(&spec, view.control_hosts(), probe).await;
+        let mut facts = read_facts(&spec, hosts_to_find(view), probe).await;
         // The operator of each network says where its control server is, and
         // could so take every block from the others.
         if let Some(facts) = facts.as_mut().filter(|_| view.is_shared()) {
@@ -513,6 +514,24 @@ impl TunGuard {
         });
         let last = targets.iter().map(|target| target.network).max();
         let count = last.map_or(0, |last| last + 1);
+        // A route that holds the server its network is connected at is not
+        // for a device on this side of it. A lost connection changes nothing
+        // about that. What the node tries meanwhile is only left out.
+        let own = |index: usize| {
+            let Some((host, node)) = hosts.get(index) else {
+                return Vec::new();
+            };
+            match node.and_then(latchet_core::egress::last_control) {
+                Some(IpAddr::V4(at)) => vec![at],
+                Some(IpAddr::V6(_)) => Vec::new(),
+                None => self.control_of(&[(host.clone(), None)]),
+            }
+        };
+        let is_connected = |index: usize| {
+            let node = hosts.get(index).and_then(|(_, node)| *node);
+            node.and_then(latchet_core::egress::connected_control)
+                .is_some()
+        };
         let control = |index: usize| {
             let host = hosts.get(index).map(std::slice::from_ref);
             let mut control = self.control_of(host.unwrap_or_default());
@@ -529,7 +548,7 @@ impl TunGuard {
             .collect();
         let servers = (0..count).map(|index| Servers {
             relays: view.relays_of(index),
-            control: control(index),
+            control: own(index),
             others: (0..hosts.len())
                 .filter(|other| *other != index)
                 .flat_map(|other| {
@@ -543,6 +562,7 @@ impl TunGuard {
                     control(other).into_iter().chain(relays).filter(keeps)
                 })
                 .chain(proxies.iter().copied())
+                .chain(control(index).into_iter().filter(|_| !is_connected(index)))
                 .collect(),
         });
         let servers = servers.collect();
@@ -559,11 +579,13 @@ impl TunGuard {
         self.wake.notify_one();
     }
 
-    /// Whether an address of this control server is known, so that it can be
-    /// reached while its name cannot be looked up.
+    /// Whether an address of this control server is known, and one of the
+    /// proxy that leads there, so that it can be reached while no name can be
+    /// looked up.
     pub fn knows_control(&self, host: &str) -> bool {
-        latchet_core::egress::is_control_proven(host)
-            || !self.control_of(&[(host.to_owned(), None)]).is_empty()
+        latchet_core::egress::is_proxy_known(host)
+            && (latchet_core::egress::is_control_proven(host)
+                || !self.control_of(&[(host.to_owned(), None)]).is_empty())
     }
 
     #[cfg(test)]
@@ -743,7 +765,7 @@ impl TunGuard {
         RoundInputs {
             device: self.device_name(),
             resolv_conf: self.spec.resolv_conf.clone(),
-            control_hosts: view.control_hosts(),
+            control_hosts: hosts_to_find(view),
             block: self.block,
             probes: egress_probes(self.block, &active),
             ipv6: view.ipv6().collect(),
@@ -759,6 +781,16 @@ impl TunGuard {
             fake_ip: Arc::clone(&self.fake_ip),
         }
     }
+}
+
+/// The hosts whose addresses the routes of several networks must not take: the
+/// control servers and the proxies that lead to them.
+fn hosts_to_find(view: &View) -> Vec<String> {
+    let mut hosts = view.control_hosts();
+    if view.is_shared() {
+        hosts.extend(latchet_core::egress::proxy_hosts());
+    }
+    hosts
 }
 
 /// Whether the fake-ip probe asks the host's name server. A network that has
@@ -1526,8 +1558,72 @@ mod tests {
         let known = guard.target_inputs(&both);
         assert_ne!(known, unknown);
         // The later network's route has to leave out the server of the first.
-        assert_eq!(known.1[1].others, [server]);
+        assert!(known.1[1].others.contains(&server));
         let routes = guard.allow_routes(&both);
         assert!(routes.len() > 1 && !routes.contains(&([203, 0, 113, 0].into(), 24)));
+    }
+
+    /// A route to the site a backup server stands in stays while the
+    /// connection is lost, without that one address.
+    #[test]
+    fn a_lost_connection_keeps_the_routes_of_the_network() {
+        use latchet_core::egress::{recall_control, set_connected_control};
+        use latchet_proto::routes::RouteTarget;
+
+        let mut map = latchet_tun::dns::block_fixture().2;
+        let node = NodeId::from_bytes([0x5c; 32]);
+        map.self_node.key = node;
+        let route = &mut map.self_node.routes_out.as_mut().unwrap()[0];
+        route.targets = vec![RouteTarget::parse("198.51.100.0/24").unwrap()];
+        let view = View::of_parts(&[(map.network.id, "vpn.example", Some(&map), None)]);
+        assert_eq!(view.control_servers()[0].1, Some(node));
+        let guard = bare_guard();
+        let at = |last| Ipv4Addr::new(198, 51, 100, last);
+        let holds = |last| {
+            let mut routes = guard.allow_routes(&view).into_iter();
+            routes.any(|(network, prefix)| Ipv4Cidr::new(network, prefix).contains(at(last)))
+        };
+        recall_control(node, "backup.example", at(5).into());
+        set_connected_control(node, Some([192, 0, 2, 9].into()));
+        assert!(holds(5) && holds(6));
+        set_connected_control(node, None);
+        assert!(!holds(5) && holds(4) && holds(6) && holds(200));
+        // On the site itself the route goes, also while the connection is lost.
+        let skips = || guard.target_inputs(&view).1[0].control.clone();
+        set_connected_control(node, Some(at(5).into()));
+        assert_eq!(skips(), [at(5)]);
+        set_connected_control(node, None);
+        assert_eq!(skips(), [at(5)]);
+    }
+
+    /// After a restart the proxy has not answered yet, and a saved route over
+    /// it would cut off every network.
+    #[test]
+    fn the_routes_of_a_network_that_is_away_wait_for_the_proxy() {
+        use latchet_core::egress::{control_proxies, remember_control, use_proxy};
+
+        let (proxy, host) = ("proxy.guard-test.invalid", "behind.guard-test.invalid");
+        let guard = bare_guard();
+        guard.find_control(&[(host, Ipv4Addr::new(192, 0, 2, 61))]);
+        assert!(guard.knows_control(host));
+        use_proxy(proxy, [host]);
+        assert!(!guard.knows_control(host));
+        let at = Ipv4Addr::new(192, 0, 2, 62);
+        remember_control(proxy, &[at]);
+        assert!(guard.knows_control(host));
+        assert!(control_proxies().contains(&IpAddr::V4(at)));
+        let first = latchet_tun::dns::block_fixture().2;
+        let mut second = first.clone();
+        second.network.id = NetworkId::from_bytes([2; 16]);
+        second.network.suffix = String::from("b.example");
+        let route = &mut second.self_node.routes_out.as_mut().unwrap()[0];
+        route.targets = vec![latchet_proto::routes::RouteTarget::parse("192.0.2.0/24").unwrap()];
+        let both = View::of_parts(&[
+            (first.network.id, "a.example", Some(&first), None),
+            (second.network.id, "b.example", Some(&second), None),
+        ]);
+        let (_, servers) = guard.target_inputs(&both);
+        assert!(servers[1].others.contains(&at));
+        assert!(hosts_to_find(&both).contains(&proxy.to_owned()));
     }
 }

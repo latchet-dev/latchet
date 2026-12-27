@@ -95,6 +95,13 @@ pub struct ControlView {
 }
 
 impl ControlView {
+    /// Whether the last attempt met a server with a key this device does not
+    /// trust.
+    pub fn has_other_key(&self) -> bool {
+        let code = self.code.as_deref();
+        code == Some(latchet_proto::errors::ErrorCode::ServerKeyChanged.as_str())
+    }
+
     /// Builds the view from the node state.
     pub fn from_state(state: &ConnectionState) -> Self {
         match state {

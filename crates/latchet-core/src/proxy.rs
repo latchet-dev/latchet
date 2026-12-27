@@ -29,6 +29,8 @@ use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use latchet_proto::identity::ControlEndpoint;
+
 /// Environment variable that names the proxy for Latchet alone.
 pub const LATCHET_PROXY_ENV: &str = "LATCHET_PROXY";
 /// Environment variable that names the proxy for HTTPS traffic.
@@ -679,6 +681,19 @@ impl ProxySettings {
         !self.no_proxy.matches(target)
     }
 
+    /// Notes the proxy, and which of these control servers it leads to, so that
+    /// no network on this device takes its name or its addresses.
+    pub(crate) fn reserve(&self, control: &[ControlEndpoint]) {
+        let through = control.iter().filter(|endpoint| self.leads_to(endpoint));
+        crate::egress::use_proxy(&self.proxy.host, through.map(ControlEndpoint::host));
+    }
+
+    /// True when the connection to this control server goes through the proxy.
+    pub(crate) fn leads_to(&self, control: &ControlEndpoint) -> bool {
+        TargetAddr::new(control.host(), control.port())
+            .map_or(true, |target| self.uses_proxy_for(&target))
+    }
+
     /// Connects to the target, through the proxy when the target is not
     /// exempted.
     ///
@@ -707,21 +722,27 @@ impl ProxySettings {
             stream.set_nodelay(true).ok();
             return Ok(stream);
         }
-        let mut stream = crate::egress::connect_control(&self.proxy.host, self.proxy.port)
+        let mut stream = crate::egress::connect_proxy(&self.proxy.host, self.proxy.port)
             .await
             .map_err(|source| ProxyError::Connect {
                 proxy: self.proxy.to_string(),
                 source,
             })?;
-        if let Ok(address) = stream.peer_addr() {
-            crate::egress::note_proxy(address.ip());
-        }
         stream.set_nodelay(true).ok();
         match self.proxy.scheme {
             ProxyScheme::Http => http_connect(&mut stream, &self.proxy, target).await?,
             ProxyScheme::Socks5 => socks5_connect(&mut stream, &self.proxy, target).await?,
         }
         Ok(stream)
+    }
+}
+
+/// Notes the proxy that the environment names before a node that goes through it
+/// runs, see [`crate::egress::use_proxy`]. A setting that cannot be read is
+/// reported when the node starts.
+pub fn reserve_environment(control: &[ControlEndpoint]) {
+    if let Ok(Some(settings)) = ProxySettings::from_environment(None, None) {
+        settings.reserve(control);
     }
 }
 

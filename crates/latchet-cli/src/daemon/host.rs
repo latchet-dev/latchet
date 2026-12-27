@@ -517,14 +517,13 @@ impl Host {
                 .unit
                 .as_ref()
                 .map(|unit| unit.state.inner.node.status().state);
-            let error = match &state {
-                Some(ConnectionState::Failed(error)) => Some(error),
+            let code = match &state {
+                Some(ConnectionState::Failed(error)) => Some(error.code),
+                Some(ConnectionState::Reconnecting { code, .. }) => *code,
                 Some(_) => None,
-                None => entry.error.as_ref(),
+                None => entry.error.as_ref().map(|error| error.code),
             };
-            error
-                .is_some_and(|error| error.code == ErrorCode::ServerKeyChanged)
-                .then(|| entry.place.clone())
+            (code == Some(ErrorCode::ServerKeyChanged)).then(|| entry.place.clone())
         });
         if let Some(place) = other_key {
             let network = self.label(&place);

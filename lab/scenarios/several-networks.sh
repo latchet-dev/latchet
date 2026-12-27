@@ -28,6 +28,8 @@
 #   all-away           with both servers down, a restarted device lets nothing of
 #                      either network leave
 #   first-returns      the first network comes back on its own
+#   proxy              a device behind an outbound proxy comes back after a
+#                      restart although the second network routes the proxy
 #   first-slow         a slow first server with many saved ports does not hold
 #                      up the second network
 #   exit               with the exit node of the first network on, the second
@@ -457,6 +459,30 @@ problems="$(wait_for "one registered two registered " 60 states
     wait_for first 30 ask node_a "db.$SUFFIX1"
     wait_for first 10 ask node_a "$SHARED_IP")"
 check first-returns "$problems"
+
+# --- An outbound proxy inside a route of the second network ------------------------------
+# The route holds one address more, which shows that it is in force.
+PROXY_NAME=proxy.sev.invalid
+proxy_beside="${LATCHET_LAB_PROXY_IP%.*}.31"
+run_on node_a sh -c "echo '$LATCHET_LAB_PROXY_IP $PROXY_NAME' >> /etc/hosts"
+lab_proxy_start "latchet:s3cret" "latchet:s3cret" || fail_step proxy "it did not start"
+problems="$(second_routes "\"198.51.100.0/24\", \"$LATCHET_LAB_PROXY_IP/31\"")"
+restart_behind_proxy() {
+    both down >/dev/null 2>&1
+    lab_exec_detached node_a sh -c "LATCHET_PROXY=http://latchet:s3cret@$PROXY_NAME:3128 $LATCHET up --state-dir $STATE --tun --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+}
+beside() { into_device "$proxy_beside"; }
+for round in first again; do
+    restart_behind_proxy
+    problems+="$(wait_for "one registered two registered " 60 states
+        wait_for "dev latchet" 20 beside
+        wait_for second 30 ask node_a "db.$SUFFIX2")"
+    [ -z "$(into_device "$LATCHET_LAB_PROXY_IP")" ] || problems+=" $round: the proxy is routed into the device"
+done
+problems+="$(second_routes '"198.51.100.0/24"')"
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+check proxy "$problems"
 
 # --- A slow first server ------------------------------------------------------------------
 # One answer of the first server takes two seconds from here on. Saved ports are

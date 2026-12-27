@@ -1,4 +1,4 @@
-<!-- source-sha256: 2f8055a2f6379219f924e7ea56561c36c73f96a9f3dc762002eb5420abf43216 -->
+<!-- source-sha256: 27d379189d7f2a10bc23c04b639c7583bc364419fed8e585d9b8c742f1b1cffc -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -18,6 +18,7 @@
 - SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
+- 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。
 - Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
 
 ### 修复

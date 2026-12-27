@@ -129,6 +129,16 @@ pub(crate) fn check(suffix: &str, answer: &Result<StatusView, ErrorObject>) -> C
             )
         }
     };
+    if status.control.has_other_key() {
+        return Check::fail_with(
+            NAME,
+            ErrorCode::ServerKeyChanged,
+            format!("{suffix} is not connected: its server has another key now."),
+            format!(
+                "It keeps trying. If its administrator set up a new server, run latchet logout --network {suffix} --force and join with a new key. The other networks work without it."
+            ),
+        );
+    }
     if !status.control.is_registered() {
         let why = match &status.control.error {
             Some(error) => format!(" {}", error.message),

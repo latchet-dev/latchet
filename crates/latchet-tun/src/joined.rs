@@ -259,12 +259,18 @@ fn io_error(action: &str, path: &Path, error: &io::Error) -> ErrorObject {
 ///
 /// Its name belongs to no network on this device, so it is never one the
 /// server only named: that would take a name away from another network.
+///
+/// What is known of the way there is taken up as well, before a route of
+/// another network can cover it.
 pub fn control_host(state_dir: &Path) -> Option<String> {
     let location = StateLocation::directory(state_dir);
     let state = state::load(&location).ok().flatten()?;
     let host = state.reached_host()?;
     if let Some(address) = state.control_address {
         latchet_core::egress::recall_control(state.node_id, &host, address);
+    }
+    if let Ok(endpoints) = state.endpoints() {
+        latchet_core::proxy::reserve_environment(&endpoints);
     }
     Some(host)
 }

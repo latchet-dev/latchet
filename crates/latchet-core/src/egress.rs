@@ -19,8 +19,10 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "tun-state")]
+use std::sync::Mutex;
 #[cfg(feature = "daemon")]
-use std::sync::{Mutex, Weak};
+use std::sync::Weak;
 use std::time::Duration;
 
 #[cfg(feature = "daemon")]
@@ -265,8 +267,8 @@ struct ControlServers {
     /// Where each node of this process gets on. By node: the server of one
     /// network can name the host of another as its own.
     nodes: Vec<(NodeId, Reached)>,
-    /// The outbound proxies that lead to them, where they last answered.
-    proxies: Vec<IpAddr>,
+    /// The control servers that are reached through a proxy, by host name.
+    proxied: Vec<String>,
 }
 
 /// Where one node reaches its control server.
@@ -275,6 +277,8 @@ struct ControlServers {
 struct Reached {
     /// The address of the open connection.
     connected: Option<IpAddr>,
+    /// The address of the last one, open or not.
+    last: Option<IpAddr>,
     /// Where a server proved the key of the network last, by host name.
     proven: Vec<(String, IpAddr)>,
     /// What the lookups gave since the connection was lost.
@@ -285,7 +289,7 @@ struct Reached {
 static CONTROL: Mutex<ControlServers> = Mutex::new(ControlServers {
     found: Vec::new(),
     nodes: Vec::new(),
-    proxies: Vec::new(),
+    proxied: Vec::new(),
 });
 
 /// Told when a node lost its control server, found new addresses to try or got
@@ -424,13 +428,14 @@ pub(crate) fn try_control(node: NodeId, addresses: &[SocketAddr]) {
 
 /// Says at which address a node is connected to its control server now, or that
 /// it is not connected.
-pub(crate) fn set_connected_control(node: NodeId, address: Option<IpAddr>) {
+pub fn set_connected_control(node: NodeId, address: Option<IpAddr>) {
     #[cfg(feature = "daemon")]
     {
         let mut servers = control_servers();
         let reached = servers.node(node);
         if address.is_some() {
             reached.tried.clear();
+            reached.last = address;
         }
         if std::mem::replace(&mut reached.connected, address) != address {
             CONTROL_CHANGED.notify_one();
@@ -440,25 +445,104 @@ pub(crate) fn set_connected_control(node: NodeId, address: Option<IpAddr>) {
     let _ = (node, address);
 }
 
-/// Keeps the address of an outbound proxy that control connections go through.
-/// No route covers one on this host.
-pub(crate) fn note_proxy(address: IpAddr) {
-    #[cfg(feature = "daemon")]
+/// The host names of the outbound proxies the user set.
+#[cfg(feature = "tun-state")]
+static PROXIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Most outbound proxies kept in mind.
+#[cfg(feature = "tun-state")]
+const MAX_PROXIES: usize = 8;
+
+/// Most control servers noted as reached through a proxy.
+#[cfg(feature = "daemon")]
+const MAX_PROXIED: usize = 64;
+
+/// Keeps the outbound proxy the user set, and the control servers that are
+/// reached through it. The user chose it, so no network on this host gets its
+/// name or its addresses: it may be the only way to every control server, and
+/// it is sent a password.
+pub fn use_proxy<'a>(proxy: &str, control: impl IntoIterator<Item = &'a str>) {
+    #[cfg(feature = "tun-state")]
     {
-        let mut servers = control_servers();
-        if !address.is_loopback() && !servers.proxies.contains(&address) {
-            add_control(&mut servers.proxies, [address]);
+        let mut proxies = PROXIES.lock().unwrap_or_else(|error| error.into_inner());
+        if !proxies.iter().any(|host| host == proxy) {
+            if proxies.len() >= MAX_PROXIES {
+                proxies.remove(0);
+            }
+            proxies.push(proxy.to_owned());
+            #[cfg(feature = "daemon")]
             CONTROL_CHANGED.notify_one();
         }
     }
+    #[cfg(not(feature = "tun-state"))]
+    let _ = proxy;
+    #[cfg(feature = "daemon")]
+    {
+        let mut servers = control_servers();
+        for host in control {
+            if !servers.proxied.iter().any(|known| known == host) {
+                if servers.proxied.len() >= MAX_PROXIED {
+                    servers.proxied.remove(0);
+                }
+                servers.proxied.push(host.to_owned());
+            }
+        }
+    }
     #[cfg(not(feature = "daemon"))]
-    let _ = address;
+    drop(control);
 }
 
-/// The addresses of the outbound proxies that control connections go through.
+/// The host names of the outbound proxies in use.
+#[cfg(feature = "tun-state")]
+pub fn proxy_hosts() -> Vec<String> {
+    let proxies = PROXIES.lock().unwrap_or_else(|error| error.into_inner());
+    proxies.clone()
+}
+
+#[cfg(feature = "daemon")]
+impl ControlServers {
+    fn proxy_addresses(&self, proxy: &str) -> Vec<IpAddr> {
+        let literal = proxy.trim_matches(['[', ']']).parse();
+        literal.map_or_else(|_| self.found(proxy), |address| vec![address])
+    }
+}
+
+/// The known addresses of the outbound proxies. One on this host itself is
+/// left out: no route takes it.
 #[cfg(feature = "daemon")]
 pub fn control_proxies() -> Vec<IpAddr> {
-    control_servers().proxies.clone()
+    let proxies = proxy_hosts();
+    let servers = control_servers();
+    let all = proxies.iter();
+    let all = all.flat_map(|proxy| servers.proxy_addresses(proxy));
+    all.filter(|address| !address.is_loopback()).collect()
+}
+
+/// Whether the way to this control server is known as far as a proxy is part
+/// of it.
+#[cfg(feature = "daemon")]
+pub fn is_proxy_known(control: &str) -> bool {
+    let proxies = proxy_hosts();
+    let mut proxies = proxies.iter();
+    let servers = control_servers();
+    !servers.proxied.iter().any(|host| host == control)
+        || proxies.all(|proxy| !servers.proxy_addresses(proxy).is_empty())
+}
+
+/// Opens a TCP connection to the outbound proxy that leads to a control
+/// server.
+pub(crate) async fn connect_proxy(host: &str, port: u16) -> io::Result<TcpStream> {
+    let found = control_addresses(None, host, port).await?.parts;
+    #[cfg(feature = "daemon")]
+    if proxy_hosts().iter().any(|proxy| proxy == host) {
+        let mut servers = control_servers();
+        let before = servers.found(host);
+        servers.add_found(host, found.iter().flatten().map(SocketAddr::ip));
+        if servers.found(host) != before {
+            CONTROL_CHANGED.notify_one();
+        }
+    }
+    connect_parts(found).await
 }
 
 /// Keeps the address the control server of a node proved its key at.
@@ -517,6 +601,15 @@ pub fn connected_control(node: NodeId) -> Option<IpAddr> {
     let servers = control_servers();
     let mut nodes = servers.nodes.iter();
     nodes.find(|(id, _)| *id == node)?.1.connected
+}
+
+/// The address a node was connected to its control server at last, whether the
+/// connection is still open or not.
+#[cfg(feature = "daemon")]
+pub fn last_control(node: NodeId) -> Option<IpAddr> {
+    let servers = control_servers();
+    let mut nodes = servers.nodes.iter();
+    nodes.find(|(id, _)| *id == node)?.1.last
 }
 
 /// Where a node may find its control server while it is not connected: every
@@ -609,11 +702,15 @@ pub(crate) async fn control_addresses(
     })
 }
 
-/// Opens a TCP connection to a control server, or to the proxy that leads to
-/// one, on the interface of the transport.
+/// Opens a TCP connection to a control server on the interface of the
+/// transport.
 pub(crate) async fn connect_control(host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_parts(control_addresses(None, host, port).await?.parts).await
+}
+
+async fn connect_parts(parts: Vec<Vec<SocketAddr>>) -> io::Result<TcpStream> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for addresses in control_addresses(None, host, port).await?.parts {
+    for addresses in parts {
         match connect_relay(addresses).await {
             Ok((stream, _)) => return Ok(stream),
             Err(error) => last = error,
@@ -1466,5 +1563,42 @@ mod tests {
         let (ordered_v4, dual_v4) = order_addresses(vec![v6_a, v6_b, v4_a, v4_b], FAMILY_V4);
         assert!(dual_v4);
         assert_eq!(ordered_v4, vec![v4_a, v6_a, v4_b, v6_b]);
+    }
+
+    /// Every address of a proxy counts, before it answered once: a route of a
+    /// network could cover the others.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_proxy_is_known_by_all_its_addresses() {
+        let (named, literal) = ("proxy.latchet-test.invalid", "[2001:db8::8]");
+        let host = "behind-proxy.latchet-test.invalid";
+        assert!(is_proxy_known(host));
+        use_proxy(named, [host]);
+        assert!(proxy_hosts().contains(&named.to_owned()));
+        assert!(!is_proxy_known(host));
+        assert!(is_proxy_known("exempt.latchet-test.invalid"));
+        let found = [Ipv4Addr::new(192, 0, 2, 31), Ipv4Addr::new(192, 0, 2, 32)];
+        remember_control(named, &found);
+        assert!(is_proxy_known(host));
+        use_proxy(literal, []);
+        assert!(is_proxy_known(host));
+        let all = control_proxies();
+        assert!(found.iter().all(|at| all.contains(&IpAddr::V4(*at))));
+        assert!(all.contains(&"2001:db8::8".parse().unwrap()));
+    }
+
+    /// A lost connection does not take away where it led.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn the_last_control_address_outlives_the_connection() {
+        let node = NodeId::from_bytes([0xe7; 32]);
+        let at = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40));
+        assert_eq!(last_control(node), None);
+        set_connected_control(node, Some(at));
+        set_connected_control(node, None);
+        assert_eq!(
+            (connected_control(node), last_control(node)),
+            (None, Some(at))
+        );
     }
 }

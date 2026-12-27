@@ -174,9 +174,15 @@ the one joined first has it:
 * a subnet route that overlaps a route of an earlier network is not used;
 * what this device serves as a router or an exit node is not routed into another
   network;
+* the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
+  network;
 * while an exit node is on, only its network gives routes to public addresses;
 * a network whose suffix equals or contains that of an earlier one has no names
   on this device. Use node keys there.
+
+When a server has another key than before, `latchet status` says so and the node
+keeps trying. If its administrator set up a new server, run
+`latchet logout --network NAME --force`, then join again with a new key.
 
 `latchet status` and `latchet doctor` list what does not work and which network
 has it. A network whose server is away keeps what it has. If its exit node was in

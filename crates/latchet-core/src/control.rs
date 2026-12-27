@@ -1228,13 +1228,7 @@ impl ControlClient {
                     // Retrying cannot help: the server's identity changed and
                     // this node only has the old key. The node reports the
                     // error and stops instead of looping forever.
-                    let error = ErrorObject::new(
-                        ErrorCode::ServerKeyChanged,
-                        "The server presented a key this node does not trust, so the network has rotated its server key.",
-                    )
-                    .with_hint(
-                        "Ask the network administrator for a new join key that carries the current server key.",
-                    );
+                    let error = server_key_changed();
                     outbox.push(ControlEvent::State(ControlState::Failed(error.clone())));
                     let _ = outbox.flush(&events);
                     return ControlEnd::Failed(error);
@@ -1392,7 +1386,8 @@ impl ControlClient {
         };
         debug!(endpoint = %active_endpoint, "control connection established");
         // Through a proxy, the address of the server is not known.
-        if self.config.proxy.is_none() {
+        let proxy = self.config.proxy.as_ref();
+        if !proxy.is_some_and(|proxy| proxy.leads_to(&active_endpoint)) {
             let address = crate::egress::proven_control(self.node_id(), active_endpoint.host());
             crate::egress::set_connected_control(self.node_id(), address);
         }
@@ -2332,6 +2327,17 @@ fn removed_on_server(code: ErrorCode) -> bool {
 
 type TransportResult =
     Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError>;
+/// What a node reports when its server has another key.
+pub(crate) fn server_key_changed() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ServerKeyChanged,
+        "The server presented a key this node does not trust, so the network has rotated its server key.",
+    )
+    .with_hint(
+        "Ask the network administrator for a new join key that carries the current server key.",
+    )
+}
+
 type TransportFuture = Pin<Box<dyn Future<Output = TransportResult> + Send>>;
 
 // Keep the TCP and TLS state machines out of both select loops.
@@ -2350,7 +2356,8 @@ async fn connect_transport_with(
     endpoint: ControlEndpoint,
 ) -> TransportResult {
     let host = endpoint.host();
-    if let Some(proxy) = &params.proxy {
+    let proxy = params.proxy.as_ref();
+    if let Some(proxy) = proxy.filter(|proxy| proxy.leads_to(&endpoint)) {
         let target = TargetAddr::new(host, endpoint.port())
             .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
         let stream = proxy
