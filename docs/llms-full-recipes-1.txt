@@ -2238,10 +2238,10 @@ bounds on the orchestrator's join key:
 
 ### Latchet Cloud
 
-The administrator creates a delegable join key in the panel (after step-up
-reauthentication) or via the REST API with a browser session or an API token
-created with `keys:create`, `key_allow_delegation: true`, and `key_allowed_tags`
-covering the tags:
+The administrator creates a delegable join key via the REST API with an API
+token created with `keys:create`, `key_allow_delegation: true`, and
+`key_allowed_tags` covering the tags. Set `ORG` and `NETWORK` to the
+organization and network IDs:
 
 ```sh
 response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
@@ -2269,7 +2269,7 @@ latchet-server --data /var/lib/latchet admin key create --tags orchestrator --re
 The administrator reviews the scope before passing `--yes-delegable`. Without
 that flag the command prompts on a terminal and rejects non-interactive runs.
 
-## 2. Mint and revoke worker keys in-process
+## 2. Mint worker keys in-process
 
 Supply the delegable join key to the orchestrator as `LATCHET_JOIN`. Once
 connected, the orchestrator mints child join tokens directly through the SDK:
@@ -2306,11 +2306,10 @@ in Python and Node.js).
 Every minted child key is ephemeral-only and single-hop: a child node cannot
 mint further tokens, never outlives the orchestrator, and is automatically
 revoked along with any unused child join keys when the orchestrator is removed,
-logs out, or expires. To cancel an unused child key early and reclaim its child
-slot, call `revoke_child_key` with the `key_id` returned by `mint_child_key`.
-Revoking the orchestrator's admitting join key immediately blocks further mints
-(`delegation_denied`) without removing the orchestrator; removing the
-orchestrator drops all of its children. See
+logs out, or expires. To stop an orchestrator from minting further keys and
+drop its children, remove the orchestrator itself: a single-use join key that
+has already been used cannot be revoked, and revoking a reusable key does not
+remove an already-joined orchestrator. See
 [Guardrails](reference/guardrails.md).
 ## Hand the key to the child without leaking it
 
@@ -2345,10 +2344,35 @@ memory.
 
 If the orchestrator does not run a Latchet node itself, the administrator can
 create a scoped `keys:create` API token (`key_allowed_tags`,
-`key_max_ttl_seconds`, `key_max_uses`, `key_ephemeral_only`) and call
-`POST /api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys` with
-`LATCHET_API_TOKEN`. REST-issued keys are not parent-linked to a node, so they
-do not participate in automatic parent-child cascade revocation.
+`key_max_ttl_seconds`, `key_max_uses`, `key_ephemeral_only`) and supply it as
+`LATCHET_API_TOKEN`. A request outside the token limits fails with
+`token_limit`. Pass `ttl_seconds` to bound how long the key can admit a node,
+and pass `node_ttl_seconds` (60 to 31536000) to bound how long the worker node
+itself stays alive after registering. Set `ORG` and `NETWORK` to the
+organization and network IDs:
+
+```sh
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
+  -H 'content-type: application/json' \
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
+```
+
+The `response` variable contains the worker's key, shown only once:
+
+```json
+{
+  "key": "<join-key>"
+}
+```
+
+Set `LATCHET_JOIN` to the `key` value for the worker, as described in
+[Hand the key to the child without leaking
+it](reference/recipe-delegation.md#hand-the-key-to-the-child-without-leaking-it). REST-issued keys are not
+parent-linked to a node, so they do not participate in automatic parent-child
+cascade revocation; ask the administrator to revoke unused keys under **Join
+keys** in the panel.
 
 To give a worker more access than its tags have, submit a policy proposal with a
 token that has the `propose` scope (`POST /api/v1/orgs/<org>/networks/<network>/proposals`).
@@ -2369,10 +2393,10 @@ attempting second-hop delegation fails with `delegation_denied`.
 |---|---|---|
 | `invalid_delegation_scope` | `allow_delegation: true` without valid bounds | pass non-empty `delegable_tags` and positive `delegable_max_ttl_seconds` and `delegable_max_children` |
 | `token_limit` | the key request is outside the API token's limits or missing `key_allow_delegation` | request inside the limits, or ask a person to create a wider token |
-| `delegation_denied` | the orchestrator's key has no delegation scope, was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
+| `delegation_denied` | the orchestrator's key has no delegation scope, a reusable admitting key was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
 | `delegation_tag_denied` | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
 | `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
-| `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | revoke unused child keys, wait for children to expire, or raise the child limit |
+| `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
 | the child disappears while the task is still running | the child TTL expired, or the orchestrator stopped or logged out | set the child TTL long enough for the task and keep the orchestrator connected |
 | the key appeared in a log or a commit | it was passed as an argument or printed | remove the orchestrator to cascade-revoke its children and unused child keys, then issue a replacement key |
 
