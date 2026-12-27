@@ -821,6 +821,27 @@ pub enum CrossOrgCommand {
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
+    /// Build a canonical cross-organization authorization body from a JSON draft.
+    Draft {
+        /// JSON draft file to encode, or `-` to read from standard input.
+        #[arg(long, value_name = "FILE")]
+        draft: PathBuf,
+        /// File to write the canonical `.coa` body bytes to.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Decode a `.coa` body, signed `.coa` authorization, or `.corev` revocation list.
+    Inspect {
+        /// Path to the `.coa` or `.corev` file to inspect.
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Customer public key (64 hex characters in a file) to verify the customer signature.
+        #[arg(long, value_name = "FILE")]
+        customer_key: Option<PathBuf>,
+        /// Vendor public key (64 hex characters in a file) to verify the vendor signature.
+        #[arg(long, value_name = "FILE")]
+        vendor_key: Option<PathBuf>,
+    },
     /// Sign or co-sign a cross-organization authorization.
     ///
     /// The input is the bare body for the first signature, or the object the
@@ -845,6 +866,33 @@ pub enum CrossOrgCommand {
         /// signs, so an edited body cannot be co-signed by mistake.
         #[arg(long, value_name = "FILE")]
         peer_key: Option<PathBuf>,
+    },
+    /// Build and sign a `.corev` cross-organization revocation list.
+    Revoke {
+        /// The publisher's authorization key file, written by keygen.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// Which side is publishing the revocation (`customer` or `vendor`).
+        #[arg(long, value_name = "ROLE")]
+        role: String,
+        /// File to write the signed `.corev` revocation list to.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Cumulative JSON revocation draft file, or `-` to read from standard input.
+        #[arg(long, value_name = "FILE")]
+        draft: Option<PathBuf>,
+        /// Monotonic revocation list version (higher than any version already accepted by the connector) for direct CLI revocations.
+        #[arg(long, value_name = "VERSION")]
+        list_version: Option<u64>,
+        /// Publisher network ID for direct CLI revocations.
+        #[arg(long, value_name = "NETWORK_ID")]
+        network_id: Option<String>,
+        /// Authorization ID (32 hex chars) to revoke (kind 1); repeatable.
+        #[arg(long = "authorization-id", value_name = "HEX")]
+        authorization_ids: Vec<String>,
+        /// Vendor node public key (64 hex chars) to revoke (kind 2, vendor only); repeatable.
+        #[arg(long = "vendor-subject", value_name = "HEX")]
+        vendor_subjects: Vec<String>,
     },
 }
 
@@ -2523,6 +2571,244 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            CrossOrgCommand::Draft { draft, out } => {
+                let report = crate::cross_org::draft(&draft, &out)?;
+                let id = crate::cross_org::hex_encode(&report.authorization_id);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "authorization_id": id,
+                            "version": report.version,
+                            "bytes": report.bytes,
+                            "subjects": report.subjects,
+                            "services": report.services,
+                            "not_before": report.not_before,
+                            "not_after": report.not_after,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!(
+                        "wrote {} canonical body bytes -> {}",
+                        report.bytes,
+                        out.display()
+                    );
+                    println!("authorization id: {}", id);
+                    println!("version: {}", report.version);
+                    println!(
+                        "validity: {} -> {}",
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_before),
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_after)
+                    );
+                    println!(
+                        "subjects: {}, services: {}",
+                        report.subjects, report.services
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CrossOrgCommand::Inspect {
+                input,
+                customer_key,
+                vendor_key,
+            } => {
+                let report = crate::cross_org::inspect(
+                    &input,
+                    customer_key.as_deref(),
+                    vendor_key.as_deref(),
+                )?;
+                match &report.object {
+                    crate::cross_org::InspectedObject::Authorization(info) => {
+                        let auth = &info.authorization;
+                        let id = crate::cross_org::hex_encode(&auth.id);
+                        let connector_key =
+                            crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+                        let not_before_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before)
+                                .to_string();
+                        let not_after_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after)
+                                .to_string();
+                        let subjects: Vec<String> = auth
+                            .subjects
+                            .iter()
+                            .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+                            .collect();
+                        let services: Vec<Value> = auth
+                            .services
+                            .iter()
+                            .map(|svc| match &svc.target {
+                                latchet_proto::cross_org::ServiceTarget::Address(ip) => json!({
+                                    "kind": 1,
+                                    "address": ip.to_string(),
+                                    "port": svc.port,
+                                }),
+                                latchet_proto::cross_org::ServiceTarget::HostName(host) => json!({
+                                    "kind": 2,
+                                    "host": host,
+                                    "port": svc.port,
+                                }),
+                            })
+                            .collect();
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": report.verified_ok,
+                                    "object_type": "authorization",
+                                    "state": info.state.as_str(),
+                                    "authorization_id": id,
+                                    "version": auth.version,
+                                    "customer_network_id": auth.customer_network_id.to_text(),
+                                    "vendor_network_id": auth.vendor_network_id.to_text(),
+                                    "connector_vendor_key": connector_key,
+                                    "not_before": auth.not_before,
+                                    "not_before_utc": not_before_utc,
+                                    "not_after": auth.not_after,
+                                    "not_after_utc": not_after_utc,
+                                    "subjects": subjects,
+                                    "services": services,
+                                    "max_streams": auth.max_streams,
+                                    "max_new_streams_per_sec": auth.max_new_streams_per_sec,
+                                    "signatures": {
+                                        "customer": {
+                                            "present": info.customer_present,
+                                            "status": info.customer_status.as_str(),
+                                        },
+                                        "vendor": {
+                                            "present": info.vendor_present,
+                                            "status": info.vendor_status.as_str(),
+                                        },
+                                    },
+                                }))
+                                .unwrap_or_else(|_| "{}".to_owned())
+                            );
+                        } else {
+                            println!("object: authorization ({})", info.state.as_str());
+                            println!("authorization id: {}", id);
+                            println!("version: {}", auth.version);
+                            println!("customer network: {}", auth.customer_network_id.to_text());
+                            println!("vendor network: {}", auth.vendor_network_id.to_text());
+                            println!("connector vendor key: {}", connector_key);
+                            println!("not before: {} ({})", not_before_utc, auth.not_before);
+                            println!("not after: {} ({})", not_after_utc, auth.not_after);
+                            println!(
+                                "limits: max_streams={}, max_new_streams_per_sec={}",
+                                auth.max_streams, auth.max_new_streams_per_sec
+                            );
+                            println!("subjects ({}):", subjects.len());
+                            for subject in &subjects {
+                                println!("  - {}", subject);
+                            }
+                            println!("services ({}):", auth.services.len());
+                            for svc in &auth.services {
+                                match &svc.target {
+                                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                                        println!("  - tcp {}:{} (address)", ip, svc.port);
+                                    }
+                                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                                        println!("  - tcp {}:{} (host)", host, svc.port);
+                                    }
+                                }
+                            }
+                            println!("customer signature: {}", info.customer_status.as_str());
+                            println!("vendor signature: {}", info.vendor_status.as_str());
+                        }
+                    }
+                    crate::cross_org::InspectedObject::Revocation(info) => {
+                        let rev = &info.revocation;
+                        let issued_at_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at)
+                                .to_string();
+                        let entries: Vec<Value> = rev
+                            .entries
+                            .iter()
+                            .map(|entry| match entry {
+                                latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
+                                    json!({
+                                        "kind": 1,
+                                        "authorization_id": crate::cross_org::hex_encode(id),
+                                    })
+                                }
+                                latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
+                                    json!({
+                                        "kind": 2,
+                                        "subject": crate::cross_org::hex_encode(node.as_bytes()),
+                                    })
+                                }
+                            })
+                            .collect();
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": report.verified_ok,
+                                    "object_type": "revocation",
+                                    "list_version": rev.list_version,
+                                    "network_id": rev.network_id.to_text(),
+                                    "issued_at": rev.issued_at,
+                                    "issued_at_utc": issued_at_utc,
+                                    "entries": entries,
+                                    "signature": {
+                                        "present": info.signature_present,
+                                        "verified_by": info.verified_by.map(|r| r.as_str()),
+                                        "customer": info.customer_check.as_str(),
+                                        "vendor": info.vendor_check.as_str(),
+                                    },
+                                }))
+                                .unwrap_or_else(|_| "{}".to_owned())
+                            );
+                        } else {
+                            println!("object: revocation");
+                            println!("list version: {}", rev.list_version);
+                            println!("network id: {}", rev.network_id.to_text());
+                            println!("issued at: {} ({})", issued_at_utc, rev.issued_at);
+                            println!("entries ({}):", rev.entries.len());
+                            for entry in &rev.entries {
+                                match entry {
+                                    latchet_proto::cross_org::RevocationEntry::Authorization(
+                                        id,
+                                    ) => {
+                                        println!(
+                                            "  - kind 1 authorization {}",
+                                            crate::cross_org::hex_encode(id)
+                                        );
+                                    }
+                                    latchet_proto::cross_org::RevocationEntry::VendorSubject(
+                                        node,
+                                    ) => {
+                                        println!(
+                                            "  - kind 2 vendor_subject {}",
+                                            crate::cross_org::hex_encode(node.as_bytes())
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(role) = info.verified_by {
+                                println!("signature: valid (verified by {})", role.as_str());
+                            } else if !info.signature_present {
+                                println!("signature: empty");
+                            } else if customer_key.is_some() || vendor_key.is_some() {
+                                println!(
+                                    "signature: invalid (customer={}, vendor={})",
+                                    info.customer_check.as_str(),
+                                    info.vendor_check.as_str()
+                                );
+                            } else {
+                                println!("signature: present (unverified)");
+                            }
+                        }
+                    }
+                }
+                if report.verified_ok {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::FAILURE)
+                }
+            }
             CrossOrgCommand::Sign {
                 key,
                 input,
@@ -2532,11 +2818,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             } => {
                 let role = parse_role(&role)?;
                 let report = crate::cross_org::sign(&key, &input, &out, role, peer_key.as_deref())?;
-                let id = report
-                    .authorization_id
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let id = crate::cross_org::hex_encode(&report.authorization_id);
                 if json {
                     println!(
                         "{}",
@@ -2566,6 +2848,55 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            CrossOrgCommand::Revoke {
+                key,
+                role,
+                out,
+                draft,
+                list_version,
+                network_id,
+                authorization_ids,
+                vendor_subjects,
+            } => {
+                let role = parse_role(&role)?;
+                let report = crate::cross_org::revoke(crate::cross_org::RevokeRequest {
+                    key: &key,
+                    role,
+                    out: &out,
+                    draft: draft.as_deref(),
+                    list_version,
+                    network_id: network_id.as_deref(),
+                    authorization_ids: &authorization_ids,
+                    vendor_subjects: &vendor_subjects,
+                })?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "list_version": report.list_version,
+                            "network_id": report.network_id.to_text(),
+                            "role": report.role.as_str(),
+                            "entries": report.entries,
+                            "issued_at": report.issued_at,
+                            "bytes": report.bytes,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!(
+                        "wrote {} signed revocation bytes ({}) -> {}",
+                        report.bytes,
+                        report.role.as_str(),
+                        out.display()
+                    );
+                    println!("list version: {}", report.list_version);
+                    println!("network id: {}", report.network_id.to_text());
+                    println!("entries: {}", report.entries);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
         },
     }
 }
@@ -2577,7 +2908,7 @@ fn parse_role(text: &str) -> Result<latchet_proto::cross_org::Role, ErrorObject>
             ErrorCode::InvalidArgument,
             format!("--role must be customer or vendor, not {text}."),
         )
-        .with_hint("The customer signs first; the vendor co-signs the same bytes.")
+        .with_hint("Pass --role customer or --role vendor.")
     })
 }
 
@@ -7290,6 +7621,103 @@ mod tests {
             }
             want.extend(raw);
             assert_eq!(got, retry.then_some(want), "case `{cmd}`");
+        }
+    }
+
+    #[test]
+    fn cross_org_draft_inspect_and_revoke_parse_flags() {
+        let draft_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "draft",
+            "--draft",
+            "-",
+            "--out",
+            "body.coa",
+        ])
+        .expect("draft stdin");
+        match draft_cli.command {
+            Command::CrossOrg {
+                command: CrossOrgCommand::Draft { draft, out },
+            } => {
+                assert_eq!(draft, PathBuf::from("-"));
+                assert_eq!(out, PathBuf::from("body.coa"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let inspect_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "inspect",
+            "--input",
+            "auth.coa",
+            "--customer-key",
+            "cak.pub",
+            "--vendor-key",
+            "vak.pub",
+        ])
+        .expect("inspect");
+        match inspect_cli.command {
+            Command::CrossOrg {
+                command:
+                    CrossOrgCommand::Inspect {
+                        input,
+                        customer_key,
+                        vendor_key,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("auth.coa"));
+                assert_eq!(customer_key, Some(PathBuf::from("cak.pub")));
+                assert_eq!(vendor_key, Some(PathBuf::from("vak.pub")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let revoke_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "revoke",
+            "--key",
+            "vak.pem",
+            "--role",
+            "vendor",
+            "--out",
+            "rev.corev",
+            "--list-version",
+            "3",
+            "--network-id",
+            "net1",
+            "--authorization-id",
+            "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "--vendor-subject",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        ])
+        .expect("revoke flags");
+        match revoke_cli.command {
+            Command::CrossOrg {
+                command:
+                    CrossOrgCommand::Revoke {
+                        key,
+                        role,
+                        out,
+                        draft,
+                        list_version,
+                        network_id,
+                        authorization_ids,
+                        vendor_subjects,
+                    },
+            } => {
+                assert_eq!(key, PathBuf::from("vak.pem"));
+                assert_eq!(role, "vendor");
+                assert_eq!(out, PathBuf::from("rev.corev"));
+                assert!(draft.is_none());
+                assert_eq!(list_version, Some(3));
+                assert_eq!(network_id.as_deref(), Some("net1"));
+                assert_eq!(authorization_ids.len(), 1);
+                assert_eq!(vendor_subjects.len(), 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 

@@ -8,7 +8,8 @@
 //! the connection attempt.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -44,11 +45,82 @@ pub fn set_own_block(block: Option<Ipv4Cidr>) {
     *OWN_BLOCK.write().unwrap_or_else(|error| error.into_inner()) = block;
 }
 
-fn in_own_block(ip: Ipv4Addr) -> bool {
-    OWN_BLOCK
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .is_some_and(|block| block.contains(ip))
+fn own_block() -> Option<Ipv4Cidr> {
+    *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Counts the changes to the system routes into this host's TUN device, and to
+/// the ports this process listens on for its own user.
+static OWN_ROUTES: AtomicU32 = AtomicU32::new(0);
+
+/// Says that the system routes into this host's TUN device may have changed,
+/// so the open routed UDP associations look again where they send.
+pub fn own_routes_changed() {
+    OWN_ROUTES.fetch_add(1, Ordering::Release);
+}
+
+/// The current count of [own_routes_changed].
+pub(crate) fn own_routes_version() -> u32 {
+    OWN_ROUTES.load(Ordering::Acquire)
+}
+
+/// True when the host would send to the address through its own TUN device.
+///
+/// That is the whole local block, and also every route or exit this node uses
+/// itself. The system's routing table is asked instead of a copy of the
+/// installed routes, so the answer also holds for routes changed by others.
+pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
+    own_block().is_some_and(|block| {
+        block.contains(ip)
+            || crate::egress::route_source(SocketAddr::from((ip, 9)))
+                .is_some_and(|source| in_block(block, source))
+    })
+}
+
+/// True when a datagram of the transport itself would go into this host's own
+/// TUN device.
+///
+/// A subnet router's LAN address lies in the subnet it routes, so a node that
+/// uses the route finds that address behind the route. A probe sent there is
+/// carried through the tunnel and answered, but the tunnel cannot run over
+/// itself.
+#[cfg(feature = "daemon")]
+pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
+    matches!(to.ip().to_canonical(), IpAddr::V4(ip) if enters_own_device(ip))
+}
+
+fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if block.contains(ip))
+}
+
+/// True when a connected socket sends to where no route may lead: a route or
+/// a listener may have changed since the check of the address.
+///
+/// The peer is looked up again because the local address stays what it was
+/// when the connection started, also when a repeated SYN took a new route.
+pub(crate) fn reaches_inside(
+    proto: Proto,
+    local: std::io::Result<SocketAddr>,
+    peer: std::io::Result<SocketAddr>,
+) -> bool {
+    let (Ok(local), Ok(SocketAddr::V4(peer))) = (local, peer) else {
+        return true;
+    };
+    own_block().is_some_and(|block| in_block(block, local.ip()))
+        || is_inside(*peer.ip(), proto, peer.port())
+}
+
+/// True for a target that no route may lead to, whatever the policy says.
+fn is_inside(ip: Ipv4Addr, proto: Proto, port: u16) -> bool {
+    enters_own_device(ip) || is_own_listener(ip, proto, port)
+}
+
+/// True when the target is this host itself on a port the process listens on
+/// for its own user. See the `own_ports` module.
+fn is_own_listener(ip: Ipv4Addr, proto: Proto, port: u16) -> bool {
+    crate::own_ports::is_own_at(proto, IpAddr::V4(ip), port)
+        && (ip.is_loopback()
+            || crate::egress::route_source(SocketAddr::from((ip, port))) == Some(IpAddr::V4(ip)))
 }
 
 /// What a router resolved one VIA request into.
@@ -78,9 +150,11 @@ pub fn decide(
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
     match target {
-        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
         ViaTarget::Ip(ip) => {
             routes::check_ip_target(routes, src, *ip, proto, port)?;
+            if is_inside(*ip, proto, port) {
+                return Err(RouteRefusal::SpecialAddress);
+            }
             Ok(RoutePlan::Ip(*ip))
         }
         ViaTarget::Host(host) => {
@@ -101,9 +175,11 @@ pub fn decide_icmp(
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
     match target {
-        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
         ViaTarget::Ip(ip) => {
             routes::check_ip_icmp_target(routes, src, *ip)?;
+            if enters_own_device(*ip) {
+                return Err(RouteRefusal::SpecialAddress);
+            }
             Ok(RoutePlan::Ip(*ip))
         }
         ViaTarget::Host(host) => {
@@ -128,14 +204,12 @@ pub fn filter_icmp_addresses(
         .iter()
         .copied()
         .filter(|ip| {
-            if in_own_block(*ip) {
-                return false;
-            }
             if matched == HostMatch::Resolution && !routes::resolved_icmp_in_range(routes, src, *ip)
             {
                 return false;
             }
             routes::check_resolved_icmp_address(routes, src, *ip, matched).is_ok()
+                && !enters_own_device(*ip)
         })
         .collect()
 }
@@ -250,15 +324,13 @@ pub fn filter_addresses(
     addresses
         .iter()
         .filter(|ip| {
-            if in_own_block(**ip) {
-                return false;
-            }
             if matched == HostMatch::Resolution
                 && !routes::resolved_in_range(routes, src, **ip, proto, port)
             {
                 return false;
             }
             routes::check_resolved_address(routes, src, **ip, proto, port, matched).is_ok()
+                && !is_inside(**ip, proto, port)
         })
         .map(|ip| SocketAddr::from((*ip, port)))
         .collect()
@@ -290,6 +362,7 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
     .await
     .ok()
     .and_then(Result::ok)
+    .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
 }
 
 /// One per-source admission of VIA requests on a router.
@@ -620,6 +693,24 @@ mod tests {
         let with_block = allowed();
         set_own_block(None);
         assert_eq!(with_block, ([false, true], 1));
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn no_route_reaches_a_port_this_process_listens_on_for_its_user() {
+        let port = 28_431;
+        let refused = |proto| is_own_listener(Ipv4Addr::LOCALHOST, proto, port);
+        assert!(!refused(Proto::Tcp));
+        let own = crate::own_ports::OwnPort::claim(Proto::Tcp, ([127, 0, 0, 1], port).into());
+        assert!(refused(Proto::Tcp));
+        assert!(!refused(Proto::Udp));
+        assert!(!is_own_listener(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Proto::Tcp,
+            port
+        ));
+        drop(own);
+        assert!(!refused(Proto::Tcp));
     }
 
     #[cfg(feature = "daemon")]

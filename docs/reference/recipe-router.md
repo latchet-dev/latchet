@@ -137,6 +137,13 @@ warning:
   connections start on the router itself, so a firewall that only filters traffic
   arriving from the internet does not stop them.
 
+## What a router does not pass on
+
+A router gives other nodes the networks it is connected to itself. It refuses
+everything it reaches through Latchet: other subnet routes, an exit node, its
+peers' local addresses, and the ports it forwards for its own user. A node that
+needs one of those gets a route or a rule of its own.
+
 ## Use a route
 
 ```rust

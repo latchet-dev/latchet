@@ -72,9 +72,7 @@ sign_authorization() {
     # at /tmp/cross-org/<id_tag>.coa. Assumes the drafts are already placed.
     local draft="$1" tag="$2"
     docker cp "$draft" ${LATCHET_LAB_PROJECT}-node-wan:/tmp/cross-org-work/draft-$tag.json >/dev/null 2>&1 || return 1
-    lab_exec node_wan /tmp/cross-org-work/customer-connector body \
-        --draft "/tmp/cross-org-work/draft-$tag.json" \
-        --out "/tmp/cross-org-work/body-$tag.coa" >/dev/null 2>&1 || return 1
+    lab_exec node_wan bash -c "$LATCHET cross-org draft --draft /tmp/cross-org-work/draft-$tag.json --out /tmp/cross-org-work/body-$tag.coa" >/dev/null 2>&1 || return 1
     lab_exec node_wan bash -c "$LATCHET cross-org sign --key /tmp/cross-org-work/cak.pem --input /tmp/cross-org-work/body-$tag.coa --out /tmp/cross-org-work/first-$tag.coa --role customer" >/dev/null 2>&1 || return 1
     docker cp ${LATCHET_LAB_PROJECT}-node-wan:"/tmp/cross-org-work/first-$tag.coa" "$SECRETS/s36-first-$tag.coa" >/dev/null 2>&1 || return 1
     docker cp "$SECRETS/s36-first-$tag.coa" ${LATCHET_LAB_PROJECT}-node-e:"/tmp/cross-org-work/first-$tag.coa" >/dev/null 2>&1 || return 1
@@ -295,12 +293,6 @@ if [ "$echo_up" = true ]; then pass_step "customer-service"; else
     exit 1
 fi
 
-# The signing stack on both machines: the launcher binary carries the body
-# builder, the customer machine needs it for the first signature.
-docker cp "$CONNECTOR" ${LATCHET_LAB_PROJECT}-node-wan:/tmp/cross-org-work/customer-connector >/dev/null 2>&1
-lab_exec node_wan chmod +x /tmp/cross-org-work/customer-connector >/dev/null 2>&1
-docker cp "$CONNECTOR" ${LATCHET_LAB_PROJECT}-node-e:/tmp/cross-org-work/customer-connector >/dev/null 2>&1
-lab_exec node_e chmod +x /tmp/cross-org-work/customer-connector >/dev/null 2>&1
 # The vendor co-signer checks the customer's signature against this key file.
 printf '%s' "$CUSTOMER_PUB" > "$SECRETS/s36-cak.pub"
 docker cp "$SECRETS/s36-cak.pub" ${LATCHET_LAB_PROJECT}-node-e:/tmp/cross-org-work/cak.pub >/dev/null 2>&1
@@ -554,7 +546,7 @@ cat > "$SECRETS/s37-revocation.json" <<JSON
 {"list_version": 1, "network_id": "$VENDOR_NET_ID", "entries": [{"kind": 2, "subject": "$KEY1"}]}
 JSON
 if docker cp "$SECRETS/s37-revocation.json" ${LATCHET_LAB_PROJECT}-node-e:/tmp/cross-org-work/s37-revocation.json >/dev/null 2>&1 &&
-    lab_exec node_e /tmp/cross-org-work/customer-connector revocation --draft /tmp/cross-org-work/s37-revocation.json --out /tmp/cross-org-work/s37-revocation.corev --key /tmp/cross-org-work/vak.pem --role vendor >/dev/null 2>&1 &&
+    lab_exec node_e bash -c "$LATCHET cross-org revoke --draft /tmp/cross-org-work/s37-revocation.json --out /tmp/cross-org-work/s37-revocation.corev --key /tmp/cross-org-work/vak.pem --role vendor" >/dev/null 2>&1 &&
     docker cp ${LATCHET_LAB_PROJECT}-node-e:/tmp/cross-org-work/s37-revocation.corev "$SECRETS/s37-revocation.corev" >/dev/null 2>&1 &&
     docker cp "$SECRETS/s37-revocation.corev" ${LATCHET_LAB_PROJECT}-node-f:/tmp/cross-org/vendor/s37.pending >/dev/null 2>&1; then
     assert_live_closure "revoked-subject-stream" /tmp/cross-org/vendor/s37.pending /tmp/cross-org/vendor/1.corev

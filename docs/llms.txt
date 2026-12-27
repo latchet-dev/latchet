@@ -93,6 +93,7 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [Threat model](threat-model.md): Assets, trust boundaries and what a compromised control plane or relay can do.
 - [SDK and CLI features](api-parity.md): Choose an SDK or the CLI by the features it supports.
 - [What is stable](stability.md): Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.
+- [Changelog](changelog.md): What changed for users in each release, and what to do before you upgrade.
 
 ## Full text
 
@@ -103,7 +104,7 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): api-parity.md to c-abi.md
 - [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-sub-agents.md
 - [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-public-tcp-udp.md
-- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
+- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to changelog.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to reference/cold-standby.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/node-networking.md to resource-usage.md
 - [llms-full-operations-4.txt](llms-full-operations-4.txt): Operations, policy and security (part 4): troubleshooting.md

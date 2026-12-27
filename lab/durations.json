@@ -92,6 +92,7 @@
   "roaming": 104000,
   "router": 185000,
   "router-runtime": 122000,
+  "router-own-access": 90000,
   "router-standby": 150000,
   "sandbox": 308000,
   "sandbox-delegation": 102000,
