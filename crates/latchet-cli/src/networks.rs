@@ -267,9 +267,21 @@ impl View {
             .collect()
     }
 
-    /// The addresses of every relay.
+    /// The addresses of every relay, in turn from each network: where only so
+    /// many can be used, no network goes without.
     pub fn relays(&self) -> Vec<Ipv4Addr> {
-        self.relays_up_to(usize::MAX)
+        let mut parts: Vec<_> = self
+            .maps()
+            .map(|(_, map)| crate::tun_guard::relay_addresses(map).into_iter())
+            .collect();
+        let mut relays = Vec::new();
+        loop {
+            let before = relays.len();
+            relays.extend(parts.iter_mut().filter_map(Iterator::next));
+            if relays.len() == before {
+                return relays;
+            }
+        }
     }
 
     /// The public endpoints of the peers of every network.
