@@ -102,6 +102,7 @@ SECTION_LABELS = {
         "Protocol specification": "\u534f\u8bae\u89c4\u8303",
         "Background": "\u80cc\u666f",
         "Hosted cloud": "\u6258\u7ba1\u4e91",
+        "API Reference": "API \u53c2\u8003",
         "Full text": "\u5168\u6587\uff08LLM\uff09",
         "SDK": "SDK",
         "CLI": "CLI",
@@ -132,6 +133,319 @@ SEARCH_STRINGS = {
 FENCE_LANGUAGE_ALIASES = {"haproxy": "text"}
 # The four groups the long Reference section is split into, in display order.
 REFERENCE_GROUPS = ("SDK", "CLI", "Recipes", "Guides")
+OPENAPI_BASE = "cloud/api-reference"
+OPENAPI_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+OPENAPI_TAG_DESCRIPTIONS = {
+    "session": "Current user session, CSRF token, and account export or deletion.",
+    "organizations": "Create, inspect, and manage organizations and usage.",
+    "members": "Invite, list, and manage organization members and roles.",
+    "networks": "Create, configure, rename, and delete networks, custom DNS names, and public ingresses.",
+    "join-keys": "Create, list, reclassify, and revoke join keys for enrolling nodes.",
+    "nodes": "List, inspect, update, and remove enrolled nodes.",
+    "sharing": "Share nodes across networks and manage incoming or outgoing shares.",
+    "tokens": "Create, list, and revoke organization API tokens.",
+    "audit": "Query and export organization audit logs.",
+    "health": "Liveness and readiness probes.",
+}
+
+
+def openapi_slug(text):
+    """Match github-slugger for ASCII OpenAPI operationIds and tag names."""
+    return re.sub(r"[^\w\s-]", "", text.lower()).replace(" ", "-")
+
+
+def _parse_yaml_inline_list(value):
+    value = value.strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        return []
+    inner = value[1:-1].strip()
+    if not inner:
+        return []
+    return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()]
+
+
+def _extract_yaml_list(lines, key):
+    prefix = "      " + key + ":"
+    for idx, line in enumerate(lines):
+        if line.startswith(prefix):
+            rest = line[len(prefix):].strip()
+            if rest.startswith("["):
+                return _parse_yaml_inline_list(rest)
+            items = []
+            j = idx + 1
+            while j < len(lines) and (lines[j].startswith("        ") or lines[j].strip() == ""):
+                stripped = lines[j].strip()
+                if stripped.startswith("- "):
+                    items.append(stripped[2:].strip().strip("'\""))
+                j += 1
+            return items
+    return []
+
+
+def _extract_yaml_scalar(lines, key):
+    prefix = "      " + key + ":"
+    for line in lines:
+        if line.startswith(prefix):
+            return line[len(prefix):].strip().strip("'\"")
+    return None
+
+
+def _extract_security_modes(lines):
+    for idx, line in enumerate(lines):
+        if line.startswith("      security:"):
+            rest = line[len("      security:"):].strip()
+            if rest == "[]":
+                return set()
+            if rest:
+                modes = set()
+                if "bearerAuth" in rest:
+                    modes.add("bearerAuth")
+                if "cookieAuth" in rest:
+                    modes.add("cookieAuth")
+                return modes
+            modes = set()
+            j = idx + 1
+            while j < len(lines) and (lines[j].startswith("        ") or lines[j].strip() == ""):
+                stripped = lines[j].strip()
+                if "bearerAuth" in stripped:
+                    modes.add("bearerAuth")
+                if "cookieAuth" in stripped:
+                    modes.add("cookieAuth")
+                j += 1
+            return modes
+    return None
+
+
+def _extract_and_replace_description(op_lines, callout):
+    """Prepend a Markdown callout to an operation's description (always as a clean | block)."""
+    prefix = "      description:"
+    found = None
+    for idx, line in enumerate(op_lines):
+        if line.startswith(prefix):
+            found = idx
+            break
+
+    if found is None:
+        # Insert after summary or operationId (or at the start of the operation).
+        insert_at = 1
+        for idx, line in enumerate(op_lines):
+            if line.startswith(("      summary:", "      operationId:")):
+                insert_at = idx + 1
+        block = ["      description: |", "        " + callout]
+        return op_lines[:insert_at] + block + op_lines[insert_at:]
+
+    rest = op_lines[found][len(prefix):].strip()
+    end = found + 1
+    existing_lines = []
+    if rest in ("|", "|-", ">", ">-"):
+        while end < len(op_lines) and (op_lines[end].startswith("        ") or op_lines[end].strip() == ""):
+            existing_lines.append(op_lines[end][8:] if op_lines[end].startswith("        ") else "")
+            end += 1
+        while existing_lines and existing_lines[-1] == "":
+            existing_lines.pop()
+        if rest in (">", ">-"):
+            # Fold single newlines into spaces while preserving paragraph breaks.
+            paragraphs = []
+            current = []
+            for eline in existing_lines:
+                if eline.strip() == "":
+                    if current:
+                        paragraphs.append(" ".join(current))
+                        current = []
+                else:
+                    current.append(eline.strip())
+            if current:
+                paragraphs.append(" ".join(current))
+            existing_lines = []
+            for p_idx, para in enumerate(paragraphs):
+                if p_idx > 0:
+                    existing_lines.append("")
+                existing_lines.append(para)
+    else:
+        if (rest.startswith('"') and rest.endswith('"')) or (rest.startswith("'") and rest.endswith("'")):
+            try:
+                text = json.loads(rest) if rest.startswith('"') else rest[1:-1].replace("''", "'")
+            except ValueError:
+                text = rest[1:-1]
+        else:
+            text = rest
+        if text:
+            existing_lines = [text]
+
+    new_block = ["      description: |", "        " + callout]
+    if existing_lines:
+        new_block.append("")
+        for eline in existing_lines:
+            new_block.append(("        " + eline) if eline else "")
+    return op_lines[:found] + new_block + op_lines[end:]
+
+
+def _inject_bearer_scopes(op_lines, scopes):
+    """Populate bearerAuth: [scope, ...] so starlight-openapi renders scope badges."""
+    if not scopes:
+        return op_lines
+    scope_list = "[" + ", ".join(scopes) + "]"
+    out = []
+    in_security = False
+    for line in op_lines:
+        if line.startswith("      security:"):
+            if "bearerAuth: []" in line:
+                line = line.replace("bearerAuth: []", "bearerAuth: " + scope_list)
+                in_security = False
+            else:
+                in_security = line.strip() == "security:"
+            out.append(line)
+            continue
+        if in_security:
+            if line.startswith("        ") or line.strip() == "":
+                if "bearerAuth: []" in line:
+                    line = line.replace("bearerAuth: []", "bearerAuth: " + scope_list)
+                out.append(line)
+                continue
+            in_security = False
+        out.append(line)
+    return out
+
+
+def filter_openapi_yaml(text):
+    """Filter operator-only routes out of openapi.yaml and enrich public operations.
+
+    Returns (filtered_yaml, public_routes) where public_routes is a set of site
+    routes without leading slashes (e.g. 'cloud/api-reference/overview').
+    """
+    lines = text.splitlines()
+    out = []
+    public_routes = {OPENAPI_BASE + "/overview"}
+    described_tags = set()
+    used_tags = set()
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line == "tags:":
+            out.append(line)
+            i += 1
+            # Collect top-level tag items (indent 2 "- name: ...").
+            while i < len(lines) and (lines[i].startswith("  ") or lines[i].strip() == ""):
+                if lines[i].startswith("  - name:"):
+                    tag_start = i
+                    tag_name = lines[i].split(":", 1)[1].strip().strip("'\"")
+                    i += 1
+                    while i < len(lines) and (lines[i].startswith("    ") or lines[i].strip() == ""):
+                        i += 1
+                    tag_block = lines[tag_start:i]
+                    if tag_name == "operator":
+                        continue
+                    has_desc = any(tl.startswith("    description:") for tl in tag_block)
+                    if not has_desc and tag_name in OPENAPI_TAG_DESCRIPTIONS:
+                        tag_block.append("    description: " + json.dumps(OPENAPI_TAG_DESCRIPTIONS[tag_name]))
+                        has_desc = True
+                    if has_desc:
+                        described_tags.add(tag_name)
+                    out.extend(tag_block)
+                else:
+                    out.append(lines[i])
+                    i += 1
+            continue
+
+        if line == "paths:":
+            out.append(line)
+            i += 1
+            while i < len(lines) and (lines[i].startswith("  ") or lines[i].strip() == ""):
+                if lines[i].startswith("  ") and not lines[i].startswith("   ") and lines[i].strip():
+                    path_line = lines[i]
+                    path_key = path_line.strip().rstrip(":").strip("'\"")
+                    i += 1
+                    path_start = i
+                    while i < len(lines) and (lines[i].startswith("    ") or lines[i].strip() == ""):
+                        i += 1
+                    body_lines = lines[path_start:i]
+
+                    # Split path item into shared lines and HTTP method operation blocks.
+                    shared = []
+                    ops = []
+                    j = 0
+                    while j < len(body_lines):
+                        bline = body_lines[j]
+                        m_match = re.match(r"^    ([a-z]+):\s*$", bline)
+                        if m_match and m_match.group(1) in OPENAPI_METHODS:
+                            method = m_match.group(1)
+                            op_start = j
+                            j += 1
+                            while j < len(body_lines) and (body_lines[j].startswith("      ") or body_lines[j].strip() == ""):
+                                j += 1
+                            ops.append((method, body_lines[op_start:j]))
+                        else:
+                            shared.append(bline)
+                            j += 1
+
+                    # Track duplicate operationIds within the same path item (matching starlight-openapi).
+                    op_ids = [(_extract_yaml_scalar(ol, "operationId") or path_key) for _m, ol in ops]
+                    kept_ops = []
+                    for (method, op_lines), op_id in zip(ops, op_ids):
+                        tags = _extract_yaml_list(op_lines, "tags")
+                        if "operator" in tags:
+                            continue
+                        for tag in tags:
+                            used_tags.add(tag)
+                        scopes = _extract_yaml_list(op_lines, "x-latchet-scopes")
+                        sec_modes = _extract_security_modes(op_lines)
+                        parts = []
+                        if scopes:
+                            label = "Required scope" if len(scopes) == 1 else "Required scopes"
+                            parts.append("**" + label + ":** " + ", ".join("`" + s + "`" for s in scopes))
+                        if sec_modes is not None:
+                            if "bearerAuth" in sec_modes and "cookieAuth" in sec_modes:
+                                parts.append("**Auth:** Bearer token or browser session")
+                            elif "bearerAuth" in sec_modes:
+                                parts.append("**Auth:** Bearer token")
+                            elif "cookieAuth" in sec_modes:
+                                parts.append("**Auth:** Browser session only")
+                            elif len(sec_modes) == 0:
+                                parts.append("**Auth:** Public (no authentication required)")
+                        raw_op_id = _extract_yaml_scalar(op_lines, "operationId")
+                        if raw_op_id:
+                            parts.append("**Operation ID:** `" + raw_op_id + "`")
+                        if parts:
+                            callout = "> " + " \u00b7 ".join(parts)
+                            op_lines = _extract_and_replace_description(op_lines, callout)
+                        op_lines = _inject_bearer_scopes(op_lines, scopes)
+                        kept_ops.append(op_lines)
+
+                        is_dup = op_ids.count(op_id) > 1
+                        op_slug = openapi_slug(op_id) + ("/" + method if is_dup else "")
+                        public_routes.add(OPENAPI_BASE + "/operations/" + op_slug)
+
+                    if kept_ops:
+                        out.append(path_line)
+                        out.extend(shared)
+                        for op_lines in kept_ops:
+                            out.extend(op_lines)
+                else:
+                    out.append(lines[i])
+                    i += 1
+            continue
+
+        out.append(line)
+        i += 1
+
+    for tag in sorted(used_tags & described_tags):
+        public_routes.add(OPENAPI_BASE + "/operations/tags/" + openapi_slug(tag))
+
+    return "\n".join(out) + "\n", public_routes
+
+
+def find_openapi_source(cloud_dir):
+    """Locate openapi.yaml for a --cloud directory, or return None."""
+    if not cloud_dir:
+        return None
+    for candidate in (
+        os.path.join(cloud_dir, "openapi.yaml"),
+        os.path.join(os.path.dirname(cloud_dir), "api", "openapi.yaml"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 def reference_group(target):
@@ -405,6 +719,8 @@ def rewrite_links(text, current, locale, published, english_body=False, loc_anch
             if english_body and anchor and loc_anchors is not None and anchor not in loc_anchors.get(file, {anchor}):
                 language = "en"
             new = route_of(file, language)
+        elif file == OPENAPI_BASE or file.startswith(OPENAPI_BASE + "/"):
+            new = ("/" + locale + "/" + file) if locale != "en" else ("/" + file)
         elif file in published:
             new = "/" + file
         else:
@@ -502,6 +818,14 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
             asset_path = os.path.join(cloud, asset)
             if os.path.isfile(asset_path):
                 extra["cloud/" + asset] = read_text(asset_path)
+    openapi_path = find_openapi_source(cloud)
+    openapi_yaml = None
+    openapi_routes = set()
+    if openapi_path:
+        raw_openapi = read_text(openapi_path)
+        if staging:
+            raw_openapi = apply_staging_urls(raw_openapi)
+        openapi_yaml, openapi_routes = filter_openapi_yaml(raw_openapi)
 
     # Freshness is judged on the committed English bytes, before any staging rewrite.
     en_hashes = {path: sha256_text(text) for path, text in {**raw_pages, **raw_cloud_pages}.items()}
@@ -520,10 +844,10 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
     if raw_home is not None:
         home_text = apply_staging_urls(raw_home) if staging else raw_home
     all_en = {**pages, **cloud_pages}
-    problems = check_site(all_en, extra, index_text, staging=staging)
+    problems = check_site(all_en, {**extra, **{r: "" for r in openapi_routes}}, index_text, staging=staging)
     if raw_home is not None:
         problems.extend(check_links_in_pages(
-            {"index.md": home_text}, set(all_en) | set(extra), {p: headings(t) for p, t in all_en.items()}, staging=staging,
+            {"index.md": home_text}, set(all_en) | set(extra) | openapi_routes, {p: headings(t) for p, t in all_en.items()}, staging=staging,
         ))
 
     bundles = {}
@@ -564,7 +888,7 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
         if home is not None:
             to_check["index.md"] = home
         problems.extend(
-            check_links_in_pages(to_check, set(merged_pages) | set(extra), loc_anchors, staging=staging, label_prefix=locale + "/")
+            check_links_in_pages(to_check, set(merged_pages) | set(extra) | openapi_routes, loc_anchors, staging=staging, label_prefix=locale + "/")
         )
         bundles[locale] = {
             "pages": merged_pages,
@@ -583,7 +907,12 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
     raw_dir = os.path.join(site_dir, ".generated", "raw")
     for directory in (content_dir, raw_dir):
         shutil.rmtree(directory, ignore_errors=True)
-    published = set(extra)
+    published = set(extra) | openapi_routes
+    openapi_out = os.path.join(site_dir, "src", "generated", "openapi.yaml")
+    if openapi_yaml is not None:
+        write_file(openapi_out, openapi_yaml)
+    elif os.path.exists(openapi_out):
+        os.remove(openapi_out)
 
     manifest = []
 
@@ -732,9 +1061,16 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
             group["items"] = [item(target) for _t, target, _d in links if target.endswith(".md")]
         sidebar.append(group)
 
+    for route in sorted(openapi_routes):
+        manifest.append({"route": "/" + route, "locale": "en", "path": route, "fallback": False, "stale": False})
+        for locale in LOCALES:
+            manifest.append({"route": "/" + locale + "/" + route, "locale": locale, "path": route, "fallback": True, "stale": False})
+
     config = {
         "siteUrl": base_url,
         "staging": bool(staging),
+        "hasOpenApi": openapi_yaml is not None,
+        "openApiBase": OPENAPI_BASE,
         "sidebar": sidebar,
         "ui": UI,
         "langTags": LANG_TAGS,

@@ -42,6 +42,7 @@ BUILD_ONLY = {
     "lru-cache": {"BlueOak-1.0.0"},
     "sax": {"BlueOak-1.0.0"},
     "mdn-data": {"CC0-1.0"},
+    "argparse": {"Python-2.0"},
 }
 # Output files without a source map, and the packages they come from.
 EXPRESSIVE_CODE = lambda name: name == "astro-expressive-code" or name.startswith("@expressive-code/")
@@ -70,6 +71,9 @@ def load_lock(site):
         license_value = value.get("license")
         if isinstance(license_value, dict):
             license_value = license_value.get("type")
+        elif isinstance(license_value, list):
+            parts = [item.get("type") if isinstance(item, dict) else str(item) for item in license_value if item]
+            license_value = " OR ".join(p for p in parts if p)
         packages.setdefault(name, license_value or "UNKNOWN")
     return packages
 
@@ -166,6 +170,8 @@ def self_test():
     assert [p.split(":")[0] for p in problems] == ["left-pad", "other"], problems
     assert lock_problems({"lru-cache": "GPL-3.0-only"})
     assert lock_problems({"@fontsource/jetbrains-mono": "MIT"})
+    assert not lock_problems({"argparse": "Python-2.0"})
+    assert license_ok("MIT OR Apache2", SHIPPED_OK)
     print("check-site-licenses: self-test passed")
     return 0
 

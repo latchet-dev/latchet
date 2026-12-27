@@ -304,6 +304,99 @@ class SyncTests(unittest.TestCase):
             for key in required:
                 self.assertTrue(strings.get(key), f"missing ui.{locale}.{key}")
 
+    def test_openapi_filter_removes_operator_routes_and_enriches_scopes(self):
+        sample = (
+            "openapi: 3.1.0\n"
+            "info:\n"
+            "  title: Test API\n"
+            "  version: 0.1.0\n"
+            "tags:\n"
+            "  - name: join-keys\n"
+            "  - name: operator\n"
+            "    description: Internal operator routes.\n"
+            "paths:\n"
+            "  /api/v1/orgs/{org}/networks/{network}/join-keys:\n"
+            "    post:\n"
+            "      x-latchet-scopes: [keys:create]\n"
+            "      tags: [join-keys]\n"
+            "      operationId: createJoinKey\n"
+            "      summary: Create a join key\n"
+            "      description: Create a new join key.\n"
+            "      security:\n"
+            "        - cookieAuth: []\n"
+            "        - bearerAuth: []\n"
+            "      responses:\n"
+            '        "201":\n'
+            "          description: Created\n"
+            "  /api/v1/op/search:\n"
+            "    get:\n"
+            "      x-latchet-scopes: []\n"
+            "      tags: [operator]\n"
+            "      operationId: operatorSearch\n"
+            "      summary: Internal search\n"
+            "      responses:\n"
+            '        "200":\n'
+            "          description: OK\n"
+        )
+        filtered, routes = sync.filter_openapi_yaml(sample)
+        self.assertNotIn("operatorSearch", filtered)
+        self.assertNotIn("/api/v1/op/search", filtered)
+        self.assertNotIn("- name: operator", filtered)
+        self.assertIn("**Required scope:** `keys:create`", filtered)
+        self.assertIn("**Operation ID:** `createJoinKey`", filtered)
+        self.assertIn("bearerAuth: [keys:create]", filtered)
+        self.assertIn("cloud/api-reference/overview", routes)
+        self.assertIn("cloud/api-reference/operations/createjoinkey", routes)
+        self.assertIn("cloud/api-reference/operations/tags/join-keys", routes)
+        self.assertNotIn("cloud/api-reference/operations/operatorsearch", routes)
+
+    def test_cloud_openapi_is_synced_and_links_are_rewritten(self):
+        with tempfile.TemporaryDirectory() as cloud:
+            with open(os.path.join(cloud, "api.md"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    "# API\n\nSee [reference](/cloud/api-reference/overview) and "
+                    "[join-keys](/cloud/api-reference/operations/tags/join-keys).\n"
+                )
+            with open(os.path.join(cloud, "openapi.yaml"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    "openapi: 3.1.0\n"
+                    "info:\n"
+                    "  title: Test API\n"
+                    "  version: 0.1.0\n"
+                    "tags:\n"
+                    "  - name: join-keys\n"
+                    "paths:\n"
+                    "  /api/v1/join-keys:\n"
+                    "    post:\n"
+                    "      x-latchet-scopes: [keys:create]\n"
+                    "      tags: [join-keys]\n"
+                    "      operationId: createJoinKey\n"
+                    "      summary: Create a join key\n"
+                    "      responses:\n"
+                    '        "201":\n'
+                    "          description: Created\n"
+                )
+            site = run_sync(cloud=cloud)
+            try:
+                with open(os.path.join(site, "src", "generated", "site.json"), encoding="utf-8") as handle:
+                    cfg = json.load(handle)
+                self.assertTrue(cfg["hasOpenApi"])
+                self.assertTrue(os.path.isfile(os.path.join(site, "src", "generated", "openapi.yaml")))
+                with open(os.path.join(site, "src", "content", "docs", "zh", "cloud", "api.md"), encoding="utf-8") as handle:
+                    zh_api = handle.read()
+                self.assertIn("(/zh/cloud/api-reference/overview)", zh_api)
+                self.assertIn("(/zh/cloud/api-reference/operations/tags/join-keys)", zh_api)
+                with open(os.path.join(site, ".generated", "manifest.json"), encoding="utf-8") as handle:
+                    manifest = json.load(handle)["pages"]
+                zh_entries = {p["route"]: p for p in manifest if p["route"].startswith("/zh/cloud/api-reference/")}
+                self.assertTrue(zh_entries["/zh/cloud/api-reference/operations/createjoinkey"]["fallback"])
+            finally:
+                shutil.rmtree(site)
+
+    def test_sync_without_cloud_disables_openapi(self):
+        self.assertFalse(self.config["hasOpenApi"])
+        self.assertFalse(os.path.exists(os.path.join(self.site, "src", "generated", "openapi.yaml")))
+
 
 @unittest.skipUnless(os.path.isfile(os.path.join(DIST, "index.html")), "site not built (scripts/site.sh)")
 class BuiltSiteTests(unittest.TestCase):

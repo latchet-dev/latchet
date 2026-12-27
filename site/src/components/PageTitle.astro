@@ -7,20 +7,23 @@ import site from '../generated/site.json';
 const route = Astro.locals.starlightRoute;
 const locale = route.locale ?? 'en';
 const ui = (site.ui as Record<string, Record<string, string>>)[locale] ?? site.ui.en;
-const source = '/' + (route.entry.data.mdSource ?? '');
+const mdSource = route.entry.data.mdSource;
+const source = mdSource ? '/' + mdSource : '';
 const isHome = source === '/llms.txt';
 ---
 
 <Default {...Astro.props} />
-<div
-  class="doc-actions"
-  data-copied={ui.copied}
-  data-copy-failed={ui.copy_failed}
->
-  <button type="button" data-copy-md={source} hidden>{ui.copy_md}</button>
-  <span class="sr-only" role="status" aria-live="polite"></span>
-  <a href={source}>{isHome ? ui.view_txt : ui.view_md}</a>
-</div>
+{mdSource && (
+  <div
+    class="doc-actions"
+    data-copied={ui.copied}
+    data-copy-failed={ui.copy_failed}
+  >
+    <button type="button" data-copy-md={source} hidden>{ui.copy_md}</button>
+    <span class="sr-only" role="status" aria-live="polite"></span>
+    <a href={source}>{isHome ? ui.view_txt : ui.view_md}</a>
+  </div>
+)}
 
 <script>
   const box = document.querySelector<HTMLElement>('.doc-actions');

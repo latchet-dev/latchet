@@ -274,3 +274,76 @@ starlight-theme-select .caret {
 .pagination-links .link-title {
   font-size: var(--sl-text-base);
 }
+
+/* OpenAPI reference: inherit warm neutral and terracotta palette (no purple or blue). */
+html:root,
+html:root[data-theme='light'],
+html:root[data-theme='dark'] {
+  --sl-openapi-method-bg-get: var(--surface-3);
+  --sl-openapi-method-border-get: var(--border-strong);
+  --sl-openapi-method-bg-post: var(--accent-soft);
+  --sl-openapi-method-border-post: var(--accent);
+  --sl-openapi-method-bg-put: var(--warn-soft);
+  --sl-openapi-method-border-put: var(--warn);
+  --sl-openapi-method-bg-patch: var(--warn-soft);
+  --sl-openapi-method-border-patch: var(--warn);
+  --sl-openapi-method-bg-delete: var(--bad-soft);
+  --sl-openapi-method-border-delete: var(--bad);
+  --sl-openapi-method-bg-options: var(--surface-3);
+  --sl-openapi-method-border-options: var(--border-strong);
+  --sl-openapi-method-bg-head: var(--surface-3);
+  --sl-openapi-method-border-head: var(--border-strong);
+  --sl-openapi-method-bg-trace: var(--surface-3);
+  --sl-openapi-method-border-trace: var(--border-strong);
+}
+
+.sl-openapi-operation-description .sl-openapi-operation-method-badge {
+  border-radius: var(--r-sm);
+}
+
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.get,
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.options,
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.head,
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.trace,
+.sidebar-content a .sl-openapi-method-get,
+.sidebar-content a .sl-openapi-method-options,
+.sidebar-content a .sl-openapi-method-head,
+.sidebar-content a .sl-openapi-method-trace {
+  color: var(--ink-2);
+  background-color: var(--surface-3);
+  border-color: var(--border-strong);
+}
+
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.post,
+.sidebar-content a .sl-openapi-method-post {
+  color: var(--accent-ink);
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.put,
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.patch,
+.sidebar-content a .sl-openapi-method-put,
+.sidebar-content a .sl-openapi-method-patch {
+  color: var(--warn-ink);
+  background-color: var(--warn-soft);
+  border-color: var(--warn);
+}
+
+.sl-openapi-operation-description .sl-openapi-operation-method-badge.delete,
+.sidebar-content a .sl-openapi-method-delete {
+  color: var(--bad);
+  background-color: var(--bad-soft);
+  border-color: var(--bad);
+}
+
+.sl-openapi-operation-description {
+  border-radius: var(--r-md);
+  border-color: var(--border);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.sl-openapi-operation-description-header {
+  border-bottom-color: var(--border);
+}
