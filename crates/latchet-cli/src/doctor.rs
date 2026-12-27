@@ -2924,6 +2924,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         }
     }
 

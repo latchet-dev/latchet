@@ -539,6 +539,17 @@ pub async fn login_command(
         kind,
         network,
     } = options;
+    // Asked first: on a device that is in a network already, both a sign-in
+    // and a join key add another one.
+    let here = if env_file.is_none() && !args.ephemeral {
+        running_node(&state_dir).await?
+    } else {
+        None
+    };
+    if let (Some(here), Some(key)) = (&here, &join) {
+        only_name_given(&args)?;
+        return join_running(&state_dir, here, key, args.name.as_deref(), json_output).await;
+    }
     if join.is_some() || args.join_file.is_some() {
         let with_key =
             sys::state_dir::join_key_command(sys::state_dir::install_scope(&state_dir), &state_dir);
@@ -570,13 +581,22 @@ pub async fn login_command(
             naming::login_base()
         ))
     })?;
-    refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
-    let installed_service = if env_file.is_none() && !args.ephemeral {
+    match &here {
+        Some(here) => {
+            only_name_given(&args)?;
+            if !json_output {
+                eprintln!("This device is in {here}. Signing in adds another network; it stays in this one too.");
+            }
+        }
+        None => refuse_if_already_a_node(&state_dir, args.ephemeral).await?,
+    }
+    let installed_service = if here.is_none() && env_file.is_none() && !args.ephemeral {
         sys::state_dir::installed_service_for(&state_dir)
     } else {
         None
     };
-    if env_file.is_none()
+    if here.is_none()
+        && env_file.is_none()
         && installed_service.is_none()
         && !args.ephemeral
         && !args.tun
@@ -697,12 +717,139 @@ pub async fn login_command(
         })?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(here) = &here {
+        let key = &grant.join_key;
+        return join_running(&state_dir, here, key, Some(&name), json_output).await;
+    }
     if let Some(scope) = installed_service {
         return register_for_installed_service(scope, args, state_dir, grant, name, json_output)
             .await;
     }
     args.name = Some(name);
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
+}
+
+/// The networks the running daemon is in, as text, or none when no daemon
+/// runs or it is in no network.
+async fn running_node(state_dir: &Path) -> Result<Option<String>, ErrorObject> {
+    let networks = match crate::network_report::list(state_dir).await {
+        Ok(networks) => networks,
+        // What is wrong is reported by the check for a machine that is a node.
+        Err(error) if error.code == ErrorCode::VersionUnsupported => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let names: Vec<String> = networks
+        .into_iter()
+        .map(|network| network.network.suffix)
+        .collect();
+    Ok((!names.is_empty()).then(|| names.join(", ")))
+}
+
+/// Refuses options that are about the whole device: joining another network
+/// must not change how it runs.
+fn only_name_given(args: &UpArgs) -> Result<(), ErrorObject> {
+    let UpArgs {
+        name: _,
+        tun,
+        dns,
+        dns_listen,
+        local_proxy,
+        tun_userspace,
+        ephemeral: _,
+        gateway,
+        router,
+        router_cidrs,
+        relay,
+        cross_org_dir,
+        bypass_mark,
+        exit_node,
+        join_file,
+        config,
+        expose,
+        forward,
+        state_secret,
+        state_secret_namespace: _,
+        hostname,
+        forward_bind,
+        status_configmap,
+        status_configmap_namespace: _,
+    } = args;
+    let other = *tun
+        || dns.is_some()
+        || dns_listen.is_some()
+        || local_proxy.is_some()
+        || *tun_userspace
+        || *gateway
+        || *router
+        || router_cidrs.is_some()
+        || relay.is_some()
+        || cross_org_dir.is_some()
+        || bypass_mark.is_some()
+        || *exit_node
+        || join_file.is_some()
+        || config.is_some()
+        || !expose.is_empty()
+        || !forward.is_empty()
+        || state_secret.is_some()
+        || hostname.is_some()
+        || forward_bind.is_some()
+        || status_configmap.is_some();
+    if !other {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "This device is in a network already, so joining another takes only --name.",
+    )
+    .with_hint("Settings belong to the whole device: change them with latchet set. Publish and forward ports with latchet expose and latchet forward."))
+}
+
+/// Hands the join key to the running daemon, which joins the network beside
+/// the ones it is in.
+async fn join_running(
+    state_dir: &Path,
+    here: &str,
+    key: &str,
+    name: Option<&str>,
+    json_output: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let joined: crate::daemon::view::JoinedView = protocol::call_typed_once(
+        state_dir,
+        Method::Join,
+        json!({ "token": key, "name": name }),
+    )
+    .await?;
+    let suffix = &joined.network.suffix;
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "login": "joined",
+                "network": joined.network,
+                "node": joined.node,
+                "name": joined.name,
+            })
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    match &joined.name {
+        Some(name) => println!("Joined {suffix} as {name}. This device stays in {here}."),
+        None => println!("Joined {suffix}. This device stays in {here}."),
+    }
+    let status: StatusView = protocol::call_typed_once(
+        state_dir,
+        Method::Status,
+        json!({ "network": joined.network.id }),
+    )
+    .await?;
+    for inactive in &status.inactive {
+        println!(
+            "Not used here: {}",
+            crate::network_report::inactive_text(inactive)
+        );
+    }
+    println!("Reach its nodes by their full name, for example NODE.{suffix}. List them with: latchet peers --network {suffix}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn login_permission_error(state_dir: &Path) -> ErrorObject {
@@ -968,10 +1115,10 @@ async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(
             Some(true) => {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
-                    "This machine is already a node.",
+                    "This machine is already a node, and its daemon is not running.",
                 )
                 .with_hint(
-                    "To sign in as a new node, run latchet logout first, then latchet login.",
+                    "To join another network too, start the daemon first, then run latchet login. To sign in as a new node, run latchet logout first.",
                 ));
             }
             None => return Err(login_permission_error(state_dir)),

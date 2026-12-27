@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::daemon::view::{JoinedView, NetworkStateView, NetworkView};
+use crate::daemon::view::{InactiveView, JoinedView, NetworkStateView, NetworkView};
 use crate::joined::{self, Further, Joined};
 
 /// How the first network is started: only it has roles on this machine and the
@@ -1034,8 +1034,30 @@ impl Host {
             }
             _ => {
                 let unit = self.choose(method, named.as_deref(), &params)?;
-                unit.execute(method, params).await
+                let mut answer = unit.execute(method, params).await?;
+                if changes_ports(method) && self.entries().len() > 1 {
+                    self.name_network(&unit, &mut answer);
+                }
+                Ok(answer)
             }
+        }
+    }
+
+    /// Says in every entry of an answer which network it is about.
+    fn name_network(&self, unit: &DaemonState, answer: &mut Value) {
+        let Some(network) = unit.inner.node.network() else {
+            return;
+        };
+        let network = json!(NetworkView {
+            id: network.id.to_string(),
+            suffix: network.suffix,
+        });
+        let entries = match answer {
+            Value::Array(entries) => entries.iter_mut().collect(),
+            one => vec![one],
+        };
+        for entry in entries.into_iter().filter_map(Value::as_object_mut) {
+            entry.insert(String::from("network"), network.clone());
         }
     }
 
@@ -1078,6 +1100,7 @@ impl Host {
         status: &mut StatusView,
         named: Option<&str>,
     ) -> Result<(), ErrorObject> {
+        status.inactive = self.inactive(named)?;
         let Some(place) = self.away(named)? else {
             return Ok(());
         };
@@ -1094,6 +1117,44 @@ impl Host {
         status.tun = self.inner.machine.access.tun_view();
         status.access = self.inner.machine.access.view();
         Ok(())
+    }
+
+    /// What the network of a status has that does not work on this device,
+    /// while the device is in several.
+    fn inactive(&self, named: Option<&str>) -> Result<Vec<InactiveView>, ErrorObject> {
+        use latchet_tun::ownership::Claim;
+        let places = self.places();
+        if places.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let id = named.map(|text| self.find(text)).transpose()?;
+        let view = self.inner.networks.current();
+        let ids: Vec<NetworkId> = view.networks().collect();
+        let wanted = id.or(ids.first().copied());
+        let owner = |index: Option<usize>| {
+            let id = ids.get(index?)?;
+            let place = places.iter().find(|place| place.id == *id)?;
+            Some(self.label(place))
+        };
+        Ok(view
+            .ownership()
+            .refused()
+            .iter()
+            .filter(|refused| ids.get(refused.network).copied() == wanted)
+            .map(|refused| {
+                let (kind, value) = match &refused.claim {
+                    Claim::Suffix(suffix) => ("suffix", suffix.clone()),
+                    Claim::Name(name) => ("name", name.clone()),
+                    Claim::Route(cidr) => ("route", cidr.to_string()),
+                    Claim::Ipv6 => ("ipv6", String::new()),
+                };
+                InactiveView {
+                    kind: kind.to_owned(),
+                    value,
+                    owner: owner(refused.owner),
+                }
+            })
+            .collect())
     }
 
     async fn exit_node_view(&self) -> ExitNodeView {
@@ -1126,7 +1187,6 @@ impl Host {
                         suffix: self.suffix(place).unwrap_or_default(),
                     },
                     running,
-                    names: view.held_suffix(place.id).is_some(),
                     exit: exit == Some(place.id),
                     error,
                 }
@@ -1214,6 +1274,54 @@ impl Handler for Host {
 /// Whether the server says that this node is not a member any more.
 pub(super) fn has_ended(error: &ErrorObject) -> bool {
     matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+}
+
+fn changes_ports(method: Method) -> bool {
+    matches!(
+        method,
+        Method::Expose
+            | Method::ExposePorts
+            | Method::ExposeAll
+            | Method::Unexpose
+            | Method::Forward
+            | Method::ForwardPorts
+            | Method::ForwardVia
+            | Method::Unforward
+    )
+}
+
+/// Logs out of every network of a device whose daemon does not run. True when
+/// a server had removed the node already.
+pub(crate) async fn log_out_offline(state_dir: &Path) -> Result<bool, ErrorObject> {
+    let Some(found) = Found::load(state_dir)? else {
+        return Ok(false);
+    };
+    let (mut removed, mut failed) = (false, None);
+    for place in &found.places {
+        match log_out_saved(&place.path).await {
+            Ok(()) => {}
+            Err(error) if error.code == ErrorCode::NotFound => removed = true,
+            Err(error) => {
+                failed = Some(error);
+                continue;
+            }
+        }
+        if !place.root {
+            let mut list = Joined::load(state_dir)?;
+            list.networks.retain(|further| further.id != place.id);
+            list.save(state_dir)?;
+            joined::remove_dir(&place.path)?;
+        }
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => {
+            latchet_core::state::clear_registration(&StateLocation::directory(
+                state_dir.to_path_buf(),
+            ))?;
+            Ok(removed)
+        }
+    }
 }
 
 /// Logs out a network whose node does not run.

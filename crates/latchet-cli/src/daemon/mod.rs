@@ -47,6 +47,7 @@ use latchet_proto::policy::Proto;
 use crate::config::{
     self, DeclarativeConfig, DeclarativeExpose, DeclarativeForward, ForwardKey, ForwardTarget,
 };
+pub(crate) use crate::daemon::host::log_out_offline;
 use crate::daemon::host::{has_ended, Ended, Host};
 use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
@@ -1506,6 +1507,7 @@ impl WaitingStatus {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         }
     }
 
@@ -1590,6 +1592,7 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                             }
                             Method::LocalProxy => return value(LocalProxyView::default()),
                             Method::Down => return waiting.stop(),
+                            Method::Networks => return Ok(json!([])),
                             _ => return Err(ErrorObject::new(
                                 ErrorCode::ControlUnavailable,
                                 "The daemon is waiting for a join key before starting the node.",
@@ -1619,6 +1622,7 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                             ));
                         }
                         Method::Down => return waiting.stop(),
+                        Method::Networks => return Ok(json!([])),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
                             // DaemonState so callers polling daemon.sock never race registration.
@@ -4127,6 +4131,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         };
         let state_dir = Path::new("/tmp/state");
         let unjoined = started_lines(&status, state_dir);

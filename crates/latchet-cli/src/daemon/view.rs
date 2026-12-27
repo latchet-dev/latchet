@@ -36,15 +36,26 @@ pub struct NetworkStateView {
     /// Whether its node runs. One that does not is started again until its
     /// server answers.
     pub running: bool,
-    /// Whether its names work on this device. They do not while another
-    /// network has the same suffix.
-    pub names: bool,
     /// Whether this machine's traffic goes through its exit node.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exit: bool,
     /// Why the last start failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorObject>,
+}
+
+/// Something a network has that does not work on this device, because another
+/// network or the device itself has it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InactiveView {
+    /// suffix, name, route or ipv6.
+    pub kind: String,
+    /// The suffix, name or range.
+    pub value: String,
+    /// The suffix of the network that has it, or none when it is this
+    /// device's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// The answer to a join.
@@ -268,6 +279,10 @@ pub struct StatusView {
     /// Peer-relay hosting state and aggregate counters (zero client metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_relay: Option<PeerRelayView>,
+    /// What this network has that another network of this device has too, so
+    /// that it does not work here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inactive: Vec<InactiveView>,
     /// Whether this machine's traffic goes through an exit node, once the node
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -783,7 +798,7 @@ pub struct LocalDnsView {
 }
 
 /// Everything the services command shows.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServicesView {
     /// Ports this daemon publishes to the network.
     pub published: Vec<ServiceView>,
@@ -1090,6 +1105,7 @@ pub fn status_view(
         settings: None,
         peer_relay: None,
         exit_node: None,
+        inactive: Vec::new(),
     }
 }
 
