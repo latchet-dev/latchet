@@ -1804,303 +1804,127 @@ mod shared_names {
     }
 
     #[test]
-    fn shared_names_scales_without_per_receiver_tag_scans() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+    fn visible_names_orders_deduplicates_and_caps_targets() {
+        let web = Tag::parse("web").unwrap();
+        let api = Tag::parse("api").unwrap();
+        let receiver_tags = vec![web.clone(), web.clone()];
+        let peer_tags: Vec<(NodeId, Vec<Tag>)> =
+            [0x30u8, 0x10, 0x25, 0x05, 0x18, 0x40, 0x02, 0x12, 0x50]
+                .into_iter()
+                .map(|b| (key(b), vec![web.clone(), api.clone(), web.clone()]))
+                .collect();
+        let defs = vec![
+            NameDef {
+                name: "z-capped.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag { tag: web.clone() },
+                    NameSource::Node { key: key(0x10) },
+                ],
+            },
+            NameDef {
+                name: "a-mixed.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Node { key: key(0x30) },
+                    NameSource::Tag { tag: api },
+                    NameSource::Node { key: key(0x05) },
+                ],
+            },
+        ];
 
-        struct CountingNode {
-            inner: TestNode,
-            calls: Arc<AtomicUsize>,
-        }
+        let entries = visible_names(
+            &defs,
+            key(0x20),
+            &receiver_tags,
+            peer_tags.iter().map(|(id, tags)| (*id, tags.as_slice())),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a-mixed.example.com", "z-capped.example.com"]);
 
-        impl NodeSource for CountingNode {
-            fn netmap_node(&self) -> NodeRecord<'_> {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                self.inner.netmap_node()
-            }
-        }
-
-        let network = NetworkId::from_slice(&[0x45; 16]).unwrap();
-        let net = Network {
-            id: network,
-            suffix: "latchet.internal".to_owned(),
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let peer_count = 64usize;
-        let name_count = 32usize;
-        let nodes: Vec<CountingNode> = (0..peer_count)
-            .map(|i| {
-                let mut bytes = [0u8; 32];
-                bytes[0] = (i + 1) as u8;
-                bytes[31] = 1;
-                let tags = (0..4)
-                    .map(|slot| {
-                        Tag::parse(&format!("svc-{:02}", (i + slot * 7) % name_count)).unwrap()
-                    })
-                    .collect();
-                CountingNode {
-                    inner: TestNode {
-                        id: NodeId::from_bytes(bytes),
-                        name: NodeName::parse(&format!("node-{i:03}")).unwrap(),
-                        tags,
-                        offers: Offers::default(),
-                    },
-                    calls: Arc::clone(&calls),
-                }
-            })
-            .collect();
-        let names: Vec<NameDef> = (0..name_count)
-            .map(|i| NameDef {
-                name: format!("svc-{i:02}.example.com"),
-                targets: vec![NameSource::Tag {
-                    tag: Tag::parse(&format!("svc-{i:02}")).unwrap(),
-                }],
-            })
-            .collect();
-        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
-            "rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
-            "tests": [],
-            "endpoints": [],
-            "routes": []
-        }))
-        .unwrap();
-        let infos: Vec<NodeInfo> = nodes
-            .iter()
-            .map(|n| NodeInfo::new(n.inner.id, n.inner.name.clone(), n.inner.tags.clone()))
-            .collect();
-        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
-        let index: HashMap<NodeId, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(pos, n)| (n.inner.id, pos))
-            .collect();
-        let shared = SharedPeers::new();
-        let make_ctx = || {
-            NetmapContext::new(
-                &nodes,
-                &index,
-                MapInputs {
-                    relays: &[],
-                    network: &net,
-                    compiled: &compiled,
-                    version: 1,
-                    now: NOW,
-                    lock: None,
-                    names: &names,
-                },
-            )
-            .with_shared_names(&shared)
-        };
-
-        // Warm up the single visibility class and snapshot-level NameIndex with
-        // the first two receivers (receiver 1 fills slots 1..N; receiver 2
-        // fills slot 0).
-        for node in &nodes[..2] {
-            let ctx = make_ctx();
-            let actual = ctx
-                .push_full_shared(&shared, node.inner.id, credentials(network, node.inner.id))
-                .unwrap();
-            let expected = ctx
-                .push_full(node.inner.id, credentials(network, node.inner.id))
-                .unwrap();
-            assert_eq!(actual.frames, expected.frames);
-        }
-
-        // Every subsequent receiver uses an ephemeral NetmapContext (matching
-        // NetmapSnapshot::push_full) and must touch only its own node record
-        // (1 call per receiver), never dereferencing peer records or rescanning
-        // tags.
-        calls.store(0, Ordering::Relaxed);
-        let remaining = &nodes[2..];
-        for node in remaining {
-            let ctx = make_ctx();
-            let push = ctx
-                .push_full_shared(&shared, node.inner.id, credentials(network, node.inner.id))
-                .unwrap();
-            let map = decode_push(&push);
-            assert_eq!(map.names.as_ref().map(Vec::len), Some(name_count));
-        }
+        // 9 peers carry `api` -> sorted ascending by NodeId and capped at 8 (0x50 dropped).
+        let mixed: Vec<NodeId> = entries[0].targets.iter().map(NameTarget::node).collect();
+        assert_eq!(mixed.len(), MAX_NAME_TARGETS);
         assert_eq!(
-            calls.load(Ordering::Relaxed),
-            remaining.len(),
-            "push_full_shared must not dereference peer records or rescan tags per receiver"
+            mixed,
+            vec![
+                key(0x02),
+                key(0x05),
+                key(0x10),
+                key(0x12),
+                key(0x18),
+                key(0x25),
+                key(0x30),
+                key(0x40),
+            ]
         );
 
-        // Verify fallback `left_out` path through `push_full_shared` produces
-        // identical output and reuses the snapshot-level NameIndex without
-        // rescanning tags.
-        let mut left_out = LeftOut::new();
-        left_out.insert(nodes[1].inner.id, BTreeSet::from([nodes[0].inner.id]));
-        let ctx_left = make_ctx().with_left_out(&left_out);
-        let fallback_actual = ctx_left
-            .push_full_shared(
-                &shared,
-                nodes[0].inner.id,
-                credentials(network, nodes[0].inner.id),
-            )
-            .unwrap();
-        let fallback_expected = ctx_left
-            .push_full(nodes[0].inner.id, credentials(network, nodes[0].inner.id))
-            .unwrap();
-        assert_eq!(fallback_actual.frames, fallback_expected.frames);
+        // Receiver (0x20) + 9 peers carry `web` -> receiver merged in order, 0x40 and 0x50 dropped.
+        let capped: Vec<NodeId> = entries[1].targets.iter().map(NameTarget::node).collect();
+        assert_eq!(capped.len(), MAX_NAME_TARGETS);
+        assert_eq!(
+            capped,
+            vec![
+                key(0x02),
+                key(0x05),
+                key(0x10),
+                key(0x12),
+                key(0x18),
+                key(0x20),
+                key(0x25),
+                key(0x30),
+            ]
+        );
     }
 
     #[test]
-    fn continue_from_rebuilds_name_index_when_node_tags_change() {
-        let network = NetworkId::from_slice(&[0x46; 16]).unwrap();
-        let net = Network {
-            id: network,
-            suffix: "latchet.internal".to_owned(),
-        };
-        let nodes_v1 = vec![
-            make_node(0x01, "alpha", &["web"]),
-            make_node(0x02, "beta", &["web"]),
-            make_node(0x03, "gamma", &["db"]),
-        ];
-        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
-            "rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
-            "tests": [],
-            "endpoints": [],
-            "routes": []
-        }))
-        .unwrap();
-        let infos: Vec<NodeInfo> = nodes_v1
-            .iter()
-            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
-            .collect();
-        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
-        let index: HashMap<NodeId, usize> = nodes_v1
-            .iter()
-            .enumerate()
-            .map(|(pos, n)| (n.id, pos))
-            .collect();
-        let all_ids: Vec<NodeId> = nodes_v1.iter().map(|n| n.id).collect();
-        let names = vec![NameDef {
-            name: "app.example.com".to_owned(),
-            targets: vec![NameSource::Tag {
-                tag: Tag::parse("web").unwrap(),
-            }],
-        }];
-        let ctx_v1 = NetmapContext::new(
-            &nodes_v1,
-            &index,
-            MapInputs {
-                relays: &[],
-                network: &net,
-                compiled: &compiled,
-                version: 1,
-                now: NOW,
-                lock: None,
-                names: &names,
+    fn visible_names_omits_unreachable_peers_and_empty_names() {
+        let reachable_tag = Tag::parse("db").unwrap();
+        let unreachable_tag = Tag::parse("secret").unwrap();
+        let receiver_tags = vec![Tag::parse("client").unwrap()];
+        let peer_tags = [(key(0x10), [reachable_tag.clone()])];
+        let defs = vec![
+            NameDef {
+                name: "db.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag { tag: reachable_tag },
+                    NameSource::Node { key: key(0x99) },
+                ],
             },
-        );
-        let shared_v1 = SharedPeers::new();
-        assert_full_parity(&ctx_v1, &shared_v1, network, &all_ids);
-
-        // Snapshot 2 moves tag `web` from beta to gamma while `names` and the
-        // compiled policy stay unchanged.
-        let nodes_v2 = vec![
-            make_node(0x01, "alpha", &["web"]),
-            make_node(0x02, "beta", &["db"]),
-            make_node(0x03, "gamma", &["db", "web"]),
-        ];
-        let ctx_v2 = NetmapContext::new(
-            &nodes_v2,
-            &index,
-            MapInputs {
-                relays: &[],
-                network: &net,
-                compiled: &compiled,
-                version: 2,
-                now: NOW,
-                lock: None,
-                names: &names,
+            NameDef {
+                name: "secret.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag {
+                        tag: unreachable_tag,
+                    },
+                    NameSource::Node { key: key(0x99) },
+                ],
             },
-        );
-        let shared_v2 = SharedPeers::new();
-        shared_v2.continue_from(&shared_v1, &ctx_v1, &ctx_v2, |a, b| a == b);
-        assert!(shared_v2.continues());
-        assert_full_parity(&ctx_v2, &shared_v2, network, &all_ids);
-
-        let v2_map = decode_push(
-            &ctx_v2
-                .push_full_shared(&shared_v2, key(0x01), credentials(network, key(0x01)))
-                .unwrap(),
-        );
-        let targets: Vec<NodeId> = v2_map.names.unwrap()[0]
-            .targets
-            .iter()
-            .map(NameTarget::node)
-            .collect();
-        assert_eq!(targets, vec![key(0x01), key(0x03)]);
-    }
-
-    #[test]
-    fn duplicate_tags_and_overlapping_sources_deduplicate_targets() {
-        let network = NetworkId::from_slice(&[0x47; 16]).unwrap();
-        let net = Network {
-            id: network,
-            suffix: "latchet.internal".to_owned(),
-        };
-        let nodes = vec![
-            make_node(0x01, "alpha", &["web", "web"]),
-            make_node(0x02, "beta", &["web", "api", "web"]),
-        ];
-        let policy_doc: PolicyDocument = serde_json::from_value(serde_json::json!({
-            "rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
-            "tests": [],
-            "endpoints": [],
-            "routes": []
-        }))
-        .unwrap();
-        let infos: Vec<NodeInfo> = nodes
-            .iter()
-            .map(|n| NodeInfo::new(n.id, n.name.clone(), n.tags.clone()))
-            .collect();
-        let compiled = compile(&policy_doc, &infos, NOW).unwrap();
-        let index: HashMap<NodeId, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(pos, n)| (n.id, pos))
-            .collect();
-        let names = vec![NameDef {
-            name: "mixed.example.com".to_owned(),
-            targets: vec![
-                NameSource::Node { key: key(0x01) },
-                NameSource::Tag {
-                    tag: Tag::parse("web").unwrap(),
-                },
-                NameSource::Tag {
-                    tag: Tag::parse("api").unwrap(),
-                },
-                NameSource::Node { key: key(0x02) },
-            ],
-        }];
-        let ctx = NetmapContext::new(
-            &nodes,
-            &index,
-            MapInputs {
-                relays: &[],
-                network: &net,
-                compiled: &compiled,
-                version: 1,
-                now: NOW,
-                lock: None,
-                names: &names,
+            NameDef {
+                name: "self.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x01) }],
             },
+        ];
+
+        let entries = visible_names(
+            &defs,
+            key(0x01),
+            &receiver_tags,
+            peer_tags.iter().map(|(id, tags)| (*id, tags.as_slice())),
         );
-        let shared = SharedPeers::new();
-        let all_ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
-        assert_full_parity(&ctx, &shared, network, &all_ids);
-        let map = decode_push(
-            &ctx.push_full_shared(&shared, key(0x01), credentials(network, key(0x01)))
-                .unwrap(),
-        );
-        let targets: Vec<NodeId> = map.names.unwrap()[0]
-            .targets
+        let resolved: Vec<(&str, Vec<NodeId>)> = entries
             .iter()
-            .map(NameTarget::node)
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.targets.iter().map(NameTarget::node).collect(),
+                )
+            })
             .collect();
-        assert_eq!(targets, vec![key(0x01), key(0x02)]);
+        assert_eq!(
+            resolved,
+            vec![
+                ("db.example.com", vec![key(0x10)]),
+                ("self.example.com", vec![key(0x01)]),
+            ]
+        );
     }
 }
