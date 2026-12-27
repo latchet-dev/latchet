@@ -31,7 +31,7 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{lock_files, LocalNames, NameSync};
+use crate::tun_names::{self, lock_files, LocalNames, NameSync};
 use latchet_tun::networks::Networks;
 
 /// A running TUN bridge with the tasks that keep it attached to the node.
@@ -153,7 +153,7 @@ pub async fn start(
     let files = bridge.name_files();
     let view = networks.refresh();
     let initial = if view.is_ready() {
-        let (records, set) = names.apply(&view);
+        let (records, set) = tun_names::apply(&names, &view);
         lock_responder(&responder).set_records(records);
         set
     } else {
@@ -254,7 +254,7 @@ impl Attached {
         let view = self.networks.refresh();
         self.mapped |= view.is_ready();
         if self.mapped {
-            let (records, set) = self.names.apply(&view);
+            let (records, set) = tun_names::apply(&self.names, &view);
             {
                 let mut responder = lock_responder(&self.responder);
                 self.names.forget_moved(&view, responder.mapping());

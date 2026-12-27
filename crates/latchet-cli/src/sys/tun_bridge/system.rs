@@ -46,7 +46,7 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{lock_files, LocalNames, NameFiles, NameSync};
+use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync};
 use latchet_tun::networks::{Networks, View};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
@@ -422,7 +422,7 @@ pub async fn start_system(
     let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
     let initial = if view.is_ready() {
-        let (records, set) = names.apply(&view);
+        let (records, set) = tun_names::apply(&names, &view);
         lock_responder(&responder).set_records(records);
         set
     } else {
@@ -691,7 +691,7 @@ fn apply_names(
     names: &LocalNames,
     name_sync: &NameSync,
 ) {
-    let (records, set) = names.apply(view);
+    let (records, set) = tun_names::apply(names, view);
     {
         let mut responder = lock_responder(responder);
         names.forget_moved(view, responder.mapping());

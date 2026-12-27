@@ -31,6 +31,7 @@ pub mod facts;
 mod flow;
 pub mod joined;
 pub mod mapping;
+pub mod names;
 pub mod networks;
 pub mod ownership;
 mod packet;
