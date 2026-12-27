@@ -658,23 +658,20 @@ fn detect_installed_daemon_with(
         .cloned()
 }
 
-/// Filename checked by [`has_daemon_socket`] inside a state directory.
-pub fn daemon_marker_file() -> &'static str {
+/// True when `dir` appears to hold an installed system daemon endpoint. A named
+/// pipe leaves no file, so Windows goes by the registration.
+pub fn has_daemon_socket(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        latchet_proto::naming::DAEMON_SOCKET_FILE
+        let socket = dir.join(latchet_proto::naming::DAEMON_SOCKET_FILE);
+        match std::fs::symlink_metadata(socket) {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
     #[cfg(windows)]
     {
-        latchet_proto::naming::STATE_FILE
-    }
-}
-
-/// True when `dir` appears to hold an installed system daemon endpoint.
-pub fn has_daemon_socket(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir.join(daemon_marker_file())) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        registration_state(dir) != Some(false)
     }
 }
 
