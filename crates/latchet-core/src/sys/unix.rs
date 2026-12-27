@@ -89,10 +89,25 @@ fn create_temporary(path: &Path) -> io::Result<File> {
 
 /// Replaces a file atomically: temporary file, flush, rename, flush directory.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Flushes the directory that holds `path`.
+///
+/// This makes a rename durable; without it a crash can leave the old name in
+/// place even though the data was written.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+/// The first half of [`write_atomic_private`]: an error means that `path` still
+/// has its old contents. [`sync_parent`] is the second half.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path);
     // The temporary file is created with its final mode, so the contents are
     // never readable by other users, not even before the rename. A leftover
@@ -108,10 +123,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        // Flushing the directory makes the rename durable; without it a crash
-        // can leave the old name in place even though the data was written.
-        File::open(parent)?.sync_all()
+        fs::rename(&temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);

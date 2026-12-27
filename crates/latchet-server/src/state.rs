@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use latchet_core::sys::write_atomic_private;
+use latchet_core::sys::{replace_private, sync_parent, write_atomic_private};
 use latchet_proto::control::{
     AccessRequestUpdate, EventDirection, EventResult, ListAccessRequestsResult, MintChildKeyParams,
     MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult,
@@ -1209,6 +1209,9 @@ pub struct Server {
     /// Test-only switch that makes the next state write fail.
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
+    /// Test-only switch that makes the next flush of the data directory fail.
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
     /// Test-only callback invoked inside `write_state` before writing to disk.
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
@@ -1424,6 +1427,8 @@ impl Server {
             candidate_clones: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             on_write_state: Mutex::new(None),
             #[cfg(test)]
@@ -1654,18 +1659,42 @@ impl Server {
         force_full: bool,
         change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
     ) -> Result<T, ErrorObject> {
+        let (result, synced) = self.commit_published(bump_maps, force_full, change)?;
+        synced?;
+        Ok(result)
+    }
+
+    /// Commits a durable mutation and reports separately whether it is flushed.
+    ///
+    /// The outer error means that nothing changed. The inner one means that the
+    /// new state file is in place and in effect, but the directory could not be
+    /// flushed. Memory has to follow the file then: keeping the old state would
+    /// go on admitting a node whose removal is already on disk, and the next
+    /// background write would put that node back.
+    fn commit_published<T>(
+        &self,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
+    ) -> Result<(T, Result<(), ErrorObject>), ErrorObject> {
         let (mut candidate, base_generation) = self.begin_durable_commit();
         let (result, should_commit) = change(&mut candidate)?;
         if !should_commit {
-            return Ok(result);
+            return Ok((result, Ok(())));
         }
         if bump_maps {
             candidate.netmap_version = candidate.netmap_version.saturating_add(1);
         }
         let bytes = self.encode_state(&candidate)?;
-        self.write_state(base_generation + 1, &bytes)?;
+        let synced = match self.write_state(base_generation + 1, &bytes) {
+            Ok(()) => Ok(()),
+            Err(StateWriteError::NotReplaced(error)) => return Err(error),
+            Err(StateWriteError::NotSynced(error)) => Err(error.with_hint(
+                "The change is in effect. The server keeps trying to save it; check the disk that holds its data directory.",
+            )),
+        };
         self.finish_durable_commit(candidate, bump_maps, force_full);
-        Ok(result)
+        Ok((result, synced))
     }
 
     fn commit_durable<T>(
@@ -1678,6 +1707,18 @@ impl Server {
         self.commit_durable_if(commit, bump_maps, force_full, |state| {
             Ok((change(state)?, true))
         })
+    }
+
+    /// [`Self::commit_published`] for a change whose later steps have to run
+    /// once it is in effect: a repeated call would find the change made already
+    /// and never reach them.
+    fn update_published<T>(
+        &self,
+        bump_maps: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<(T, Result<(), ErrorObject>), ErrorObject> {
+        let _commit = self.lock_commit_gate();
+        self.commit_published(bump_maps, false, |state| Ok((change(state)?, true)))
     }
 
     /// Applies one change, optionally persists it and bumps the map generation.
@@ -1753,7 +1794,7 @@ impl Server {
         } else {
             self.write_failures.store(0, Ordering::Relaxed);
         }
-        result
+        Ok(result?)
     }
 
     /// Runs the flusher until the task is aborted.
@@ -1795,7 +1836,7 @@ impl Server {
     }
 
     /// Writes encoded state atomically, skipping an older snapshot.
-    fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), ErrorObject> {
+    fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), StateWriteError> {
         #[cfg(test)]
         {
             let hook = self
@@ -1810,10 +1851,10 @@ impl Server {
                 .fail_next_write
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
             {
-                return Err(ErrorObject::new(
+                return Err(StateWriteError::NotReplaced(ErrorObject::new(
                     ErrorCode::IoError,
                     "a test made this write fail".to_owned(),
-                ));
+                )));
             }
         }
         let _gate = self.write_gate.lock().expect("write gate");
@@ -1824,11 +1865,26 @@ impl Server {
         {
             return Ok(());
         }
-        write_atomic_private(&self.data_dir.join(SERVER_STATE_FILE), bytes).map_err(|error| {
-            ErrorObject::new(
+        let path = self.data_dir.join(SERVER_STATE_FILE);
+        replace_private(&path, bytes).map_err(|error| {
+            StateWriteError::NotReplaced(ErrorObject::new(
                 ErrorCode::IoError,
                 format!("The server state file could not be written: {error}."),
-            )
+            ))
+        })?;
+        let synced = sync_parent(&path);
+        #[cfg(test)]
+        let synced = if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+            Err(std::io::Error::other("a test made this flush fail"))
+        } else {
+            synced
+        };
+        // The generation stays unpersisted on failure, so the next write runs.
+        synced.map_err(|error| {
+            StateWriteError::NotSynced(ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The server state file was replaced but not flushed to disk: {error}."),
+            ))
         })?;
         self.persisted_generation
             .store(generation, std::sync::atomic::Ordering::Release);
@@ -1838,7 +1894,7 @@ impl Server {
     /// Writes the state file atomically.
     fn persist(&self, state: &ServerState, generation: u64) -> Result<(), ErrorObject> {
         let bytes = self.encode_state(state)?;
-        self.write_state(generation, &bytes)
+        Ok(self.write_state(generation, &bytes)?)
     }
 
     fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
@@ -1848,7 +1904,7 @@ impl Server {
             (generation, guard.clone())
         };
         let bytes = self.encode_state(&candidate)?;
-        self.write_state(generation, &bytes)
+        Ok(self.write_state(generation, &bytes)?)
     }
 
     /// Flushes the state file on shutdown.
@@ -3354,7 +3410,7 @@ impl Server {
     pub fn remove_node(&self, name: &NodeName) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
-        self.update(true, true, |state| {
+        let (open_key, synced) = self.update_published(true, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -3374,7 +3430,16 @@ impl Server {
                 .iter()
                 .find(|record| Some(record.id) == join_key_id && record.check(now).is_ok())
                 .map(JoinKeyRecord::display_id))
-        })
+        })?;
+        if let (Err(error), Some(id)) = (&synced, &open_key) {
+            let hint = format!(
+                "{} The join key {id} is still valid, so whoever holds it can join again.",
+                error.hint
+            );
+            return Err(error.clone().with_hint(hint));
+        }
+        synced?;
+        Ok(open_key)
     }
 
     /// Adds and removes tags of a registered node while it stays registered.
@@ -3790,7 +3855,7 @@ impl Server {
         // Asked first: a persisted change copies the whole state, which a node
         // that may not mint must not be able to cause.
         check_delegation(&self.lock(), parent_id, &params, now)?;
-        let (record, secret) = self.update(true, false, |state| {
+        let ((record, secret), synced) = self.update_published(false, |state| {
             let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_child_key(
@@ -3808,6 +3873,11 @@ impl Server {
             state.join_keys.push(record.clone());
             Ok((record, secret))
         })?;
+        // The key works and holds one of the parent's child slots. Without its
+        // token the parent could neither use it nor free the slot.
+        if let Err(error) = synced {
+            tracing::warn!(%error, "a child key is in effect but not flushed to disk");
+        }
         let config = self.config();
         let endpoints = control_endpoints(&config)
             .map_err(|message| ErrorObject::new(ErrorCode::Internal, message))?;
@@ -4606,7 +4676,7 @@ impl Server {
             Self::reconcile_approval(&guard, &mut audit)?;
             audit.reserve_policy_entry()?;
         }
-        let (summary, compiled) = self.commit_durable(&commit, true, false, |state| {
+        let ((summary, compiled), synced) = self.commit_published(true, false, |state| {
             let index = pending_proposal(state, id)?;
             let proposal = state.proposals[index].clone();
             if let Some(expected) = expected_sha256 {
@@ -4774,7 +4844,7 @@ impl Server {
                 status: ProposalStatus::Applied,
                 policy_sha256: proposal.policy_sha256,
             };
-            Ok((summary, compiled))
+            Ok(((summary, compiled), true))
         })?;
         #[cfg(test)]
         {
@@ -4787,14 +4857,19 @@ impl Server {
                 hook();
             }
         }
-        let approval = {
+        // The approval log must not get ahead of the state a crash would leave.
+        // An entry that waits is added by the next apply or the next start.
+        let approval = if synced.is_ok() {
             let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
             Self::reconcile_approval(&guard, &mut audit)
+        } else {
+            Ok(())
         };
         // The policy is already active even if publishing its approval failed.
         self.rebuild_peer_relays(self.lock(), Arc::new(compiled), false, false);
         drop(commit);
+        synced?;
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -6699,6 +6774,23 @@ fn clear_ephemeral_owner_for_name(tombstones: &mut [Tombstone], name: &NodeName)
     }
 }
 
+/// How far a write of the state file got before it failed.
+#[derive(Debug)]
+enum StateWriteError {
+    /// The file still holds the old state.
+    NotReplaced(ErrorObject),
+    /// The file holds the new state, but a crash may still bring the old one back.
+    NotSynced(ErrorObject),
+}
+
+impl From<StateWriteError> for ErrorObject {
+    fn from(error: StateWriteError) -> Self {
+        match error {
+            StateWriteError::NotReplaced(error) | StateWriteError::NotSynced(error) => error,
+        }
+    }
+}
+
 /// Removes a node and every node it minted a key for.
 ///
 /// Delegation is one level deep, so this is normally the node plus its direct
@@ -8303,6 +8395,21 @@ mod tests {
             .mint_child_key(key(2), mint_params(&["agent"], 60, 1))
             .expect_err("a child may not delegate");
         assert_eq!(error.code, ErrorCode::DelegationDenied);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_minted_key_that_is_not_flushed_is_still_returned() {
+        let (directory, _) = initialized("mint-not-flushed");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+        server.fail_next_sync.store(true, Ordering::Release);
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("the only child slot must not go to a key nobody has");
+        let child_secret = secret_from_token(&minted.token);
+        register_node(&server, 2, "child", child_secret.as_str());
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -11988,6 +12095,30 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_is_not_flushed_is_active_and_logged_later() {
+        let (directory, _) = initialized("policy-not-flushed");
+        let server = Server::open(&directory).expect("open");
+        let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#;
+        let proposal = server.propose(body).expect("propose");
+        server.fail_next_sync.store(true, Ordering::Release);
+        let error = server
+            .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 42)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(server.policy_show().1, proposal.policy_sha256);
+        // An entry ahead of the state would keep the server from starting if a
+        // crash brought the old state file back.
+        assert_eq!(server.audit_summary().leaves, 0);
+        server.flush_dirty().expect("retry");
+        drop(server);
+        let reopened = Server::open(&directory).expect("reopen");
+        assert_eq!(reopened.policy_show().1, proposal.policy_sha256);
+        assert_eq!(reopened.audit_summary().leaves, 1);
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn group_commit_policy_replays_audit_only_after_commit() {
         use latchet_proto::naming::{AUDIT_EXPORT_LEAVES_FILE, AUDIT_LEAVES_FILE};
         let (directory, _) = initialized("group-commit-policy");
@@ -12029,6 +12160,61 @@ mod tests {
             assert_eq!(leaf.operator_uid, 42);
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_removal_that_is_not_flushed_stays_removed_and_is_retried() {
+        let (directory, report) = initialized("removal-not-flushed");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        for (pair, name) in [(1, "gone"), (2, "kept")] {
+            server
+                .register(
+                    key(pair),
+                    registration(Some(name), Some(secret.as_str()), "host"),
+                    "127.0.0.1:1000".parse().expect("address"),
+                )
+                .expect("register");
+        }
+        server.flush_dirty().expect("settle");
+        let gone = NodeName::parse("gone").expect("name");
+        let on_disk = || {
+            fs::read_to_string(directory.join(SERVER_STATE_FILE))
+                .expect("state file")
+                .contains("\"name\":\"gone\"")
+        };
+        let in_memory = || server.snapshot().nodes.iter().any(|node| node.name == gone);
+        assert!(on_disk());
+
+        // The file was not replaced: nothing changed anywhere.
+        server.fail_next_write.store(true, Ordering::Release);
+        assert_eq!(
+            server.remove_node(&gone).unwrap_err().code,
+            ErrorCode::IoError
+        );
+        assert!(on_disk() && in_memory());
+
+        // The file was replaced: the removal holds, and the caller still hears
+        // that it is not safely stored.
+        let before = server.current_netmap_version();
+        server.fail_next_sync.store(true, Ordering::Release);
+        let error = server.remove_node(&gone).unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert!(error.hint.contains("is still valid"), "{}", error.hint);
+        assert!(!on_disk() && !in_memory());
+        assert!(server.current_netmap_version() > before);
+        assert!(
+            server.persisted_generation.load(Ordering::Acquire)
+                < server.write_generation.load(Ordering::Acquire)
+        );
+
+        server.flush_dirty().expect("retry");
+        assert!(!on_disk() && !in_memory());
+        assert_eq!(
+            server.persisted_generation.load(Ordering::Acquire),
+            server.write_generation.load(Ordering::Acquire)
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

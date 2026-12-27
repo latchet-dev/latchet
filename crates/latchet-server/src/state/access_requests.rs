@@ -473,7 +473,7 @@ impl Server {
 
         let mut expired_to_notify = Vec::new();
         let mut audit_to_append: Option<AccessRequestAuditRecord> = None;
-        let result = self.update(true, false, |state| {
+        let (result, synced) = self.update_published(false, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -585,6 +585,7 @@ impl Server {
         if let Some(record) = audit_to_append {
             self.append_access_request_audit(&record);
         }
+        synced?;
         Ok(result)
     }
 
@@ -709,7 +710,7 @@ impl Server {
         let mut approved_notify: Option<(NodeId, AccessRequestUpdate)> = None;
         let mut audit_record: Option<AccessRequestAuditRecord> = None;
 
-        let outcome = self.update(true, false, |state| {
+        let (outcome, synced) = self.update_published(false, |state| {
             expired_to_notify = expire_pending(state, now);
 
             let idx = state
@@ -861,6 +862,7 @@ impl Server {
         if let Some(record) = audit_record {
             self.append_access_request_audit(&record);
         }
+        synced?;
         Ok(outcome)
     }
 
@@ -897,7 +899,7 @@ impl Server {
         let mut denied_notify: Option<(NodeId, AccessRequestUpdate)> = None;
         let mut audit_record: Option<AccessRequestAuditRecord> = None;
 
-        let view = self.update(true, false, |state| {
+        let (view, synced) = self.update_published(false, |state| {
             expired_to_notify = expire_pending(state, now);
 
             let idx = state
@@ -960,6 +962,7 @@ impl Server {
         if let Some(record) = audit_record {
             self.append_access_request_audit(&record);
         }
+        synced?;
         Ok(view)
     }
 }
@@ -1198,6 +1201,67 @@ mod tests {
         assert!(actions.contains(&"denied".to_owned()));
         assert!(actions.contains(&"approved".to_owned()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_decision_that_is_not_flushed_still_notifies_and_is_audited() {
+        let (dir, server, secret) = test_server("not-flushed");
+        let app_key = [0x55u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        register_node(&server, [0x66u8; 32], "db", &secret);
+        let mut updates = server.subscribe_access_request_updates(app_key);
+        let fail_flush = || {
+            server
+                .fail_next_sync
+                .store(true, std::sync::atomic::Ordering::Release);
+        };
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+
+        fail_flush();
+        let error = server
+            .request_access_at(app_key, request(5432), 1000)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        let first = server
+            .request_access_at(app_key, request(5432), 1001)
+            .expect("the request is in effect");
+        assert!(first.deduplicated);
+        let second = server
+            .request_access_at(app_key, request(5433), 1002)
+            .expect("second request");
+
+        fail_flush();
+        let error = server
+            .admin_approve_access_request_at(&first.id, None, 1000, 1003)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        let update = updates.try_recv().expect("approval push");
+        assert_eq!(update.status, AccessRequestStatus::Approved);
+
+        fail_flush();
+        let error = server
+            .admin_deny_access_request_at(&second.id, None, 1000, 1004)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        let update = updates.try_recv().expect("denial push");
+        assert_eq!(update.status, AccessRequestStatus::Denied);
+
+        let audit = std::fs::read_to_string(dir.join(ACCESS_REQUEST_AUDIT_FILE)).expect("audit");
+        let actions: Vec<String> = audit
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<AccessRequestAuditRecord>(line)
+                    .expect("json")
+                    .action
+            })
+            .collect();
+        assert_eq!(actions, ["requested", "requested", "approved", "denied"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
