@@ -1342,6 +1342,10 @@ impl PathLayer {
         if !paused {
             self.ensure_relays(&netmap);
         }
+        let direct_map = direct::map_peers(
+            NodeId::from_slice(&self.local).expect("a node key is 32 bytes"),
+            &netmap,
+        );
         {
             // Every peer gets its candidates and home relay refreshed, but only
             // peers with a connection are probed: probing the whole map would
@@ -1351,13 +1355,11 @@ impl PathLayer {
             let now = std::time::Instant::now();
             let connected = self.connected.lock().expect("connected peers");
             let mut direct = self.direct.lock().expect("direct path");
-            direct.on_netmap(now, &netmap);
+            direct.apply_map(now, direct_map);
             let mut out = Vec::new();
             if !paused {
-                for peer in &netmap.peers {
-                    if connected.contains_key(peer.key.as_bytes()) {
-                        out.extend(direct.on_peer_active(now, peer.key));
-                    }
+                for &key in connected.keys() {
+                    out.extend(direct.on_peer_active(now, NodeId::from_bytes(key)));
                 }
             }
             drop(direct);
