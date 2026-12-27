@@ -103,6 +103,28 @@ where
         .find(|scope| layout_binary(*scope).is_some_and(|binary| install::same_file(exe, &binary)))
 }
 
+fn upgrade_command_for<F>(exe: &Path, layout_binary: F) -> Option<&'static str>
+where
+    F: Fn(InstallScope) -> Option<PathBuf>,
+{
+    if let Some(pm) = detect_package_manager_for_exe(exe) {
+        return Some(pm.upgrade_command());
+    }
+    installed_scope_for(exe, layout_binary).map(|_| "latchet update")
+}
+
+/// The command to upgrade this installation, if it is managed by the Latchet
+/// installer or a known package manager. None for containers or custom builds.
+pub fn upgrade_command() -> Option<&'static str> {
+    if sys_update::is_packaged() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    upgrade_command_for(&exe, |scope| {
+        install::layout_for(scope).ok().map(|layout| layout.binary)
+    })
+}
+
 /// Which installer-made install this program is. None for a container, a
 /// package or a build of one's own, which cannot update themselves.
 pub fn installed_scope() -> Option<InstallScope> {
@@ -180,6 +202,8 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         return Ok(ExitCode::SUCCESS);
     };
 
+    check_target(scope)?;
+
     if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
         // As the installer does, ask for the password here. A script gets an
         // answer instead of a prompt, and sudo would drop a given address.
@@ -197,8 +221,6 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         )
         .with_hint("Run the command again with sudo or as root."));
     }
-
-    check_target(scope)?;
 
     if !json {
         println!(
@@ -495,6 +517,61 @@ mod tests {
                 .then(|| plain.clone())),
             Some(InstallScope::System)
         );
+        assert_eq!(
+            upgrade_command_for(&link, |scope| (scope == InstallScope::System)
+                .then(|| link.clone())),
+            Some("brew upgrade latchet-dev/tap/latchet")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrade_command_matches_installer_package_managers_and_unmanaged_paths() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "latchet-upgrade-cmd-test.{}.{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let system_bin = root.join("system-latchet");
+        let user_bin = root.join("user-latchet");
+        let custom_bin = root.join("custom-latchet");
+        std::fs::write(&system_bin, b"bin").unwrap();
+        std::fs::write(&user_bin, b"bin").unwrap();
+        std::fs::write(&custom_bin, b"bin").unwrap();
+
+        let layout = |scope: InstallScope| match scope {
+            InstallScope::System => Some(system_bin.clone()),
+            InstallScope::User => Some(user_bin.clone()),
+        };
+
+        assert_eq!(
+            upgrade_command_for(&system_bin, layout),
+            Some("latchet update")
+        );
+        assert_eq!(
+            upgrade_command_for(&user_bin, layout),
+            Some("latchet update")
+        );
+        assert_eq!(
+            upgrade_command_for(
+                Path::new("/opt/homebrew/Cellar/latchet/0.2.7/bin/latchet"),
+                layout,
+            ),
+            Some("brew upgrade latchet-dev/tap/latchet")
+        );
+        assert_eq!(
+            upgrade_command_for(
+                Path::new(r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links\latchet.exe"),
+                layout,
+            ),
+            Some("winget upgrade Latchet.Latchet")
+        );
+        assert_eq!(upgrade_command_for(&custom_bin, layout), None);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

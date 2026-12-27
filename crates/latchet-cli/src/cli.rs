@@ -4141,6 +4141,13 @@ fn print_forward_line(forward: &ForwardView) {
 }
 
 fn status_lines(status: &StatusView) -> Vec<String> {
+    status_lines_with_upgrade_command(status, crate::update::upgrade_command())
+}
+
+fn status_lines_with_upgrade_command(
+    status: &StatusView,
+    upgrade_cmd: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
@@ -4169,10 +4176,8 @@ fn status_lines(status: &StatusView) -> Vec<String> {
         lines.push(format!("notice   {notice}"));
     }
     if let Some(version) = &status.update_available {
-        match crate::update::installed_scope() {
-            Some(_) => lines.push(format!(
-                "update   {version} is available, run: latchet update"
-            )),
+        match upgrade_cmd {
+            Some(cmd) => lines.push(format!("update   {version} is available, run: {cmd}")),
             None => lines.push(format!("update   {version} is available")),
         }
     }
@@ -5436,6 +5441,40 @@ mod tests {
             lines.iter().any(|line| line == "relay    ineligible"),
             "expected aligned relay line in {lines:?}"
         );
+    }
+
+    #[test]
+    fn status_update_line_shows_upgrade_command_when_available() {
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        view.update_available = Some(String::from("0.2.8"));
+
+        for (cmd, expected) in [
+            (
+                Some("latchet update"),
+                "update   0.2.8 is available, run: latchet update",
+            ),
+            (
+                Some("brew upgrade latchet-dev/tap/latchet"),
+                "update   0.2.8 is available, run: brew upgrade latchet-dev/tap/latchet",
+            ),
+            (
+                Some("winget upgrade Latchet.Latchet"),
+                "update   0.2.8 is available, run: winget upgrade Latchet.Latchet",
+            ),
+            (None, "update   0.2.8 is available"),
+        ] {
+            let lines = status_lines_with_upgrade_command(&view, cmd);
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "expected {expected:?} in {lines:?}"
+            );
+        }
     }
 
     #[test]
