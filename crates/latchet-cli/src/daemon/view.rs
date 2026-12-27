@@ -1324,21 +1324,13 @@ fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
 
     Some(crate::tun_guard::preflight_report(
         node,
-        control_host(state_dir).as_slice(),
+        latchet_tun::joined::control_host(state_dir).as_slice(),
         state_dir,
         vec![
             (String::from("mapped host range"), HOST_MAPPING_CIDR),
             (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
         ],
     ))
-}
-
-/// The control plane host this state directory registered with.
-pub fn control_host(state_dir: &Path) -> Option<String> {
-    let location = latchet_core::state::StateLocation::directory(state_dir);
-    let state = latchet_core::state::load(&location).ok().flatten()?;
-    let endpoint = state.endpoint().ok()?;
-    Some(endpoint.host().to_owned())
 }
 
 /// Renders one path for output.

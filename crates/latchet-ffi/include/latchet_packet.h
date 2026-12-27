@@ -23,7 +23,8 @@
  *
  * The write callback runs on a library thread, one packet at a time; it must not
  * block and must not call latchet_packet_detach(). One node has at most one
- * packet interface attached.
+ * packet interface attached. One interface can carry several networks: open it
+ * with latchet_packet_open() and add the node of each.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the
@@ -65,6 +66,58 @@ typedef int32_t (*latchet_packet_write)(void *context, const uint8_t *packet, si
  * null, and context must stay valid until the handle is detached.
  */
 int32_t latchet_packet_attach(latchet_node node, latchet_packet_write write_function, void * context, latchet_packet * out_handle, char ** out_error);
+
+/*
+ * Opens a packet interface that carries no network yet.
+ *
+ * One interface can carry several networks: add the node of each with
+ * latchet_packet_add. The callback and context are those of
+ * latchet_packet_attach, and the interface is released with
+ * latchet_packet_detach.
+ *
+ * state_dir is where the interface keeps its local address block and the
+ * addresses of the peer names, or null to keep nothing. Give the state
+ * directory of the network the device joined first: the addresses then stay
+ * what they were while that was the only network. The block is chosen here and
+ * stays until detach.
+ *
+ * Safety:
+ *
+ * state_dir must be null or a readable, NUL-terminated UTF-8 string of at
+ * most 64 KiB, out_handle must be writable for one handle,
+ * write_function must not be null, and context must stay valid until the
+ * handle is detached.
+ */
+int32_t latchet_packet_open(const char * state_dir, latchet_packet_write write_function, void * context, latchet_packet * out_handle, char ** out_error);
+
+/*
+ * Adds the network of a node to an interface.
+ *
+ * The networks already on it keep their connections. The node only has to
+ * have joined: one whose control server cannot be reached is added too, and
+ * takes part once it has its first map. When two networks ask for the same
+ * name or address, the one added first has it, so add them in the order the
+ * device joined them. Read the configuration again afterwards.
+ *
+ * Safety:
+ *
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_add(latchet_packet handle, latchet_node node, char ** out_error);
+
+/*
+ * Takes the network of a node off an interface.
+ *
+ * Its connections through the interface end; the other networks keep theirs.
+ * The interface stays open, also without any network. The node keeps running:
+ * close it yourself, or add it again later. A node that is not on the
+ * interface is not an error.
+ *
+ * Safety:
+ *
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_remove(latchet_packet handle, latchet_node node, char ** out_error);
 
 /*
  * Feeds one inbound IP packet into the attached interface.
@@ -119,6 +172,33 @@ int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, size_t len);
 
 /*
+ * Returns 1 only if no network on the interface owns the name this DNS
+ * question asks for, so that it may be sent to the system resolver.
+ *
+ * The names of a network that was added but cannot be reached count as its
+ * own too. Ask just before forwarding: a network may own the name by now.
+ *
+ * Safety:
+ *
+ * bytes must be readable for len bytes for the duration of this call.
+ */
+int32_t latchet_packet_may_forward(latchet_packet handle, const uint8_t * bytes, size_t len);
+
+/*
+ * Waits until the networks on an interface changed, for up to three seconds.
+ *
+ * version holds the number of the state the host has seen, zero at first,
+ * and receives the current one. When it changed, read the configuration again
+ * with latchet_packet_describe. Call it on a worker thread. It returns a
+ * non-zero status once the interface was detached.
+ *
+ * Safety:
+ *
+ * version must be readable and writable for one number.
+ */
+int32_t latchet_packet_changed(latchet_packet handle, uint64_t * version, char ** out_error);
+
+/*
  * Sets or clears the chosen exit router for default-route traffic.
  *
  * Pass a router's 64-character lowercase hexadecimal node key to send
@@ -139,6 +219,47 @@ int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, siz
  * at most 64 KiB.
  */
 int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char ** out_error);
+
+/*
+ * Chooses the network the default route belongs to, and its exit router.
+ *
+ * Until this is called the default route belongs to the network that was
+ * added first. router is the one of latchet_packet_set_exit: a node key,
+ * or null to let the library choose among the exit routers of that network.
+ * A change closes the existing default-route connections. When the chosen
+ * network is taken off, nothing leaves through the default route until
+ * another one is chosen.
+ *
+ * Safety:
+ *
+ * router must be null or point to a readable, NUL-terminated UTF-8 string of
+ * at most 64 KiB.
+ */
+int32_t latchet_packet_choose_exit(latchet_packet handle, latchet_node node, const char * router, char ** out_error);
+
+/*
+ * Returns what the host has to configure for all networks on the interface.
+ *
+ * The object is that of latchet_packet_config_json for the interface as a
+ * whole, with the routes and, in a system extension, the domains of every
+ * network, and with networks: one object per network in the order they were
+ * added, each with id, suffix (null until its first map arrived), exit,
+ * address_v6 and overlay_v6 as described there, and refused. The host
+ * configures the IPv6 address and range of every network that has them.
+ *
+ * refused lists what the network asked for and does not get because another
+ * one has it: kind is suffix, name, route or ipv6, value says
+ * which, and owner is the id of the network that has it, or null when it
+ * belongs to the device itself.
+ *
+ * The string is owned by the caller and must be released with
+ * latchet_string_free.
+ *
+ * Safety:
+ *
+ * out_json must be writable for one string pointer.
+ */
+int32_t latchet_packet_describe(latchet_packet handle, char ** out_json, char ** out_error);
 
 /*
  * Returns what the host has to configure on its virtual interface as JSON.

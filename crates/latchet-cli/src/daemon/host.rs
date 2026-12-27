@@ -206,7 +206,7 @@ impl Place {
         Member::new(
             node,
             self.id,
-            view::control_host(&self.path).as_deref(),
+            latchet_tun::joined::control_host(&self.path).as_deref(),
             persist.then_some(self.path.as_path()),
         )
     }

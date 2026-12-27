@@ -7,17 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as sync_mpsc;
 use std::time::Duration;
 
-#[test]
-fn names_from_another_network_get_no_address() {
-    let (_, _, mut map) = latchet_tun::dns::block_fixture();
-    assert_eq!(
-        peer_names(&map),
-        ["db.latchet.internal", "web.latchet.internal"]
-    );
-    map.peers[0].shared = true;
-    assert_eq!(peer_names(&map), ["web.latchet.internal"]);
-}
-
 /// Registers an attached interface whose one task behaves like the packet
 /// loop: it runs `body` over and over, the way the loop calls the write
 /// callback, and can only be stopped between two runs.
@@ -31,7 +20,10 @@ fn attached_with_node(
 ) -> (LatchetPacket, Arc<PacketState>) {
     let runtime = runtime().expect("the runtime starts");
     let (inbound, _receiver) = mpsc::channel(1);
-    let state = Arc::new(PacketState::reserved(inbound, node_handle, None));
+    let state = Arc::new(PacketState::reserved(
+        inbound,
+        vec![Slot::new(node_handle, None, None)],
+    ));
     let started = state.start(|| {
         vec![runtime.spawn(async move {
             loop {
@@ -151,7 +143,7 @@ fn a_concurrent_detach_waits_until_the_callback_has_ended() {
 #[test]
 fn a_reserved_interface_that_was_detached_never_starts() {
     let (inbound, _receiver) = mpsc::channel(1);
-    let state = PacketState::reserved(inbound, u64::MAX - 2, None);
+    let state = PacketState::reserved(inbound, Vec::new());
     assert!(!state.accepts_input());
     state.detach().expect("detach");
     let spawned = AtomicBool::new(false);
@@ -181,36 +173,46 @@ fn detach_from_a_runtime_thread_is_refused() {
 }
 
 fn names_for(block: LocalBlock, peers: &[&str]) -> Names {
-    let mut pinned = PinnedNames::new(block, [7; 16]);
-    pinned.sync(peers.iter().copied());
+    let table = LocalNames::new(block, [7; 16], &StateLocation::Memory, false);
+    table.pinned_for_test().sync(peers.iter().copied());
     Names {
         block,
         mapping: Arc::new(MappingTable::new(block.dynamic(), 8, 60_000)),
-        pinned: Arc::new(Mutex::new(pinned)),
-        writer: None,
+        table: Arc::new(table),
     }
+}
+
+/// The exit choice as a new flow gets it: what was chosen before is known.
+fn chosen(exit: &watch::Receiver<Option<ProtoNodeId>>) -> watch::Receiver<Option<ProtoNodeId>> {
+    let mut exit = exit.clone();
+    exit.mark_unchanged();
+    exit
 }
 
 #[test]
 fn publishing_a_new_zone_also_changes_the_live_answerer() {
     let (block, _, mut map) = latchet_tun::dns::block_fixture();
     let custom = map.names.take();
-    let mut dns = LiveDns {
-        responder: Arc::new(Mutex::new(Responder::for_block(block, 8, 60_000))),
-        names: names_for(block, &[]),
-        version: 0,
+    let _runtime = runtime().expect("the runtime starts").enter();
+    let responder = Arc::new(Mutex::new(Responder::for_block(block, 8, 60_000)));
+    let networks = Networks::new(Vec::new(), None);
+    let device = Device::new(networks, responder, names_for(block, &[]));
+    let read = |map: &Netmap| {
+        let view = View::of(map);
+        device.publish(&view);
+        packet_config(block, &view, live_domains(&device), false).unwrap()
     };
-    let before = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
-    assert!(!lock_responder(&dns.responder).owns("api.example.com"));
+    let before = read(&map);
+    assert!(!lock_responder(&device.responder).owns("api.example.com"));
     map.version += 1;
     map.names = custom;
-    let after = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+    let after = read(&map);
     if cfg!(feature = "packet-extension") {
         assert_ne!(before, after);
     } else {
         assert_eq!(before, after);
     }
-    let resolver = lock_responder(&dns.responder);
+    let resolver = lock_responder(&device.responder);
     assert!(resolver.owns("api.example.com"));
     assert!(!resolver.owns("other.api.example.com"));
 }
@@ -272,9 +274,7 @@ fn a_dial_target_inside_the_block_must_be_a_pinned_name() {
     let block = LocalBlock::candidates()[0];
     let names = names_for(block, &["db.corp.test"]);
     let pinned = names
-        .pinned
-        .lock()
-        .unwrap()
+        .table
         .address_of("db.corp.test")
         .expect("pinned address");
     assert!(block.pinned().contains(pinned));
@@ -319,7 +319,10 @@ fn the_config_keeps_the_attached_block() {
         candidates[1]
     );
     let (inbound, _receiver) = mpsc::channel(1);
-    let state = Arc::new(PacketState::reserved(inbound, node_handle, None));
+    let state = Arc::new(PacketState::reserved(
+        inbound,
+        vec![Slot::new(node_handle, None, None)],
+    ));
     state.set_addresses(attached);
     let identifier = registry().insert(Entry::Packet(Arc::clone(&state)));
     for _ in 0..2 {
@@ -359,7 +362,8 @@ fn exit_map() -> (LocalBlock, Netmap) {
 fn an_approved_exit_route_is_offered_and_not_installed() {
     let (block, mut map) = exit_map();
     let read = |map: &Netmap| -> serde_json::Value {
-        serde_json::from_str(&packet_config(block, Some(map), None).expect("config")).expect("json")
+        serde_json::from_str(&packet_config(block, &View::of(map), None, false).expect("config"))
+            .expect("json")
     };
     let config = read(&map);
     assert_eq!(config["exit"], serde_json::json!({"via": ["db"]}));
@@ -732,7 +736,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         tcp_flow,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while dials
@@ -752,7 +756,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         udp_flow,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
@@ -769,7 +773,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         &node,
         &names,
         &updates_tx,
-        exit_rx.clone(),
+        chosen(&exit_rx),
     )
     .await;
     let reply = updates_rx.try_recv().expect("ICMP reply from chosen exit");
@@ -795,7 +799,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         host_80,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while dials.lock().unwrap().iter().all(|d| d.port != 80) {
@@ -815,7 +819,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         host_443,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while dials.lock().unwrap().iter().all(|d| d.port != 443) {
@@ -840,7 +844,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
             host_443_fail,
             Arc::clone(&node),
             names.clone(),
-            exit_rx.clone(),
+            chosen(&exit_rx),
         ),
     )
     .await
@@ -862,7 +866,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
     let fail_tcp = open_tcp_flow_with_data(&mut stack, app, 41006, public, 443, b"a");
     tokio::time::timeout(
         Duration::from_secs(2),
-        serve_tcp(fail_tcp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+        serve_tcp(fail_tcp, Arc::clone(&node), names.clone(), chosen(&exit_rx)),
     )
     .await
     .expect("pinned TCP must fail rather than failover to standby");
@@ -872,7 +876,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
     let fail_udp = stack.take_udp_flow().expect("fail udp");
     tokio::time::timeout(
         Duration::from_secs(2),
-        serve_udp(fail_udp, Arc::clone(&node), names.clone(), exit_rx.clone()),
+        serve_udp(fail_udp, Arc::clone(&node), names.clone(), chosen(&exit_rx)),
     )
     .await
     .expect("pinned UDP must fail rather than failover to standby");
@@ -883,7 +887,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         &node,
         &names,
         &updates_tx,
-        exit_rx.clone(),
+        chosen(&exit_rx),
     )
     .await;
     assert!(
@@ -909,7 +913,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         blocked_tcp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     )
     .await;
     serve_ping(
@@ -918,7 +922,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         &node,
         &names,
         &updates_tx,
-        exit_rx.clone(),
+        chosen(&exit_rx),
     )
     .await;
     assert!(
@@ -938,7 +942,7 @@ async fn packet_path_pinned_exit_dials_chosen_router_for_tcp_udp_and_ping_withou
         renamed_tcp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while dials.lock().unwrap().is_empty() {
@@ -983,7 +987,7 @@ async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old
         inflight_tcp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
 
     stack.ingest(&udp_packet(app, 42002, public, 53, b"q"), 0);
@@ -992,7 +996,7 @@ async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old
         inflight_udp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
 
     let echo = [8, 0, 0, 0, 0, 9, 0, 1, 1, 2, 3];
@@ -1000,7 +1004,7 @@ async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old
     let node_ping = Arc::clone(&node);
     let names_ping = names.clone();
     let updates_ping = updates_tx.clone();
-    let rx_ping = exit_rx.clone();
+    let rx_ping = chosen(&exit_rx);
     let ping_dial = tokio::spawn(async move {
         serve_ping(
             public,
@@ -1044,14 +1048,14 @@ async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old
         exit_tcp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let host_tcp = open_tcp_flow_with_data(&mut stack, app, 42004, host_ip, 443, b"keep");
     let host_tcp_task = tokio::spawn(serve_tcp(
         host_tcp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     stack.ingest(&udp_packet(app, 42005, public, 53, b"u1"), 0);
     stack.poll(0, &mut |_| {});
@@ -1060,7 +1064,7 @@ async fn packet_path_exit_change_cancels_inflight_dials_resets_tcp_and_stops_old
         exit_udp,
         Arc::clone(&node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1214,7 +1218,7 @@ async fn packet_path_hostname_route_does_not_failover_to_default_standby() {
             tcp_flow,
             Arc::clone(&env.node),
             names.clone(),
-            exit_rx.clone(),
+            chosen(&exit_rx),
         ),
     )
     .await
@@ -1229,7 +1233,7 @@ async fn packet_path_hostname_route_does_not_failover_to_default_standby() {
             udp_flow,
             Arc::clone(&env.node),
             names.clone(),
-            exit_rx.clone(),
+            chosen(&exit_rx),
         ),
     )
     .await
@@ -1243,7 +1247,7 @@ async fn packet_path_hostname_route_does_not_failover_to_default_standby() {
         &env.node,
         &names,
         &updates_tx,
-        exit_rx.clone(),
+        chosen(&exit_rx),
     )
     .await;
     assert!(
@@ -1318,7 +1322,7 @@ async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory
         first_tcp,
         Arc::clone(&env.node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
     while standby.tcp_bytes.lock().unwrap().is_empty() {
@@ -1359,7 +1363,7 @@ async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory
         second_tcp,
         Arc::clone(&env.node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_millis(500);
     while standby.tcp_bytes.lock().unwrap().is_empty() {
@@ -1383,7 +1387,7 @@ async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory
         udp_flow,
         Arc::clone(&env.node),
         names.clone(),
-        exit_rx.clone(),
+        chosen(&exit_rx),
     ));
     let deadline = Instant::now() + Duration::from_millis(500);
     while env.dials.lock().unwrap().iter().all(|d| d.kind != "udp") {
@@ -1405,7 +1409,7 @@ async fn packet_path_specific_route_uses_via_failover_timeout_and_failure_memory
             &env.node,
             &names,
             &updates_tx,
-            exit_rx.clone(),
+            chosen(&exit_rx),
         ),
     )
     .await
@@ -1659,15 +1663,10 @@ fn packet_config_and_stack_config_enable_overlay_v6() {
     let expected_addr = map.self_node.ip6;
     let expected_net = overlay_v6_network(expected_addr).expect("overlay /48 network");
 
-    let stack_cfg = stack_config(block, Some(&map));
-    assert_eq!(
-        stack_cfg.overlay_v6,
-        Some((expected_net, OVERLAY_V6_PREFIX))
-    );
-    assert!(Stack::new(stack_cfg).is_ok());
+    assert!(Stack::new(stack_config(block)).is_ok());
 
     let config_json: serde_json::Value =
-        serde_json::from_str(&packet_config(block, Some(&map), None).expect("config"))
+        serde_json::from_str(&packet_config(block, &View::of(&map), None, false).expect("config"))
             .expect("json");
     assert_eq!(config_json["address"], block.self_addr().to_string());
     assert_eq!(
@@ -1680,11 +1679,10 @@ fn packet_config_and_stack_config_enable_overlay_v6() {
         format!("{expected_net}/{OVERLAY_V6_PREFIX}")
     );
 
-    // Without a netmap, optional IPv6 fields are omitted and StackConfig stays IPv4-only.
-    let no_map_stack = stack_config(block, None);
-    assert_eq!(no_map_stack.overlay_v6, None);
+    // Without a netmap, optional IPv6 fields are omitted.
     let no_map_json: serde_json::Value =
-        serde_json::from_str(&packet_config(block, None, None).expect("config")).expect("json");
+        serde_json::from_str(&packet_config(block, &View::default(), None, false).expect("config"))
+            .expect("json");
     assert!(no_map_json.get("address_v6").is_none());
     assert!(no_map_json.get("overlay_v6").is_none());
 
@@ -1694,4 +1692,169 @@ fn packet_config_and_stack_config_enable_overlay_v6() {
         None
     );
     assert_eq!(overlay_v6_network(Ipv6Addr::UNSPECIFIED), None);
+}
+
+/// One interface carries two networks: each flow goes to the network that has
+/// its destination, the exit is the chosen network's, and taking one network
+/// off ends its flows and leaves those of the other alone.
+#[test]
+fn one_interface_carries_several_networks() {
+    unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) -> i32 {
+        0
+    }
+    const OK: i32 = crate::error::STATUS_OK;
+    let none: *mut *mut c_char = std::ptr::null_mut();
+    let rt = runtime().expect("ffi runtime");
+    let first = rt.block_on(PacketTestEnv::start_in(
+        "u7Ql2mYb9Xe4Tz1pRc3aBw",
+        "alpha.internal",
+    ));
+    let second = rt.block_on(PacketTestEnv::start_in(
+        "v8Rm3nZc1Yf5Ua2qSd4bCw",
+        "beta.internal",
+    ));
+    let register = |env: &PacketTestEnv| registry().insert(Entry::Node(Arc::clone(&env.node)));
+    let handles = [register(&first), register(&second)];
+    let [a, b] = handles.map(LatchetNode::from_raw);
+
+    let mut packet = LatchetPacket::from_raw(0);
+    // SAFETY: every pointer is null where that is allowed or points at a local.
+    let opened = unsafe {
+        latchet_packet_open(
+            std::ptr::null(),
+            Some(discard),
+            none.cast(),
+            &mut packet,
+            none,
+        )
+    };
+    assert_eq!(opened, OK);
+    let describe = || -> serde_json::Value {
+        let mut json = std::ptr::null_mut();
+        // SAFETY: `json` is writable, and holds a string of the library after.
+        unsafe {
+            assert_eq!(latchet_packet_describe(packet, &mut json, none), OK);
+            let text = std::ffi::CStr::from_ptr(json).to_str().unwrap().to_owned();
+            crate::latchet_string_free(json);
+            serde_json::from_str(&text).unwrap()
+        }
+    };
+    let changed = |version: &mut u64| {
+        // SAFETY: `version` is a local number.
+        unsafe { latchet_packet_changed(packet, version, none) }
+    };
+    // SAFETY: a null out_error is allowed.
+    let add = |node| unsafe { latchet_packet_add(packet, node, none) };
+    // SAFETY: as above.
+    let remove = |node| unsafe { latchet_packet_remove(packet, node, none) };
+    // SAFETY: as above, and a null router chooses none.
+    let exit = |node| unsafe { latchet_packet_choose_exit(packet, node, std::ptr::null(), none) };
+
+    let block = describe()["routes"].clone();
+    assert_eq!(describe()["networks"], serde_json::json!([]));
+    let mut version = 0;
+    assert_eq!(add(a), OK);
+    assert_eq!(changed(&mut version), OK);
+    let one = version;
+    assert_eq!(add(b), OK);
+    assert_eq!(changed(&mut version), OK);
+    assert_ne!(version, one, "the second network was not noticed");
+    // A node is on one interface only, and only once.
+    assert_eq!(add(b), crate::error::STATUS_INVALID_ARGUMENT);
+
+    // Both networks route the same address: the first one has it.
+    let config = describe();
+    let networks = config["networks"].as_array().unwrap();
+    assert_eq!(networks.len(), 2);
+    assert_eq!(networks[0]["suffix"], "alpha.internal");
+    assert_eq!(networks[1]["suffix"], "beta.internal");
+    assert_eq!(networks[0]["refused"], serde_json::json!([]));
+    assert_eq!(
+        networks[1]["refused"],
+        serde_json::json!([{
+            "kind": "route", "value": "93.184.216.34/32", "owner": networks[0]["id"],
+        }])
+    );
+    assert_eq!(
+        config["routes"],
+        serde_json::json!([block[0], "93.184.216.34/32"])
+    );
+
+    let state = registry().packet(packet.raw()).expect("open");
+    let app = state.addresses().expect("addresses").block.self_addr();
+    let shared = Ipv4Addr::new(93, 184, 216, 34);
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let send = |port: u16, to: Ipv4Addr| {
+        let bytes = udp_packet(app, port, to, 53, b"dns");
+        // SAFETY: the packet is readable for its length.
+        let status = unsafe { latchet_packet_input(packet, bytes.as_ptr(), bytes.len(), none) };
+        assert_eq!(status, OK);
+    };
+    let dialed = |env: &PacketTestEnv, to: Ipv4Addr| {
+        let to = to.to_string();
+        let dials = env.dials.lock().unwrap();
+        dials.iter().filter(|dial| dial.target == to).count()
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    send(46001, shared);
+    send(46002, public);
+    wait("the first network serves both", &|| {
+        dialed(&first, shared) == 1 && dialed(&first, public) == 1
+    });
+    assert_eq!(exit(b), OK);
+    send(46003, public);
+    wait("the chosen network is the exit", &|| {
+        dialed(&second, public) == 1
+    });
+    assert_eq!(dialed(&first, public), 1);
+
+    // Taking the first one off ends its flows and frees what it had.
+    let on = state.slots()[1].on.clone();
+    assert_eq!(remove(a), OK);
+    assert!(on.has_changed().is_ok(), "the other network was cut off");
+    assert_eq!(changed(&mut version), OK);
+    let config = describe();
+    assert_eq!(config["networks"].as_array().unwrap().len(), 1);
+    assert_eq!(config["networks"][0]["refused"], serde_json::json!([]));
+    // The same application socket: its old flow must be gone for this to be
+    // a new one.
+    wait("the route went over", &|| {
+        send(46001, shared);
+        dialed(&second, shared) == 1
+    });
+    assert_eq!(dialed(&first, shared), 1);
+
+    // Added again it comes after the one that stayed.
+    assert_eq!(add(a), OK);
+    let config = describe();
+    assert_eq!(config["networks"][1]["suffix"], "alpha.internal");
+    assert_eq!(
+        config["networks"][1]["refused"][0]["owner"],
+        config["networks"][0]["id"]
+    );
+
+    // The exit is not handed to another network.
+    assert_eq!(remove(b), OK);
+    send(46005, public);
+    send(46006, shared);
+    wait("the rest still works", &|| dialed(&first, shared) == 2);
+    assert_eq!(dialed(&first, public), 1);
+
+    assert_eq!(remove(a), OK);
+    assert_eq!(describe()["routes"], block);
+    drop(state);
+    assert_eq!(detach(packet), OK);
+    assert_ne!(changed(&mut version), OK);
+    for handle in handles {
+        drop(registry().take_node(handle));
+    }
+    rt.block_on(first.shutdown());
+    rt.block_on(second.shutdown());
 }

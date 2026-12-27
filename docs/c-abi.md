@@ -54,6 +54,8 @@ adds `latchet_packet_attach()`, `latchet_packet_input()`,
 `latchet_packet_detach()`, and `latchet_packet_config_json()` for hosts that
 manage their own virtual network interface. A node allows one attached packet
 interface at a time, and the callback must not call `latchet_packet_detach()`.
+To put several networks on one interface, see
+[Several networks](#several-networks).
 
 `latchet_packet_config_json()` returns what the host configures on its
 interface:
@@ -119,6 +121,37 @@ Each peer name keeps its address across restarts when the node has a state
 directory: the library keeps a random seed in `node-config.json` and the
 address of every name in `local-names.txt`.
 
+### Several networks
+
+A mobile system allows one VPN, so a device in several networks has one
+interface that carries all of them. Each network has its own node and its own
+state directory.
+
+1. `latchet_packet_open()` starts an interface without any network. Give it the
+   state directory of the network the device joined first.
+2. `latchet_packet_add()` adds the node of a network, and
+   `latchet_packet_remove()` takes it off. The other networks keep their
+   connections. The interface stays open until `latchet_packet_detach()`, also
+   without any network.
+3. `latchet_packet_describe()` returns the configuration for the interface as a
+   whole. It has the fields above and `networks`, with the `id`, `suffix`,
+   `exit`, `address_v6`, `overlay_v6` and `refused` of each. Configure the IPv6
+   address and range of every network that has them.
+4. `latchet_packet_changed()` waits on a worker thread until the configuration
+   may have changed.
+
+When two networks ask for the same name or address, the one added first has it,
+so add them in the order the device joined them. `refused` lists what a network
+did not get and the `owner` that has it.
+
+The default route belongs to one network: the first one, or the one chosen with
+`latchet_packet_choose_exit()`. If that network is taken off, nothing leaves
+through the default route until another one is chosen.
+
+Use `latchet_packet_may_forward()` instead of `latchet_packet_can_forward()`. It
+also keeps the names of a network that cannot be reached at the moment from
+being looked up in public.
+
 ## Base symbols
 
 Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
@@ -169,6 +202,13 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 ## Packet symbols (experimental)
 
 - `latchet_packet_attach`
+- `latchet_packet_open`
+- `latchet_packet_add`
+- `latchet_packet_remove`
+- `latchet_packet_describe`
+- `latchet_packet_changed`
+- `latchet_packet_may_forward`
+- `latchet_packet_choose_exit`
 - `latchet_packet_input`
 - `latchet_packet_detach`
 - `latchet_packet_wait`

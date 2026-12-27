@@ -12,7 +12,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use latchet_core::state::{self, NETWORK_FILES};
+use latchet_core::state::{self, StateLocation, NETWORK_FILES};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::naming::{NETWORKS_DIR, NETWORKS_FILE, STATE_FILE};
@@ -233,6 +233,14 @@ fn io_error(action: &str, path: &Path, error: &io::Error) -> ErrorObject {
         ErrorCode::IoError,
         format!("Could not {action} {}: {error}.", path.display()),
     )
+}
+
+/// The control plane host this state directory registered with.
+pub fn control_host(state_dir: &Path) -> Option<String> {
+    let location = StateLocation::directory(state_dir);
+    let state = state::load(&location).ok().flatten()?;
+    let endpoint = state.endpoint().ok()?;
+    Some(endpoint.host().to_owned())
 }
 
 #[cfg(test)]

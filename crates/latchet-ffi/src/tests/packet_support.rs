@@ -417,17 +417,14 @@ impl TestControlHandler {
         identity: &latchet_core::tls::Identity,
         primary: &FakeRouter,
         standby: &FakeRouter,
+        network: latchet_proto::netmap::Network,
     ) -> Self {
         let (notify, _) = watch::channel(1u64);
         let signer =
             ring::signature::Ed25519KeyPair::from_pkcs8(&identity.to_pkcs8()).expect("ed25519");
         let routes = default_test_routes(primary.key, standby.key);
         Self {
-            network: latchet_proto::netmap::Network {
-                id: latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw")
-                    .expect("net id"),
-                suffix: "pkt-test.internal".to_owned(),
-            },
+            network,
             signer: Arc::new(signer),
             state: Arc::new(Mutex::new(TestControlState {
                 version: 1,
@@ -777,12 +774,22 @@ pub(super) struct PacketTestEnv {
 
 impl PacketTestEnv {
     pub(super) async fn start() -> Self {
+        Self::start_in("u7Ql2mYb9Xe4Tz1pRc3aBw", "pkt-test.internal").await
+    }
+
+    pub(super) async fn start_in(id: &str, suffix: &str) -> Self {
+        let network = latchet_proto::netmap::Network {
+            id: latchet_proto::identity::NetworkId::parse(id).expect("net id"),
+            suffix: suffix.to_owned(),
+        };
         let dials = Arc::new(Mutex::new(Vec::new()));
         let primary = FakeRouter::start(Arc::clone(&dials)).await;
         let standby = FakeRouter::start(Arc::clone(&dials)).await;
         let identity = Arc::new(latchet_core::tls::Identity::generate().expect("server identity"));
         let server_key = ProtoNodeId::from_bytes(identity.node_key());
-        let handler = Arc::new(TestControlHandler::new(&identity, &primary, &standby));
+        let handler = Arc::new(TestControlHandler::new(
+            &identity, &primary, &standby, network,
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind control");

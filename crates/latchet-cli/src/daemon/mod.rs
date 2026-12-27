@@ -739,7 +739,7 @@ async fn run_session(
                 .and_then(Node::network)
                 .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
             let dir = (!options.ephemeral).then_some(state_dir.as_path());
-            let host = view::control_host(&state_dir);
+            let host = latchet_tun::joined::control_host(&state_dir);
             let member = Member::new(node.clone(), id, host.as_deref(), dir);
             Networks::new(vec![member], None)
         }

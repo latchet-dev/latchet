@@ -227,31 +227,32 @@ impl Networks {
         }
     }
 
+    /// The version of the map each network has now, or zero without one.
+    pub fn map_versions(&self) -> Vec<(NetworkId, u64)> {
+        let version = |member: &Member| {
+            let map = member.node.as_ref().and_then(Node::netmap);
+            map.map_or(0, |map| map.version)
+        };
+        let current = self.read();
+        let members = current.members.iter();
+        members.map(|member| (member.id, version(member))).collect()
+    }
+
     /// The node that serves a full name.
     pub fn node_of_name(&self, name: &str) -> Option<Node> {
         let view = self.view();
         view.node(view.ownership.network_of_name(name)?)
     }
 
-    /// The node that serves an address outside the local block. An address no
-    /// network owns can only leave through the exit node, so its network is
-    /// asked, and its own policy decides.
+    /// The node that serves an address outside the local block.
     pub fn node_of_address(&self, address: IpAddr) -> Option<Node> {
-        let view = self.view();
-        let index = match address {
-            IpAddr::V4(address) => view.ownership.network_of_ipv4(address),
-            IpAddr::V6(address) => view.ownership.network_of_ipv6(address),
-        };
-        view.node(index.unwrap_or(view.exit))
+        self.node_behind(address, None)
     }
 
-    /// The node behind an address of the device: `name` is the peer or the
-    /// mapped name the address stands for, if it stands for one.
+    /// The node of [View::behind].
     pub fn node_behind(&self, address: IpAddr, name: Option<&str>) -> Option<Node> {
-        match name {
-            Some(name) => self.node_of_name(name),
-            None => self.node_of_address(address),
-        }
+        let view = self.view();
+        view.node(view.behind(address, name)?)
     }
 
     /// Saves what each network has while the device is in several, so that no
@@ -367,7 +368,6 @@ impl View {
     }
 
     /// The view of a device in one network.
-    #[doc(hidden)]
     pub fn of(map: &Netmap) -> Self {
         Self::of_all(&[map])
     }
@@ -455,6 +455,21 @@ impl View {
     /// The node of a network, by its place in the join order.
     pub fn node(&self, network: usize) -> Option<Node> {
         self.entries.get(network)?.member.node.clone()
+    }
+
+    /// The network behind an address of the device: `name` is the peer or the
+    /// mapped name the address stands for, if it stands for one. An address no
+    /// network owns can only leave through the exit node, so its network is
+    /// asked, and its own policy decides.
+    pub fn behind(&self, address: IpAddr, name: Option<&str>) -> Option<usize> {
+        if let Some(name) = name {
+            return self.ownership.network_of_name(name);
+        }
+        let owner = match address {
+            IpAddr::V4(address) => self.ownership.network_of_ipv4(address),
+            IpAddr::V6(address) => self.ownership.network_of_ipv6(address),
+        };
+        Some(owner.unwrap_or(self.exit))
     }
 
     /// Who owns what.
