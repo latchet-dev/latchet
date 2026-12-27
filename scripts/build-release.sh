@@ -49,9 +49,9 @@ sign_sums() {
     ssh-keygen -Y verify -f "$signers" -I "$identity" -n latchet-release -s "$file.sig" < "$file" >/dev/null
 }
 
-BUILD_IMAGE="${BUILD_IMAGE:-latchet-release-build:debian11}"
+BUILD_IMAGE="${BUILD_IMAGE:-}"
 MIN_GLIBC=2.31
-BUILD_IMAGE_RISCV64="${BUILD_IMAGE_RISCV64:-latchet-rv-build:bookworm}"
+BUILD_IMAGE_RISCV64="${BUILD_IMAGE_RISCV64:-}"
 # The RISC-V binary is linked on Debian 12 (2.36) but references nothing newer than
 # glibc 2.34; stage_installer checks that, so the installer's floor stays true.
 MIN_GLIBC_RISCV64=2.34
@@ -71,10 +71,15 @@ BUILD_SUFFIX="${RELEASE_RUSTFLAGS:+-flags}"
 # Run a command in the target's pinned Linux build image with /work mounted.
 in_build_image() {
     local target="$1"; shift
-    local image="$BUILD_IMAGE" dockerfile="$ROOT/scripts/release-build.Dockerfile"
+    # The default tags carry the pinned compiler: an image made for an older one
+    # lacks the new compiler's targets and is only rebuilt when its tag is missing.
+    local toolchain
+    toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
+    local image="${BUILD_IMAGE:-latchet-release-build:debian11-$toolchain}"
+    local dockerfile="$ROOT/scripts/release-build.Dockerfile"
     local target_dir="/work/target/build-image$BUILD_SUFFIX"
     if [ "$target" = riscv64gc-unknown-linux-gnu ]; then
-        image="$BUILD_IMAGE_RISCV64"
+        image="${BUILD_IMAGE_RISCV64:-latchet-rv-build:bookworm-$toolchain}"
         dockerfile="$ROOT/scripts/release-build-riscv64.Dockerfile"
         # Debian 12 proc macros/build scripts cannot execute in Debian 11 later.
         target_dir="/work/target/build-image-riscv64$BUILD_SUFFIX"
@@ -100,7 +105,7 @@ in_build_image() {
     # The lab invokes this image once per manifest. Select the pinned
     # compiler directly so rustup does not fetch lint tools on every run.
     if [[ ${LAB_PARALLEL:-0} == 1 ]]; then
-        flags+=(-e "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")")
+        flags+=(-e "RUSTUP_TOOLCHAIN=$toolchain")
     fi
     commit="${LATCHET_BUILD_COMMIT:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || true)}"
     if [ -n "$commit" ]; then
