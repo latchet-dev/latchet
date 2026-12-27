@@ -2903,21 +2903,6 @@ impl Node {
         self.services()?.proxy_with(port, token).await
     }
 
-    /// Starts the no-credential proxy for a browser or proxy application on
-    /// this machine.
-    ///
-    /// `addr` must be a loopback address. The host decides which destinations
-    /// the proxy may reach and which documents its port serves; see
-    /// [crate::local_proxy]. Dropping the value stops the proxy.
-    #[cfg(feature = "daemon")]
-    pub async fn local_proxy(
-        &self,
-        addr: SocketAddr,
-        host: std::sync::Arc<dyn crate::local_proxy::LocalProxyHost>,
-    ) -> Result<crate::local_proxy::LocalProxy, ErrorObject> {
-        self.services()?.local_proxy(addr, host).await
-    }
-
     /// Maps the local source address of an exposed connection to its peer.
     ///
     /// The address is the one the local service saw as its peer when a

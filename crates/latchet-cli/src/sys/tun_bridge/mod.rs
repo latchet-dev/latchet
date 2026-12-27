@@ -336,8 +336,6 @@ pub struct TunSettings {
     pub dns: DnsSettings,
     /// The rewrite mode instead of the userspace stack, where available.
     pub system_stack: bool,
-    /// Control plane host name or address.
-    pub control_host: Option<String>,
     /// Whether this machine's traffic goes through an exit node; it can change
     /// while the bridge runs.
     pub exit: Arc<exit::ExitSwitch>,

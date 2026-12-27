@@ -20,14 +20,12 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use latchet_core::local_proxy::LocalProxy;
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::NetworkId;
 use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
-use crate::networks::{Member, Networks};
+use crate::networks::Networks;
 use crate::sys::local_dns::LocalDns;
 use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
@@ -155,7 +153,6 @@ impl AccessTask {
 
 /// Owns the bridge and the proxy.
 struct Runner {
-    node: Node,
     networks: Arc<Networks>,
     tun: Option<TunSettings>,
     shared: Arc<Access>,
@@ -177,7 +174,7 @@ struct Runner {
 /// Fails only when the configured local proxy cannot start; TUN mode that
 /// cannot start falls back to the local proxy instead.
 pub async fn start(
-    node: &Node,
+    networks: Arc<Networks>,
     tun: Option<TunSettings>,
     proxy_address: Option<SocketAddr>,
     state_dir: Option<std::path::PathBuf>,
@@ -195,16 +192,8 @@ pub async fn start(
         now.view.mode = String::from("none");
         now.state_dir = state_dir.clone();
     }
-    let control_host = tun
-        .as_ref()
-        .and_then(|settings| settings.control_host.as_deref());
-    let id = node
-        .network()
-        .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
-    let member = Member::new(node.clone(), id, control_host, state_dir.as_deref());
     let mut runner = Runner {
-        node: node.clone(),
-        networks: Networks::new(vec![member], None),
+        networks,
         tun,
         shared: Arc::clone(&shared),
         bus,
@@ -499,8 +488,7 @@ impl Runner {
         dns_on_bridge: Option<SocketAddrV4>,
     ) -> Result<(), ErrorObject> {
         let (proxy, dns, mut view) =
-            super::start_local_proxy(&self.node, &self.networks, address, dns_on_bridge.is_some())
-                .await?;
+            super::start_local_proxy(&self.networks, address, dns_on_bridge.is_some()).await?;
         let pac_url = view
             .endpoints
             .get("pac")

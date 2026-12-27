@@ -6,14 +6,13 @@
 //! That file exists only while there is a further network, so a machine in one
 //! network has the files it always had.
 //!
-//! When the first network is left, the next one takes its place at the next
-//! start: its files move into the state directory, after everything the old
-//! network was allowed there is gone.
+//! No other network ever takes over the files of the first one, also not after
+//! it was left: what they allow was given to that network.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use latchet_core::state::{self, StateLocation, NETWORK_FILES};
+use latchet_core::state::{self, NETWORK_FILES};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::naming::{NETWORKS_DIR, NETWORKS_FILE, STATE_FILE};
@@ -134,34 +133,31 @@ impl Joined {
 }
 
 fn is_dir_name(name: &str) -> bool {
-    name.parse::<usize>()
-        .is_ok_and(|number| dir_numbers().contains(&number) && name == number.to_string())
-}
-
-/// The first network has no directory of its own, so the names start at 2.
-fn dir_numbers() -> std::ops::RangeInclusive<usize> {
-    2..=MAX_NETWORKS
+    // The first network has no directory of its own, so the names start at 2.
+    name.parse::<u16>()
+        .is_ok_and(|number| number >= 2 && name == number.to_string())
 }
 
 impl Joined {
     /// Makes the directory for a network that is about to be joined, and says
     /// its name. It counts only once the list has it.
+    ///
+    /// A directory that exists is never used again, listed or not: a join that
+    /// was cut short can have left the key of a registered node in it.
     pub fn new_dir(&self, state_dir: &Path) -> Result<(String, PathBuf), ErrorObject> {
-        let name = dir_numbers()
-            .map(|number| number.to_string())
-            .find(|name| self.networks.iter().all(|network| network.dir != *name))
-            .filter(|_| self.networks.len() + 1 < MAX_NETWORKS)
-            .ok_or_else(|| {
-                ErrorObject::new(
-                    ErrorCode::ResourceLimit,
-                    format!("This device is already in {MAX_NETWORKS} networks."),
-                )
-                .with_hint("Leave one of them first.")
-            })?;
+        if self.networks.len() + 1 >= MAX_NETWORKS {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                format!("This device is already in {MAX_NETWORKS} networks."),
+            )
+            .with_hint("Leave one of them first."));
+        }
         let all = state_dir.join(NETWORKS_DIR);
+        let name = (2..u16::MAX)
+            .map(|number| number.to_string())
+            .find(|name| std::fs::symlink_metadata(all.join(name)).is_err())
+            .ok_or_else(|| ErrorObject::new(ErrorCode::ResourceLimit, "No directory is free."))?;
         let dir = all.join(&name);
-        // What an attempt that was cut short left there is no identity.
-        remove_dir(&dir)?;
         for dir in [&all, &dir] {
             latchet_core::sys::create_private_dir(dir)
                 .map_err(|error| io_error("create", dir, &error))?;
@@ -194,16 +190,29 @@ pub fn further_dirs(state_dir: &Path) -> Vec<PathBuf> {
     if !is_dir(&all) {
         return Vec::new();
     }
-    dir_numbers()
-        .map(|number| all.join(number.to_string()))
+    let Ok(entries) = std::fs::read_dir(&all) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_dir_name))
+        .map(|entry| entry.path())
         .filter(|dir| is_dir(dir))
-        .collect()
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 /// Removes the directory of a network that was left, with the files Latchet
 /// keeps there and nothing else.
 pub fn remove_dir(dir: &Path) -> Result<(), ErrorObject> {
-    for name in NETWORK_FILES.iter().rev() {
+    let own = [
+        state::NODE_CONFIG_FILE,
+        state::SDK_LOCK_FILE,
+        state::SDK_PID_FILE,
+    ];
+    // The identity first: the rest means nothing without it.
+    for name in NETWORK_FILES.iter().rev().chain(&own) {
         match std::fs::remove_file(dir.join(name)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(io_error("remove", &dir.join(name), &error));
@@ -217,50 +226,6 @@ pub fn remove_dir(dir: &Path) -> Result<(), ErrorObject> {
         let _ = std::fs::remove_dir(all);
     }
     Ok(())
-}
-
-/// Puts the next network in the place of a first one that was left.
-///
-/// Every step can be repeated, and the identity moves last, so a start that is
-/// cut short is finished by the next one.
-pub fn promote(state_dir: &Path) -> Result<(), ErrorObject> {
-    let mut list = Joined::load(state_dir)?;
-    let location = StateLocation::directory(state_dir.to_path_buf());
-    if let Some(first) = state::load(&location)? {
-        // The identity was moved, and the list was not written any more.
-        let before = list.networks.len();
-        list.networks
-            .retain(|network| first.network.id != network.id);
-        if list.networks.len() != before {
-            list.save(state_dir)?;
-        }
-        return Ok(());
-    }
-    let Some(next) = list.networks.first().cloned() else {
-        return Ok(());
-    };
-    state::forget_network_roles(&location)?;
-    let from = next.path(state_dir);
-    let half_moved = !from.join(state::NODE_KEY_FILE).exists();
-    for name in NETWORK_FILES {
-        let target = state_dir.join(name);
-        match std::fs::rename(from.join(name), &target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !half_moved {
-                    // A file only the old network had.
-                    let _ = std::fs::remove_file(&target);
-                }
-            }
-            Err(error) => return Err(io_error("move", &from.join(name), &error)),
-        }
-    }
-    list.networks.remove(0);
-    if list.exit == Some(next.id) {
-        list.exit = None;
-    }
-    list.save(state_dir)?;
-    remove_dir(&from)
 }
 
 fn io_error(action: &str, path: &Path, error: &io::Error) -> ErrorObject {
@@ -348,7 +313,7 @@ mod tests {
             (1, entry(&id, "../x")),
             (1, entry(&id, "02")),
             (1, entry(&id, "1")),
-            (1, entry(&id, "9")),
+            (1, entry(&id, "70000")),
             (1, two),
             (1, same),
             (2, entry(&id, "2")),
@@ -371,67 +336,10 @@ mod tests {
             list.new_dir(root.path()).unwrap_err().code,
             ErrorCode::ResourceLimit
         );
-        list.networks.remove(1);
+        let left = list.networks.remove(1);
+        assert_eq!(list.new_dir(root.path()).unwrap().0, "9");
+        std::fs::remove_dir_all(left.path(root.path())).unwrap();
         assert_eq!(list.new_dir(root.path()).unwrap().0, "3");
-    }
-
-    #[test]
-    fn the_next_network_takes_the_place_of_the_first() {
-        let root = TempDir::new();
-        let root = root.path();
-        let mut list = Joined::default();
-        let second = add(root, &mut list, network(2), "b");
-        let third = add(root, &mut list, network(3), "c");
-        list.exit = Some(network(2));
-        list.save(root).unwrap();
-        // What the first network left behind, and what the machine keeps.
-        write(root, latchet_proto::naming::PUBLISHED_FILE, "a");
-        write(root, state::LOCAL_NAMES_FILE, "names");
-        write(
-            root,
-            state::NODE_CONFIG_FILE,
-            r#"{"router":true,"tun":true,"gateway":true}"#,
-        );
-
-        promote(root).unwrap();
-        assert_eq!(read(root, STATE_FILE).as_deref(), Some("b"));
-        assert_eq!(read(root, state::NODE_KEY_FILE).as_deref(), Some("b"));
-        assert_eq!(read(root, latchet_proto::naming::PUBLISHED_FILE), None);
-        assert_eq!(
-            read(root, state::LOCAL_NAMES_FILE).as_deref(),
-            Some("names")
-        );
-        let kept = state::load_preferences(&StateLocation::directory(root)).unwrap();
-        assert!(kept.tun && !kept.router && !kept.gateway);
-        assert!(!second.exists() && third.exists());
-        let left = Joined::load(root).unwrap();
-        assert_eq!(left.networks.len(), 1);
-        assert_eq!((left.networks[0].id, left.exit), (network(3), None));
-    }
-
-    #[test]
-    fn a_move_that_was_cut_short_is_finished() {
-        let root = TempDir::new();
-        let root = root.path();
-        let mut list = Joined::default();
-        let second = add(root, &mut list, network(2), "b");
-        write(&second, latchet_proto::naming::PUBLISHED_FILE, "b");
-        for name in [state::NODE_KEY_FILE, latchet_proto::naming::PUBLISHED_FILE] {
-            std::fs::rename(second.join(name), root.join(name)).unwrap();
-        }
-        promote(root).unwrap();
-        for name in NETWORK_FILES {
-            let expected = [
-                state::NODE_KEY_FILE,
-                STATE_FILE,
-                latchet_proto::naming::PUBLISHED_FILE,
-            ]
-            .contains(&name)
-            .then_some("b");
-            assert_eq!(read(root, name).as_deref(), expected, "{name}");
-        }
-        assert!(!root.join(NETWORKS_FILE).exists());
-        assert!(!root.join(NETWORKS_DIR).exists());
     }
 
     #[test]

@@ -23,16 +23,18 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::NodeId;
 use latchet_proto::policy::Proto;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::node::Node;
+use crate::node::{Node, Target};
 use crate::own_ports::OwnPort;
 use crate::services::{
-    http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, Services,
-    PROXY_HEADER_LIMIT, SOCKS5_VERSION,
+    http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, ServiceHost,
+    Services, PROXY_HEADER_LIMIT, SOCKS5_VERSION,
 };
+use crate::session::SessionLayer;
 
 /// Most tunnels one local proxy carries at the same time.
 ///
@@ -58,7 +60,8 @@ pub struct Endpoint {
 pub enum Destination {
     /// Not part of a private network: connected directly.
     Public,
-    /// The network of the node the proxy was started on.
+    /// The network of the node the proxy was started on. A proxy started with
+    /// [serve] has no such node and refuses the connection.
     Private,
     /// The network of this node.
     Through(Node),
@@ -124,6 +127,44 @@ impl std::fmt::Debug for LocalProxy {
             .field("addr", &self.addr)
             .finish_non_exhaustive()
     }
+}
+
+/// Starts a local proxy that belongs to no node: every private destination
+/// names the node that serves it. See [Services::local_proxy].
+pub async fn serve(
+    addr: SocketAddr,
+    host: Arc<dyn LocalProxyHost>,
+) -> Result<LocalProxy, ErrorObject> {
+    Arc::new(Services::new(Arc::new(NoNode)))
+        .local_proxy(addr, host)
+        .await
+}
+
+/// Stands in for the node of a proxy started with [serve].
+#[derive(Debug)]
+struct NoNode;
+
+fn away() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The network of this destination is not connected.",
+    )
+}
+
+impl ServiceHost for NoNode {
+    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        Err(away())
+    }
+
+    fn resolve(&self, _: &Target) -> Result<NodeId, ErrorObject> {
+        Err(away())
+    }
+
+    fn publish(&self, _: Proto, _: u16) {}
+
+    fn withdraw(&self, _: Proto, _: u16) {}
+
+    fn report_service_health(&self, _: Proto, _: u16, _: bool) {}
 }
 
 /// The access rule of one listener, shared by every connection it accepts.

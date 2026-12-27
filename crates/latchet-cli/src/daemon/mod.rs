@@ -38,7 +38,7 @@ use latchet_core::services::{ExposeOptions, LocalTarget};
 use latchet_core::state::StateLocation;
 use latchet_proto::discovery::JoinCredential;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::NodeName;
+use latchet_proto::identity::{NetworkId, NodeName};
 use latchet_proto::naming;
 use latchet_proto::policy::Proto;
 
@@ -56,7 +56,7 @@ use crate::daemon::view::{
     ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
-use crate::networks::Networks;
+use crate::networks::{Member, Networks};
 use crate::sys::{socket, tun_bridge};
 
 /// Most connection events the daemon keeps for `latchet events`.
@@ -145,7 +145,6 @@ pub struct UpOptions {
 /// With the TUN bridge's own answerer already serving the address, the DNS is
 /// the bridge's: a private name resolves to its mapped address.
 async fn start_local_proxy(
-    node: &Node,
     networks: &Arc<Networks>,
     addr: std::net::SocketAddr,
     dns_shared_with_tun: bool,
@@ -157,12 +156,8 @@ async fn start_local_proxy(
     ),
     ErrorObject,
 > {
-    let proxy = node
-        .local_proxy(
-            addr,
-            local_proxy::DaemonLocalHost::new(Arc::clone(networks)),
-        )
-        .await?;
+    let host = local_proxy::DaemonLocalHost::new(Arc::clone(networks));
+    let proxy = latchet_core::local_proxy::serve(addr, host).await?;
     let addr = proxy.addr();
     let dns_listen = match addr {
         std::net::SocketAddr::V4(addr) => Some(addr),
@@ -743,12 +738,24 @@ async fn run_session(
             local_proxy: local_v4.filter(|_| dns_shared_with_tun),
         },
         system_stack: !options.tun_userspace,
-        control_host: view::control_host(&state_dir),
         exit: Arc::clone(&exit),
         state_dir: (!options.ephemeral).then(|| state_dir.clone()),
     });
+    let networks = {
+        let id = node
+            .network()
+            .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
+        let dir = (!options.ephemeral).then_some(state_dir.as_path());
+        let member = Member::new(
+            Some(node.clone()),
+            id,
+            view::control_host(&state_dir).as_deref(),
+            dir,
+        );
+        Networks::new(vec![member], None)
+    };
     let (access, access_task) = match access::start(
-        &node,
+        networks,
         tun_settings,
         local_addr,
         (!options.ephemeral).then(|| state_dir.clone()),

@@ -39,14 +39,19 @@ pub struct Member {
 
 impl Member {
     /// A network whose control plane is at `control_host` and whose files are
-    /// in `dir`.
-    pub fn new(node: Node, id: NetworkId, control_host: Option<&str>, dir: Option<&Path>) -> Self {
+    /// in `dir`. `node` is none until it is connected.
+    pub fn new(
+        node: Option<Node>,
+        id: NetworkId,
+        control_host: Option<&str>,
+        dir: Option<&Path>,
+    ) -> Self {
         let control_host = control_host.unwrap_or_default().to_owned();
         let saved = dir
             .and_then(|dir| claims::load(dir, id, &control_host))
             .map(Arc::new);
         Self {
-            node: Some(node),
+            node,
             id,
             control_host,
             dir: dir.map(Path::to_path_buf),
@@ -100,8 +105,8 @@ impl Networks {
         networks
     }
 
-    /// Adds a network the device joined. False when every other node is
-    /// closed already.
+    /// Adds a network the device joined, or the node of one that was away.
+    /// False when every other node is closed already.
     pub fn add(&self, member: Member) -> bool {
         let Some(sender) = self.changes.upgrade() else {
             return false;
@@ -123,7 +128,14 @@ impl Networks {
                 }
             });
         }
-        self.write().members.push(member);
+        {
+            let mut current = self.write();
+            // The node of a network that was away takes its place.
+            match current.members.iter_mut().find(|now| now.id == member.id) {
+                Some(now) => *now = member,
+                None => current.members.push(member),
+            }
+        }
         sender.send_modify(|count| *count = count.wrapping_add(1));
         true
     }
@@ -379,6 +391,20 @@ impl View {
             (Some(map), _) => Some(&map.network.suffix),
             (None, saved) => saved.as_deref().map(|saved| saved.suffix.as_str()),
         }
+    }
+
+    /// The host names of the control planes.
+    pub fn control_hosts(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.member.control_host.clone())
+            .filter(|host| !host.is_empty())
+            .collect()
+    }
+
+    /// The first network.
+    pub fn first(&self) -> Option<NetworkId> {
+        self.entries.first().map(|entry| entry.member.id)
     }
 
     /// The node of a network, by its place in the join order.

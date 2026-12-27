@@ -20,7 +20,7 @@ use crate::tun_check::{HostFacts, LocalRoute, Subnet};
 const MAX_LINES: usize = 4096;
 
 /// Reads interface subnets, main-table routes, default gateways, the system
-/// name servers and the addresses of the control plane host.
+/// name servers and the addresses of the control plane hosts.
 ///
 /// `own_adapter` is the address of the adapter this process runs, once it
 /// exists. Windows names the interface of a route by its address, so that is
@@ -31,7 +31,7 @@ const MAX_LINES: usize = 4096;
 /// An error means the host cannot be inspected here.
 pub fn gather(
     resolv_conf: &Path,
-    control_host: Option<&str>,
+    control_hosts: &[String],
     own_adapter: Option<Ipv4Addr>,
     probe: FakeIp<'_>,
 ) -> io::Result<HostFacts> {
@@ -64,8 +64,8 @@ pub fn gather(
     } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
-    if let Some(host) = control_host {
-        facts.control = resolve_ipv4(host);
+    for host in control_hosts {
+        facts.control.extend(resolve_ipv4(host));
     }
     facts.fake_ip = match probe {
         FakeIp::Probe => fake_ip_probe().flatten(),

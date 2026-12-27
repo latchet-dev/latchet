@@ -294,7 +294,6 @@ pub async fn start_system(
 ) -> Result<SystemBridge, StartFailure> {
     let TunSettings {
         dns: settings,
-        control_host,
         exit,
         state_dir,
         ..
@@ -308,7 +307,6 @@ pub async fn start_system(
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
-            control_host,
             dns,
             state_dir: state_dir.clone(),
         },
@@ -359,9 +357,8 @@ pub async fn start_system(
     // startup is queued rather than missed.
     let applied = networks.applied();
     let view = networks.refresh();
-    let first = view.maps().next().map(|(_, map)| map);
-    let overlay6_cidr = first.map(|map| {
-        let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
+    let overlay6_cidr = view.first().map(|id| {
+        let net6 = tun::overlay_v6_network(network_prefix(&id));
         format!("{net6}/48")
     });
     let ipv6 = tun::give_device_ipv6(

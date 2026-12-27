@@ -290,9 +290,13 @@ impl DaemonLocalHost {
 impl LocalProxyHost for DaemonLocalHost {
     fn destination(&self, host: &str) -> Destination {
         let view = self.networks.current();
-        private_network(&view, host)
-            .and_then(|network| view.node(network))
-            .map_or(Destination::Public, Destination::Through)
+        match private_network(&view, host) {
+            None => Destination::Public,
+            // Not public while its network is away: the name would leak.
+            Some(network) => view
+                .node(network)
+                .map_or(Destination::Private, Destination::Through),
+        }
     }
 
     fn endpoint(&self, path: &str, local: SocketAddr) -> Option<Endpoint> {

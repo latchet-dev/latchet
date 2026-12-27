@@ -48,8 +48,6 @@ pub struct GuardSpec {
     pub device: String,
     /// The resolver file the bridge manages.
     pub resolv_conf: PathBuf,
-    /// Control plane host name or address.
-    pub control_host: Option<String>,
     /// Whether the bridge connects its answerer to the system resolver.
     pub dns: bool,
     /// The state directory whose `node-config.json` keeps the chosen block and
@@ -242,7 +240,7 @@ impl TunGuard {
         given_up: &[Blocked],
     ) -> Result<Arc<Self>, StartError> {
         let fake_ip = Arc::new(host_net::FakeIpProbe::default());
-        let facts = read_facts(&spec, Arc::clone(&fake_ip)).await;
+        let facts = read_facts(&spec, view.control_hosts(), Arc::clone(&fake_ip)).await;
         let location = spec
             .state_dir
             .as_ref()
@@ -399,7 +397,7 @@ impl TunGuard {
         // could hold this thread up to the probe's wait.
         let Ok(mut facts) = host_net::gather(
             &self.spec.resolv_conf,
-            None,
+            &[],
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
@@ -476,6 +474,7 @@ impl TunGuard {
     /// an earlier one; a lookup that found nothing changes nothing.
     fn learn_control(&self, found: Vec<Ipv4Addr>) {
         if let Ok(mut known) = self.control.lock() {
+            let most = found.len().max(MAX_CONTROL);
             let mut next = found;
             next.extend(known.iter());
             let mut seen = Vec::new();
@@ -484,7 +483,7 @@ impl TunGuard {
                 seen.push(*address);
                 new
             });
-            next.truncate(MAX_CONTROL);
+            next.truncate(most);
             *known = next;
         }
     }
@@ -584,7 +583,7 @@ impl TunGuard {
         RoundInputs {
             device: self.device_name(),
             resolv_conf: self.spec.resolv_conf.clone(),
-            control_host: self.spec.control_host.clone(),
+            control_hosts: view.control_hosts(),
             block: self.block,
             probes: egress_probes(self.block, &active),
             ipv6: view.ipv6().collect(),
@@ -598,7 +597,8 @@ impl TunGuard {
     }
 }
 
-/// Most addresses of the control server kept in mind.
+/// Most addresses of the control servers kept in mind, unless one lookup found
+/// more.
 const MAX_CONTROL: usize = 8;
 
 /// How long a conflict or leak must persist before it counts: a route that is
@@ -610,7 +610,7 @@ const CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 struct RoundInputs {
     device: String,
     resolv_conf: PathBuf,
-    control_host: Option<String>,
+    control_hosts: Vec<String>,
     block: LocalBlock,
     probes: Vec<Ipv4Addr>,
     /// This device's address and its peers' in every network.
@@ -684,7 +684,7 @@ fn round(inputs: &RoundInputs) -> Round {
     }
     let facts = host_net::gather(
         &inputs.resolv_conf,
-        inputs.control_host.as_deref(),
+        &inputs.control_hosts,
         Some(own),
         host_net::FakeIp::Remembered(&inputs.fake_ip),
     )
@@ -745,13 +745,16 @@ where
     Some(second)
 }
 
-async fn read_facts(spec: &GuardSpec, fake_ip: Arc<host_net::FakeIpProbe>) -> Option<HostFacts> {
+async fn read_facts(
+    spec: &GuardSpec,
+    control_hosts: Vec<String>,
+    fake_ip: Arc<host_net::FakeIpProbe>,
+) -> Option<HostFacts> {
     let resolv = spec.resolv_conf.clone();
-    let control = spec.control_host.clone();
     tokio::task::spawn_blocking(move || {
         host_net::gather(
             &resolv,
-            control.as_deref(),
+            &control_hosts,
             None,
             host_net::FakeIp::Remembered(&fake_ip),
         )
@@ -837,7 +840,7 @@ fn kept_block(state_dir: &Path) -> Option<LocalBlock> {
 /// could be.
 pub fn preflight_report(
     node: &Node,
-    control_host: Option<&str>,
+    control_hosts: &[String],
     state_dir: &Path,
     _mapping: Vec<(String, latchet_proto::ip::Ipv4Cidr)>,
 ) -> TunChecks {
@@ -845,7 +848,7 @@ pub fn preflight_report(
     let device = "";
     let Ok(facts) = host_net::gather(
         std::path::Path::new("/etc/resolv.conf"),
-        control_host,
+        control_hosts,
         None,
         host_net::FakeIp::Probe,
     ) else {
@@ -902,7 +905,6 @@ mod tests {
             spec: GuardSpec {
                 device: String::from("latchet0"),
                 resolv_conf: PathBuf::from("/nonexistent"),
-                control_host: None,
                 dns: false,
                 state_dir: None,
             },

@@ -90,7 +90,6 @@ pub async fn start(
 ) -> Result<Bridge, StartFailure> {
     let TunSettings {
         dns,
-        control_host,
         exit,
         state_dir,
         ..
@@ -103,7 +102,6 @@ pub async fn start(
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
-            control_host,
             dns: dns.enabled,
             state_dir: state_dir.clone(),
         },
@@ -116,15 +114,12 @@ pub async fn start(
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
     options.state_dir = state_dir;
-    let mut overlay6_cidr = None;
     let applied = networks.applied();
     let view = networks.refresh();
-    if let Some((_, map)) = view.maps().next() {
-        {
-            let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
-            overlay6_cidr = Some(format!("{net6}/48"));
-        }
-    }
+    let overlay6_cidr = view.first().map(|id| {
+        let net6 = tun::overlay_v6_network(network_prefix(&id));
+        format!("{net6}/48")
+    });
     let hosts_file = options.hosts_path.display().to_string();
     let network = Arc::new(NodePeerNetwork {
         networks: Arc::clone(&networks),
