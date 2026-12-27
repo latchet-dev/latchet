@@ -289,8 +289,9 @@ impl DaemonLocalHost {
 
 impl LocalProxyHost for DaemonLocalHost {
     fn destination(&self, host: &str) -> Destination {
-        private_network(&self.networks.current(), host)
-            .and_then(|network| self.networks.node(network))
+        let view = self.networks.current();
+        private_network(&view, host)
+            .and_then(|network| view.node(network))
             .map_or(Destination::Public, Destination::Through)
     }
 

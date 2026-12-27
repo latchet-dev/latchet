@@ -374,7 +374,7 @@ impl NodePeerNetwork {
     }
 
     /// The node that serves an address of the device.
-    fn node_at(&self, address: IpAddr, mapped: Option<&str>) -> Option<&Node> {
+    fn node_at(&self, address: IpAddr, mapped: Option<&str>) -> Option<Node> {
         let names = self.names().map(Arc::as_ref);
         super::system::node_at(&self.networks, names, address, mapped)
     }
@@ -414,7 +414,7 @@ impl NodePeerNetwork {
 impl PeerNetwork for NodePeerNetwork {
     fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
         let name = self.block_name(peer);
-        let node = self.node_at(peer, None).cloned();
+        let node = self.node_at(peer, None);
         Box::pin(async move {
             let name = name?;
             let node = node.ok_or_else(no_network)?;
@@ -432,7 +432,7 @@ impl PeerNetwork for NodePeerNetwork {
 
     fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
         let name = self.block_name(peer);
-        let node = self.node_at(peer, None).cloned();
+        let node = self.node_at(peer, None);
         Box::pin(async move {
             let name = name?;
             let node = node.ok_or_else(no_network)?;
@@ -449,11 +449,11 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn peer_route(&self, address: IpAddr) -> Option<latchet_tun::PeerRoute> {
-        peer_route_for(self.node_at(address, None)?, self.names()?, address)
+        peer_route_for(&self.node_at(address, None)?, self.names()?, address)
     }
 
     fn ping(&self, peer: IpAddr) -> Option<PeerFuture<()>> {
-        ping_for(self.node_at(peer, None)?, self.names()?, peer)
+        ping_for(&self.node_at(peer, None)?, self.names()?, peer)
     }
 
     fn ping_routed(
@@ -482,12 +482,12 @@ impl PeerNetwork for NodePeerNetwork {
         host: Option<&str>,
     ) -> Option<latchet_tun::RoutedIcmpPath> {
         let node = self.node_at(IpAddr::V4(destination), host)?;
-        super::system::routed_icmp_path_for(node, self.names()?, destination, host)
+        super::system::routed_icmp_path_for(&node, self.names()?, destination, host)
     }
 
     fn ping_exit(&self, destination: Ipv4Addr, host: Option<&str>) -> Option<PeerFuture<()>> {
         let node = self.node_at(IpAddr::V4(destination), host)?;
-        super::system::ping_exit_for(node, self.block, destination, host)
+        super::system::ping_exit_for(&node, self.block, destination, host)
     }
 
     fn probe_routed(
@@ -500,7 +500,7 @@ impl PeerNetwork for NodePeerNetwork {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
         super::system::probe_routed_for(
-            self.node_at(IpAddr::V4(destination), host)?,
+            &self.node_at(IpAddr::V4(destination), host)?,
             self.block,
             destination,
             host,
@@ -542,7 +542,7 @@ impl PeerNetwork for NodePeerNetwork {
         host: &str,
         port: u16,
     ) -> PeerFuture<Box<dyn PeerStream>> {
-        let node = self.networks.node_of_name(host).cloned();
+        let node = self.networks.node_of_name(host);
         let host = host.to_owned();
         Box::pin(async move {
             let node = node.ok_or_else(no_network)?;
@@ -555,7 +555,7 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp_host(&self, router: NodeId, host: &str, port: u16) -> PeerFuture<UdpPipes> {
-        let node = self.networks.node_of_name(host).cloned();
+        let node = self.networks.node_of_name(host);
         let host = host.to_owned();
         Box::pin(async move {
             let node = node.ok_or_else(no_network)?;

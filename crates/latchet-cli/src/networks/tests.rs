@@ -1,0 +1,77 @@
+use super::*;
+
+/// A network without a node: away until it is given a map.
+struct Fixture {
+    member: Member,
+    map: Netmap,
+}
+
+fn fixture(byte: u8, suffix: &str, dir: Option<&Path>) -> Fixture {
+    let mut map = latchet_tun::dns::block_fixture().2;
+    map.network.id = NetworkId::from_bytes([byte; 16]);
+    map.network.suffix = suffix.to_owned();
+    let member = Member {
+        node: None,
+        id: map.network.id,
+        control_host: String::new(),
+        dir: dir.map(Path::to_path_buf),
+        saved: dir
+            .and_then(|dir| claims::load(dir, map.network.id, ""))
+            .map(Arc::new),
+    };
+    Fixture { member, map }
+}
+
+fn view(networks: &[(&Fixture, bool)], exit: Option<NetworkId>) -> View {
+    let entries = networks
+        .iter()
+        .map(|(network, reached)| Entry {
+            member: network.member.clone(),
+            held_suffix: false,
+            map: reached.then(|| Arc::new(network.map.clone())),
+        })
+        .collect();
+    View::new(entries, exit)
+}
+
+#[test]
+fn a_network_that_is_away_keeps_its_names() {
+    let dir = std::env::temp_dir().join(format!("latchet-claims-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = "db.home.example";
+    let first = fixture(1, "home.example", Some(&dir));
+    let second = fixture(2, "home.example", None);
+
+    // Nothing is known about the first one yet.
+    let unknown = view(&[(&first, false), (&second, true)], None);
+    assert_eq!(unknown.ownership().network_of_name(name), Some(1));
+
+    let both = view(&[(&first, true), (&second, true)], None);
+    assert_eq!(both.ownership().network_of_name(name), Some(0));
+    let had = Claims {
+        held_suffix: true,
+        ..both.entries[0].claims()
+    };
+    claims::save(&dir, first.member.id, &had).unwrap();
+
+    let first = fixture(1, "home.example", Some(&dir));
+    assert_eq!(first.member.saved.as_deref(), Some(&had));
+    let away = view(&[(&first, false), (&second, true)], None);
+    assert_eq!(away.ownership().network_of_name(name), Some(0));
+    assert_eq!(away.held_suffix(first.member.id), Some("home.example"));
+
+    // The file of another network says nothing about this one.
+    assert_eq!(claims::load(&dir, second.member.id, ""), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_the_chosen_network_carries_the_other_traffic() {
+    let (first, second) = (fixture(1, "a.example", None), fixture(2, "b.example", None));
+    let networks = [(&first, true), (&second, true)];
+    assert_eq!(view(&networks, None).exit, 0);
+    assert_eq!(view(&networks, Some(second.member.id)).exit, 1);
+    // One that was left hands its place to no other.
+    let gone = view(&networks, Some(NetworkId::from_bytes([9; 16])));
+    assert!(gone.node(gone.exit).is_none() && !gone.exit_offered());
+}

@@ -22,11 +22,12 @@ use tracing::{info, warn};
 use latchet_core::local_proxy::LocalProxy;
 use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::NetworkId;
 use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
-use crate::networks::Networks;
+use crate::networks::{Member, Networks};
 use crate::sys::local_dns::LocalDns;
 use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
@@ -197,9 +198,13 @@ pub async fn start(
     let control_host = tun
         .as_ref()
         .and_then(|settings| settings.control_host.as_deref());
+    let id = node
+        .network()
+        .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
+    let member = Member::new(node.clone(), id, control_host, state_dir.as_deref());
     let mut runner = Runner {
         node: node.clone(),
-        networks: Networks::single(node.clone(), control_host),
+        networks: Networks::new(vec![member], None),
         tun,
         shared: Arc::clone(&shared),
         bus,

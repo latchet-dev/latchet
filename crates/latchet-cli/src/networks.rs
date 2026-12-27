@@ -7,105 +7,194 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use latchet_core::node::{Node, NodeEvent};
+use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteOut;
 use latchet_tun::ownership::Claims;
 use latchet_tun::Ownership;
 
+mod claims;
+
 /// One network this device is in.
-struct Member {
-    node: Node,
+#[derive(Clone)]
+pub struct Member {
+    /// Its node, or none in a test.
+    node: Option<Node>,
+    id: NetworkId,
     control_host: String,
+    /// The state directory of the network, or none when nothing is saved.
+    dir: Option<PathBuf>,
+    /// What it had when it last sent a map, until it sends one.
+    saved: Option<Arc<Claims>>,
+}
+
+impl Member {
+    /// A network whose control plane is at `control_host` and whose files are
+    /// in `dir`.
+    pub fn new(node: Node, id: NetworkId, control_host: Option<&str>, dir: Option<&Path>) -> Self {
+        let control_host = control_host.unwrap_or_default().to_owned();
+        let saved = dir
+            .and_then(|dir| claims::load(dir, id, &control_host))
+            .map(Arc::new);
+        Self {
+            node: Some(node),
+            id,
+            control_host,
+            dir: dir.map(Path::to_path_buf),
+            saved,
+        }
+    }
 }
 
 /// The networks, in the order the device joined them.
 pub struct Networks {
-    members: Vec<Member>,
-    view: RwLock<Arc<View>>,
+    current: RwLock<Current>,
     /// The count of applied maps the view was made at.
     seen: AtomicU64,
-    /// Counts the maps applied; closed once no node is left to apply one.
+    /// Counts the maps applied and the networks joined and left.
     applied: watch::Receiver<u64>,
-    _watchers: Mutex<JoinSet<()>>,
+    /// Held by the watchers, so `applied` closes with the last node.
+    changes: Weak<watch::Sender<u64>>,
+    watchers: Mutex<JoinSet<()>>,
+}
+
+#[derive(Default)]
+struct Current {
+    members: Vec<Member>,
+    /// The network whose exit nodes may carry this machine's traffic.
+    exit: Option<NetworkId>,
+    view: Arc<View>,
 }
 
 impl Networks {
-    /// The device in one network, whose control plane is at `control_host`.
-    pub fn single(node: Node, control_host: Option<&str>) -> Arc<Self> {
+    /// The networks the device is in. `exit` names the one whose exit nodes
+    /// may carry the machine's traffic when it is not the first.
+    pub fn new(members: Vec<Member>, exit: Option<NetworkId>) -> Arc<Self> {
         let (sender, applied) = watch::channel(0u64);
-        let mut watchers = JoinSet::new();
-        // Subscribed before the first map is read, so none is missed.
-        let mut events = node.events();
-        watchers.spawn(async move {
-            while let Some(event) = events.recv().await {
-                if matches!(event, NodeEvent::NetmapApplied { .. }) {
-                    sender.send_modify(|count| *count = count.wrapping_add(1));
-                }
-            }
-        });
+        let sender = Arc::new(sender);
         let networks = Self {
-            members: vec![Member {
-                node,
-                control_host: control_host.unwrap_or_default().to_owned(),
-            }],
-            view: RwLock::default(),
+            current: RwLock::new(Current {
+                exit,
+                ..Current::default()
+            }),
             seen: AtomicU64::new(0),
             applied,
-            _watchers: Mutex::new(watchers),
+            changes: Arc::downgrade(&sender),
+            watchers: Mutex::default(),
         };
+        for member in members {
+            networks.add(member);
+        }
         networks.refresh();
-        Arc::new(networks)
+        let networks = Arc::new(networks);
+        tokio::spawn(keep_claims(Arc::downgrade(&networks), networks.applied()));
+        networks
     }
 
-    /// Changes whenever a node applied a map; an error means that every node
-    /// is closed.
+    /// Adds a network the device joined. False when every other node is
+    /// closed already.
+    pub fn add(&self, member: Member) -> bool {
+        let Some(sender) = self.changes.upgrade() else {
+            return false;
+        };
+        if let Some(node) = &member.node {
+            // Subscribed before the first map is read, so none is missed.
+            let mut events = node.events();
+            let sender = Arc::clone(&sender);
+            let mut watchers = self
+                .watchers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while watchers.try_join_next().is_some() {}
+            watchers.spawn(async move {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, NodeEvent::NetmapApplied { .. }) {
+                        sender.send_modify(|count| *count = count.wrapping_add(1));
+                    }
+                }
+            });
+        }
+        self.write().members.push(member);
+        sender.send_modify(|count| *count = count.wrapping_add(1));
+        true
+    }
+
+    /// Takes out a network the device left.
+    pub fn remove(&self, id: NetworkId) {
+        self.write().members.retain(|member| member.id != id);
+        self.changed();
+    }
+
+    /// Names the network whose exit nodes may carry this machine's traffic.
+    pub fn set_exit(&self, exit: Option<NetworkId>) {
+        self.write().exit = exit;
+        self.changed();
+    }
+
+    fn changed(&self) {
+        if let Some(sender) = self.changes.upgrade() {
+            sender.send_modify(|count| *count = count.wrapping_add(1));
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Current> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Current> {
+        self.current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Changes whenever a node applied a map or the networks changed; an error
+    /// means that every node is closed.
     pub fn applied(&self) -> watch::Receiver<u64> {
         self.applied.clone()
     }
 
     /// Reads the current maps and decides again who owns what.
     pub fn refresh(&self) -> Arc<View> {
-        let mut current = self
-            .view
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self.write();
         self.seen.store(*self.applied.borrow(), Ordering::Release);
-        let next = Arc::new(View::new(
-            self.members
-                .iter()
-                .enumerate()
-                .map(|(index, member)| {
-                    let map = member.node.netmap();
-                    let suffix = map.as_deref().map(|map| map.network.suffix.as_str());
-                    Entry {
-                        control_host: member.control_host.clone(),
-                        held_suffix: current.ownership.holds_suffix(index)
-                            && current.suffix(index) == suffix,
-                        map,
-                    }
-                })
-                .collect(),
-        ));
-        *current = Arc::clone(&next);
+        let entries = current
+            .members
+            .iter()
+            .map(|member| {
+                let map = member.node.as_ref().and_then(Node::netmap);
+                let before = current.view.held_suffix(member.id).or_else(|| {
+                    let saved = member.saved.as_deref()?;
+                    saved.held_suffix.then_some(saved.suffix.as_str())
+                });
+                let held_suffix = map
+                    .as_deref()
+                    .is_some_and(|map| before == Some(&map.network.suffix));
+                Entry {
+                    member: member.clone(),
+                    held_suffix,
+                    map,
+                }
+            })
+            .collect();
+        let next = Arc::new(View::new(entries, current.exit));
+        current.view = Arc::clone(&next);
         next
     }
 
     /// What the last [refresh](Self::refresh) found.
     pub fn view(&self) -> Arc<View> {
-        Arc::clone(
-            &self
-                .view
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.read().view)
     }
 
     /// The view of the maps in force now, for a caller that follows no
@@ -118,50 +207,100 @@ impl Networks {
         }
     }
 
-    /// The node of a network, by its place in the join order.
-    pub fn node(&self, network: usize) -> Option<Node> {
-        self.members.get(network).map(|member| member.node.clone())
-    }
-
     /// The node that serves a full name.
-    pub fn node_of_name(&self, name: &str) -> Option<&Node> {
-        let index = self.view().ownership.network_of_name(name)?;
-        self.members.get(index).map(|member| &member.node)
+    pub fn node_of_name(&self, name: &str) -> Option<Node> {
+        let view = self.view();
+        view.node(view.ownership.network_of_name(name)?)
     }
 
     /// The node that serves an address outside the local block. An address no
     /// network owns can only leave through the exit node, so its network is
     /// asked, and its own policy decides.
-    pub fn node_of_address(&self, address: IpAddr) -> Option<&Node> {
+    pub fn node_of_address(&self, address: IpAddr) -> Option<Node> {
         let view = self.view();
         let index = match address {
             IpAddr::V4(address) => view.ownership.network_of_ipv4(address),
             IpAddr::V6(address) => view.ownership.network_of_ipv6(address),
         };
-        self.members
-            .get(index.unwrap_or(EXIT))
-            .map(|member| &member.node)
+        view.node(index.unwrap_or(view.exit))
     }
 
     /// The node behind an address of the device: `name` is the peer or the
     /// mapped name the address stands for, if it stands for one.
-    pub fn node_behind(&self, address: IpAddr, name: Option<&str>) -> Option<&Node> {
+    pub fn node_behind(&self, address: IpAddr, name: Option<&str>) -> Option<Node> {
         match name {
             Some(name) => self.node_of_name(name),
             None => self.node_of_address(address),
         }
     }
+
+    /// Saves what each network has while the device is in several, so that no
+    /// other network takes it while one is away.
+    fn save_claims(&self) {
+        let view = self.current();
+        if view.entries.len() < 2 {
+            return;
+        }
+        for (index, entry) in view.entries.iter().enumerate() {
+            let (Some(dir), Some(_)) = (&entry.member.dir, &entry.map) else {
+                continue;
+            };
+            let claims = Claims {
+                held_suffix: view.ownership.holds_suffix(index),
+                ..entry.claims()
+            };
+            if entry.member.saved.as_deref() == Some(&claims) {
+                continue;
+            }
+            if let Err(error) = claims::save(dir, entry.member.id, &claims) {
+                tracing::warn!(%error, "what a network has on this device could not be saved");
+                continue;
+            }
+            let mut current = self.write();
+            if let Some(member) = current
+                .members
+                .iter_mut()
+                .find(|member| member.id == entry.member.id)
+            {
+                member.saved = Some(Arc::new(claims));
+            }
+        }
+    }
 }
 
-/// The network whose exit nodes may carry this machine's traffic.
-const EXIT: usize = 0;
+/// Saves the claims after every change, one change at a time.
+async fn keep_claims(networks: Weak<Networks>, mut applied: watch::Receiver<u64>) {
+    loop {
+        applied.mark_unchanged();
+        let Some(networks) = networks.upgrade() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || networks.save_claims()).await;
+        if applied.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 /// One network in a [View].
 struct Entry {
-    control_host: String,
+    member: Member,
     held_suffix: bool,
     /// None until the node has its first map.
     map: Option<Arc<Netmap>>,
+}
+
+impl Entry {
+    fn claims(&self) -> Claims {
+        match (&self.map, &self.member.saved) {
+            (Some(map), _) => Claims::from_map(map, &self.member.control_host, self.held_suffix),
+            (None, Some(saved)) => Claims::clone(saved),
+            (None, None) => Claims {
+                control_host: self.member.control_host.clone(),
+                ..Claims::default()
+            },
+        }
+    }
 }
 
 /// One route target of a network that is in force on this device.
@@ -177,22 +316,25 @@ pub struct Target {
 #[derive(Default)]
 pub struct View {
     entries: Vec<Entry>,
+    /// The place of the network whose exit nodes may carry this machine's
+    /// traffic.
+    exit: usize,
     ownership: Ownership,
 }
 
 impl View {
-    fn new(entries: Vec<Entry>) -> Self {
-        let claims: Vec<Claims> = entries
-            .iter()
-            .map(|entry| match &entry.map {
-                Some(map) => Claims::from_map(map, &entry.control_host, entry.held_suffix),
-                None => Claims {
-                    control_host: entry.control_host.clone(),
-                    ..Claims::default()
-                },
-            })
-            .collect();
+    fn new(entries: Vec<Entry>, exit: Option<NetworkId>) -> Self {
+        let claims: Vec<Claims> = entries.iter().map(Entry::claims).collect();
         Self {
+            // A network that is not there any more offers no exit, so the
+            // traffic is not handed to another one.
+            exit: match exit {
+                Some(id) => entries
+                    .iter()
+                    .position(|entry| entry.member.id == id)
+                    .unwrap_or(usize::MAX),
+                None => 0,
+            },
             entries,
             ownership: Ownership::resolve(&claims),
         }
@@ -210,17 +352,38 @@ impl View {
         Self::new(
             maps.iter()
                 .map(|map| Entry {
-                    control_host: String::new(),
+                    member: Member {
+                        node: None,
+                        id: map.network.id,
+                        control_host: String::new(),
+                        dir: None,
+                        saved: None,
+                    },
                     held_suffix: false,
                     map: Some(Arc::new((*map).clone())),
                 })
                 .collect(),
+            None,
         )
     }
 
-    fn suffix(&self, index: usize) -> Option<&str> {
-        let map = self.entries.get(index)?.map.as_ref()?;
-        Some(&map.network.suffix)
+    /// The suffix a network holds, or none when it holds none.
+    fn held_suffix(&self, id: NetworkId) -> Option<&str> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.member.id == id)
+            .filter(|index| self.ownership.holds_suffix(*index))?;
+        let entry = &self.entries[index];
+        match (&entry.map, &entry.member.saved) {
+            (Some(map), _) => Some(&map.network.suffix),
+            (None, saved) => saved.as_deref().map(|saved| saved.suffix.as_str()),
+        }
+    }
+
+    /// The node of a network, by its place in the join order.
+    pub fn node(&self, network: usize) -> Option<Node> {
+        self.entries.get(network)?.member.node.clone()
     }
 
     /// Who owns what.
@@ -338,6 +501,9 @@ impl View {
     /// True when a route of the exit network offers to carry everything.
     pub fn exit_offered(&self) -> bool {
         self.maps()
-            .any(|(index, map)| index == EXIT && crate::sys::tun_bridge::exit::offered(map))
+            .any(|(index, map)| index == self.exit && crate::sys::tun_bridge::exit::offered(map))
     }
 }
+
+#[cfg(test)]
+mod tests;

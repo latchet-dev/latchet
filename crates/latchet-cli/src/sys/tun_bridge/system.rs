@@ -732,7 +732,7 @@ impl NodeRewriteHost {
     }
 
     /// The node that serves an address of the device, see [node_at].
-    fn node_at(&self, address: IpAddr, mapped: Option<&str>) -> Option<&Node> {
+    fn node_at(&self, address: IpAddr, mapped: Option<&str>) -> Option<Node> {
         node_at(&self.networks, Some(&self.names), address, mapped)
     }
 
@@ -744,19 +744,18 @@ impl NodeRewriteHost {
                 self.networks.node_of_name(name)
             }
         }
-        .cloned()
         .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))
     }
 }
 
 /// The node that serves an address of the device: that of the mapped name or
 /// of the pinned peer it stands for, or else that of the route it is in.
-pub(super) fn node_at<'a>(
-    networks: &'a Networks,
+pub(super) fn node_at(
+    networks: &Networks,
     names: Option<&LocalNames>,
     address: IpAddr,
     mapped: Option<&str>,
-) -> Option<&'a Node> {
+) -> Option<Node> {
     let pinned = match (mapped, names, address) {
         (None, Some(names), IpAddr::V4(address)) => names.name_of(address),
         _ => None,
@@ -951,11 +950,11 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn peer_route(&self, address: IpAddr) -> Option<latchet_tun::PeerRoute> {
-        peer_route_for(self.node_at(address, None)?, &self.names, address)
+        peer_route_for(&self.node_at(address, None)?, &self.names, address)
     }
 
     fn ping(&self, address: IpAddr) -> Option<PeerFuture<()>> {
-        ping_for(self.node_at(address, None)?, &self.names, address)
+        ping_for(&self.node_at(address, None)?, &self.names, address)
     }
 
     fn ping_routed(
@@ -968,7 +967,7 @@ impl RewriteHost for NodeRewriteHost {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
         let (router, target_text) = pick_icmp_router(
-            node,
+            &node,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
@@ -986,13 +985,13 @@ impl RewriteHost for NodeRewriteHost {
     fn routed_icmp_path(&self, destination: Ipv4Addr) -> Option<latchet_tun::RoutedIcmpPath> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
-        routed_icmp_path_for(node, &self.names, destination, mapped_name.as_deref())
+        routed_icmp_path_for(&node, &self.names, destination, mapped_name.as_deref())
     }
 
     fn ping_exit(&self, destination: Ipv4Addr) -> Option<PeerFuture<()>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         ping_exit_for(
-            self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
@@ -1009,7 +1008,7 @@ impl RewriteHost for NodeRewriteHost {
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         probe_routed_for(
-            self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),

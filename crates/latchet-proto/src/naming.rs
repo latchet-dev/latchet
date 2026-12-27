@@ -191,9 +191,6 @@ pub const NETWORKS_DIR: &str = "networks";
 /// machine, so that no other network takes them while it is away. Written only
 /// on a machine in several networks.
 pub const CLAIMS_FILE: &str = "claims.json";
-/// File that keeps which network each name in [`LOCAL_NAMES_FILE`] belongs to,
-/// written only on a machine in several networks.
-pub const LOCAL_NAMES_OWNERS_FILE: &str = "local-names-owners.txt";
 /// Server policy file name.
 pub const POLICY_FILE: &str = "policy.json";
 /// Server admin socket file name.
