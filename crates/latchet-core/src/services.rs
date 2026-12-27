@@ -1660,17 +1660,26 @@ async fn open_remote(
     access: &ProxyAccess,
     target: &ProxyTarget,
 ) -> Result<Box<dyn TunnelStream>, ErrorObject> {
-    match access {
-        ProxyAccess::Local(local) if !local.is_private(&target.host) => {
-            connect_direct(&target.host, target.port, |address| {
-                local.is_own_listener(address)
-            })
-            .await
-        }
-        _ => Ok(Box::new(
-            connect_target(services, &target.host, target.port).await?,
-        )),
-    }
+    let through;
+    let services = match access {
+        ProxyAccess::Token(_) => services,
+        ProxyAccess::Local(local) => match local.destination(&target.host) {
+            crate::local_proxy::Destination::Public => {
+                return connect_direct(&target.host, target.port, |address| {
+                    local.is_own_listener(address)
+                })
+                .await;
+            }
+            crate::local_proxy::Destination::Private => services,
+            crate::local_proxy::Destination::Through(node) => {
+                through = node.services()?;
+                &through
+            }
+        },
+    };
+    Ok(Box::new(
+        connect_target(services, &target.host, target.port).await?,
+    ))
 }
 
 /// Opens the far end for a token-protected proxy target.

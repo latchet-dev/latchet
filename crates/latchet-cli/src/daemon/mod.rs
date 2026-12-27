@@ -56,6 +56,7 @@ use crate::daemon::view::{
     ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
+use crate::networks::Networks;
 use crate::sys::{socket, tun_bridge};
 
 /// Most connection events the daemon keeps for `latchet events`.
@@ -145,6 +146,7 @@ pub struct UpOptions {
 /// the bridge's: a private name resolves to its mapped address.
 async fn start_local_proxy(
     node: &Node,
+    networks: &Arc<Networks>,
     addr: std::net::SocketAddr,
     dns_shared_with_tun: bool,
 ) -> Result<
@@ -156,7 +158,10 @@ async fn start_local_proxy(
     ErrorObject,
 > {
     let proxy = node
-        .local_proxy(addr, local_proxy::DaemonLocalHost::new(node.clone()))
+        .local_proxy(
+            addr,
+            local_proxy::DaemonLocalHost::new(Arc::clone(networks)),
+        )
         .await?;
     let addr = proxy.addr();
     let dns_listen = match addr {
@@ -173,7 +178,7 @@ async fn start_local_proxy(
                 placeholder: None,
             });
         } else {
-            dns = crate::sys::local_dns::start(node.clone(), listen).await?;
+            dns = crate::sys::local_dns::start(Arc::clone(networks), listen).await?;
             if dns.is_some() {
                 dns_view = Some(LocalDnsView {
                     address: listen.to_string(),

@@ -7,11 +7,13 @@
 //! the answerer of the TUN mode so both agree on which names exist.
 
 use std::net::SocketAddrV4;
+use std::sync::Arc;
 
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_tun::dns::{Records, Responder};
 use tokio::task::JoinHandle;
+
+use crate::networks::{Networks, View};
 
 /// A running answerer. Dropping it stops it.
 pub struct LocalDns {
@@ -25,7 +27,10 @@ impl Drop for LocalDns {
 }
 
 /// Starts the answerer on `listen`.
-pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>, ErrorObject> {
+pub async fn start(
+    networks: Arc<Networks>,
+    listen: SocketAddrV4,
+) -> Result<Option<LocalDns>, ErrorObject> {
     let socket = tokio::net::UdpSocket::bind(listen).await.map_err(|error| {
         ErrorObject::new(
             ErrorCode::IoError,
@@ -37,7 +42,7 @@ pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>,
     })?;
     let responder = Responder::placeholder(latchet_proto::naming::LOCAL_PROXY_PLACEHOLDER_ADDR);
     Ok(Some(LocalDns {
-        task: tokio::spawn(serve(node, socket, responder)),
+        task: tokio::spawn(serve(networks, socket, responder)),
     }))
 }
 
@@ -79,22 +84,29 @@ fn passing(error: &std::io::Error) -> bool {
     ) || (cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE))
 }
 
-/// Answers datagrams, following the network map of the node.
+/// Answers datagrams, following the network maps.
 ///
 /// The input is bounded by the answerer itself: a message larger than the
 /// classic DNS limit is dropped, and an answer is never larger than that.
-async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Responder) {
+async fn serve(networks: Arc<Networks>, socket: tokio::net::UdpSocket, mut responder: Responder) {
     let mut buffer = vec![0u8; RECEIVE_BUFFER];
-    let mut version = 0u64;
+    let mut answered: Option<Arc<View>> = None;
     loop {
         let Some((length, source)) = receive(&socket, &mut buffer).await else {
             return;
         };
-        if let Some(map) = node.netmap() {
-            if map.version != version {
-                version = map.version;
-                responder.set_records(Records::from_netmap_names(&map));
-            }
+        let view = networks.current();
+        if !answered
+            .as_ref()
+            .is_some_and(|answered| Arc::ptr_eq(answered, &view))
+        {
+            responder.set_records(Records::join(
+                view.maps()
+                    .map(|(network, map)| (network, Records::from_netmap_names(map)))
+                    .collect(),
+                view.ownership(),
+            ));
+            answered = Some(view);
         }
         if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {
             let _ = socket.send_to(&reply, source).await;

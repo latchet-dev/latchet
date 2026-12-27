@@ -420,16 +420,17 @@ impl Runner {
         );
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
-            let started = match crate::sys::local_dns::start(self.node.clone(), listen).await {
-                Ok(dns) => {
-                    self.proxy_dns = dns;
-                    self.proxy_dns.is_some()
-                }
-                Err(error) => {
-                    warn!(error = %error.message, "the local proxy's DNS could not be started");
-                    false
-                }
-            };
+            let started =
+                match crate::sys::local_dns::start(Arc::clone(&self.networks), listen).await {
+                    Ok(dns) => {
+                        self.proxy_dns = dns;
+                        self.proxy_dns.is_some()
+                    }
+                    Err(error) => {
+                        warn!(error = %error.message, "the local proxy's DNS could not be started");
+                        false
+                    }
+                };
             self.shared.now().local_proxy.dns = dns_after_bridge(listen, started);
         }
         if self.proxy.is_none() {
@@ -493,7 +494,8 @@ impl Runner {
         dns_on_bridge: Option<SocketAddrV4>,
     ) -> Result<(), ErrorObject> {
         let (proxy, dns, mut view) =
-            super::start_local_proxy(&self.node, address, dns_on_bridge.is_some()).await?;
+            super::start_local_proxy(&self.node, &self.networks, address, dns_on_bridge.is_some())
+                .await?;
         let pac_url = view
             .endpoints
             .get("pac")

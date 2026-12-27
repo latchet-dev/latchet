@@ -11,11 +11,13 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use latchet_core::local_proxy::{Endpoint, LocalProxyHost};
-use latchet_core::node::Node;
+use latchet_core::local_proxy::{Destination, Endpoint, LocalProxyHost};
+use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::names::{lookup_name, NameEntry};
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteTarget;
+
+use crate::networks::{Networks, View};
 
 /// The documents of the local port: key in the JSON view, path, content type.
 ///
@@ -127,16 +129,46 @@ impl PrivateNames {
             }
         }
         names.exact.retain(|name| name != LOCALHOST);
+        names.sort();
+        names
+    }
+
+    /// The names of every network, each only where it is in force on this
+    /// device.
+    pub fn from_view(view: &View) -> Self {
+        let mut all = Self::default();
+        for (network, map) in view.maps() {
+            let names = Self::from_netmap(map);
+            let owned = |name: &String| private_network(view, name) == Some(network);
+            all.suffixes
+                .extend(names.suffixes.into_iter().filter(owned));
+            all.exact.extend(names.exact.into_iter().filter(owned));
+            all.wildcards.extend(
+                names
+                    .wildcards
+                    .into_iter()
+                    .filter(|name| view.ownership().has_name(network, &format!("*.{name}"))),
+            );
+            all.cidrs.extend(names.cidrs.into_iter().filter(|cidr| {
+                Ipv4Cidr::parse(cidr).is_ok_and(|cidr| {
+                    view.ownership().network_of_ipv4(cidr.network()) == Some(network)
+                })
+            }));
+        }
+        all.sort();
+        all
+    }
+
+    fn sort(&mut self) {
         for list in [
-            &mut names.suffixes,
-            &mut names.exact,
-            &mut names.wildcards,
-            &mut names.cidrs,
+            &mut self.suffixes,
+            &mut self.exact,
+            &mut self.wildcards,
+            &mut self.cidrs,
         ] {
             list.sort_unstable();
             list.dedup();
         }
-        names
     }
 
     fn add_pattern(&mut self, pattern: &str) {
@@ -213,6 +245,21 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
         .any(|target| matches!(target, RouteTarget::Host(pattern) if pattern.matches(&host)))
 }
 
+/// The network `host` belongs to and is reached through, if any.
+///
+/// Short names are those of the first network only, as everywhere else.
+pub fn private_network(view: &View, host: &str) -> Option<usize> {
+    let owner = match host.parse::<Ipv4Addr>() {
+        Ok(ip) => view.ownership().network_of_ipv4(ip),
+        Err(_) => view.ownership().network_of_name(host),
+    };
+    let short = !host.trim_end_matches('.').contains('.');
+    view.maps()
+        .filter(|(network, _)| owner == Some(*network) || (short && *network == 0))
+        .find(|(_, map)| is_private(map, host))
+        .map(|(network, _)| network)
+}
+
 fn ip_allowed(map: &Netmap, ip: Ipv4Addr) -> bool {
     map.self_node
         .routes_out
@@ -228,30 +275,28 @@ fn ip_allowed(map: &Netmap, ip: Ipv4Addr) -> bool {
 }
 
 /// The host of the daemon's local proxy: the rule and the documents, both read
-/// from the node's current map.
+/// from the current maps.
 pub struct DaemonLocalHost {
-    node: Node,
+    networks: Arc<Networks>,
 }
 
 impl DaemonLocalHost {
-    /// Builds the host for a node.
-    pub fn new(node: Node) -> Arc<Self> {
-        Arc::new(Self { node })
+    /// Builds the host for the networks this device is in.
+    pub fn new(networks: Arc<Networks>) -> Arc<Self> {
+        Arc::new(Self { networks })
     }
 }
 
 impl LocalProxyHost for DaemonLocalHost {
-    fn is_private(&self, host: &str) -> bool {
-        self.node.netmap().is_some_and(|map| is_private(&map, host))
+    fn destination(&self, host: &str) -> Destination {
+        private_network(&self.networks.current(), host)
+            .and_then(|network| self.networks.node(network))
+            .map_or(Destination::Public, Destination::Through)
     }
 
     fn endpoint(&self, path: &str, local: SocketAddr) -> Option<Endpoint> {
         let (_, _, content_type) = ENDPOINTS.iter().find(|(_, known, _)| *known == path)?;
-        let names = self
-            .node
-            .netmap()
-            .map(|map| PrivateNames::from_netmap(&map))
-            .unwrap_or_default();
+        let names = PrivateNames::from_view(&self.networks.current());
         let body = render(path, &names, local)?;
         Some(Endpoint {
             content_type,

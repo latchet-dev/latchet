@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::watch;
@@ -29,6 +30,8 @@ struct Member {
 pub struct Networks {
     members: Vec<Member>,
     view: RwLock<Arc<View>>,
+    /// The count of applied maps the view was made at.
+    seen: AtomicU64,
     /// Counts the maps applied; closed once no node is left to apply one.
     applied: watch::Receiver<u64>,
     _watchers: Mutex<JoinSet<()>>,
@@ -54,6 +57,7 @@ impl Networks {
                 control_host: control_host.unwrap_or_default().to_owned(),
             }],
             view: RwLock::default(),
+            seen: AtomicU64::new(0),
             applied,
             _watchers: Mutex::new(watchers),
         };
@@ -73,6 +77,7 @@ impl Networks {
             .view
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.seen.store(*self.applied.borrow(), Ordering::Release);
         let next = Arc::new(View::new(
             self.members
                 .iter()
@@ -101,6 +106,21 @@ impl Networks {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+
+    /// The view of the maps in force now, for a caller that follows no
+    /// changes itself.
+    pub fn current(&self) -> Arc<View> {
+        if self.seen.load(Ordering::Acquire) == *self.applied.borrow() {
+            self.view()
+        } else {
+            self.refresh()
+        }
+    }
+
+    /// The node of a network, by its place in the join order.
+    pub fn node(&self, network: usize) -> Option<Node> {
+        self.members.get(network).map(|member| member.node.clone())
     }
 
     /// The node that serves a full name.

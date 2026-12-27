@@ -384,3 +384,47 @@ fn a_node_with_no_map_serves_valid_empty_documents() {
         }
     }
 }
+
+/// Every name goes to the network that owns it, short names to the first one,
+/// and the rule documents list nothing that is not in force.
+#[test]
+fn a_second_network_is_reached_by_its_full_names() {
+    let first = map();
+    let mut second = map();
+    second.network.id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+    second.network.suffix = String::from("beta-owl");
+    second.names = None;
+    second.self_node.routes_out = Some(vec![route("lab", &["10.99.0.0/16", "lab.beta.example"])]);
+    let view = View::of_all(&[&first, &second]);
+    let peer = first.peers[0].name.as_str();
+    let of = |host: &str| private_network(&view, host);
+
+    assert_eq!(of(peer), Some(0), "a short name");
+    assert_eq!(of(&format!("{peer}.{}", first.network.suffix)), Some(0));
+    assert_eq!(of(&format!("{peer}.beta-owl")), Some(1));
+    // A name the second network does not have is still its own to refuse.
+    assert_eq!(of("nobody.beta-owl"), Some(1));
+    assert_eq!(of("lab.beta.example"), Some(1));
+    assert_eq!(of("10.99.1.2"), Some(1));
+    assert_eq!(of("www.example.net"), None);
+    assert_eq!(of("localhost"), None);
+
+    let one = PrivateNames::from_view(&View::of(&first));
+    assert_eq!(
+        one,
+        PrivateNames::from_netmap(&first),
+        "one network is unchanged"
+    );
+    let both = PrivateNames::from_view(&view);
+    assert!(both.suffixes.contains(&String::from("beta-owl")));
+    assert!(both.cidrs.contains(&String::from("10.99.0.0/16")));
+    assert!(both.exact.contains(&String::from("lab.beta.example")));
+
+    // The second network's copy of the first one's suffix is not in force.
+    second.network.suffix = first.network.suffix.clone();
+    let view = View::of_all(&[&first, &second]);
+    assert_eq!(
+        PrivateNames::from_view(&view).suffixes,
+        std::slice::from_ref(&first.network.suffix)
+    );
+}

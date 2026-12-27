@@ -2706,7 +2706,7 @@ impl Node {
     }
 
     /// The local service helpers of this node, created lazily once its peer network is running.
-    fn services(&self) -> Result<Arc<Services>, ErrorObject> {
+    pub(crate) fn services(&self) -> Result<Arc<Services>, ErrorObject> {
         if let Some(services) = self.inner.service_helpers.get() {
             return Ok(Arc::clone(services));
         }

@@ -6,7 +6,7 @@
 //! A destination of the private network goes through it; any other destination
 //! is connected directly, as the client would have done without a proxy. The
 //! embedding program decides which is which through
-//! [LocalProxyHost::is_private]; everything else (the listener, the handshakes,
+//! [LocalProxyHost::destination]; everything else (the listener, the handshakes,
 //! the dial and the byte splice) is the code of the token protected proxy.
 //!
 //! The same port also answers plain requests for a few loopback documents (an
@@ -27,6 +27,7 @@ use latchet_proto::policy::Proto;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::node::Node;
 use crate::own_ports::OwnPort;
 use crate::services::{
     http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, Services,
@@ -52,13 +53,23 @@ pub struct Endpoint {
     pub body: Vec<u8>,
 }
 
+/// Where a [LocalProxy] sends a connection.
+#[derive(Debug, Clone)]
+pub enum Destination {
+    /// Not part of a private network: connected directly.
+    Public,
+    /// The network of the node the proxy was started on.
+    Private,
+    /// The network of this node.
+    Through(Node),
+}
+
 /// What the embedding program decides for a [LocalProxy].
 pub trait LocalProxyHost: Send + Sync + 'static {
-    /// True when the destination belongs to the private network and goes
-    /// through it; every other destination is connected directly.
+    /// The private network the destination belongs to, if it belongs to one.
     ///
     /// `host` is exactly what the client wrote: a name, or an IP literal.
-    fn is_private(&self, host: &str) -> bool;
+    fn destination(&self, host: &str) -> Destination;
 
     /// The document served at a loopback path, or none for a 404.
     ///
@@ -122,8 +133,8 @@ pub(crate) struct LocalAccess {
 }
 
 impl LocalAccess {
-    pub(crate) fn is_private(&self, host: &str) -> bool {
-        self.host.is_private(host)
+    pub(crate) fn destination(&self, host: &str) -> Destination {
+        self.host.destination(host)
     }
 
     /// True for an address that leads back to this proxy's own listener, which
