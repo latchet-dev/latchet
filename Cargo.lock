@@ -435,7 +435,6 @@ dependencies = [
  "latchet-proto",
  "latchet-relay-core",
  "latchet-tun",
- "libc",
  "rcgen",
  "ring",
  "rustls",

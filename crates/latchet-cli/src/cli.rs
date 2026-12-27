@@ -1169,22 +1169,25 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Inspection commands eligible to re-run through `sudo`.
+/// Read-only inspection commands eligible to re-run through `sudo`.
 fn can_retry_with_sudo(cli: &Cli) -> bool {
-    !cli.json
-        && cli.join.is_none()
-        && matches!(
-            &cli.command,
-            Command::Status { .. }
-                | Command::Peers
-                | Command::Services
-                | Command::Routes
-                | Command::Events { .. }
-                | Command::Admin {
-                    command: AdminCommand::Stats,
-                }
-                | Command::Doctor { .. }
-        )
+    if cli.json || cli.join.is_some() {
+        return false;
+    }
+    match &cli.command {
+        Command::Status { .. }
+        | Command::Peers
+        | Command::Services
+        | Command::Routes
+        | Command::Events { .. }
+        | Command::Admin {
+            command: AdminCommand::Stats,
+        } => true,
+        Command::Doctor { report, .. } => {
+            report.is_none() || report.as_deref() == Some(Path::new("-"))
+        }
+        _ => false,
+    }
 }
 
 /// Returns the argument list for re-running through `sudo` against the system
@@ -2850,7 +2853,7 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let outcome = run_with_slow_notice(
+    let outcome = match run_with_slow_notice(
         !json && std::io::stderr().is_terminal(),
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
@@ -2860,9 +2863,43 @@ async fn doctor(
             Ok::<_, ErrorObject>(outcome)
         },
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Err(doctor_permission_hint(
+                error,
+                state_dir,
+                sys::state_dir::system_state_dir().as_deref(),
+                report_path,
+            ));
+        }
+    };
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
+}
+
+/// Replaces the generic system-daemon permission hint with a stdout-redirected
+/// `sudo` command when `doctor --report <path>` needs root, so the caller's own
+/// shell creates the report file with the caller's ownership.
+fn doctor_permission_hint(
+    error: ErrorObject,
+    state_dir: &Path,
+    system_dir: Option<&Path>,
+    report_path: Option<&Path>,
+) -> ErrorObject {
+    let Some(path) = report_path else {
+        return error;
+    };
+    if error.code != ErrorCode::PermissionDenied || path == Path::new("-") {
+        return error;
+    }
+    let is_system_dir =
+        system_dir.is_some_and(|dir| dir == state_dir || sys::uninstall::same_file(state_dir, dir));
+    if !is_system_dir {
+        return error;
+    }
+    error.with_hint(sys::state_dir::system_doctor_report_permission_hint(path))
 }
 
 /// Adds the checks about the local proxy and other programs' proxies.
@@ -3272,6 +3309,12 @@ fn emit_doctor_output_to(
         let _ = write!(out, "{rendered}");
         return Ok(());
     }
+    if !json {
+        // Print the human summary before touching the filesystem so a failed
+        // report write does not hide the diagnostic checks.
+        write_report(false, &outcome.report, out);
+        let _ = out.flush();
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -3285,7 +3328,7 @@ fn emit_doctor_output_to(
             })?;
         }
     }
-    sys::private_file::write_private_for_invoker(path, rendered.as_bytes()).map_err(|error| {
+    sys::private_file::write_private(path, rendered.as_bytes()).map_err(|error| {
         ErrorObject::new(
             ErrorCode::IoError,
             format!(
@@ -3306,7 +3349,6 @@ fn emit_doctor_output_to(
             }),
         );
     } else {
-        write_report(false, &outcome.report, out);
         let _ = writeln!(out, "report   saved to {}", path.display());
     }
     Ok(())
@@ -7009,10 +7051,10 @@ mod tests {
             ("events --follow", pd, tty, true, sys, true),
             ("admin stats", pd, tty, true, sys, true),
             ("doctor", pd, tty, true, sys, true),
-            ("doctor --report", pd, tty, true, sys, true),
-            ("doctor --report /tmp/out.json", pd, tty, true, sys, true),
             ("doctor --report -", pd, tty, true, sys, true),
             (explicit, pd, tty, true, sys, true),
+            ("doctor --report", pd, tty, true, sys, false),
+            ("doctor --report /tmp/out.json", pd, tty, true, sys, false),
             ("--json doctor --report", pd, tty, true, sys, false),
             ("--join KEY doctor", pd, tty, true, sys, false),
             ("--json status", pd, tty, true, sys, false),
@@ -7176,5 +7218,73 @@ mod tests {
         assert_eq!(saved["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn emit_doctor_output_human_report_prints_summary_before_write_error() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-doctor-write-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let outcome = sample_doctor_outcome();
+
+        // Passing an existing directory as the report file path forces write_private to fail.
+        let mut out = Vec::new();
+        let err = emit_doctor_output_to(false, Some(&dir), &outcome, &mut out)
+            .expect_err("writing to directory must fail");
+        assert_eq!(err.code, ErrorCode::IoError);
+
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(
+            stdout.contains("Summary: 1 ok, 1 warn, 0 fail."),
+            "human summary must still be printed when file write fails: {stdout}"
+        );
+        assert!(
+            !stdout.contains("report   saved to"),
+            "failed write must not print saved path: {stdout}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn doctor_permission_hint_rewrites_system_file_report_hint() {
+        let sys = Path::new("/var/lib/latchet");
+        let other = Path::new("/tmp/latchet");
+        let base = ErrorObject::new(ErrorCode::PermissionDenied, "denied").with_hint("orig");
+
+        let rewritten = doctor_permission_hint(
+            base.clone(),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(
+            rewritten.hint,
+            sys::state_dir::system_doctor_report_permission_hint(Path::new(
+                "latchet-doctor-report.json"
+            ))
+        );
+
+        let dash = doctor_permission_hint(base.clone(), sys, Some(sys), Some(Path::new("-")));
+        assert_eq!(dash.hint, "orig");
+
+        let no_report = doctor_permission_hint(base.clone(), sys, Some(sys), None);
+        assert_eq!(no_report.hint, "orig");
+
+        let non_sys = doctor_permission_hint(
+            base.clone(),
+            other,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(non_sys.hint, "orig");
+
+        let other_err = doctor_permission_hint(
+            ErrorObject::new(ErrorCode::NotRunning, "stopped").with_hint("orig"),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(other_err.hint, "orig");
     }
 }
