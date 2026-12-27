@@ -1495,6 +1495,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
   add one. See [Several networks](reference/cli.md#several-networks).
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for
   your shell.
+- `--join -` reads a join key from standard input, so it is not on the command
+  line.
+- `latchet cross-org draft`, `inspect` and `revoke` write, show and withdraw
+  authorizations for cross-organization access.
 - `latchet ping <node> -c N` repeats the ping `N` times.
 - `latchet doctor` lists every relay with its reachability and round trip.
 - The installer shows download progress and says when the node starts.
@@ -1502,6 +1506,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `sudo` when a system install needs it.
 - SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
   traffic goes through a relay.
+- SDKs: a node can revoke a join key it made for a child node. This needs a
+  server of the same version.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
 - Kubernetes operator: with a hosted network, every proxy it starts joins with a
@@ -1517,9 +1523,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Before you upgrade
 
+- `latchet login` on a device that is already joined now adds a network. With
+  `LATCHET_JOIN` still set from an earlier setup, it uses that key.
 - An older version runs only the first network, and starts as not joined if you
   left that one. Before uninstalling with an older version, leave the further
   networks, or their keys stay in the `networks` folder of the state directory.
+  It also leaves `claims.json` behind, which lists names and routes but no keys.
+- An older version does not use an exit node of a further network. That choice
+  comes back with the next upgrade; switch it off first if you do not want it.
 - Building the Rust crates from source needs Rust 1.91.
 - A router no longer passes on what it reaches through Latchet itself: other
   subnet routes, an exit node, or a port it forwards for its own user. If nodes
