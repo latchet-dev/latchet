@@ -18,16 +18,6 @@ const ERROR_SEPARATOR = '\u001f'
 const UNEXPECTED_ERROR_HINT =
   'This is a bug in the Node.js binding, not a network failure. Report it with the stack trace.'
 
-function isValidChildKeyId(keyId) {
-  if (typeof keyId !== 'string' || keyId.length < 2 || keyId.length > 24) {
-    return false
-  }
-  if (!/^k[0-9]+$/.test(keyId)) {
-    return false
-  }
-  return BigInt(keyId.slice(1)) <= 18446744073709551615n
-}
-
 function wrapChildKey(raw) {
   const key = {
     token: raw.token,
@@ -748,13 +738,8 @@ class Node {
    * lifecycle tracking.
    */
   async mintJoinToken(tags, ttlSeconds, maxUses = 1) {
-    this.#assertOpen('mint a join key')
-    validateMintArgs(tags, ttlSeconds, maxUses)
-    if (typeof this.#native.mintChildKey === 'function') {
-      const key = await this.mintChildKey(tags, ttlSeconds, maxUses)
-      return key.token
-    }
-    return settle(this.#native.mintJoinToken(tags, ttlSeconds, maxUses))
+    const key = await this.mintChildKey(tags, ttlSeconds, maxUses)
+    return key.token
   }
 
   /**
@@ -767,7 +752,7 @@ class Node {
    */
   async revokeChildKey(keyId) {
     this.#assertOpen('revoke a child key')
-    if (!isValidChildKeyId(keyId)) {
+    if (typeof keyId !== 'string') {
       throw new LatchetError(
         'invalid_argument',
         'Invalid child key identifier.',

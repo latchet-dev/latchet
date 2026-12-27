@@ -765,6 +765,17 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
         serde_json::from_str(&take_opt_error(err).expect("error")).unwrap();
     assert_eq!(err_json["code"], "delegation_limit");
 
+    // Malformed key_id is rejected by latchet-core with invalid_argument.
+    for bad_id in ["", "42", "k-1", "k18446744073709551616"] {
+        let bad_c = CString::new(bad_id).unwrap();
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        let status = unsafe { latchet_revoke_child_key(parent_a, bad_c.as_ptr(), 5_000, &mut err) };
+        assert_ne!(status, STATUS_OK, "bad key_id {bad_id:?} should fail");
+        let err_json: serde_json::Value =
+            serde_json::from_str(&take_opt_error(err).expect("error")).unwrap();
+        assert_eq!(err_json["code"], "invalid_argument", "key_id {bad_id:?}");
+    }
+
     // Another parent cannot revoke parent_a's key.
     let key_id_c = CString::new(key_id.as_str()).unwrap();
     let mut err: *mut std::ffi::c_char = ptr::null_mut();

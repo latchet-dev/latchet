@@ -354,12 +354,6 @@ class Node internal constructor(
      */
     suspend fun revokeChildKey(keyId: String) {
         open()
-        if (!isValidChildKeyId(keyId)) {
-            throw LatchetException.invalid(
-                "Invalid child key identifier.",
-                "Pass the keyId returned by mintChildKey, for example \"k42\".",
-            )
-        }
         val bytes = keyId.toByteArray()
         val deadline = timeoutMillis(DEFAULT_TIMEOUT, MAX_TIMEOUT_MS)
         blockingCall { Native.revokeChildKey(handle, bytes, deadline) }

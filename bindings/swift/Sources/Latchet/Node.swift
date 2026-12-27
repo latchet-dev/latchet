@@ -503,12 +503,6 @@ public final class Node: @unchecked Sendable {
     /// `keyId` succeeds idempotently.
     public func revokeChildKey(_ keyId: String) async throws {
         try ensureOpen()
-        if !isValidChildKeyId(keyId) {
-            throw LatchetError.invalid(
-                "Invalid child key identifier.",
-                hint: "Pass the keyId returned by mintChildKey, for example \"k42\"."
-            )
-        }
         let handle = self.handle
         let deadline = timeoutMillis(defaultTimeout, fallback: maxTimeoutMs)
         try await blocking {

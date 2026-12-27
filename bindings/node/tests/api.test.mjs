@@ -425,9 +425,9 @@ test('routes returns the compiled routes of the node', () => {
 test('mintJoinToken validates its arguments before minting', async () => {
   const calls = []
   const node = new Node({
-    mintJoinToken: async (tags, ttlSeconds, maxUses) => {
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
       calls.push({ tags, ttlSeconds, maxUses })
-      return 'latchet1.minted'
+      return { token: 'latchet1.minted', keyId: 'k1', expiresAt: 1700000000 }
     },
   })
   const token = await node.mintJoinToken(['db'], 60)
@@ -448,7 +448,7 @@ test('mintJoinToken validates its arguments before minting', async () => {
   assert.equal(calls.length, 1)
 })
 
-test('mintChildKey redacts token and revokeChildKey validates keyId locally', async () => {
+test('mintChildKey redacts token and revokeChildKey forwards keyId to native', async () => {
   const mintedCalls = []
   const revokedCalls = []
   const node = new Node({
@@ -469,17 +469,17 @@ test('mintChildKey redacts token and revokeChildKey validates keyId locally', as
   assert.ok(String(key).includes('<redacted>'))
   assert.ok(String(key).includes('k42'))
 
-  // mintJoinToken delegates to mintChildKey when available.
+  // mintJoinToken delegates to mintChildKey.
   const token = await node.mintJoinToken(['agent'], 300, 1)
   assert.equal(token, 'latchet1.super-secret')
   assert.equal(mintedCalls.length, 2)
 
-  // Valid keyId reaches native revokeChildKey.
+  // String keyId reaches native revokeChildKey (format validated in latchet-core).
   await node.revokeChildKey('k42')
   assert.deepEqual(revokedCalls, ['k42'])
 
-  // Invalid keyIds fail locally with invalid_argument before native call.
-  for (const bad of ['', 'k', '42', 'x42', 'k-1', 'k42 ', 'k18446744073709551616', 'k0000000000000000000000001']) {
+  // Non-string keyId is rejected before native call.
+  for (const bad of [null, undefined, 42]) {
     await assert.rejects(
       node.revokeChildKey(bad),
       (error) => error.code === 'invalid_argument',

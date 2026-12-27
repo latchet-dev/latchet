@@ -138,16 +138,6 @@ class UnitTest {
     }
 
     @Test
-    fun childKeyIdValidationMatchesWireBounds() {
-        assertTrue(isValidChildKeyId("k0"))
-        assertTrue(isValidChildKeyId("k42"))
-        assertTrue(isValidChildKeyId("k18446744073709551615"))
-        for (bad in listOf("", "k", "42", "x42", "k-1", "k42 ", "k18446744073709551616", "k0000000000000000000000001")) {
-            assertFalse(isValidChildKeyId(bad), "expected invalid: $bad")
-        }
-    }
-
-    @Test
     fun timeoutsAreClampedToWhatTheLibraryTakes() {
         assertEquals(1, timeoutMillis(kotlin.time.Duration.ZERO + kotlin.time.Duration.parse("1ms"), 5))
         assertEquals(MAX_TIMEOUT_MS, timeoutMillis(kotlin.time.Duration.parse("1h"), 5))

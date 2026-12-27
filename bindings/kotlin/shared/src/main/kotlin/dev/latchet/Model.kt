@@ -312,10 +312,3 @@ data class ChildKey(
         }
     }
 }
-
-internal fun isValidChildKeyId(keyId: String): Boolean {
-    if (keyId.length < 2 || keyId.length > 24 || keyId[0] != 'k') return false
-    val digits = keyId.substring(1)
-    if (digits.any { it !in '0'..'9' }) return false
-    return digits.toULongOrNull() != null
-}

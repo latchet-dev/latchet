@@ -2005,18 +2005,6 @@ pub unsafe extern "C" fn latchet_set_power_mode(
     })
 }
 
-fn valid_child_key_id(key_id: &str) -> bool {
-    if key_id.len() > 24 {
-        return false;
-    }
-    let Some(digits) = key_id.strip_prefix('k') else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.parse::<u64>().is_ok()
-}
-
 fn mint_child_key_inner(
     node: LatchetNode,
     tags_json: *const c_char,
@@ -2125,12 +2113,6 @@ pub unsafe extern "C" fn latchet_revoke_child_key(
         timeout_of(timeout_ms, DEFAULT_TIMEOUT_MS)?;
         // SAFETY: the pointer contract is documented above.
         let key_id = unsafe { string_in(key_id, "key_id")? };
-        if !valid_child_key_id(&key_id) {
-            return Err(FfiError::argument(
-                "Invalid child key identifier.",
-                "Pass the key_id returned by latchet_mint_child_key, for example \"k42\".",
-            ));
-        }
         let node = node_of(node)?;
         block_on(
             timeout_ms,

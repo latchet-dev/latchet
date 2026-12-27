@@ -35,18 +35,6 @@ func takeSecretString(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
     return String(cString: pointer)
 }
 
-/// Reports whether `keyId` matches the parent-scoped `k<u64>` format.
-func isValidChildKeyId(_ keyId: String) -> Bool {
-    guard keyId.utf8.count >= 2, keyId.utf8.count <= 24, keyId.first == "k" else {
-        return false
-    }
-    let digits = keyId.dropFirst()
-    guard !digits.isEmpty, digits.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else {
-        return false
-    }
-    return UInt64(digits) != nil
-}
-
 /// Turns a status and the error object of one call into a thrown error. The
 /// error string is released whether or not the call failed.
 func check(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?) throws {

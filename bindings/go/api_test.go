@@ -191,21 +191,6 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 			_, err := node.MintChildKey([]string{"agent"}, time.Minute, 0)
 			return err
 		}},
-		{"revoke empty key id", func() error {
-			return node.RevokeChildKey("")
-		}},
-		{"revoke missing prefix", func() error {
-			return node.RevokeChildKey("42")
-		}},
-		{"revoke non-digit", func() error {
-			return node.RevokeChildKey("k42x")
-		}},
-		{"revoke overflow", func() error {
-			return node.RevokeChildKey("k18446744073709551616")
-		}},
-		{"revoke too long", func() error {
-			return node.RevokeChildKey("k0000000000000000000000001")
-		}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

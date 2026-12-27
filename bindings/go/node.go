@@ -615,19 +615,6 @@ func (k ChildKey) GoString() string {
 	return k.String()
 }
 
-func validChildKeyID(id string) bool {
-	if len(id) < 2 || len(id) > 24 || id[0] != 'k' {
-		return false
-	}
-	for i := 1; i < len(id); i++ {
-		if id[i] < '0' || id[i] > '9' {
-			return false
-		}
-	}
-	_, err := strconv.ParseUint(id[1:], 10, 64)
-	return err == nil
-}
-
 // MintChildKey asks the network for a shorter lived, narrower join key and
 // returns its token, optional KeyID, and optional ExpiresAt.
 //
@@ -687,9 +674,6 @@ func (n *Node) MintJoinToken(tags []string, ttl time.Duration, maxUses int) (str
 func (n *Node) RevokeChildKey(keyID string) error {
 	if err := n.checkOpen(); err != nil {
 		return err
-	}
-	if !validChildKeyID(keyID) {
-		return invalidArgument("Invalid child key identifier.", "Pass the KeyID returned by MintChildKey, for example \"k42\".")
 	}
 	if failure := ffiRevokeChildKey(n.handle, keyID, int32(defaultTimeout.Milliseconds())); failure != nil {
 		return failure

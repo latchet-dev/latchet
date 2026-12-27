@@ -577,25 +577,6 @@ fn mint_child_key_and_revoke_child_key_validate_arguments() {
         assert_eq!(error_of(&mut error)["code"], "invalid_argument");
     }
 
-    // Invalid key_id formats are rejected locally before looking up the node.
-    for bad_id in [
-        "",
-        "k",
-        "42",
-        "x42",
-        "k-1",
-        "k42 ",
-        "k18446744073709551616",
-        "k0000000000000000000000001",
-    ] {
-        let id = c(bad_id);
-        // SAFETY: valid C string and out pointer.
-        let status =
-            unsafe { latchet_revoke_child_key(unknown_node(), id.as_ptr(), 100, &mut error) };
-        assert_eq!(status, INVALID_ARGUMENT, "key_id {bad_id:?}");
-        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
-    }
-
     // Null key_id is rejected.
     // SAFETY: null pointer tested deliberately.
     let status =
@@ -603,7 +584,7 @@ fn mint_child_key_and_revoke_child_key_validate_arguments() {
     assert_eq!(status, INVALID_ARGUMENT);
     assert_eq!(error_of(&mut error)["code"], "invalid_argument");
 
-    // Valid key_id reaches node lookup and rejects unknown handle.
+    // Non-null key_id reaches node lookup and rejects unknown handle.
     let valid = c("k42");
     // SAFETY: valid C string and out pointer.
     let status =
