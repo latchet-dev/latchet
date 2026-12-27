@@ -44,8 +44,10 @@ impl Further {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Joined {
     version: u32,
-    /// The network whose exit node may carry the machine's traffic, when it is
-    /// not the first one.
+    /// The network whose exit node carries the machine's traffic, when one is
+    /// in use and it is not the first network's. The settings then say that
+    /// none is: a release that knows one network only would take the exit node
+    /// of the first, which nobody chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<NetworkId>,
     /// The further networks, in the order they were joined.
@@ -108,6 +110,15 @@ impl Joined {
             return Err(damaged("is damaged"));
         }
         Ok(list)
+    }
+
+    /// Forgets that the exit node of a further network is in use.
+    pub fn forget_exit(state_dir: &Path) -> Result<(), ErrorObject> {
+        let mut list = Self::load(state_dir)?;
+        if list.exit.take().is_some() {
+            list.save(state_dir)?;
+        }
+        Ok(())
     }
 
     /// Writes the list in one step, or removes it when it is empty.

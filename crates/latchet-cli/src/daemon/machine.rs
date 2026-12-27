@@ -107,13 +107,19 @@ impl Machine {
     }
 
     /// Switches the exit node on the running node: no connection is closed.
-    pub(super) async fn set_exit_node(&self, on: bool) -> Result<Value, ErrorObject> {
+    /// `further` says that it is not the first network's, which is saved with
+    /// the list of networks and not in the settings.
+    pub(super) async fn set_exit_node(
+        &self,
+        on: bool,
+        further: bool,
+    ) -> Result<Value, ErrorObject> {
         let change = settings::Change::ExitNode(on);
         self.refuse_declared(change)?;
         if on {
             self.prepare_exit_node()?;
         }
-        self.apply_exit_node(on).await?;
+        self.apply_exit_node(on, further).await?;
         *self.setting_error.lock().expect("setting error") = None;
         value(json!({ "name": change.name(), "restart": false }))
     }
@@ -153,7 +159,7 @@ impl Machine {
 
     /// Stops using the exit node of a network the device is not in any more.
     pub(super) async fn switch_exit_off(&self) {
-        if let Err(error) = self.apply_exit_node(false).await {
+        if let Err(error) = self.apply_exit_node(false, false).await {
             // The next start finds the network gone and saves it then.
             tracing::warn!(error = %error.message, "that the exit node is off could not be saved");
             let bridge_runs = self.access.view().mode == "tun";
@@ -161,9 +167,10 @@ impl Machine {
         }
     }
 
-    async fn apply_exit_node(&self, on: bool) -> Result<(), ErrorObject> {
+    async fn apply_exit_node(&self, on: bool, further: bool) -> Result<(), ErrorObject> {
         if self.persist {
-            let after = settings::Change::ExitNode(on).applied_to(self.saved_preferences()?);
+            let after =
+                settings::Change::ExitNode(on && !further).applied_to(self.saved_preferences()?);
             let location = StateLocation::directory(self.state_dir.clone());
             latchet_core::state::save_preferences(&location, &after)?;
         }

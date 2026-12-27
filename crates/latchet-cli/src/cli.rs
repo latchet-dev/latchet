@@ -4730,6 +4730,9 @@ fn set_saved(
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
+    if let crate::daemon::settings::Change::ExitNode(_) = change {
+        latchet_tun::joined::Joined::forget_exit(state_dir)?;
+    }
     let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {
         if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =
@@ -4741,7 +4744,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node,
+        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit.is_some(),
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),

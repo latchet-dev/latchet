@@ -626,10 +626,24 @@ pub struct ErrorObject {
     /// Stable machine readable code.
     pub code: ErrorCode,
     /// What happened, in one sentence.
+    #[serde(deserialize_with = "short_text")]
     pub message: String,
     /// What the user can do about it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "short_text")]
     pub hint: String,
+}
+
+/// Longest text kept of a decoded error, in bytes. A server chooses it, and it
+/// is repeated in every status until the server answers otherwise.
+const MAX_TEXT: usize = 4096;
+
+fn short_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mut text = String::deserialize(deserializer)?;
+    if text.len() > MAX_TEXT {
+        let end = (0..=MAX_TEXT).rev().find(|end| text.is_char_boundary(*end));
+        text.truncate(end.unwrap_or(0));
+    }
+    Ok(text)
 }
 
 impl ErrorObject {
@@ -679,6 +693,15 @@ impl From<ErrorCode> for ErrorObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_error_keeps_a_bounded_text() {
+        let text = "é".repeat(500_000);
+        let error: ErrorObject =
+            serde_json::from_value(serde_json::json!({ "code": "io_error", "message": text }))
+                .expect("decode");
+        assert_eq!(error.message, "é".repeat(MAX_TEXT / 2));
+    }
 
     #[test]
     fn every_code_has_a_distinct_wire_string_and_hint() {

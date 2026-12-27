@@ -116,6 +116,8 @@ struct LeaveParams {
 pub(super) struct Found {
     places: Vec<Place>,
     exit: Option<NetworkId>,
+    /// The exit node of a further network is in use.
+    pub(super) exit_on: bool,
 }
 
 impl Found {
@@ -147,6 +149,7 @@ impl Found {
             Some(id) => !list.networks.iter().any(|further| further.id == id),
             None => first.is_none(),
         };
+        let exit_on = list.exit.is_some() && !exit_left;
         if exit_left && count > 0 {
             save_exit_off(state_dir)?;
             // No network has this id, so none is used before one is chosen.
@@ -176,6 +179,18 @@ impl Found {
             return Ok(None);
         }
         let mut places = Vec::new();
+        // An older release does not know the list, and the device may have
+        // joined the same network once more with it.
+        if let Some(twice) = first
+            .as_ref()
+            .and_then(|saved| list.networks.iter().find(|n| n.id == saved.network.id))
+        {
+            tracing::warn!(
+                dir = %twice.path(state_dir).display(),
+                "this device joined one network twice; the second entry is not used"
+            );
+        }
+        let root_id = first.as_ref().map(|saved| saved.network.id);
         if let Some(saved) = first {
             places.push(Place {
                 id: saved.network.id,
@@ -183,7 +198,9 @@ impl Found {
                 root: true,
             });
         }
-        places.extend(list.networks.iter().map(|further| Place {
+        let further = list.networks.iter();
+        let further = further.filter(|further| Some(further.id) != root_id);
+        places.extend(further.map(|further| Place {
             id: further.id,
             path: further.path(state_dir),
             root: false,
@@ -191,6 +208,7 @@ impl Found {
         Ok(Some(Self {
             places,
             exit: list.exit,
+            exit_on,
         }))
     }
 
@@ -911,8 +929,7 @@ impl Host {
         self.suffix(place).unwrap_or_else(|| place.id.to_string())
     }
 
-    /// The network an id or a suffix names. A suffix that another network has
-    /// on this device names that one.
+    /// The network an id or a suffix names.
     fn find(&self, text: &str) -> Result<NetworkId, ErrorObject> {
         let places = self.places();
         // An id is exact to the letter case, a suffix is not.
@@ -927,20 +944,13 @@ impl Host {
         });
         match (named.next(), named.next()) {
             (Some(place), None) => Ok(place.id),
-            (Some(_), Some(_)) => {
-                let view = self.inner.networks.current();
-                places
-                    .iter()
-                    .find(|place| view.held_suffix(place.id) == Some(wanted.as_str()))
-                    .map(|place| place.id)
-                    .ok_or_else(|| {
-                        ErrorObject::new(
-                            ErrorCode::InvalidArgument,
-                            format!("Several networks of this device have the name {wanted}."),
-                        )
-                        .with_hint("Give the network id, which latchet status shows.")
-                    })
-            }
+            // One of them may have taken the name of the other just now, so none
+            // is guessed.
+            (Some(_), Some(_)) => Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Several networks of this device have the name {wanted}."),
+            )
+            .with_hint("Give the network id, which latchet status shows.")),
             (None, _) => Err(unknown_network(text)),
         }
     }
@@ -1322,8 +1332,12 @@ impl Host {
             return machine.set_setting(change, self.root_unit().as_ref(), &self.units());
         };
         if !on {
-            let off = machine.set_exit_node(false).await;
+            let off = machine.set_exit_node(false, false).await;
             self.follow_exit();
+            if !self.inner.single {
+                let _changing = self.inner.changing.lock().await;
+                Joined::forget_exit(&machine.state_dir)?;
+            }
             return off;
         }
         let _changing = self.inner.changing.lock().await;
@@ -1349,7 +1363,7 @@ impl Host {
         self.inner.networks.set_exit(id);
         // The routes make way before the traffic moves.
         self.inner.networks.set_exit_on(true);
-        let on = machine.set_exit_node(true).await;
+        let on = machine.set_exit_node(true, through.is_some()).await;
         self.follow_exit();
         on
     }
@@ -1557,6 +1571,33 @@ mod tests {
         assert_eq!(cut_short(&root).unwrap(), std::slice::from_ref(&left));
         assert!(!log_out_offline(&root).await.unwrap());
         assert!(!left.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A release that knows one network only reads the settings alone, and
+    /// would take the exit node of the first network.
+    #[test]
+    fn the_exit_of_a_further_network_is_not_in_the_settings() {
+        let root = std::env::temp_dir().join(format!("latchet-exit-{}", std::process::id()));
+        let further = Further {
+            id: NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        };
+        let dir = further.path(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
+        let mut list = Joined::default();
+        list.exit = Some(further.id);
+        list.networks.push(further);
+        list.save(&root).unwrap();
+        let found = Found::load(&root).unwrap().unwrap();
+        assert!(found.exit_on && found.exit == Some(NetworkId::from_bytes([2; 16])));
+        let location = StateLocation::directory(root.clone());
+        let saved = latchet_core::state::load_preferences(&location).unwrap();
+        assert!(!saved.exit_node);
+
+        Joined::forget_exit(&root).unwrap();
+        assert!(!Found::load(&root).unwrap().unwrap().exit_on);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

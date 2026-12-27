@@ -497,13 +497,16 @@ async fn run_session(
             })?
     };
     let flagged_exit = options.exit_node;
-    let options = &settings::with_saved(options, &saved);
+    let mut merged = settings::with_saved(options, &saved);
+    let further_exit = found.as_ref().is_some_and(|found| found.exit_on);
+    merged.exit_node |= further_exit;
+    let options = &merged;
     if flagged_exit {
         if !options.tun {
             return Err(settings::exit_node_needs_tun());
         }
         mark_for_exit()?;
-        if !options.ephemeral && !saved.exit_node {
+        if !options.ephemeral && !saved.exit_node && !further_exit {
             saved.exit_node = true;
             latchet_core::state::save_preferences(
                 &StateLocation::directory(options.state_dir.clone()),

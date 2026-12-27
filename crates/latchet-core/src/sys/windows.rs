@@ -34,6 +34,8 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
@@ -464,7 +466,50 @@ fn open_pipe_handle(name: &str) -> io::Result<OwnedHandle> {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(OwnedHandle::from_raw_handle(handle))
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if !served_by_daemon(&handle)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "another account serves the pipe of this daemon",
+            ));
+        }
+        Ok(handle)
+    }
+}
+
+/// Whether SYSTEM, an administrator or this account created a pipe.
+///
+/// Any account can create a pipe of any name while no daemon has it, and would
+/// be sent join keys. Nobody can make an account the owner that is not theirs.
+#[cfg(feature = "daemon")]
+fn served_by_daemon(pipe: &OwnedHandle) -> io::Result<bool> {
+    let mut owner: PSID = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: The handle is live and was opened with READ_CONTROL, which
+    // GENERIC_READ has, and both out parameters are writable. On success owner
+    // points into the returned descriptor, which is read before LocalFree
+    // releases it.
+    unsafe {
+        let result = GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let trusted = with_private_sids(|user, _| {
+            Ok(IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(owner, user) != 0)
+        });
+        LocalFree(descriptor.cast());
+        trusted
     }
 }
 
