@@ -141,13 +141,23 @@ See [Recipe: deploy a router node](recipe-router.md).
 ## Delegation
 
 ```go
-token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
+key, err := node.MintChildKey([]string{"agent"}, 5*time.Minute, 1)
 if err != nil {
 	log.Fatal(err)   // delegation_denied, delegation_tag_denied, delegation_ttl_denied, delegation_limit
 }
+if key.KeyID != "" {
+	if err := node.RevokeChildKey(key.KeyID); err != nil {
+		log.Fatal(err)
+	}
+}
+// Token-only convenience wrapper (delegates to MintChildKey):
+token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.String()` and `ChildKey.GoString()` redact `Token`. Revoking a key blocks
+further joins and immediately frees its unused `max_children` slot without
+disconnecting child nodes that already joined.
 
 ## Observe
 

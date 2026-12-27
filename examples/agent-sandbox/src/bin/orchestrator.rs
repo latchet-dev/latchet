@@ -45,6 +45,7 @@ async fn run() -> Result<(), String> {
     };
     let state_dir = value("--state").ok_or("--state is required")?;
     let token_out = value("--token-out").ok_or("--token-out is required")?;
+    let revoked_token_out = value("--revoked-token-out");
     let port: u16 = value("--port")
         .unwrap_or_else(|| String::from("9000"))
         .parse()
@@ -104,7 +105,8 @@ async fn run() -> Result<(), String> {
         "ttl_secs": child_ttl,
     }));
 
-    node.mint_join_token(&[tag.as_str()], Duration::from_secs(child_ttl), 1)
+    let unused = node
+        .mint_child_key(&[tag.as_str()], Duration::from_secs(child_ttl), 1)
         .await
         .map_err(|error| format!("minting an unused second token failed: {error}"))?;
     refusal(
@@ -116,6 +118,22 @@ async fn run() -> Result<(), String> {
         "refused-limit",
     )
     .await?;
+
+    let revoked_key_id = unused
+        .key_id
+        .as_deref()
+        .ok_or("mint_child_key returned no key_id for the unused child key")?;
+    node.revoke_child_key(revoked_key_id)
+        .await
+        .map_err(|error| format!("revoking the unused child key failed: {error}"))?;
+    if let Some(ref path) = revoked_token_out {
+        write_token(path, &unused.token)?;
+    }
+    step(&serde_json::json!({
+        "step": "revoked-child-key",
+        "ok": true,
+        "key_id": revoked_key_id,
+    }));
 
     // A plain service the sandbox reaches: nothing about delegation gives the
     // child a different data path, only a shorter, narrower identity.

@@ -317,11 +317,14 @@ class Node internal constructor(
     }
 
     /**
-     * Mints a shorter lived, narrower join key for a child node. Only a node
-     * whose join key carries a delegation scope can do this, and only inside
-     * that scope. The token is a credential: keep it out of logs.
+     * Mints a shorter lived, narrower join key for a child node and returns its
+     * token, optional [ChildKey.keyId], and optional [ChildKey.expiresAt].
+     *
+     * Store [ChildKey.keyId] (for example `"k42"`) to revoke an unused child key
+     * with [revokeChildKey] if the child fails to boot or is cancelled. The
+     * token is a credential: keep it out of logs.
      */
-    suspend fun mintJoinToken(tags: List<String>, ttl: Duration, maxUses: Int = 1): String {
+    suspend fun mintChildKey(tags: List<String>, ttl: Duration, maxUses: Int = 1): ChildKey {
         open()
         if (tags.isEmpty()) throw LatchetException.invalid("At least one tag is required.", "Pass the tags the child node should get.")
         if (ttl <= Duration.ZERO) throw LatchetException.invalid("The lifetime must be positive.", "Pass the lifetime of the child node, for example 10.minutes.")
@@ -329,7 +332,31 @@ class Node internal constructor(
         val json = tags.joinToString(prefix = "[", postfix = "]") { quote(it) }.toByteArray()
         val seconds = ttl.inWholeSeconds.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
         val deadline = timeoutMillis(DEFAULT_TIMEOUT, MAX_TIMEOUT_MS)
-        return String(blockingCall { Native.mintJoinToken(handle, json, seconds, maxUses, deadline) }, Charsets.UTF_8)
+        return ChildKey.parse(blockingCall { Native.mintChildKey(handle, json, seconds, maxUses, deadline) })
+    }
+
+    /**
+     * Mints a shorter lived, narrower join key for a child node.
+     *
+     * Prefer [mintChildKey] when you need `keyId` for revocation or `expiresAt`
+     * for lifecycle tracking.
+     */
+    suspend fun mintJoinToken(tags: List<String>, ttl: Duration, maxUses: Int = 1): String =
+        mintChildKey(tags, ttl, maxUses).token
+
+    /**
+     * Revokes an unused child join key previously minted by this node.
+     *
+     * Revoking a key blocks further joins with that key and immediately frees
+     * its unused delegation slot. Child nodes that already joined remain
+     * connected. Calling [revokeChildKey] more than once for the same [keyId]
+     * succeeds idempotently.
+     */
+    suspend fun revokeChildKey(keyId: String) {
+        open()
+        val bytes = keyId.toByteArray()
+        val deadline = timeoutMillis(DEFAULT_TIMEOUT, MAX_TIMEOUT_MS)
+        blockingCall { Native.revokeChildKey(handle, bytes, deadline) }
     }
 
     /** A snapshot of the node: control state, identity, visible peers and their paths. */

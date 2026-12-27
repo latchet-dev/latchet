@@ -21,7 +21,7 @@ says which of these interfaces are stable.
 | Serve as a router | Yes | No | No | No | No | No | Yes |
 | Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
-| Mint a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
+| Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
 | Unix socket forwards | No | No | No | No | No | No | Yes, except on Windows |
@@ -53,7 +53,9 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
 | Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
-| Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
+| Mint a child join key (structured) | `mint_child_key` | `mint_child_key` | `mintChildKey` | `MintChildKey` | `mintChildKey` | `mintChildKey` | `latchet_mint_child_key` |
+| Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
+| Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
@@ -106,6 +108,13 @@ closes active sessions, and stops all network traffic until switched back to
 **Dial timeout.** A dial waits at most 10 seconds before failing with `timeout`
 or `peer_unreachable`; use a caller deadline (such as a Go context) to time out
 sooner.
+
+**Child key revocation.** `revoke_child_key` / `revokeChildKey` / `RevokeChildKey`
+is parent-scoped and idempotent: a node may only revoke child keys it minted,
+and calling it twice for the same `key_id` succeeds. Revoking a key blocks
+further joins with that key and immediately frees its unused `max_children`
+slot; child nodes that already joined remain connected. Invalid key identifiers
+fail locally with `invalid_argument` before sending an RPC.
 
 
 <!-- source: https://docs.latchet.dev/stability.md -->
@@ -336,6 +345,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_events_close`
 - `latchet_events_free`
 - `latchet_set_power_mode`
+- `latchet_mint_child_key`
+- `latchet_revoke_child_key`
 - `latchet_mint_join_token`
 
 ## Packet symbols (experimental)

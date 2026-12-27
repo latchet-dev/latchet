@@ -24,7 +24,7 @@ pub use conn::{Conn, ConnReader, ConnWriter};
 pub use error::LatchetError;
 pub use events::EventStream;
 pub use node::{up, ExposeHandle, ForwardHandle, Listener, Node};
-pub use types::{NodeStats, PeerInfo, PeerStatus, Status};
+pub use types::{ChildKey, NodeStats, PeerInfo, PeerStatus, Status};
 pub use udp::{UdpDatagram, UdpListener, UdpSocket};
 
 use pyo3::prelude::*;
@@ -139,6 +139,7 @@ fn _latchet(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ExposeHandle>()?;
     module.add_class::<ForwardHandle>()?;
     module.add_class::<EventStream>()?;
+    module.add_class::<ChildKey>()?;
     module.add_class::<PeerInfo>()?;
     module.add_class::<PeerStatus>()?;
     module.add_class::<Status>()?;

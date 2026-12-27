@@ -21,6 +21,20 @@ func takeString(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
     return String(cString: pointer)
 }
 
+/// Takes ownership of a secret string the library returned, zeroes its C buffer,
+/// and releases it.
+func takeSecretString(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
+    guard let pointer else { return nil }
+    let len = strlen(pointer)
+    defer {
+        if len > 0 {
+            memset(pointer, 0, len)
+        }
+        latchet_string_free(pointer)
+    }
+    return String(cString: pointer)
+}
+
 /// Turns a status and the error object of one call into a thrown error. The
 /// error string is released whether or not the call failed.
 func check(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?) throws {

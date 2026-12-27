@@ -145,11 +145,19 @@ Build a router node with `.router(true)`. See [Recipe: deploy a router node](ref
 ```rust
 use std::time::Duration;
 
+let key = node.mint_child_key(&["agent"], Duration::from_secs(300), 1).await?;
+// Store key.key_id (non-secret) to revoke the unused key if the child fails to boot.
+if let Some(key_id) = key.key_id.as_deref() {
+    node.revoke_child_key(key_id).await?;
+}
+// Token-only convenience wrapper (delegates to mint_child_key):
 let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
 ```
 
 Pass the minted token in the child's environment or secret store; never log or
-commit it.
+commit it. `Debug` on `ChildKey` redacts `token`. Revoking a key blocks further
+joins and immediately frees its unused `max_children` slot without disconnecting
+child nodes that already joined.
 
 ## Errors
 
@@ -350,6 +358,11 @@ locally with `policy_denied`; a node whose router role is off refuses the stream
 ## Delegation
 
 ```python
+key = await node.mint_child_key(["agent"], 300, max_uses=1)
+if key.key_id is not None:
+    await node.revoke_child_key(key.key_id)
+
+# Token-only convenience wrapper (delegates to mint_child_key):
 token = await node.mint_join_token(["agent"], 300, max_uses=1)
 ```
 
@@ -358,7 +371,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in whole second
 and may not exceed the scope, and the number of live children is bounded. The
 child is ephemeral, cannot delegate further and disappears with this node. The
 token is a credential: pass it in the child's environment or a secret store,
-never on a command line, in a log or in a commit.
+never on a command line, in a log or in a commit. `repr(key)` and `str(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 
@@ -524,6 +539,12 @@ route covers fails locally with `policy_denied`; a node whose router role is off
 ## Delegation
 
 ```js
+const key = await node.mintChildKey(['agent'], 300, 1)
+if (key.keyId !== null) {
+  await node.revokeChildKey(key.keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 const token = await node.mintJoinToken(['agent'], 300, 1)
 ```
 
@@ -532,7 +553,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in seconds and
 may not exceed the scope, and the number of live children is bounded. The child is
 ephemeral, cannot delegate further and disappears with this node. The token is a
 credential: pass it in the child's environment or a secret store, never on a
-command line, in a log or in a commit.
+command line, in a log or in a commit. `String(key)` and `util.inspect(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 
@@ -704,13 +727,23 @@ See [Recipe: deploy a router node](reference/recipe-router.md).
 ## Delegation
 
 ```go
-token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
+key, err := node.MintChildKey([]string{"agent"}, 5*time.Minute, 1)
 if err != nil {
 	log.Fatal(err)   // delegation_denied, delegation_tag_denied, delegation_ttl_denied, delegation_limit
 }
+if key.KeyID != "" {
+	if err := node.RevokeChildKey(key.KeyID); err != nil {
+		log.Fatal(err)
+	}
+}
+// Token-only convenience wrapper (delegates to MintChildKey):
+token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.String()` and `ChildKey.GoString()` redact `Token`. Revoking a key blocks
+further joins and immediately frees its unused `max_children` slot without
+disconnecting child nodes that already joined.
 
 ## Observe
 
@@ -888,10 +921,17 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```kotlin
+val key = node.mintChildKey(listOf("agent"), ttl = 5.minutes)
+key.keyId?.let { node.revokeChildKey(it) }
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 val token = node.mintJoinToken(listOf("agent"), ttl = 5.minutes)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.toString()` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 
@@ -1072,10 +1112,19 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```swift
+let key = try await node.mintChildKey(tags: ["agent"], ttl: 300)
+if let keyId = key.keyId {
+    try await node.revokeChildKey(keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 let token = try await node.mintJoinToken(tags: ["agent"], ttl: 300)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.description` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 

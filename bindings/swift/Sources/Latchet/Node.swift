@@ -454,10 +454,13 @@ public final class Node: @unchecked Sendable {
         return Peer(json: json)
     }
 
-    /// Mints a shorter lived, narrower join key for a child node. Only a node
-    /// whose join key carries a delegation scope can do this, and only inside
-    /// that scope. The token is a credential: keep it out of logs.
-    public func mintJoinToken(tags: [String], ttl: TimeInterval, maxUses: Int = 1) async throws -> String {
+    /// Mints a shorter lived, narrower join key for a child node and returns its
+    /// token, optional `keyId`, and optional `expiresAt`.
+    ///
+    /// Store `keyId` (for example `"k42"`) to revoke an unused child key with
+    /// `revokeChildKey(_:)` if the child fails to boot or is cancelled. The
+    /// `token` is a credential: keep it out of logs.
+    public func mintChildKey(tags: [String], ttl: TimeInterval, maxUses: Int = 1) async throws -> ChildKey {
         try ensureOpen()
         if tags.isEmpty {
             throw LatchetError.invalid("At least one tag is required.", hint: "Pass the tags the child node should get.")
@@ -473,13 +476,39 @@ public final class Node: @unchecked Sendable {
         let uses = UInt32(min(maxUses, Int(Int32.max)))
         let handle = self.handle
         let deadline = timeoutMillis(defaultTimeout, fallback: maxTimeoutMs)
-        return try await blocking {
-            var token: UnsafeMutablePointer<CChar>?
+        let json: String = try await blocking {
+            var payload: UnsafeMutablePointer<CChar>?
             var error: UnsafeMutablePointer<CChar>?
-            let status = tagsJSON.withCString { latchet_mint_join_token(handle, $0, seconds, uses, deadline, &token, &error) }
-            let text = takeString(token)
+            let status = tagsJSON.withCString { latchet_mint_child_key(handle, $0, seconds, uses, deadline, &payload, &error) }
+            let text = takeSecretString(payload)
             try check(status, error)
             return text ?? ""
+        }
+        return try ChildKey(json: json)
+    }
+
+    /// Mints a shorter lived, narrower join key for a child node.
+    ///
+    /// Prefer `mintChildKey(tags:ttl:maxUses:)` when you need `keyId` for
+    /// revocation or `expiresAt` for lifecycle tracking.
+    public func mintJoinToken(tags: [String], ttl: TimeInterval, maxUses: Int = 1) async throws -> String {
+        try await mintChildKey(tags: tags, ttl: ttl, maxUses: maxUses).token
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and immediately frees
+    /// its unused delegation slot. Child nodes that already joined remain
+    /// connected. Calling `revokeChildKey(_:)` more than once for the same
+    /// `keyId` succeeds idempotently.
+    public func revokeChildKey(_ keyId: String) async throws {
+        try ensureOpen()
+        let handle = self.handle
+        let deadline = timeoutMillis(defaultTimeout, fallback: maxTimeoutMs)
+        try await blocking {
+            var error: UnsafeMutablePointer<CChar>?
+            let status = keyId.withCString { latchet_revoke_child_key(handle, $0, deadline, &error) }
+            try check(status, error)
         }
     }
 
