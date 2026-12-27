@@ -367,15 +367,12 @@ mod tests {
 
     use super::*;
 
-    fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "latchet-server-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
+    fn test_dir() -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Short name: macOS caps Unix socket paths at 104 bytes and its temp
+        // directory is already ~50 bytes.
+        let dir = std::env::temp_dir().join(format!("ls{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -403,7 +400,7 @@ mod tests {
     /// read in the wrong shape.
     #[tokio::test]
     async fn a_request_in_another_version_is_refused_before_any_method_runs() {
-        let dir = test_dir("other-version");
+        let dir = test_dir();
         let listener = socket::Listener::bind(&dir).expect("bind");
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -439,7 +436,7 @@ mod tests {
     /// The same version is served as before.
     #[tokio::test]
     async fn a_request_in_this_version_is_served() {
-        let dir = test_dir("same-version");
+        let dir = test_dir();
         let listener = socket::Listener::bind(&dir).expect("bind");
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -482,7 +479,7 @@ mod tests {
     /// must tear down the bridge and close the peer stream promptly.
     #[tokio::test]
     async fn client_disconnect_after_half_close_tears_down_silent_peer() {
-        let dir = test_dir("half-close-leak");
+        let dir = test_dir();
         let mut listener = socket::Listener::bind(&dir).expect("bind");
         let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
         let mut client = socket::connect(&dir).await.expect("connect");
@@ -513,7 +510,7 @@ mod tests {
     /// bytes remain buffered on the IPC socket) must tear down the bridge promptly.
     #[tokio::test]
     async fn client_disconnect_during_stalled_peer_write_tears_down_bridge() {
-        let dir = test_dir("stalled-write-leak");
+        let dir = test_dir();
         let mut listener = socket::Listener::bind(&dir).expect("bind");
         let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
         let mut client = socket::connect(&dir).await.expect("connect");
