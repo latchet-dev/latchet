@@ -301,8 +301,14 @@ $newVersion = ''
 if ($registered) {
     if ($Key) {
         $logout = '& "{0}" logout --state-dir "{1}"' -f $exe, $state
-        $login = '$env:LATCHET_JOIN = "KEY"; & "{0}" login' -f $exe
-        $next = "To rejoin with a new key, run this first:`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
+        $login = '& "{0}" login --join -' -f $exe
+        $rejoin = 'To rejoin with a new key, run this first:'
+        # In several networks a plain logout is refused.
+        if (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf) {
+            $logout += ' --all'
+            $rejoin = 'To leave every network and rejoin with a new key, run this first:'
+        }
+        $next = "$rejoin`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
@@ -896,6 +902,9 @@ function Test-LatchetRemovedOnServer {
         [string]$StateDir,
         [string]$FailedCode = ''
     )
+    # In several networks the daemon handles a removal itself: what says
+    # node_removed may be another network than the first.
+    if ($StateDir -and (Test-Path -LiteralPath (Join-Path $StateDir 'networks.json') -PathType Leaf)) { return $false }
     if ($FailedCode -in @('node_removed', 'node_expired')) { return $true }
     if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
         foreach ($line in (Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue)) {
@@ -903,8 +912,7 @@ function Test-LatchetRemovedOnServer {
             if ($entry.code -in @('node_removed', 'node_expired')) { return $true }
         }
     }
-    if ($StateDir -and -not (Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf) -and
-        -not (Test-Path -LiteralPath (Join-Path $StateDir 'networks.json') -PathType Leaf)) {
+    if ($StateDir -and -not (Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf)) {
         return $true
     }
     return $false

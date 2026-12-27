@@ -307,15 +307,21 @@ if [ "$ephemeral" = false ] && is_joined; then
         # state.json stores the assigned identity even when the daemon is stopped.
         name=$(state_run sed -nE 's/^  "name": "([^"]*)",?$/\1/p' "$state_dir/state.json" 2>/dev/null) || name=
         logout="sudo $(latchet_word) logout --state-dir /var/lib/latchet"
-        login="sudo LATCHET_JOIN=KEY $(latchet_word) login"
+        login="sudo $(latchet_word) login --join -"
         if [ "$user_mode" = true ]; then
             logout="$(quoted "$bin_dir/latchet") logout --state-dir $(quoted "$state_dir")"
-            login="LATCHET_JOIN=KEY $(quoted "$bin_dir/latchet") login"
+            login="$(quoted "$bin_dir/latchet") login --join -"
+        fi
+        rejoin='To rejoin with a new key, run this first:'
+        # In several networks a plain logout is refused.
+        if state_run test -f "$state_dir/networks.json"; then
+            logout="$logout --all"
+            rejoin='To leave every network and rejoin with a new key, run this first:'
         fi
         who='a node'
         if [ -n "$name" ]; then who="the node $name"; fi
         fail "This machine is already $who." '' \
-            'To rejoin with a new key, run this first:' '' "    $logout" '' \
+            "$rejoin" '' "    $logout" '' \
             'To join another network and stay in this one, run:' '' "    $login"
     fi
 fi
@@ -1365,7 +1371,10 @@ run_wait_for_status() {
     kill "$watchdog" 2>/dev/null || true
 }
 run_wait_for_status
-if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ]; then
+# In several networks the daemon handles a removal itself: the status names every
+# network, and one that says node_removed is not the first one's identity.
+if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ] &&
+    ! state_run test -f "$state_dir/networks.json"; then
     removed_on_server=false
     if [ -s "$work/failed" ]; then
         case "$(cat "$work/failed" 2>/dev/null || true)" in

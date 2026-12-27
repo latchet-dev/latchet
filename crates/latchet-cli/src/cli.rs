@@ -1703,6 +1703,42 @@ pub(crate) async fn start_up(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Longest line read for `--join -`; far more than any join key.
+const MAX_JOIN_LINE_BYTES: u64 = 4096;
+
+/// The join key for `--join -`: one line of standard input, so that the key is
+/// not on a command line, where other users and the sudo log can read it.
+fn read_join_key() -> Result<String, ErrorObject> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("Paste the join key and press Enter:");
+    }
+    join_key_line(stdin.lock())
+}
+
+fn join_key_line(input: impl std::io::Read) -> Result<String, ErrorObject> {
+    let refused = |what: &str| {
+        ErrorObject::new(ErrorCode::InvalidJoinToken, what.to_owned())
+            .with_hint("Pass --join - and give the join key on one line of standard input.")
+    };
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(input.take(MAX_JOIN_LINE_BYTES + 1)),
+        &mut line,
+    )
+    .map_err(|_| refused("The join key could not be read from standard input."))?;
+    if line.len() as u64 > MAX_JOIN_LINE_BYTES {
+        return Err(refused(
+            "The line on standard input is too long for a join key.",
+        ));
+    }
+    let key = line.trim();
+    if key.is_empty() {
+        return Err(refused("No join key arrived on standard input."));
+    }
+    Ok(key.to_owned())
+}
+
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
     if let Command::Update { version } = cli.command {
         return crate::update::run(version, cli.json);
@@ -1731,7 +1767,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         .await;
     }
     let explicit_state_dir = cli.state_dir.is_some();
-    let join = cli.join.clone();
+    let join = match cli.join.as_deref() {
+        Some("-") => Some(read_join_key()?),
+        _ => cli.join.clone(),
+    };
     let json = cli.json;
     if let Command::Up { args } = cli.command {
         check_up_args(&args)?;
@@ -1742,9 +1781,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     && installed.registered != Some(false);
                 return Err(if joined && join.is_some() {
                     let command = if crate::sys::proxy_detect::powershell_default() {
-                        "$env:LATCHET_JOIN='KEY'; latchet login"
+                        "latchet login --join -"
                     } else {
-                        "LATCHET_JOIN=KEY latchet login"
+                        "sudo latchet login --join -"
                     };
                     error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
                 } else {
@@ -2919,22 +2958,26 @@ async fn leave_network(
 
 /// A device in several networks leaves none of them by accident.
 async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
-    let networks = match network_report::list(state_dir).await {
-        Ok(networks) => networks,
-        Err(_) if state_dir.join(naming::NETWORKS_FILE).exists() => {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                "This device is in several networks.",
-            )
-            .with_hint("Run latchet logout --all to leave every one."))
+    // When the daemon does not answer, the logout itself reports why.
+    if let Ok(networks) = network_report::list(state_dir).await {
+        if networks.len() >= 2 {
+            return Err(network_report::which_network(&networks, "latchet logout"));
         }
-        // The logout itself reports why the daemon does not answer.
-        Err(_) => return Ok(()),
-    };
-    if networks.len() < 2 {
+    }
+    if !state_dir.join(naming::NETWORKS_FILE).exists() {
         return Ok(());
     }
-    Err(network_report::which_network(&networks, "latchet logout"))
+    // The files count too: a daemon that is starting lists no network yet. One
+    // further network after the first was left is the only one there is.
+    let further = latchet_tun::joined::Joined::load(state_dir)?.networks.len();
+    if further == 1 && !state_dir.join(naming::STATE_FILE).exists() {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "This device is in several networks.",
+    )
+    .with_hint("Run latchet logout --all to leave every one."))
 }
 
 /// The control server takes one listing a second from a node, so a command
@@ -4397,20 +4440,31 @@ fn print_service_lists(
 ) -> Result<ExitCode, ErrorObject> {
     match services {
         Asked::One(services) if json => print_json(&entries(&services)),
-        Asked::Several(answers) if json => {
-            let mut all = Vec::new();
-            for one in answers {
-                // A list without a network that is away would look complete.
-                for mut entry in entries(&one.answer?) {
-                    entry["network"] = json!(one.network);
-                    all.push(entry);
-                }
-            }
-            print_json(&all);
-        }
+        Asked::Several(answers) if json => print_json(&merged_entries(answers, entries)),
         services => network_report::print(services, false, |_| Value::Null, print),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One list made of the lists of several networks.
+fn merged_entries(
+    answers: Vec<network_report::Answer<ServicesView>>,
+    entries: impl Fn(&ServicesView) -> Vec<Value>,
+) -> Vec<Value> {
+    let mut all = Vec::new();
+    for one in answers {
+        // A network that is away has an entry with its error: without one the
+        // list would look complete.
+        let listed = match one.answer {
+            Ok(services) => entries(&services),
+            Err(error) => vec![json!({ "error": error })],
+        };
+        for mut entry in listed {
+            entry["network"] = json!(one.network);
+            all.push(entry);
+        }
+    }
+    all
 }
 
 fn expose_list(services: &ServicesView) -> Vec<Value> {
@@ -7718,5 +7772,71 @@ mod tests {
             Some(Path::new("latchet-doctor-report.json")),
         );
         assert_eq!(other_err.hint, "orig");
+    }
+
+    #[test]
+    fn a_join_key_is_read_as_one_line() {
+        let cli = Cli::try_parse_from(["latchet", "login", "--join", "-"]).expect("parse");
+        assert_eq!(cli.join.as_deref(), Some("-"));
+        let read = |text: &str| join_key_line(text.as_bytes());
+        assert_eq!(read("  KEY \r\nnot this\n").expect("key"), "KEY");
+        assert_eq!(read("KEY").expect("key"), "KEY");
+        assert!(read("").is_err());
+        assert!(read("\nKEY\n").is_err());
+        assert!(read(&"a".repeat(MAX_JOIN_LINE_BYTES as usize + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_plain_logout_goes_by_the_files_when_no_daemon_lists_networks() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_tun::joined::{Further, Joined};
+
+        let dir = std::env::temp_dir().join(format!("latchet-logout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = Joined::default();
+        list.networks.push(Further {
+            id: NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        });
+        list.save(&dir).unwrap();
+        // The first network was left: there is only one to leave.
+        refuse_unnamed_logout(&dir).await.expect("one network");
+        std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
+        assert!(refuse_unnamed_logout(&dir).await.is_err());
+        std::fs::remove_file(dir.join(naming::STATE_FILE)).unwrap();
+        list.networks.push(Further {
+            id: NetworkId::from_bytes([3; 16]),
+            dir: String::from("3"),
+        });
+        list.save(&dir).unwrap();
+        assert!(refuse_unnamed_logout(&dir).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_of_several_networks_names_the_one_that_is_away() {
+        let network = |suffix: &str| crate::daemon::view::NetworkView {
+            id: suffix.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+        let answers = vec![
+            network_report::Answer {
+                network: network("away-owl"),
+                answer: Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            },
+            network_report::Answer {
+                network: network("home-cat"),
+                answer: Ok(ServicesView {
+                    all_tcp: true,
+                    ..ServicesView::default()
+                }),
+            },
+        ];
+        let all = merged_entries(answers, expose_list);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["error"]["code"], "control_unavailable");
+        assert_eq!(all[0]["network"]["suffix"], "away-owl");
+        assert_eq!(all[1]["all"], true);
+        assert_eq!(all[1]["network"]["suffix"], "home-cat");
     }
 }

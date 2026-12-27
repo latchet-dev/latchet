@@ -32,6 +32,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Before you upgrade
 
+- An older version runs only the first network, and starts as not joined if you
+  left that one. Before uninstalling with an older version, leave the further
+  networks.
 - Building the Rust crates from source needs Rust 1.91.
 - A router no longer passes on what it reaches through Latchet itself: other
   subnet routes, an exit node, or a port it forwards for its own user. If nodes
