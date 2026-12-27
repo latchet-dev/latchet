@@ -138,12 +138,31 @@ class SyncTests(unittest.TestCase):
         for path, text in sync.collect(sync.DOCS, "").items():
             with open(os.path.join(raw, path), "rb") as handle:
                 self.assertEqual(handle.read(), text.encode("utf-8"), path)
-            self.assertTrue(os.path.isfile(os.path.join(self.content, path)), path)
+            rel = sync.content_rel(path, "en", is_mdx=sync.has_starlight_tabs(text))
+            self.assertTrue(os.path.isfile(os.path.join(self.content, rel)), path)
         for locale in sync.LOCALES:
             for path, text in sync.collect(os.path.join(sync.DOCS, locale), "", exclude_dirs=()).items():
                 if path not in ("index.md", "llms.md"):
                     with open(os.path.join(raw, locale, path), "rb") as handle:
                         self.assertEqual(handle.read(), text.encode("utf-8"), locale + "/" + path)
+
+    def test_install_page_emits_starlight_tabs_mdx_and_keeps_raw_markdown_jsx_free(self):
+        raw = os.path.join(self.site, ".generated", "raw")
+        for locale in ("en",) + sync.LOCALES:
+            mdx_path = os.path.join(self.content, sync.content_rel("operator/install.md", locale, is_mdx=True))
+            self.assertTrue(os.path.isfile(mdx_path), mdx_path)
+            with open(mdx_path, encoding="utf-8") as handle:
+                mdx = handle.read()
+            self.assertIn("import { Tabs, TabItem } from '@astrojs/starlight/components';", mdx)
+            self.assertIn('<Tabs syncKey="platform">', mdx)
+            for label in ("Linux", "macOS", "Windows", "Docker", "Kubernetes", "Android"):
+                self.assertIn(f'<TabItem label="{label}">', mdx)
+            raw_path = os.path.join(raw, "operator", "install.md") if locale == "en" else os.path.join(raw, locale, "operator", "install.md")
+            with open(raw_path, encoding="utf-8") as handle:
+                raw_text = handle.read()
+            self.assertNotIn("<Tabs", raw_text)
+            self.assertNotIn("<TabItem", raw_text)
+            self.assertNotIn("import { Tabs", raw_text)
 
     def test_full_text_files_fit_the_cap(self):
         names = [n for n in os.listdir(sync.DOCS) if n.startswith("llms-full") and n.endswith(".txt")]
@@ -282,7 +301,7 @@ class SyncTests(unittest.TestCase):
                     self.assertIn(sync.UI[locale]["stale_link"], banner)
                     self.assertIn('href="/quickstart"', banner)
                     self.assertIn('data-lang="en"', banner)
-                    self.assertNotIn("banner", front(os.path.join(content, locale, "operator", "install.md")))
+                    self.assertNotIn("banner", front(os.path.join(content, locale, "operator", "install.mdx")))
             finally:
                 shutil.rmtree(site)
 
@@ -387,6 +406,14 @@ class BuiltSiteTests(unittest.TestCase):
         problems, widest, _pages = postbuild.check(DIST, manifest)
         self.assertEqual(problems, [])
         self.assertLessEqual(widest[1], postbuild.JS_BUDGET_BYTES)
+
+    def test_install_pages_render_starlight_platform_tabs(self):
+        for rel in ("operator/install", "zh/operator/install"):
+            html = self.page(rel)
+            self.assertIn("<starlight-tabs", html)
+            self.assertIn('data-sync-key="platform"', html)
+            for label in ("Linux", "macOS", "Windows", "Docker", "Kubernetes", "Android"):
+                self.assertIn(label, html)
 
 
 class ExternalScanTests(unittest.TestCase):

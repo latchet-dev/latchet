@@ -1,9 +1,115 @@
-<!-- source-sha256: c9c2a900e5e22dbb894925d9cc017d4644bd08df7ec1cdb495f2e7183f958f3e -->
+<!-- source-sha256: 6aba6fa0957bab58f1abf698fc8c68472a5e910e4e09db02869c39c1f58a526b -->
 # 安装 Latchet 节点
 
-把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
+把 Linux、macOS、Windows、Docker、Kubernetes 或 Android 节点接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
 
 接入网络不会把这台机器暴露出去。其他节点只能访问你发布的端口，而且要有策略规则允许。
+
+<!-- starlight-tabs:platform -->
+<!-- starlight-tab:Linux -->
+
+**默认安装（开启 TUN）**：将 `latchet` 安装到 `/usr/local/bin`，配置 systemd 服务，并开启虚拟网卡与私有 DNS。
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+**不安装虚拟网卡（无 TUN）：**
+
+```sh
+# 系统安装时跳过 TUN（使用端口转发）
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# 只给当前用户安装并开启本地 HTTP 代理（无需 root）
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+详见 [Linux 和 macOS 详情](#linux-和-macos)、[选项](#选项) 与 [校验下载包](#校验下载包)。
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:macOS -->
+
+**默认安装（开启 TUN）**：将 `latchet` 安装到 `/usr/local/bin`，配置 launchd 服务，并开启虚拟网卡与私有 DNS。
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+**不安装虚拟网卡（无 TUN）：**
+
+```sh
+# 系统安装时跳过 TUN（使用端口转发）
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# 只给当前用户安装并开启本地 HTTP 代理（无需 root）
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+详见 [Linux 和 macOS 详情](#linux-和-macos)、[选项](#选项) 与 [校验下载包](#校验下载包)。
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Windows -->
+
+**默认安装（开启 TUN）**：在 PowerShell 5.1 或更新版本中运行。开启虚拟网卡与私有 DNS。
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+**不安装虚拟网卡（无 TUN）：**
+
+```powershell
+# 系统安装时跳过 TUN
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -NoTun
+
+# 当前用户安装并开启本地 HTTP 代理（无需管理员权限）
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -User -LocalProxy
+```
+
+详见 [Windows 详情](#windows)、[Windows 选项](#windows-选项) 与 [校验下载包](#校验下载包)。
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Docker -->
+
+首次启动时设置 `LATCHET_JOIN`，运行官方非 root 镜像 `ghcr.io/latchet-dev/latchet:latest`（支持 amd64、arm64、riscv64）：
+
+```sh
+docker run -d --name latchet --restart unless-stopped \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LATCHET_JOIN \
+    -v latchet-state:/var/lib/latchet \
+    ghcr.io/latchet-dev/latchet:latest
+```
+
+详见 [Docker 配置](#docker)（Docker Compose 与服务发布），或 [在 Docker 里开启 TUN 模式](#在-docker-里开启-tun-模式)。
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Kubernetes -->
+
+使用官方 OCI Helm Chart 部署，无需 root 权限、虚拟网卡或 `NET_ADMIN`：
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+详见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)（Helm values、独立清单与路由），或 [Kubernetes operator](kubernetes-operator.md)。
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Android -->
+
+在 Android 10 或更高版本上下载并打开[最新通用 APK](https://get.latchet.dev/android/latchet.apk)。体积更小的单架构 APK 可在 [GitHub Releases](https://github.com/latchet-dev/latchet-android/releases) 获取。
+
+```sh
+curl -fSLO https://get.latchet.dev/android/latchet.apk
+```
+
+详见 [Latchet Android 版](android.md)（浏览器登录、二维码或加入密钥、私有 DNS 与出口节点）。
+
+<!-- /starlight-tab -->
+<!-- /starlight-tabs -->
 
 ## Linux 和 macOS
 
@@ -328,6 +434,10 @@ Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet`
 ## Kubernetes
 
 见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)。
+
+## Android
+
+下载[最新 Android APK](https://get.latchet.dev/android/latchet.apk)，在 [GitHub Releases](https://github.com/latchet-dev/latchet-android/releases) 获取单架构安装包，详见 [Latchet Android 版](android.md)。
 
 ## 只装命令行工具
 

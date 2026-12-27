@@ -171,6 +171,87 @@ FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([\w+-]*)")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 SCHEME = re.compile(r"^([a-z][a-z0-9+.-]*):", re.I)
+STARLIGHT_TABS_BLOCK = re.compile(
+    r"<!--\s*starlight-tabs:([0-9a-zA-Z_-]+)\s*-->\n(.*?)<!--\s*/starlight-tabs\s*-->",
+    re.S,
+)
+STARLIGHT_TAB_ITEM = re.compile(
+    r"<!--\s*starlight-tab:([^\n]+?)\s*-->\n(.*?)<!--\s*/starlight-tab\s*-->",
+    re.S,
+)
+STARLIGHT_TAB_MARKER = re.compile(r"<!--\s*/?starlight-tabs?(?::[^\n]+?)?\s*-->")
+
+
+def has_starlight_tabs(markdown):
+    return bool(STARLIGHT_TABS_BLOCK.search(markdown))
+
+
+def strip_non_tab_comments(text):
+    def keep_or_drop(match):
+        comment = match.group(0)
+        return comment if STARLIGHT_TAB_MARKER.fullmatch(comment.strip()) else ""
+
+    return re.sub(r"<!--.*?-->\n?", keep_or_drop, text, flags=re.S)
+
+
+AUTOLINK_URL = re.compile(r"<(https?://[^>\s]+)>")
+
+
+def rewrite_mdx_autolinks(text):
+    """Turn <https://...> autolinks into [url](url) outside code fences and spans."""
+    out = []
+    fence = None
+    for line in text.split("\n"):
+        marker = FENCE.match(line)
+        if marker:
+            fence = None if fence == marker[2][0] else (fence or marker[2][0])
+            out.append(line)
+            continue
+        if fence:
+            out.append(line)
+            continue
+        pieces = []
+        last = 0
+        for span in CODE_SPAN.finditer(line):
+            pieces.append(AUTOLINK_URL.sub(r"[\1](\1)", line[last:span.start()]))
+            pieces.append(span[0])
+            last = span.end()
+        pieces.append(AUTOLINK_URL.sub(r"[\1](\1)", line[last:]))
+        out.append("".join(pieces))
+    return "\n".join(out)
+
+
+def render_starlight_tabs(body, path=""):
+    """Convert HTML comment tab markers into Starlight <Tabs>/<TabItem> MDX."""
+    if not STARLIGHT_TAB_MARKER.search(body):
+        return body, False
+
+    def replace_group(match):
+        sync_key = match.group(1)
+        inner = match.group(2)
+        items = list(STARLIGHT_TAB_ITEM.finditer(inner))
+        if not items:
+            raise SiteError((path or "<page>") + ": starlight-tabs block has no starlight-tab items")
+        parts = [f'<Tabs syncKey={js(sync_key)}>']
+        for item in items:
+            label = item.group(1).strip()
+            content = item.group(2).strip("\n")
+            parts.append(f"<TabItem label={js(label)}>\n\n{content}\n\n</TabItem>")
+        parts.append("</Tabs>")
+        return "\n".join(parts)
+
+    rendered = STARLIGHT_TABS_BLOCK.sub(replace_group, body)
+    if STARLIGHT_TAB_MARKER.search(rendered):
+        raise SiteError((path or "<page>") + ": malformed or unclosed starlight-tabs marker")
+    rendered = rewrite_mdx_autolinks(rendered)
+    header = "import { Tabs, TabItem } from '@astrojs/starlight/components';\n\n"
+    return header + rendered, True
+
+
+def content_rel(path, locale, is_mdx=False):
+    ext = ".mdx" if is_mdx else ".md"
+    rel = path[:-3] + ext
+    return rel if locale == "en" else locale + "/" + rel
 
 
 def slug(text):
@@ -438,7 +519,7 @@ def rewrite_links(text, current, locale, published, english_body=False, loc_anch
 
 def split_title(markdown, fallback):
     """(title, body): the first level-one heading becomes the page title."""
-    lines = strip_comments(markdown).split("\n")
+    lines = strip_non_tab_comments(markdown).split("\n")
     fence = None
     for i, line in enumerate(lines):
         marker = FENCE.match(line)
@@ -640,15 +721,13 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
                 {"tag": "meta", "attrs": {"name": "robots", "content": "noindex"}},
             ]
         anchors = bundles[locale]["anchors"] if locale != "en" else None
-        return fields, rewrite_links(body, path, locale, published, english_body=not translated, loc_anchors=anchors)
-
-    def content_rel(path, locale):
-        rel = path[:-3] + ".md"
-        return rel if locale == "en" else locale + "/" + rel
+        rewritten = rewrite_links(body, path, locale, published, english_body=not translated, loc_anchors=anchors)
+        rendered, is_mdx = render_starlight_tabs(rewritten, path)
+        return fields, rendered, is_mdx
 
     for path, text in all_en.items():
-        fields, body = page_fields(path, "en", text, True, False)
-        emit(content_rel(path, "en"), fields, body)
+        fields, body, is_mdx = page_fields(path, "en", text, True, False)
+        emit(content_rel(path, "en", is_mdx=is_mdx), fields, body)
         raw(path, text)
         manifest.append({"route": route_of(path, "en"), "locale": "en", "path": path, "fallback": False, "stale": False})
     # The home page: docs/index.md, or llms.txt when there is none.
@@ -669,8 +748,8 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
         bundle = bundles[locale]
         for path, text in bundle["pages"].items():
             translated = path in bundle["translated"]
-            fields, body = page_fields(path, locale, text, translated, path in bundle["stale"])
-            emit(content_rel(path, locale), fields, body)
+            fields, body, is_mdx = page_fields(path, locale, text, translated, path in bundle["stale"])
+            emit(content_rel(path, locale, is_mdx=is_mdx), fields, body)
             raw(locale + "/" + path, text)
             manifest.append({
                 "route": route_of(path, locale), "locale": locale, "path": path,

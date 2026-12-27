@@ -1,11 +1,117 @@
 # Install a Latchet node
 
-Connect a Linux, macOS, or Windows machine to your network. For CI, containers
-and machines nobody sits at, use a
+Connect a Linux, macOS, Windows, Docker, Kubernetes, or Android node to your
+network. For CI, containers and machines nobody sits at, use a
 [join key](#unattended-installs-with-a-join-key) instead of the browser.
 
 Joining does not open the machine to the network. Other nodes reach only the
 ports you publish, and only when a policy rule allows it.
+
+<!-- starlight-tabs:platform -->
+<!-- starlight-tab:Linux -->
+
+**Default install (TUN enabled):** installs `latchet` to `/usr/local/bin`, sets up the systemd service, and enables the virtual network adapter and private DNS.
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+**Without a virtual network adapter (no-TUN):**
+
+```sh
+# Skip TUN on system install (use port forwarding)
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# Install for your user only with local HTTP proxy (no root)
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+See [Linux and macOS details](#linux-and-macos), [Options](#options), and [Verify the download](#verify-the-download).
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:macOS -->
+
+**Default install (TUN enabled):** installs `latchet` to `/usr/local/bin`, sets up the launchd service, and enables the virtual network adapter and private DNS.
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+**Without a virtual network adapter (no-TUN):**
+
+```sh
+# Skip TUN on system install (use port forwarding)
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# Install for your user only with local HTTP proxy (no root)
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+See [Linux and macOS details](#linux-and-macos), [Options](#options), and [Verify the download](#verify-the-download).
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Windows -->
+
+**Default install (TUN enabled):** run in PowerShell 5.1 or later. Enables the virtual network adapter and private DNS.
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+**Without a virtual network adapter (no-TUN):**
+
+```powershell
+# Skip TUN on system install
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -NoTun
+
+# User install with local HTTP proxy (no Administrator)
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -User -LocalProxy
+```
+
+See [Windows details](#windows), [Windows options](#windows-options), and [Verify the download](#verify-the-download).
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Docker -->
+
+Run the official non-root image `ghcr.io/latchet-dev/latchet:latest` with `LATCHET_JOIN` set on first start (amd64, arm64, riscv64):
+
+```sh
+docker run -d --name latchet --restart unless-stopped \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LATCHET_JOIN \
+    -v latchet-state:/var/lib/latchet \
+    ghcr.io/latchet-dev/latchet:latest
+```
+
+See [Docker setup](#docker) for Docker Compose and service publishing, or [TUN mode in Docker](#tun-mode-in-docker) for Linux TUN containers.
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Kubernetes -->
+
+Install the official OCI Helm chart without root privileges, a virtual network device, or `NET_ADMIN`:
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+See [Run a Latchet node in Kubernetes](kubernetes.md) for Helm values, the standalone manifest, and routing, or the [Kubernetes operator](kubernetes-operator.md).
+
+<!-- /starlight-tab -->
+<!-- starlight-tab:Android -->
+
+On Android 10 or later, download and open the [latest universal APK](https://get.latchet.dev/android/latchet.apk). Smaller single-processor APKs are available on [GitHub Releases](https://github.com/latchet-dev/latchet-android/releases).
+
+```sh
+curl -fSLO https://get.latchet.dev/android/latchet.apk
+```
+
+See [Latchet for Android](android.md) for browser sign-in, QR code or join key setup, private DNS, and exit nodes.
+
+<!-- /starlight-tab -->
+<!-- /starlight-tabs -->
 
 ## Linux and macOS
 
@@ -446,6 +552,10 @@ restarts, restart attached `service:latchet` containers after restarting
 ## Kubernetes
 
 See [Run a Latchet node in Kubernetes](kubernetes.md).
+
+## Android
+
+Download the [latest Android APK](https://get.latchet.dev/android/latchet.apk), get single-processor builds from [GitHub Releases](https://github.com/latchet-dev/latchet-android/releases), and see [Latchet for Android](android.md).
 
 ## Install only the command-line tool
 
