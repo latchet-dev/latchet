@@ -97,11 +97,12 @@ stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
 or per-user service is installed and stopped, bare `latchet up` starts that
-service and waits for its daemon socket to answer. If the installed service is
-already running, not logged in, or passed foreground-only flags (such as
-`--ephemeral`, `--config`, `--expose`, `--forward`, or `--join`), `latchet up`
-exits non-zero instead of starting a second daemon; pass `--state-dir`
-explicitly if you want a separate foreground daemon.
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a
@@ -122,11 +123,6 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
-latchet service status                              # show installed background service and daemon state
-latchet service start                               # start the installed service and wait for its socket
-latchet service stop                                # stop the installed service
-latchet service restart                             # restart the installed service and wait for its socket
-latchet service status --user                       # target the per-user service (--system targets system-wide)
 latchet update                                      # move this machine to the latest release
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config

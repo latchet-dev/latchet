@@ -565,17 +565,6 @@ pub enum Command {
     Logout,
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
-    /// Control the installed background service (start, stop, restart, or status).
-    Service {
-        /// Target the per-user service instead of auto-detecting.
-        #[arg(long, global = true, conflicts_with = "system")]
-        user: bool,
-        /// Target the system-wide service instead of auto-detecting.
-        #[arg(long, global = true, conflicts_with = "user")]
-        system: bool,
-        #[command(subcommand)]
-        action: ServiceAction,
-    },
     /// Update Latchet to the latest release.
     ///
     /// Runs the published installer, which checks the release and restarts the
@@ -810,19 +799,6 @@ pub enum AdminCommand {
     Stats,
 }
 
-/// What `latchet service` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
-pub enum ServiceAction {
-    /// Start the installed background service and wait for the daemon to answer.
-    Start,
-    /// Stop the installed background service.
-    Stop,
-    /// Restart the installed background service and wait for the daemon to answer.
-    Restart,
-    /// Show whether the installed background service and daemon are running.
-    Status,
-}
-
 /// The offline cross-organization subcommands.
 #[derive(Debug, Subcommand)]
 pub enum CrossOrgCommand {
@@ -933,7 +909,6 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "doctor",
             "events",
             "admin",
-            "service",
             "update",
             "uninstall",
             "completion",
@@ -1207,11 +1182,6 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
-        }
-        | Command::Service {
-            action: ServiceAction::Status,
-            user: false,
-            ..
         } => true,
         Command::Doctor { report, .. } => {
             report.is_none() || report.as_deref() == Some(Path::new("-"))
@@ -1711,14 +1681,6 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         })
         .await;
     }
-    if let Command::Service {
-        user,
-        system,
-        action,
-    } = cli.command
-    {
-        return service_command(user, system, action, cli.json).await;
-    }
     let explicit_state_dir = cli.state_dir.is_some();
     let join = cli.join.clone();
     let json = cli.json;
@@ -1726,9 +1688,24 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
-                return match decide_installed_up(&installed, &args, join.as_deref()) {
+                let service_active = if installed.service_installed
+                    && installed.state == sys::state_dir::InstalledState::PermissionDenied
+                {
+                    let scope = installed.scope;
+                    tokio::task::spawn_blocking(move || sys::service::is_active(scope))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                return match decide_installed_up(&installed, service_active, &args, join.as_deref())
+                {
                     InstalledUpDecision::StartService => {
                         start_installed_service_from_up(&installed, json).await
+                    }
+                    InstalledUpDecision::StoppedNeedsPrivilege => {
+                        Err(stopped_needs_privilege_error(&installed))
                     }
                     InstalledUpDecision::RefuseForegroundFlags => {
                         Err(foreground_flags_for_installed_service_error(&installed))
@@ -2411,7 +2388,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Uninstall { .. } | Command::Update { .. } | Command::Service { .. } => {
+        Command::Uninstall { .. } | Command::Update { .. } => {
             unreachable!("handled before state_dir resolution")
         }
         Command::Admin {
@@ -2727,25 +2704,37 @@ fn has_foreground_up_overrides(args: &UpArgs, join: Option<&str>) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstalledUpDecision {
     StartService,
+    StoppedNeedsPrivilege,
     RefuseForegroundFlags,
     InstalledError,
 }
 
 fn decide_installed_up(
     installed: &sys::state_dir::InstalledDaemon,
+    service_active: Option<bool>,
     args: &UpArgs,
     join: Option<&str>,
 ) -> InstalledUpDecision {
-    if installed.service_installed
-        && installed.state == sys::state_dir::InstalledState::Stopped
-        && installed.registered != Some(false)
-    {
-        if has_foreground_up_overrides(args, join) {
-            return InstalledUpDecision::RefuseForegroundFlags;
-        }
-        return InstalledUpDecision::StartService;
+    if !installed.service_installed {
+        return InstalledUpDecision::InstalledError;
     }
-    InstalledUpDecision::InstalledError
+    match installed.state {
+        sys::state_dir::InstalledState::Stopped if installed.registered != Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StartService
+            }
+        }
+        sys::state_dir::InstalledState::PermissionDenied if service_active == Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StoppedNeedsPrivilege
+            }
+        }
+        _ => InstalledUpDecision::InstalledError,
+    }
 }
 
 fn scope_name(scope: sys::state_dir::InstalledScope) -> &'static str {
@@ -2760,6 +2749,18 @@ fn service_label(scope: sys::state_dir::InstalledScope) -> &'static str {
         sys::state_dir::InstalledScope::System => "Latchet system service",
         sys::state_dir::InstalledScope::User => "Latchet user service",
     }
+}
+
+fn stopped_needs_privilege_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "The {} at {} is installed, but it is stopped.",
+            service_label(found.scope),
+            found.state_dir.display()
+        ),
+    )
+    .with_hint(sys::service::start_privilege_hint(found.scope))
 }
 
 fn foreground_flags_for_installed_service_error(
@@ -2781,24 +2782,15 @@ fn foreground_flags_for_installed_service_error(
 fn service_error_to_object(
     scope: sys::state_dir::InstalledScope,
     state_dir: &Path,
-    action: &str,
     error: sys::service::ServiceError,
 ) -> ErrorObject {
     let label = service_label(scope);
     match error {
-        sys::service::ServiceError::PermissionDenied(detail) => {
-            let hint = match scope {
-                sys::state_dir::InstalledScope::System => sys::state_dir::system_admin_hint(),
-                sys::state_dir::InstalledScope::User => {
-                    "Check permissions for your user service manager and state directory."
-                }
-            };
-            ErrorObject::new(
-                ErrorCode::PermissionDenied,
-                format!("Could not {action} the {label}: {detail}."),
-            )
-            .with_hint(hint)
-        }
+        sys::service::ServiceError::PermissionDenied(detail) => ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!("Could not start the {label}: {detail}."),
+        )
+        .with_hint(sys::service::start_privilege_hint(scope)),
         sys::service::ServiceError::NotFound(detail) => ErrorObject::new(
             ErrorCode::NotFound,
             format!("The {label} was not found: {detail}."),
@@ -2815,17 +2807,17 @@ fn service_error_to_object(
             };
             ErrorObject::new(
                 ErrorCode::Unsupported,
-                format!("Cannot {action} the {label} on this machine: {detail}."),
+                format!("Cannot start the {label} on this machine: {detail}."),
             )
             .with_hint(format!(
-                "Manage it manually instead (for example: {start_cmd})."
+                "Start it manually instead (for example: {start_cmd})."
             ))
         }
         sys::service::ServiceError::Failed(detail) => ErrorObject::new(
             ErrorCode::IoError,
-            format!("Could not {action} the {label}: {detail}."),
+            format!("Could not start the {label}: {detail}."),
         )
-        .with_hint("Check the service manager logs or run `latchet service status`."),
+        .with_hint(sys::service::service_logs_hint(scope)),
     }
 }
 
@@ -2843,322 +2835,37 @@ async fn start_installed_service_from_up(
                 format!("Failed to run service start task: {error}."),
             )
         })?
-        .map_err(|error| service_error_to_object(scope, &state_dir, "start", error))?;
+        .map_err(|error| service_error_to_object(scope, &state_dir, error))?;
 
-    let probe = wait_for_daemon_ready(&state_dir, SERVICE_READY_TIMEOUT).await;
-    if probe == sys::socket::DaemonProbe::NotRunning {
-        return Err(ErrorObject::new(
-            ErrorCode::Timeout,
-            format!(
-                "Started the {}, but the daemon socket at {} did not answer in time.",
-                service_label(scope),
-                state_dir.display()
-            ),
-        )
-        .with_hint("Check the service with `latchet service status` or `latchet status`."));
-    }
+    let status = wait_for_daemon_started(scope, &state_dir, SERVICE_READY_TIMEOUT).await?;
+    let enable_command =
+        tokio::task::spawn_blocking(move || sys::service::boot_disabled_enable_command(scope))
+            .await
+            .ok()
+            .flatten();
 
     if json {
-        print_json(&json!({
+        let mut payload = json!({
             "started": true,
             "scope": scope_name(scope),
             "state_dir": state_dir.display().to_string(),
             "running": true,
-        }));
+            "node": status.node,
+            "start_at_boot": enable_command.is_none(),
+        });
+        if let Some(cmd) = enable_command {
+            payload["enable_command"] = json!(cmd);
+        }
+        print_json(&payload);
     } else {
         println!("started {} ({})", service_label(scope), state_dir.display());
+        if let Some(cmd) = enable_command {
+            println!(
+                "This service is disabled and will not start at boot. To enable it, run: {cmd}"
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServiceTarget {
-    scope: sys::state_dir::InstalledScope,
-    state_dir: PathBuf,
-}
-
-fn resolve_service_target_with(
-    user: bool,
-    system: bool,
-    system_installed: bool,
-    system_dir: Option<PathBuf>,
-    user_installed: bool,
-    user_dir: Option<PathBuf>,
-    probe: impl Fn(&Path) -> sys::socket::DaemonProbe,
-) -> Result<ServiceTarget, ErrorObject> {
-    use sys::state_dir::InstalledScope;
-
-    if user {
-        if !user_installed {
-            return Err(ErrorObject::new(
-                ErrorCode::NotFound,
-                "No per-user Latchet service is installed.",
-            )
-            .with_hint("Install the per-user service first, or omit `--user` to auto-detect."));
-        }
-        let state_dir = user_dir.ok_or_else(|| {
-            ErrorObject::new(
-                ErrorCode::NotFound,
-                "Could not determine the per-user Latchet state directory.",
-            )
-            .with_hint("Ensure HOME (or LOCALAPPDATA on Windows) is set.")
-        })?;
-        return Ok(ServiceTarget {
-            scope: InstalledScope::User,
-            state_dir,
-        });
-    }
-
-    if system {
-        if !system_installed {
-            return Err(ErrorObject::new(
-                ErrorCode::NotFound,
-                "No system Latchet service is installed.",
-            )
-            .with_hint("Install the system service first, or omit `--system` to auto-detect."));
-        }
-        let state_dir = system_dir.ok_or_else(|| {
-            ErrorObject::new(
-                ErrorCode::NotFound,
-                "Could not determine the system Latchet state directory.",
-            )
-            .with_hint("Ensure the platform system state directory is available.")
-        })?;
-        return Ok(ServiceTarget {
-            scope: InstalledScope::System,
-            state_dir,
-        });
-    }
-
-    let system_target = system_installed
-        .then_some(system_dir)
-        .flatten()
-        .map(|state_dir| ServiceTarget {
-            scope: InstalledScope::System,
-            state_dir,
-        });
-    let user_target = user_installed
-        .then_some(user_dir)
-        .flatten()
-        .map(|state_dir| ServiceTarget {
-            scope: InstalledScope::User,
-            state_dir,
-        });
-
-    match (system_target, user_target) {
-        (Some(sys_t), Some(usr_t)) => {
-            let sys_probe = probe(&sys_t.state_dir);
-            let usr_probe = probe(&usr_t.state_dir);
-            if usr_probe == sys::socket::DaemonProbe::Running
-                && sys_probe != sys::socket::DaemonProbe::Running
-            {
-                Ok(usr_t)
-            } else {
-                Ok(sys_t)
-            }
-        }
-        (Some(target), None) | (None, Some(target)) => Ok(target),
-        (None, None) => Err(ErrorObject::new(
-            ErrorCode::NotFound,
-            "No Latchet background service is installed on this machine.",
-        )
-        .with_hint(
-            "Install Latchet as a service first, or run `latchet up --state-dir DIRECTORY` directly.",
-        )),
-    }
-}
-
-async fn service_command(
-    user: bool,
-    system: bool,
-    action: ServiceAction,
-    json: bool,
-) -> Result<ExitCode, ErrorObject> {
-    let target = resolve_service_target_with(
-        user,
-        system,
-        sys::state_dir::system_service_installed(),
-        sys::state_dir::system_state_dir(),
-        sys::state_dir::user_service_installed(),
-        sys::state_dir::user_installer_state_dir(),
-        sys::socket::probe,
-    )?;
-    let scope = target.scope;
-    let state_dir = target.state_dir;
-
-    match action {
-        ServiceAction::Start => {
-            tokio::task::spawn_blocking(move || sys::service::start(scope))
-                .await
-                .map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        format!("Failed to run service start task: {error}."),
-                    )
-                })?
-                .map_err(|error| service_error_to_object(scope, &state_dir, "start", error))?;
-
-            let probe = wait_for_daemon_ready(&state_dir, SERVICE_READY_TIMEOUT).await;
-            if probe == sys::socket::DaemonProbe::NotRunning {
-                return Err(ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Started the {}, but the daemon socket at {} did not answer in time.",
-                        service_label(scope),
-                        state_dir.display()
-                    ),
-                )
-                .with_hint(
-                    "Check the service with `latchet service status` or `latchet status`.",
-                ));
-            }
-
-            if json {
-                print_json(&json!({
-                    "action": "start",
-                    "scope": scope_name(scope),
-                    "state_dir": state_dir.display().to_string(),
-                    "running": true,
-                }));
-            } else {
-                println!("started {} ({})", service_label(scope), state_dir.display());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        ServiceAction::Stop => {
-            tokio::task::spawn_blocking(move || sys::service::stop(scope))
-                .await
-                .map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        format!("Failed to run service stop task: {error}."),
-                    )
-                })?
-                .map_err(|error| service_error_to_object(scope, &state_dir, "stop", error))?;
-
-            if !wait_for_daemon_exit(&state_dir).await {
-                return Err(ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "The {} was told to stop and is still stopping.",
-                        service_label(scope)
-                    ),
-                )
-                .with_hint("Check the service with `latchet service status` in a moment."));
-            }
-
-            if json {
-                print_json(&json!({
-                    "action": "stop",
-                    "scope": scope_name(scope),
-                    "state_dir": state_dir.display().to_string(),
-                    "running": false,
-                }));
-            } else {
-                println!("stopped {} ({})", service_label(scope), state_dir.display());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        ServiceAction::Restart => {
-            tokio::task::spawn_blocking(move || sys::service::restart(scope))
-                .await
-                .map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        format!("Failed to run service restart task: {error}."),
-                    )
-                })?
-                .map_err(|error| service_error_to_object(scope, &state_dir, "restart", error))?;
-
-            let probe = wait_for_daemon_ready(&state_dir, SERVICE_READY_TIMEOUT).await;
-            if probe == sys::socket::DaemonProbe::NotRunning {
-                return Err(ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Restarted the {}, but the daemon socket at {} did not answer in time.",
-                        service_label(scope),
-                        state_dir.display()
-                    ),
-                )
-                .with_hint(
-                    "Check the service with `latchet service status` or `latchet status`.",
-                ));
-            }
-
-            if json {
-                print_json(&json!({
-                    "action": "restart",
-                    "scope": scope_name(scope),
-                    "state_dir": state_dir.display().to_string(),
-                    "running": true,
-                }));
-            } else {
-                println!(
-                    "restarted {} ({})",
-                    service_label(scope),
-                    state_dir.display()
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        ServiceAction::Status => {
-            let probe = sys::socket::probe(&state_dir);
-            if probe == sys::socket::DaemonProbe::PermissionDenied {
-                let hint = match scope {
-                    sys::state_dir::InstalledScope::System => {
-                        sys::state_dir::system_permission_hint()
-                    }
-                    sys::state_dir::InstalledScope::User => {
-                        "Check permissions on the user state directory."
-                    }
-                };
-                return Err(ErrorObject::new(
-                    ErrorCode::PermissionDenied,
-                    format!(
-                        "Permission denied checking the {} socket at {}.",
-                        service_label(scope),
-                        state_dir.display()
-                    ),
-                )
-                .with_hint(hint));
-            }
-            let manager_status = tokio::task::spawn_blocking(move || sys::service::status(scope))
-                .await
-                .map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        format!("Failed to check service status: {error}."),
-                    )
-                })?
-                .map_err(|error| service_error_to_object(scope, &state_dir, "inspect", error))?;
-            let daemon_running = probe == sys::socket::DaemonProbe::Running;
-
-            if json {
-                print_json(&json!({
-                    "scope": scope_name(scope),
-                    "state_dir": state_dir.display().to_string(),
-                    "service_installed": true,
-                    "manager": manager_status.manager,
-                    "unit": manager_status.unit,
-                    "service_state": manager_status.detail,
-                    "running": daemon_running,
-                }));
-            } else {
-                println!("scope      {}", scope_name(scope));
-                println!("state_dir  {}", state_dir.display());
-                println!(
-                    "manager    {} ({})",
-                    manager_status.manager, manager_status.unit
-                );
-                println!("service    {}", manager_status.detail);
-                println!(
-                    "daemon     {}",
-                    if daemon_running { "running" } else { "stopped" }
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-    }
 }
 
 /// Refuses an implicit `latchet up` / `latchet login` when another daemon is
@@ -4577,32 +4284,155 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
     true
 }
 
-/// Waits until the daemon socket answers (or reports permission denied because
-/// it is listening as another account) within `timeout`.
-async fn wait_for_daemon_ready(state_dir: &Path, timeout: Duration) -> sys::socket::DaemonProbe {
-    wait_for_daemon_ready_with(
+/// Waits until the newly started daemon's node reaches its running state (not
+/// just an open socket while `Node::start` is still running and could still
+/// fail and exit).
+async fn wait_for_daemon_started(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    timeout: Duration,
+) -> Result<StatusView, ErrorObject> {
+    wait_for_daemon_started_with(
+        scope,
         state_dir,
         timeout,
         Duration::from_millis(100),
-        sys::socket::probe,
+        Duration::from_millis(500),
+        |dir| {
+            let dir = dir.to_path_buf();
+            async move { protocol::call_typed_once::<StatusView>(&dir, Method::Status, json!({})).await }
+        },
+        sys::state_dir::removal_reason,
+        move || {
+            tokio::task::spawn_blocking(move || sys::service::is_active(scope))
+        },
     )
     .await
 }
 
-async fn wait_for_daemon_ready_with(
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_daemon_started_with<F, Fut, A, AFut>(
+    scope: sys::state_dir::InstalledScope,
     state_dir: &Path,
     timeout: Duration,
     poll_interval: Duration,
-    mut probe: impl FnMut(&Path) -> sys::socket::DaemonProbe,
-) -> sys::socket::DaemonProbe {
+    exit_check_grace: Duration,
+    mut query_status: F,
+    mut removal_reason: impl FnMut(&Path) -> Option<String>,
+    mut check_service_active: A,
+) -> Result<StatusView, ErrorObject>
+where
+    F: FnMut(&Path) -> Fut,
+    Fut: std::future::Future<Output = Result<StatusView, ErrorObject>>,
+    A: FnMut() -> AFut,
+    AFut: std::future::Future<Output = Result<Option<bool>, tokio::task::JoinError>>,
+{
     let started = Instant::now();
+    let mut saw_socket = false;
+    let mut last_error: Option<ErrorObject> = None;
+
     loop {
-        let state = probe(state_dir);
-        if state != sys::socket::DaemonProbe::NotRunning {
-            return state;
+        match query_status(state_dir).await {
+            Ok(status) => {
+                saw_socket = true;
+                match status.control.state.as_str() {
+                    "failed" => {
+                        return Err(status.control.error.unwrap_or_else(|| {
+                            ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                format!(
+                                    "The {} at {} failed to start.",
+                                    service_label(scope),
+                                    state_dir.display()
+                                ),
+                            )
+                            .with_hint(sys::service::service_logs_hint(scope))
+                        }));
+                    }
+                    "waiting" => {
+                        return Err(ErrorObject::new(
+                            ErrorCode::NotRunning,
+                            format!(
+                                "The {} at {} started, but it is waiting for a join key.",
+                                service_label(scope),
+                                state_dir.display()
+                            ),
+                        )
+                        .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+                    }
+                    "stopped" => {
+                        return Err(ErrorObject::new(
+                            ErrorCode::NotRunning,
+                            format!(
+                                "The {} at {} stopped before the node became ready.",
+                                service_label(scope),
+                                state_dir.display()
+                            ),
+                        )
+                        .with_hint(sys::service::service_logs_hint(scope)));
+                    }
+                    "registered" | "reconnecting" | "paused" if !status.node.is_empty() => {
+                        return Ok(status);
+                    }
+                    _ => {
+                        if let Some(error) = status.control.error {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(error) if error.code == ErrorCode::PermissionDenied => {
+                return Err(error);
+            }
+            Err(error) => {
+                if let Some(reason) = removal_reason(state_dir) {
+                    return Err(ErrorObject::new(
+                        ErrorCode::NodeRemoved,
+                        format!("{reason} This machine is not logged in."),
+                    )
+                    .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+                }
+                if error.code == ErrorCode::NotRunning {
+                    let exited_after_socket = saw_socket;
+                    let manager_stopped = started.elapsed() >= exit_check_grace
+                        && check_service_active().await.ok().flatten() == Some(false);
+                    if exited_after_socket || manager_stopped {
+                        return Err(last_error.unwrap_or_else(|| {
+                            ErrorObject::new(
+                                ErrorCode::NotRunning,
+                                format!(
+                                    "Started the {}, but the daemon exited before the node was ready.",
+                                    service_label(scope)
+                                ),
+                            )
+                            .with_hint(sys::service::service_logs_hint(scope))
+                        }));
+                    }
+                } else {
+                    last_error = Some(error);
+                }
+            }
         }
+
         if started.elapsed() >= timeout {
-            return sys::socket::DaemonProbe::NotRunning;
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            return Err(last_error.unwrap_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "Started the {}, but the node at {} did not become ready in time.",
+                        service_label(scope),
+                        state_dir.display()
+                    ),
+                )
+                .with_hint(sys::service::service_logs_hint(scope))
+            }));
         }
         tokio::time::sleep(poll_interval).await;
     }
@@ -7218,7 +7048,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 26);
+        assert_eq!(registered.len(), 25);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -7633,14 +7463,6 @@ mod tests {
             ("routes", pd, tty, true, sys, true),
             ("events --follow", pd, tty, true, sys, true),
             ("admin stats", pd, tty, true, sys, true),
-            ("service status", pd, tty, true, sys, true),
-            ("service --system status", pd, tty, true, sys, true),
-            ("service status --system", pd, tty, true, sys, true),
-            ("service --user status", pd, tty, true, sys, false),
-            ("--json service status", pd, tty, true, sys, false),
-            ("service start", pd, tty, true, sys, false),
-            ("service stop", pd, tty, true, sys, false),
-            ("service restart", pd, tty, true, sys, false),
             ("doctor", pd, tty, true, sys, true),
             ("doctor --report -", pd, tty, true, sys, true),
             (explicit, pd, tty, true, sys, true),
@@ -7880,7 +7702,7 @@ mod tests {
     }
 
     #[test]
-    fn decide_installed_up_handles_stopped_unjoined_running_and_foreground_flags() {
+    fn decide_installed_up_handles_stopped_unjoined_running_privilege_and_foreground_flags() {
         use sys::state_dir::{InstalledDaemon, InstalledScope, InstalledState};
 
         let stopped_registered = InstalledDaemon {
@@ -7891,7 +7713,7 @@ mod tests {
             service_installed: true,
         };
         assert_eq!(
-            decide_installed_up(&stopped_registered, &UpArgs::default(), None),
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), None),
             InstalledUpDecision::StartService
         );
 
@@ -7900,7 +7722,7 @@ mod tests {
             ..stopped_registered.clone()
         };
         assert_eq!(
-            decide_installed_up(&stopped_unknown_reg, &UpArgs::default(), None),
+            decide_installed_up(&stopped_unknown_reg, None, &UpArgs::default(), None),
             InstalledUpDecision::StartService
         );
 
@@ -7909,7 +7731,7 @@ mod tests {
             ..stopped_registered.clone()
         };
         assert_eq!(
-            decide_installed_up(&stopped_unjoined, &UpArgs::default(), None),
+            decide_installed_up(&stopped_unjoined, None, &UpArgs::default(), None),
             InstalledUpDecision::InstalledError
         );
         let unjoined_err = installed_daemon_error(&stopped_unjoined);
@@ -7920,7 +7742,7 @@ mod tests {
             ..stopped_registered.clone()
         };
         assert_eq!(
-            decide_installed_up(&stopped_no_service, &UpArgs::default(), None),
+            decide_installed_up(&stopped_no_service, None, &UpArgs::default(), None),
             InstalledUpDecision::InstalledError
         );
 
@@ -7929,13 +7751,37 @@ mod tests {
             ..stopped_registered.clone()
         };
         assert_eq!(
-            decide_installed_up(&running, &UpArgs::default(), None),
+            decide_installed_up(&running, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        // Without root on Linux, /var/lib/latchet returns PermissionDenied even when stopped.
+        let denied = InstalledDaemon {
+            state: InstalledState::PermissionDenied,
+            registered: None,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&denied, Some(false), &UpArgs::default(), None),
+            InstalledUpDecision::StoppedNeedsPrivilege
+        );
+        let priv_err = stopped_needs_privilege_error(&denied);
+        assert_eq!(priv_err.code, ErrorCode::PermissionDenied);
+        assert!(priv_err.message.contains("stopped"));
+        assert!(priv_err.hint.contains("up"));
+
+        assert_eq!(
+            decide_installed_up(&denied, Some(true), &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+        assert_eq!(
+            decide_installed_up(&denied, None, &UpArgs::default(), None),
             InstalledUpDecision::InstalledError
         );
 
         // Foreground-only flags must be rejected unless `--state-dir` is explicit.
         assert_eq!(
-            decide_installed_up(&stopped_registered, &UpArgs::default(), Some("KEY")),
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), Some("KEY")),
             InstalledUpDecision::RefuseForegroundFlags
         );
         for args in [
@@ -7957,177 +7803,156 @@ mod tests {
             },
         ] {
             assert_eq!(
-                decide_installed_up(&stopped_registered, &args, None),
+                decide_installed_up(&stopped_registered, None, &args, None),
+                InstalledUpDecision::RefuseForegroundFlags
+            );
+            assert_eq!(
+                decide_installed_up(&denied, Some(false), &args, None),
                 InstalledUpDecision::RefuseForegroundFlags
             );
         }
     }
 
-    #[test]
-    fn service_subcommand_parses_actions_and_mutually_exclusive_scopes() {
-        for (argv, expected_action, expected_user, expected_system) in [
-            (
-                vec!["latchet", "service", "start"],
-                ServiceAction::Start,
-                false,
-                false,
-            ),
-            (
-                vec!["latchet", "service", "stop", "--system"],
-                ServiceAction::Stop,
-                false,
-                true,
-            ),
-            (
-                vec!["latchet", "service", "--user", "restart"],
-                ServiceAction::Restart,
-                true,
-                false,
-            ),
-            (
-                vec!["latchet", "service", "status", "--user"],
-                ServiceAction::Status,
-                true,
-                false,
-            ),
-        ] {
-            let matches = cli_command()
-                .try_get_matches_from(&argv)
-                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
-            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
-            match cli.command {
-                Command::Service {
-                    user,
-                    system,
-                    action,
-                } => {
-                    assert_eq!(action, expected_action);
-                    assert_eq!(user, expected_user);
-                    assert_eq!(system, expected_system);
-                }
-                other => panic!("unexpected command: {other:?}"),
-            }
-        }
-
-        let conflict = cli_command()
-            .try_get_matches_from(["latchet", "service", "--user", "--system", "status"])
-            .expect_err("--user and --system must conflict");
-        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn resolve_service_target_handles_flags_auto_detect_and_not_found() {
-        use sys::socket::DaemonProbe;
+    #[tokio::test]
+    async fn wait_for_daemon_started_waits_for_real_node_state_and_detects_failures() {
         use sys::state_dir::InstalledScope;
 
-        let sys_dir = PathBuf::from("/var/lib/latchet");
-        let usr_dir = PathBuf::from("/home/alice/.latchet");
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
 
-        let none_err = resolve_service_target_with(
-            false,
-            false,
-            false,
-            Some(sys_dir.clone()),
-            false,
-            Some(usr_dir.clone()),
-            |_| DaemonProbe::NotRunning,
-        )
-        .expect_err("no service installed");
-        assert_eq!(none_err.code, ErrorCode::NotFound);
-
-        let user_only = resolve_service_target_with(
-            false,
-            false,
-            false,
-            Some(sys_dir.clone()),
-            true,
-            Some(usr_dir.clone()),
-            |_| DaemonProbe::NotRunning,
-        )
-        .expect("user service detected");
-        assert_eq!(user_only.scope, InstalledScope::User);
-
-        let both_user_running = resolve_service_target_with(
-            false,
-            false,
-            true,
-            Some(sys_dir.clone()),
-            true,
-            Some(usr_dir.clone()),
-            |dir| {
-                if dir == usr_dir {
-                    DaemonProbe::Running
-                } else {
-                    DaemonProbe::NotRunning
-                }
-            },
-        )
-        .expect("running user service preferred");
-        assert_eq!(both_user_running.scope, InstalledScope::User);
-
-        let explicit_system = resolve_service_target_with(
-            false,
-            true,
-            true,
-            Some(sys_dir.clone()),
-            true,
-            Some(usr_dir.clone()),
-            |_| DaemonProbe::NotRunning,
-        )
-        .expect("explicit system");
-        assert_eq!(explicit_system.scope, InstalledScope::System);
-
-        let missing_user = resolve_service_target_with(
-            true,
-            false,
-            true,
-            Some(sys_dir),
-            false,
-            Some(usr_dir),
-            |_| DaemonProbe::NotRunning,
-        )
-        .expect_err("user service not installed");
-        assert_eq!(missing_user.code, ErrorCode::NotFound);
-    }
-
-    #[tokio::test]
-    async fn wait_for_daemon_ready_polls_until_running_or_timeout() {
-        use sys::socket::DaemonProbe;
-
+        // Connecting with empty node id must keep polling until registered with a real node id.
         let mut calls = 0usize;
-        let ready = wait_for_daemon_ready_with(
-            Path::new("/tmp/test-ready"),
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-started"),
             Duration::from_secs(1),
             Duration::from_millis(5),
+            Duration::from_millis(50),
             |_| {
                 calls += 1;
-                if calls >= 3 {
-                    DaemonProbe::Running
-                } else {
-                    DaemonProbe::NotRunning
-                }
+                let response = match calls {
+                    1 => Err(ErrorObject::from_code(ErrorCode::NotRunning)),
+                    2 => Ok(make_status("", "connecting", None)),
+                    _ => Ok(make_status("node-123", "registered", None)),
+                };
+                async move { response }
             },
+            |_| None,
+            || async { Ok(Some(true)) },
         )
-        .await;
-        assert_eq!(ready, DaemonProbe::Running);
+        .await
+        .expect("node registered");
+        assert_eq!(started.node, "node-123");
         assert_eq!(calls, 3);
 
-        let denied = wait_for_daemon_ready_with(
-            Path::new("/tmp/test-denied"),
+        // Daemon opens socket while starting, then node is removed and daemon exits.
+        let mut removed_calls = 0usize;
+        let removed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-removed"),
             Duration::from_secs(1),
             Duration::from_millis(5),
-            |_| DaemonProbe::PermissionDenied,
+            Duration::from_millis(50),
+            |_| {
+                removed_calls += 1;
+                let response = if removed_calls == 1 {
+                    Ok(make_status("", "connecting", None))
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_| Some(String::from("This node was removed from the network.")),
+            || async { Ok(Some(false)) },
         )
-        .await;
-        assert_eq!(denied, DaemonProbe::PermissionDenied);
+        .await
+        .expect_err("removed node must fail");
+        assert_eq!(removed.code, ErrorCode::NodeRemoved);
+        assert!(removed.message.contains("removed"));
 
-        let timed_out = wait_for_daemon_ready_with(
+        // Daemon opens socket while starting, then exits without removal file.
+        let mut exit_calls = 0usize;
+        let exited = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-exited"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                exit_calls += 1;
+                let response = if exit_calls == 1 {
+                    Ok(make_status("", "connecting", None))
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("early daemon exit must fail");
+        assert_eq!(exited.code, ErrorCode::NotRunning);
+
+        // Daemon never opens socket (e.g. unusable state directory) and service manager reports stopped.
+        let died_early = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-unusable"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("service exiting before socket bind must fail");
+        assert_eq!(died_early.code, ErrorCode::NotRunning);
+
+        // Daemon reports permanent control failure.
+        let failed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-failed"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let err = ErrorObject::new(ErrorCode::NodeRemoved, "Node was removed.");
+                let view = make_status("node-123", "failed", Some(err));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("failed control state must fail");
+        assert_eq!(failed.code, ErrorCode::NodeRemoved);
+
+        // Timeout while stuck connecting returns Timeout.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
             Path::new("/tmp/test-timeout"),
             Duration::from_millis(20),
             Duration::from_millis(5),
-            |_| DaemonProbe::NotRunning,
+            Duration::from_millis(50),
+            |_| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
         )
-        .await;
-        assert_eq!(timed_out, DaemonProbe::NotRunning);
+        .await
+        .expect_err("stuck connecting must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
     }
 }

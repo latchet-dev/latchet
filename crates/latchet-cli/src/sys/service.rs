@@ -1,8 +1,7 @@
-//! Cross-platform control for installed Latchet background services.
+//! Cross-platform startup and state checks for installed Latchet background services.
 //!
 //! Wraps systemd on Linux, launchd on macOS, and Windows Task Scheduler so
-//! `latchet up`, `latchet login`, and `latchet service` share one platform
-//! boundary.
+//! `latchet up` and `latchet login` share one platform boundary.
 
 use std::fmt;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -14,10 +13,10 @@ use std::time::Duration;
 use super::state_dir::InstalledScope;
 
 const SERVICE_CMD_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(target_os = "macos")]
+#[cfg(any(all(unix, not(target_os = "macos")), target_os = "macos"))]
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Failure returned when controlling an installed background service.
+/// Failure returned when starting an installed background service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     /// The caller lacks administrator or root privileges for the service.
@@ -41,19 +40,6 @@ impl fmt::Display for ServiceError {
     }
 }
 
-/// Service manager state reported for an installed background service.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceManagerStatus {
-    /// Name of the platform service manager (`systemd`, `launchd`, `schtasks`).
-    pub manager: &'static str,
-    /// Unit, label, or scheduled task name.
-    pub unit: String,
-    /// Whether the service manager reports the service as active/running.
-    pub active: Option<bool>,
-    /// Concise raw status from the service manager (for example `active`, `inactive`, `running`).
-    pub detail: String,
-}
-
 /// Attempts to start an installed system or per-user service non-interactively.
 ///
 /// Returns `Ok(())` when the service manager accepted the start request, or
@@ -67,7 +53,7 @@ pub fn try_start_installed_service(scope: InstalledScope) -> Result<(), String> 
 pub fn start(scope: InstalledScope) -> Result<(), ServiceError> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_run_action(scope, "start")
+        linux_start(scope)
     }
     #[cfg(target_os = "macos")]
     {
@@ -79,51 +65,86 @@ pub fn start(scope: InstalledScope) -> Result<(), ServiceError> {
     }
 }
 
-/// Stops the installed background service for `scope`.
-pub fn stop(scope: InstalledScope) -> Result<(), ServiceError> {
+/// Reports whether the platform service manager currently considers `scope`
+/// active (`Some(true)`), stopped/failed (`Some(false)`), or unknown (`None`).
+pub fn is_active(scope: InstalledScope) -> Option<bool> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_run_action(scope, "stop")
+        linux_is_active(scope)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
-        macos_stop(scope)
-    }
-    #[cfg(windows)]
-    {
-        windows_stop(scope)
+        let _ = scope;
+        None
     }
 }
 
-/// Restarts the installed background service for `scope`.
-pub fn restart(scope: InstalledScope) -> Result<(), ServiceError> {
+/// When the installed service is disabled from starting at boot, returns the
+/// command that enables boot-time startup again.
+pub fn boot_disabled_enable_command(scope: InstalledScope) -> Option<String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_run_action(scope, "restart")
+        linux_boot_disabled_enable_command(scope)
     }
     #[cfg(target_os = "macos")]
     {
-        macos_restart(scope)
+        macos_boot_disabled_enable_command(scope)
     }
     #[cfg(windows)]
     {
-        windows_restart(scope)
+        let _ = scope;
+        None
     }
 }
 
-/// Queries the platform service manager for the current state of `scope`.
-pub fn status(scope: InstalledScope) -> Result<ServiceManagerStatus, ServiceError> {
+/// Actionable hint telling the user how to run `latchet up` with privileges to
+/// start a stopped installed service.
+pub fn start_privilege_hint(scope: InstalledScope) -> String {
+    match scope {
+        InstalledScope::System => {
+            #[cfg(unix)]
+            {
+                format!("Start it with: {} up", super::state_dir::sudo_latchet())
+            }
+            #[cfg(windows)]
+            {
+                String::from("Run `latchet up` in PowerShell opened as an administrator.")
+            }
+        }
+        InstalledScope::User => {
+            String::from("Check permissions on the user state directory and service manager.")
+        }
+    }
+}
+
+/// Actionable hint pointing to service logs or status for `scope`.
+pub fn service_logs_hint(scope: InstalledScope) -> String {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_status(scope)
+        match scope {
+            InstalledScope::System => format!(
+                "Check the service logs with `journalctl -u latchet` or run `{} status`.",
+                super::state_dir::sudo_latchet()
+            ),
+            InstalledScope::User => String::from(
+                "Check the service logs with `journalctl --user -u latchet` or run `latchet status`.",
+            ),
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        macos_status(scope)
+        match scope {
+            InstalledScope::System => format!(
+                "Check the daemon log or run `{} status`.",
+                super::state_dir::sudo_latchet()
+            ),
+            InstalledScope::User => String::from("Check the daemon log or run `latchet status`."),
+        }
     }
     #[cfg(windows)]
     {
-        windows_status(scope)
+        let _ = scope;
+        String::from("Check the Latchet task in Task Scheduler or run `latchet status`.")
     }
 }
 
@@ -150,16 +171,17 @@ fn is_permission_denied_text(text: &str) -> bool {
         "authentication is required",
         "operation not permitted",
         "not privileged",
+        "insufficient privilege",
+        "elevated privilege",
         "must be root",
         "requires elevation",
-        "privilege",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
 }
 
-fn classify_command_failure(scope: InstalledScope, elevated: bool, detail: String) -> ServiceError {
-    if is_permission_denied_text(&detail) || (scope == InstalledScope::System && !elevated) {
+fn classify_command_failure(detail: String) -> ServiceError {
+    if is_permission_denied_text(&detail) {
         return ServiceError::PermissionDenied(detail);
     }
     let lower = detail.to_ascii_lowercase();
@@ -174,54 +196,37 @@ fn classify_command_failure(scope: InstalledScope, elevated: bool, detail: Strin
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn parse_systemd_is_active(stdout: &str) -> (Option<bool>, String) {
-    let state = stdout.trim();
-    match state {
-        "active" => (Some(true), String::from("active")),
-        "inactive" | "failed" | "deactivating" | "activating" | "reloading" => {
-            (Some(false), state.to_owned())
-        }
-        "" => (None, String::from("unknown")),
-        other => (None, other.to_owned()),
+fn parse_systemd_is_active(stdout: &str) -> Option<bool> {
+    match stdout.trim() {
+        "active" | "activating" | "reloading" => Some(true),
+        "inactive" | "failed" | "deactivating" => Some(false),
+        _ => None,
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn parse_systemd_is_enabled_disabled(stdout: &str) -> bool {
+    matches!(stdout.trim(), "disabled" | "disabled-runtime")
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_launchctl_print_state(stdout: &str) -> (Option<bool>, String) {
+fn parse_launchctl_disabled(stdout: &str, label: &str) -> bool {
+    let quoted = format!("\"{label}\"");
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("state =") {
-            let state = rest.trim();
-            if state.eq_ignore_ascii_case("running") {
-                return (Some(true), String::from("running"));
-            }
-            if !state.is_empty() {
-                return (Some(false), state.to_owned());
+        if let Some(rest) = trimmed.strip_prefix(&quoted) {
+            if let Some(value) = rest.trim().strip_prefix("=>") {
+                let value = value.trim();
+                return value.eq_ignore_ascii_case("disabled")
+                    || value.eq_ignore_ascii_case("true");
             }
         }
     }
-    (Some(false), String::from("loaded"))
-}
-
-#[cfg(any(windows, test))]
-fn parse_schtasks_status(stdout: &str) -> (Option<bool>, String) {
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Status:") {
-            let state = rest.trim();
-            if state.eq_ignore_ascii_case("running") {
-                return (Some(true), state.to_owned());
-            }
-            if !state.is_empty() {
-                return (Some(false), state.to_owned());
-            }
-        }
-    }
-    (None, String::from("unknown"))
+    false
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_run_action(scope: InstalledScope, action: &str) -> Result<(), ServiceError> {
+fn linux_start(scope: InstalledScope) -> Result<(), ServiceError> {
     let args: Vec<&str> = match scope {
         InstalledScope::System => {
             if !Path::new("/run/systemd/system").is_dir() {
@@ -229,54 +234,53 @@ fn linux_run_action(scope: InstalledScope, action: &str) -> Result<(), ServiceEr
                     "systemd is not running",
                 )));
             }
-            vec!["--no-ask-password", action, "latchet.service"]
+            vec!["--no-ask-password", "start", "latchet.service"]
         }
-        InstalledScope::User => vec!["--user", "--no-ask-password", action, "latchet.service"],
+        InstalledScope::User => vec!["--user", "--no-ask-password", "start", "latchet.service"],
     };
     let result = super::tool::run_command_timeout("systemctl", &args, SERVICE_CMD_TIMEOUT)
         .map_err(ServiceError::Failed)?;
     if result.success {
         return Ok(());
     }
-    Err(classify_command_failure(
-        scope,
-        super::uninstall::is_elevated(),
-        command_detail(&result),
-    ))
+    Err(classify_command_failure(command_detail(&result)))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn linux_status(scope: InstalledScope) -> Result<ServiceManagerStatus, ServiceError> {
+fn linux_is_active(scope: InstalledScope) -> Option<bool> {
     let args: &[&str] = match scope {
         InstalledScope::System => {
             if !Path::new("/run/systemd/system").is_dir() {
-                return Err(ServiceError::Unsupported(String::from(
-                    "systemd is not running",
-                )));
+                return None;
             }
             &["is-active", "latchet.service"]
         }
         InstalledScope::User => &["--user", "is-active", "latchet.service"],
     };
-    let result = super::tool::run_command_timeout("systemctl", args, SERVICE_CMD_TIMEOUT)
-        .map_err(ServiceError::Failed)?;
+    let result = super::tool::run_command_timeout("systemctl", args, SERVICE_PROBE_TIMEOUT).ok()?;
     let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    if !result.success && stdout.trim().is_empty() {
-        let detail = stderr.trim();
-        if is_permission_denied_text(detail) {
-            return Err(ServiceError::PermissionDenied(detail.to_owned()));
+    parse_systemd_is_active(&stdout)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_boot_disabled_enable_command(scope: InstalledScope) -> Option<String> {
+    let args: &[&str] = match scope {
+        InstalledScope::System => {
+            if !Path::new("/run/systemd/system").is_dir() {
+                return None;
+            }
+            &["is-enabled", "latchet.service"]
         }
-        if !detail.is_empty() {
-            return Err(ServiceError::Failed(detail.to_owned()));
-        }
+        InstalledScope::User => &["--user", "is-enabled", "latchet.service"],
+    };
+    let result = super::tool::run_command_timeout("systemctl", args, SERVICE_PROBE_TIMEOUT).ok()?;
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    if !parse_systemd_is_enabled_disabled(&stdout) {
+        return None;
     }
-    let (active, detail) = parse_systemd_is_active(&stdout);
-    Ok(ServiceManagerStatus {
-        manager: "systemd",
-        unit: String::from("latchet.service"),
-        active,
-        detail,
+    Some(match scope {
+        InstalledScope::System => String::from("sudo systemctl enable latchet"),
+        InstalledScope::User => String::from("systemctl --user enable latchet"),
     })
 }
 
@@ -325,14 +329,19 @@ fn macos_target(scope: InstalledScope) -> Result<MacosServiceTarget, ServiceErro
 #[cfg(target_os = "macos")]
 fn macos_start(scope: InstalledScope) -> Result<(), ServiceError> {
     let target = macos_target(scope)?;
-    if super::tool::run_command_timeout(
+    match super::tool::run_command_timeout(
         "launchctl",
         &["kickstart", &target.target],
         SERVICE_CMD_TIMEOUT,
-    )
-    .is_ok_and(|result| result.success)
-    {
-        return Ok(());
+    ) {
+        Ok(result) if result.success => return Ok(()),
+        Ok(result) => {
+            let detail = command_detail(&result);
+            if is_permission_denied_text(&detail) {
+                return Err(ServiceError::PermissionDenied(detail));
+            }
+        }
+        Err(_) => {}
     }
     let plist_str = target.plist.to_string_lossy();
     let result = super::tool::run_command_timeout(
@@ -344,93 +353,28 @@ fn macos_start(scope: InstalledScope) -> Result<(), ServiceError> {
     if result.success {
         return Ok(());
     }
-    Err(classify_command_failure(
-        scope,
-        super::uninstall::is_elevated(),
-        command_detail(&result),
-    ))
+    Err(classify_command_failure(command_detail(&result)))
 }
 
 #[cfg(target_os = "macos")]
-fn macos_stop(scope: InstalledScope) -> Result<(), ServiceError> {
-    let target = macos_target(scope)?;
+fn macos_boot_disabled_enable_command(scope: InstalledScope) -> Option<String> {
+    let target = macos_target(scope).ok()?;
     let result = super::tool::run_command_timeout(
         "launchctl",
-        &["bootout", &target.target],
-        SERVICE_CMD_TIMEOUT,
+        &["print-disabled", &target.domain],
+        SERVICE_PROBE_TIMEOUT,
     )
-    .map_err(ServiceError::Failed)?;
-    if result.success {
-        // bootout returns before launchd finishes unloading the job; wait briefly.
-        for _ in 0..20 {
-            let still_loaded = super::tool::run_command_timeout(
-                "launchctl",
-                &["print", &target.target],
-                SERVICE_PROBE_TIMEOUT,
-            )
-            .is_ok_and(|r| r.success);
-            if !still_loaded {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        return Ok(());
+    .ok()?;
+    if !result.success {
+        return None;
     }
-    let detail = command_detail(&result);
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("could not find service") || lower.contains("no such process") {
-        return Ok(());
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    if !parse_launchctl_disabled(&stdout, target.label) {
+        return None;
     }
-    Err(classify_command_failure(
-        scope,
-        super::uninstall::is_elevated(),
-        detail,
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_restart(scope: InstalledScope) -> Result<(), ServiceError> {
-    let target = macos_target(scope)?;
-    if super::tool::run_command_timeout(
-        "launchctl",
-        &["kickstart", "-k", &target.target],
-        SERVICE_CMD_TIMEOUT,
-    )
-    .is_ok_and(|result| result.success)
-    {
-        return Ok(());
-    }
-    macos_start(scope)
-}
-
-#[cfg(target_os = "macos")]
-fn macos_status(scope: InstalledScope) -> Result<ServiceManagerStatus, ServiceError> {
-    let target = macos_target(scope)?;
-    let result = super::tool::run_command_timeout(
-        "launchctl",
-        &["print", &target.target],
-        SERVICE_CMD_TIMEOUT,
-    )
-    .map_err(ServiceError::Failed)?;
-    if result.success {
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        let (active, detail) = parse_launchctl_print_state(&stdout);
-        return Ok(ServiceManagerStatus {
-            manager: "launchd",
-            unit: String::from(target.label),
-            active,
-            detail,
-        });
-    }
-    let detail = command_detail(&result);
-    if is_permission_denied_text(&detail) {
-        return Err(ServiceError::PermissionDenied(detail));
-    }
-    Ok(ServiceManagerStatus {
-        manager: "launchd",
-        unit: String::from(target.label),
-        active: Some(false),
-        detail: String::from("not loaded"),
+    Some(match scope {
+        InstalledScope::System => String::from("sudo launchctl enable system/com.latchet.daemon"),
+        InstalledScope::User => String::from("launchctl enable gui/$(id -u)/com.latchet.agent"),
     })
 }
 
@@ -447,79 +391,7 @@ fn windows_start(scope: InstalledScope) -> Result<(), ServiceError> {
             if result.success {
                 return Ok(());
             }
-            Err(classify_command_failure(
-                scope,
-                super::uninstall::is_elevated(),
-                command_detail(&result),
-            ))
-        }
-        InstalledScope::User => Err(ServiceError::Unsupported(String::from(
-            "no user service manager",
-        ))),
-    }
-}
-
-#[cfg(windows)]
-fn windows_stop(scope: InstalledScope) -> Result<(), ServiceError> {
-    match scope {
-        InstalledScope::System => {
-            let result = super::tool::run_command_timeout(
-                "schtasks",
-                &["/End", "/TN", "\\Latchet"],
-                SERVICE_CMD_TIMEOUT,
-            )
-            .map_err(ServiceError::Failed)?;
-            if result.success {
-                return Ok(());
-            }
-            let detail = command_detail(&result);
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("not currently running") || lower.contains("is not running") {
-                return Ok(());
-            }
-            Err(classify_command_failure(
-                scope,
-                super::uninstall::is_elevated(),
-                detail,
-            ))
-        }
-        InstalledScope::User => Err(ServiceError::Unsupported(String::from(
-            "no user service manager",
-        ))),
-    }
-}
-
-#[cfg(windows)]
-fn windows_restart(scope: InstalledScope) -> Result<(), ServiceError> {
-    windows_stop(scope)?;
-    windows_start(scope)
-}
-
-#[cfg(windows)]
-fn windows_status(scope: InstalledScope) -> Result<ServiceManagerStatus, ServiceError> {
-    match scope {
-        InstalledScope::System => {
-            let result = super::tool::run_command_timeout(
-                "schtasks",
-                &["/Query", "/TN", "\\Latchet", "/FO", "LIST"],
-                SERVICE_CMD_TIMEOUT,
-            )
-            .map_err(ServiceError::Failed)?;
-            if !result.success {
-                return Err(classify_command_failure(
-                    scope,
-                    super::uninstall::is_elevated(),
-                    command_detail(&result),
-                ));
-            }
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            let (active, detail) = parse_schtasks_status(&stdout);
-            Ok(ServiceManagerStatus {
-                manager: "schtasks",
-                unit: String::from("\\Latchet"),
-                active,
-                detail,
-            })
+            Err(classify_command_failure(command_detail(&result)))
         }
         InstalledScope::User => Err(ServiceError::Unsupported(String::from(
             "no user service manager",
@@ -532,97 +404,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_command_failure_detects_permission_denied_and_not_found() {
+    fn classify_command_failure_reports_real_cause_without_forcing_permission_denied() {
         assert_eq!(
-            classify_command_failure(
-                InstalledScope::System,
-                true,
-                String::from("Interactive authentication required."),
-            ),
+            classify_command_failure(String::from("Interactive authentication required.")),
             ServiceError::PermissionDenied(String::from("Interactive authentication required."))
         );
         assert_eq!(
-            classify_command_failure(
-                InstalledScope::System,
-                false,
-                String::from("Failed to start latchet.service: exit status 1"),
-            ),
-            ServiceError::PermissionDenied(String::from(
-                "Failed to start latchet.service: exit status 1"
-            ))
+            classify_command_failure(String::from("ERROR: Access is denied.")),
+            ServiceError::PermissionDenied(String::from("ERROR: Access is denied."))
         );
         assert_eq!(
-            classify_command_failure(
-                InstalledScope::User,
-                false,
-                String::from("Unit latchet.service could not be found."),
-            ),
+            classify_command_failure(String::from("Unit latchet.service could not be found.")),
             ServiceError::NotFound(String::from("Unit latchet.service could not be found."))
         );
         assert_eq!(
-            classify_command_failure(
-                InstalledScope::User,
-                false,
-                String::from("Job for latchet.service failed."),
-            ),
+            classify_command_failure(String::from(
+                "Failed to start latchet.service: Unit latchet.service is masked."
+            )),
+            ServiceError::Failed(String::from(
+                "Failed to start latchet.service: Unit latchet.service is masked."
+            ))
+        );
+        assert_eq!(
+            classify_command_failure(String::from("Job for latchet.service failed.")),
             ServiceError::Failed(String::from("Job for latchet.service failed."))
         );
     }
 
     #[test]
     fn parse_systemd_is_active_handles_standard_states() {
-        assert_eq!(
-            parse_systemd_is_active("active\n"),
-            (Some(true), String::from("active"))
-        );
-        assert_eq!(
-            parse_systemd_is_active("inactive\n"),
-            (Some(false), String::from("inactive"))
-        );
-        assert_eq!(
-            parse_systemd_is_active("failed\n"),
-            (Some(false), String::from("failed"))
-        );
-        assert_eq!(parse_systemd_is_active(""), (None, String::from("unknown")));
+        assert_eq!(parse_systemd_is_active("active\n"), Some(true));
+        assert_eq!(parse_systemd_is_active("activating\n"), Some(true));
+        assert_eq!(parse_systemd_is_active("inactive\n"), Some(false));
+        assert_eq!(parse_systemd_is_active("failed\n"), Some(false));
+        assert_eq!(parse_systemd_is_active(""), None);
     }
 
     #[test]
-    fn parse_launchctl_print_state_extracts_running_and_loaded_states() {
-        let running = "system/com.latchet.daemon = {\n\tactive count = 1\n\tstate = running\n}\n";
-        assert_eq!(
-            parse_launchctl_print_state(running),
-            (Some(true), String::from("running"))
-        );
-
-        let waiting = "system/com.latchet.daemon = {\n\tstate = waiting\n}\n";
-        assert_eq!(
-            parse_launchctl_print_state(waiting),
-            (Some(false), String::from("waiting"))
-        );
-
-        assert_eq!(
-            parse_launchctl_print_state("system/com.latchet.daemon = {\n}\n"),
-            (Some(false), String::from("loaded"))
-        );
+    fn parse_systemd_is_enabled_detects_disabled_units() {
+        assert!(parse_systemd_is_enabled_disabled("disabled\n"));
+        assert!(parse_systemd_is_enabled_disabled("disabled-runtime\n"));
+        assert!(!parse_systemd_is_enabled_disabled("enabled\n"));
+        assert!(!parse_systemd_is_enabled_disabled("static\n"));
+        assert!(!parse_systemd_is_enabled_disabled("masked\n"));
+        assert!(!parse_systemd_is_enabled_disabled(""));
     }
 
     #[test]
-    fn parse_schtasks_status_extracts_task_state() {
-        let running = "Folder: \\\nTaskName: \\Latchet\nStatus: Running\n";
-        assert_eq!(
-            parse_schtasks_status(running),
-            (Some(true), String::from("Running"))
-        );
+    fn parse_launchctl_disabled_detects_disabled_labels() {
+        let disabled = "disabled services = {\n\t\"com.latchet.daemon\" => disabled\n}\n";
+        assert!(parse_launchctl_disabled(disabled, "com.latchet.daemon"));
+        assert!(!parse_launchctl_disabled(disabled, "com.latchet.agent"));
 
-        let ready = "Folder: \\\nTaskName: \\Latchet\nStatus: Ready\n";
-        assert_eq!(
-            parse_schtasks_status(ready),
-            (Some(false), String::from("Ready"))
-        );
+        let legacy_true = "disabled services = {\n\t\"com.latchet.daemon\" => true\n}\n";
+        assert!(parse_launchctl_disabled(legacy_true, "com.latchet.daemon"));
 
-        assert_eq!(
-            parse_schtasks_status("TaskName: \\Latchet\n"),
-            (None, String::from("unknown"))
-        );
+        let enabled = "disabled services = {\n\t\"com.latchet.daemon\" => enabled\n}\n";
+        assert!(!parse_launchctl_disabled(enabled, "com.latchet.daemon"));
     }
 }
