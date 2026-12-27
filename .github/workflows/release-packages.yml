@@ -37,20 +37,121 @@ env:
   RUSTUP_TOOLCHAIN: "1.91.0"
 
 jobs:
-  # Publishing the Go module of an earlier tag builds nothing: without these
-  # two jobs everything it would otherwise wait for is skipped.
+  # Compute per-lane routing flags and the target ref in one place so manual
+  # recovery and targeted publishes only run the jobs they need, and conflicting
+  # inputs fail fast before allocating build runners.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run_sdk_builds: ${{ steps.route.outputs.run_sdk_builds }}
+      run_python_builds: ${{ steps.route.outputs.run_python_builds }}
+      run_image_builds: ${{ steps.route.outputs.run_image_builds }}
+      run_audit: ${{ steps.route.outputs.run_audit }}
+      run_check_publish_source: ${{ steps.route.outputs.run_check_publish_source }}
+      source_ref: ${{ steps.route.outputs.source_ref }}
+    steps:
+      - name: Compute release plan
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PUBLISH_TEST_REGISTRIES: ${{ inputs.publish_test_registries }}
+          IMAGES_FROM_TAG: ${{ inputs.images_from_tag }}
+          GO_FROM_TAG: ${{ inputs.go_from_tag }}
+          PUBLISH_MISSING: ${{ inputs.publish_missing }}
+        run: |
+          set -euo pipefail
+
+          run_sdk_builds=true
+          run_python_builds=true
+          run_image_builds=true
+          run_audit=true
+          run_check_publish_source=false
+          source_ref="$GITHUB_SHA"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [[ "$GO_FROM_TAG" =~ [[:space:]] ]]; then
+              echo "error: go_from_tag must not contain whitespace; pass a release tag such as v0.2.4" >&2
+              exit 1
+            fi
+            if [[ "$IMAGES_FROM_TAG" =~ [[:space:]] ]]; then
+              echo "error: images_from_tag must not contain whitespace; pass a release tag such as v0.2.2" >&2
+              exit 1
+            fi
+
+            modes=()
+            [ -n "$GO_FROM_TAG" ] && modes+=("go_from_tag")
+            [ -n "$IMAGES_FROM_TAG" ] && modes+=("images_from_tag")
+            [ "$PUBLISH_MISSING" = "true" ] && modes+=("publish_missing")
+            [ "$PUBLISH_TEST_REGISTRIES" = "true" ] && modes+=("publish_test_registries")
+
+            if [ "${#modes[@]}" -gt 1 ]; then
+              echo "error: conflicting workflow_dispatch inputs (${modes[*]}); select at most one recovery or publishing mode" >&2
+              exit 1
+            fi
+
+            if [ -n "$GO_FROM_TAG" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "error: go_from_tag requires dry_run to be false" >&2
+                exit 1
+              fi
+              run_sdk_builds=false
+              run_python_builds=false
+              run_image_builds=false
+              run_audit=false
+            elif [ -n "$IMAGES_FROM_TAG" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "error: images_from_tag requires dry_run to be false" >&2
+                exit 1
+              fi
+              run_sdk_builds=false
+              run_python_builds=false
+              run_image_builds=true
+              run_audit=true
+              source_ref="$IMAGES_FROM_TAG"
+            elif [ "$PUBLISH_MISSING" = "true" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "error: publish_missing requires dry_run to be false" >&2
+                exit 1
+              fi
+              run_sdk_builds=false
+              run_python_builds=true
+              run_image_builds=false
+              run_audit=true
+              run_check_publish_source=true
+            elif [ "$PUBLISH_TEST_REGISTRIES" = "true" ]; then
+              run_sdk_builds=false
+              run_python_builds=true
+              run_image_builds=false
+              run_audit=true
+            fi
+          fi
+
+          {
+            echo "run_sdk_builds=$run_sdk_builds"
+            echo "run_python_builds=$run_python_builds"
+            echo "run_image_builds=$run_image_builds"
+            echo "run_audit=$run_audit"
+            echo "run_check_publish_source=$run_check_publish_source"
+            echo "source_ref=$source_ref"
+          } | tee -a "$GITHUB_OUTPUT"
+
   pick-mac:
-    if: inputs.go_from_tag == ''
+    needs: plan
+    if: needs.plan.outputs.run_sdk_builds == 'true' || needs.plan.outputs.run_python_builds == 'true'
     uses: ./.github/workflows/pick-mac.yml
     permissions:
       contents: read
       actions: read
 
   audit-crates:
-    if: inputs.go_from_tag == ''
+    needs: plan
+    if: needs.plan.outputs.run_audit == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_ref }}
       - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - name: Check version consistency
         run: python3 scripts/check-versions.py
@@ -71,7 +172,8 @@ jobs:
           fi
 
   build-python:
-    needs: pick-mac
+    needs: [plan, pick-mac]
+    if: needs.plan.outputs.run_python_builds == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -165,6 +267,8 @@ jobs:
           if-no-files-found: error
 
   build-python-sdist:
+    needs: plan
+    if: needs.plan.outputs.run_python_builds == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -182,7 +286,8 @@ jobs:
           if-no-files-found: error
 
   build-node:
-    needs: pick-mac
+    needs: [plan, pick-mac]
+    if: needs.plan.outputs.run_sdk_builds == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -304,7 +409,8 @@ jobs:
   # Rust. The assembled module is an artifact; publishing it to latchet-go is a
   # separate, approved step (see scripts/sync-mirrors.sh --libs).
   build-go-libs:
-    needs: pick-mac
+    needs: [plan, pick-mac]
+    if: needs.plan.outputs.run_sdk_builds == 'true'
     name: Go library, ${{ matrix.go_platform }}
     strategy:
       fail-fast: false
@@ -364,7 +470,8 @@ jobs:
           retention-days: 7
 
   build-macos-cli:
-    needs: pick-mac
+    needs: [plan, pick-mac]
+    if: needs.plan.outputs.run_sdk_builds == 'true'
     # The two macOS CLI archives and macos-provenance.json, the same files the
     # release build takes from the Mac builder. The archives are ad-hoc signed
     # by the linker only; there is no Developer ID signing or notarization.
@@ -473,7 +580,8 @@ jobs:
           retention-days: 7
 
   assemble-go-module:
-    needs: build-go-libs
+    needs: [plan, build-go-libs]
+    if: needs.plan.outputs.run_sdk_builds == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -514,9 +622,10 @@ jobs:
   # will be tagged is committed first, and a program is built against that
   # commit's archive (what `go get` will download), before anything is pushed.
   publish-go:
-    needs: [audit-crates, assemble-go-module]
+    needs: [plan, audit-crates, assemble-go-module]
     if: >-
       !cancelled() &&
+      needs.plan.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') &&
         needs.audit-crates.result == 'success' && needs.assemble-go-module.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
@@ -630,14 +739,14 @@ jobs:
   # that commit has to be the one the release tag points at: a registry upload
   # cannot be taken back, and main moves on after the tag.
   check-publish-source:
+    needs: plan
+    if: needs.plan.outputs.run_check_publish_source == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
         with:
           fetch-depth: 0
       - name: The commit is the one the release tag points at
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
         run: |
           set -euo pipefail
           workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
@@ -683,11 +792,16 @@ jobs:
           packages-dir: dist/python
 
   publish-crates:
-    needs: [audit-crates, check-publish-source]
+    needs: [plan, audit-crates, check-publish-source]
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-       inputs.publish_missing && !inputs.dry_run)
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.audit-crates.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') &&
+        needs.check-publish-source.result == 'skipped') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.publish_missing && !inputs.dry_run &&
+        needs.check-publish-source.result == 'success'))
     runs-on: ubuntu-latest
     environment: release-crates
     permissions:
@@ -703,11 +817,18 @@ jobs:
           bash scripts/publish-crates.sh
 
   publish-pypi:
-    needs: [audit-crates, build-python, build-python-sdist, check-publish-source]
+    needs: [plan, audit-crates, build-python, build-python-sdist, check-publish-source]
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-       inputs.publish_missing && !inputs.dry_run)
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.audit-crates.result == 'success' &&
+      needs.build-python.result == 'success' &&
+      needs.build-python-sdist.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') &&
+        needs.check-publish-source.result == 'skipped') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.publish_missing && !inputs.dry_run &&
+        needs.check-publish-source.result == 'success'))
     runs-on: ubuntu-latest
     environment: release-pypi
     permissions:
@@ -801,6 +922,8 @@ jobs:
   # The container images carry the glibc programs of this run, built in the
   # same pinned Debian images as the release archives.
   build-linux-binaries:
+    needs: plan
+    if: needs.plan.outputs.run_image_builds == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -815,7 +938,7 @@ jobs:
       # then come from that tag's source, never from main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.images_from_tag || github.sha }}
+          ref: ${{ needs.plan.outputs.source_ref }}
       - name: Build the CLI, the control server, the relay and the operator
         run: |
           set -euo pipefail
@@ -837,14 +960,14 @@ jobs:
           retention-days: 3
 
   build-images:
-    needs: build-linux-binaries
+    needs: [plan, build-linux-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       # The Dockerfiles come from the same tag as the binaries they carry.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.images_from_tag || github.sha }}
+          ref: ${{ needs.plan.outputs.source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: linux-bin-*
@@ -911,7 +1034,7 @@ jobs:
   # Pushes exactly the images built and started above, after approval in the
   # release-images environment.
   publish-images:
-    needs: [audit-crates, build-images]
+    needs: [plan, audit-crates, build-images]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
@@ -926,7 +1049,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.images_from_tag || github.sha }}
+          ref: ${{ needs.plan.outputs.source_ref }}
       - name: The tag names the workspace version
         id: version
         env:
