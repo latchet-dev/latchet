@@ -78,6 +78,7 @@ TOPOLOGIES = [
     ("ab", "node_b2", "daemon-cli"),
     ("ab", "proxy", "local-proxy-pac"),
     ("abc", "", "dns-conflict-hosts go-sdk node-sdk packet-abi sandbox-delegation tun-fakeip-restart"),
+    ("abc", "node_a2 node_c2", "router-own-access"),
     ("abc", "node_a2 node_b2 systemd proxy", "dns-split"),
     ("abc", "systemd", "tun-dns"),
     ("abcd", "", "tun-custom-names tun-fakeip-churn tun-fakeip-ephemeral tun-routes udp-languages"),

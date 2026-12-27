@@ -2156,6 +2156,10 @@ impl PathLayer {
             match message {
                 direct::Outbound::Direct { to, datagram } => {
                     if let Some(address) = to_socket_addr(to) {
+                        #[cfg(feature = "daemon")]
+                        if crate::routes::enters_own_tunnel(address) {
+                            continue;
+                        }
                         let address = socket_target(self.local_udp, address);
                         let sent = self.udp.try_send_to(&datagram, address);
                         #[cfg(feature = "daemon")]
@@ -3020,6 +3024,11 @@ impl PathLayer {
     fn execute_peer_relay_action(&self, action: peer_relay::ClientAction) {
         match action {
             peer_relay::ClientAction::SendUdp { to, bytes } => {
+                // Without an answer to its HELLO the relay is never used.
+                #[cfg(feature = "daemon")]
+                if bytes.first() == Some(&RELAY_HELLO) && crate::routes::enters_own_tunnel(to) {
+                    return;
+                }
                 let target = socket_target(self.local_udp, to);
                 let sent = self.udp.try_send_to(&bytes, target);
                 #[cfg(feature = "daemon")]
@@ -3283,7 +3292,7 @@ impl PathLayer {
         if let Some(reader) = self.route_source_override.get() {
             return reader(destination);
         }
-        route_source(destination)
+        crate::egress::route_source(destination)
     }
 
     /// Updates direct paths after a host address or route change, and when
@@ -3765,29 +3774,13 @@ fn read_host(relays: Vec<SocketAddr>) -> HostRead {
         v6_flags: crate::sys::ipv6_address_flags(),
         routes: relays
             .into_iter()
-            .map(|relay| (relay, route_source(relay)))
+            .map(|relay| (relay, crate::egress::route_source(relay)))
             .collect(),
         outgoing: ANY_DESTINATION
             .into_iter()
-            .filter_map(|ip| route_source(SocketAddr::new(ip, 9)))
+            .filter_map(|ip| crate::egress::route_source(SocketAddr::new(ip, 9)))
             .collect(),
     }
-}
-
-/// The local address the host would send to `destination` from, without
-/// sending anything: connecting a UDP socket only asks the routing table.
-fn route_source(destination: SocketAddr) -> Option<IpAddr> {
-    let bind = match destination {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let socket = std::net::UdpSocket::bind(bind).ok()?;
-    // Unmarked, a full tunnel would answer with the TUN address and look like a
-    // network change.
-    crate::egress::mark_socket(&socket).ok()?;
-    socket.connect(destination).ok()?;
-    let source = socket.local_addr().ok()?.ip();
-    (!source.is_unspecified()).then_some(source)
 }
 
 /// The address to hand the socket for an outbound datagram.
@@ -4151,8 +4144,8 @@ impl IdleBuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        direct, relay_for_source, route_source, run_stride, Config, EarlyDatagrams,
-        NetworkSnapshot, PathLayer, Sender, EARLY_DATAGRAMS_PER_PEER,
+        direct, relay_for_source, run_stride, Config, EarlyDatagrams, NetworkSnapshot, PathLayer,
+        Sender, EARLY_DATAGRAMS_PER_PEER,
     };
     use std::collections::{HashSet, VecDeque};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -5071,7 +5064,7 @@ mod tests {
     fn the_route_source_of_a_loopback_destination_is_loopback() {
         let destination: SocketAddr = "127.0.0.1:9".parse().expect("loopback");
         assert_eq!(
-            route_source(destination),
+            crate::egress::route_source(destination),
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
     }

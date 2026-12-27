@@ -150,9 +150,12 @@ impl RouteState {
             .filter(|plan| !self.routes.contains(plan))
             .collect();
         tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
+        // Now, and not only after the exit rules: those run more commands.
+        latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
         self.exit
             .apply(map, || guard.transport_addresses(map), self.runner.as_ref());
+        latchet_core::routes::own_routes_changed();
         self.guard.set_active(self.names.active());
         self.guard.recheck();
     }
@@ -161,6 +164,7 @@ impl RouteState {
         let guard = &self.guard;
         self.exit
             .check(map, || guard.transport_addresses(map), self.runner.as_ref());
+        latchet_core::routes::own_routes_changed();
     }
 
     fn withdraw_ipv6(&mut self, address: Option<Ipv6Addr>, map: Option<&Netmap>) {

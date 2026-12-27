@@ -46,7 +46,9 @@ use crate::config::{
     self, DeclarativeConfig, DeclarativeExpose, DeclarativeForward, ForwardKey, ForwardTarget,
 };
 use crate::daemon::protocol::{check_port_list, Method};
-use crate::daemon::publications::{Exposed, Forwarded, Publications, StagedExpose, UdpExposed};
+use crate::daemon::publications::{
+    Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
+};
 use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
@@ -2160,13 +2162,7 @@ impl DaemonState {
             (ForwardKey::Udp(local_port), ForwardTarget::Peer { node, port }) => {
                 let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
                 let local = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
-                let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::IoError,
-                        format!("Could not listen for UDP on {local}: {error}."),
-                    )
-                    .with_hint("Choose a free local UDP port.")
-                })?;
+                let listener = UdpForwardSocket::bind(local).await?;
                 let view = ForwardView {
                     local: local.to_string(),
                     node: node.clone(),
@@ -2176,7 +2172,7 @@ impl DaemonState {
                     unix: false,
                     udp: true,
                 };
-                Forwarded::udp(socket, self.inner.node.clone(), peer, &view)
+                Forwarded::udp(listener, self.inner.node.clone(), peer, &view)
                     .with_declarative(spec.clone())
             }
             (ForwardKey::Unix(path), ForwardTarget::Peer { node, port }) => {
@@ -2990,13 +2986,7 @@ impl DaemonState {
         let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
         self.check_forward_not_duplicate(&local.to_string(), udp, false)?;
         if udp {
-            let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
-                ErrorObject::new(
-                    ErrorCode::IoError,
-                    format!("Could not listen for UDP on {local}: {error}."),
-                )
-                .with_hint("Choose a free local UDP port.")
-            })?;
+            let listener = UdpForwardSocket::bind(local).await?;
             let view = ForwardView {
                 local: local.to_string(),
                 node: node.to_owned(),
@@ -3006,7 +2996,12 @@ impl DaemonState {
                 unix: false,
                 udp: true,
             };
-            Ok(Forwarded::udp(socket, self.inner.node.clone(), peer, &view))
+            Ok(Forwarded::udp(
+                listener,
+                self.inner.node.clone(),
+                peer,
+                &view,
+            ))
         } else {
             let handle = self
                 .inner
@@ -3060,13 +3055,7 @@ impl DaemonState {
             ForwardEndpoint::Udp(local_port) => {
                 let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
                 self.check_forward_not_duplicate(&local.to_string(), true, false)?;
-                let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
-                    ErrorObject::new(
-                        ErrorCode::IoError,
-                        format!("Could not listen for UDP on {local}: {error}."),
-                    )
-                    .with_hint("Choose a free local UDP port.")
-                })?;
+                let listener = UdpForwardSocket::bind(local).await?;
                 let view = ForwardView {
                     local: local.to_string(),
                     node: params.node,
@@ -3077,7 +3066,7 @@ impl DaemonState {
                     udp: true,
                 };
                 let mut publications = self.inner.publications.lock().expect("publications");
-                publications.add_udp_forward(socket, self.inner.node.clone(), peer, &view)?;
+                publications.add_udp_forward(listener, self.inner.node.clone(), peer, &view)?;
                 Ok(view)
             }
             ForwardEndpoint::Unix(path) => {

@@ -2064,80 +2064,6 @@ fn known_control_endpoint(snapshot: &DoctorSnapshot) -> Option<(String, u16, Nod
     ))
 }
 
-/// Records the certificate a TLS peer presents without trusting it.
-///
-/// The doctor needs to know which key the far end of the tunnel presented. The
-/// handshake itself is expected to fail when the far end is the control plane,
-/// because that listener requires a client certificate; the certificate is
-/// recorded before the handshake ends, which is all this check needs.
-#[derive(Debug)]
-struct ObserveCertificate {
-    seen: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for ObserveCertificate {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if !intermediates.is_empty() {
-            return Err(bad_certificate());
-        }
-        // The certificate is recorded as it arrived and interpreted later: a
-        // proxy that decrypts TLS can present any key type, and the check only
-        // needs to know whether it is the pinned key or something else.
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = Some(end_entity.as_ref().to_vec());
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::PeerIncompatible(
-            rustls::PeerIncompatible::Tls12NotOffered,
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        // Every scheme the provider can verify is offered. The probe must reach
-        // the certificate of a proxy that terminates TLS, and such a proxy may
-        // hold any key type; advertising only ed25519 would make it fail the
-        // handshake before it ever sends a certificate.
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// The error a certificate that is not a well formed ed25519 one produces.
-fn bad_certificate() -> rustls::Error {
-    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-}
-
 /// Which key the far end of a proxy tunnel presents.
 async fn observed_server_certificate(
     settings: &ProxySettings,
@@ -2148,22 +2074,12 @@ async fn observed_server_certificate(
     // an intercepting proxy typically presents an RSA or ECDSA certificate and
     // would abort the handshake before sending it if we only advertised Ed25519.
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let verifier = std::sync::Arc::new(ObserveCertificate {
-        seen: seen.clone(),
-        provider: provider.clone(),
-    });
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| ProxyError::Handshake {
-            reason: error.to_string(),
-        })?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
-    config.enable_early_data = false;
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let (connector, seen) =
+        crate::tls_probe::control_probe_connector(provider).map_err(|error| {
+            ProxyError::Handshake {
+                reason: error.to_string(),
+            }
+        })?;
     let Ok(server_name) = rustls::pki_types::ServerName::try_from(String::from("node")) else {
         return Ok(None);
     };

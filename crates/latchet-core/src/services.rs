@@ -315,10 +315,10 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let named = OwnPort::claim(listen.port());
+        let named = OwnPort::claim(Proto::Tcp, listen);
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(local.port()));
+        let own = (named, OwnPort::claim(Proto::Tcp, local));
         self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let accepting = forward_loop(
@@ -358,10 +358,10 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let named = OwnPort::claim(listen.port());
+        let named = OwnPort::claim(Proto::Tcp, listen);
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(local.port()));
+        let own = (named, OwnPort::claim(Proto::Tcp, local));
         let session = self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
@@ -437,7 +437,7 @@ impl Services {
                 "The proxy token is not one this node generated.",
             ));
         }
-        let named = OwnPort::claim(port);
+        let named = OwnPort::claim(Proto::Tcp, (Ipv4Addr::LOCALHOST, port).into());
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| {
@@ -453,7 +453,10 @@ impl Services {
             .local_addr()
             .map_err(|error| local_io_error("read the loopback proxy address", error))?
             .port();
-        let own = (named, OwnPort::claim(port));
+        let own = (
+            named,
+            OwnPort::claim(Proto::Tcp, (Ipv4Addr::LOCALHOST, port).into()),
+        );
         let token = Arc::new(match token {
             Some(token) => token,
             None => random_token()?,
@@ -689,7 +692,7 @@ impl ExposeAllHandle {
     /// Whether peers may reach this port through the handle: not the ports this
     /// node's own forwards and proxies listen on.
     pub fn covers(&self, port: u16) -> bool {
-        !crate::own_ports::is_own(port)
+        !crate::own_ports::is_own(Proto::Tcp, port)
     }
 }
 

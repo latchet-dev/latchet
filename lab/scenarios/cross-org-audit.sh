@@ -8,15 +8,13 @@
 # checks that the same (authorization_id, body_sha256) appears on both
 # sides; a tampered export and a wrong log key fail the verification.
 #
-# Requirements: lab/build-image.sh, lab/build-binaries.sh, and the example
-# launcher built with examples/customer-connector/connector/build.sh --lab.
+# Requirements: lab/build-image.sh and lab/build-binaries.sh.
 # Usage: lab/scenarios/cross-org-audit.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
 
 LATCHET="$(lab_binary latchet)"
 SERVER="$(lab_binary latchet-server)"
-CONNECTOR="$ROOT_DIR/examples/customer-connector/connector/target/x86_64-unknown-linux-musl/release/customer-connector"
 DATA="$LATCHET_LAB_DATA"
 VENDOR_DATA="/tmp/srv-vendor"
 SCENARIO="cross-org-audit"
@@ -37,10 +35,6 @@ trap cleanup EXIT
 
 lab_reset
 lab_compose exec -T node_wan sh -c 'pkill -9 -f "[l]atchet-server" >/dev/null 2>&1; rm -rf /tmp/srv /tmp/srv-vendor /tmp/cross-org-work; true' >/dev/null 2>&1 || true
-if [ ! -x "$CONNECTOR" ]; then
-    lab_result "$SCENARIO" false "the example launcher is not built; run examples/customer-connector/connector/build.sh --lab"
-    exit 1
-fi
 
 # --- 1. Two real control planes ------------------------------------------------
 if ! lab_network_init; then
@@ -152,12 +146,8 @@ cat > "$SECRETS/s38-auth-v1.json" <<JSON
   "max_new_streams_per_sec": 100
 }
 JSON
-docker cp "$CONNECTOR" ${LATCHET_LAB_PROJECT}-node-wan:/tmp/cross-org-work/customer-connector >/dev/null 2>&1
-lab_exec node_wan chmod +x /tmp/cross-org-work/customer-connector >/dev/null 2>&1
-lab_exec node_wan /tmp/cross-org-work/customer-connector body --draft /tmp/cross-org-work/s38-auth-v1.json --out /tmp/cross-org-work/body.coa >/dev/null 2>&1
-# Copy the draft where the helper expects it.
 docker cp "$SECRETS/s38-auth-v1.json" ${LATCHET_LAB_PROJECT}-node-wan:/tmp/cross-org-work/s38-auth-v1.json >/dev/null 2>&1
-lab_exec node_wan /tmp/cross-org-work/customer-connector body --draft /tmp/cross-org-work/s38-auth-v1.json --out /tmp/cross-org-work/body.coa >/dev/null 2>&1
+lab_exec node_wan bash -c "$LATCHET cross-org draft --draft /tmp/cross-org-work/s38-auth-v1.json --out /tmp/cross-org-work/body.coa" >/dev/null 2>&1
 if ! lab_exec node_wan test -s /tmp/cross-org-work/body.coa; then
     lab_result "$SCENARIO" false "the body was not built"
     exit 1
@@ -187,7 +177,7 @@ cat > "$SECRETS/s38-rev1.json" <<JSON
 {"list_version": 1, "network_id": "$VENDOR_NET_ID", "entries": [{"kind": 1, "authorization_id": "5a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d"}]}
 JSON
 docker cp "$SECRETS/s38-rev1.json" ${LATCHET_LAB_PROJECT}-node-wan:/tmp/cross-org-work/rev1.json >/dev/null 2>&1
-lab_exec node_wan /tmp/cross-org-work/customer-connector revocation --draft /tmp/cross-org-work/rev1.json --out /tmp/cross-org-work/rev1.corev --key /tmp/cross-org-work/vak.pem --role vendor >/dev/null 2>&1
+lab_exec node_wan bash -c "$LATCHET cross-org revoke --draft /tmp/cross-org-work/rev1.json --out /tmp/cross-org-work/rev1.corev --key /tmp/cross-org-work/vak.pem --role vendor" >/dev/null 2>&1
 if vendor_admin cross-org record --file /tmp/cross-org-work/rev1.corev --role vendor >/dev/null 2>&1; then
     pass_step "revocation-recorded"
 else

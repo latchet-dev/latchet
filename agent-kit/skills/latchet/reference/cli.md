@@ -713,8 +713,9 @@ and `inbound` when the peer did.
 ```
 
 Additional commands: `latchet admin stats --json` reads local daemon UDP drop
-counters; `latchet cross-org keygen` and `latchet cross-org sign` manage offline
-cross-organization authorization signatures. `keygen` never replaces an existing
+counters; `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
+manage offline cross-organization authorization keys, bodies, signatures, and
+revocation lists. `keygen` never replaces an existing
 file (see
 [Recipe: cross-organization access through a connector](recipe-cross-org.md));
 `latchet audit verify` verifies an exported self-hosted approval log offline
