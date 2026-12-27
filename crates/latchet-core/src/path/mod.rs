@@ -2156,6 +2156,10 @@ impl PathLayer {
             match message {
                 direct::Outbound::Direct { to, datagram } => {
                     if let Some(address) = to_socket_addr(to) {
+                        #[cfg(feature = "daemon")]
+                        if crate::routes::enters_own_tunnel(address) {
+                            continue;
+                        }
                         let address = socket_target(self.local_udp, address);
                         let sent = self.udp.try_send_to(&datagram, address);
                         #[cfg(feature = "daemon")]
@@ -3020,6 +3024,11 @@ impl PathLayer {
     fn execute_peer_relay_action(&self, action: peer_relay::ClientAction) {
         match action {
             peer_relay::ClientAction::SendUdp { to, bytes } => {
+                // Without an answer to its HELLO the relay is never used.
+                #[cfg(feature = "daemon")]
+                if bytes.first() == Some(&RELAY_HELLO) && crate::routes::enters_own_tunnel(to) {
+                    return;
+                }
                 let target = socket_target(self.local_udp, to);
                 let sent = self.udp.try_send_to(&bytes, target);
                 #[cfg(feature = "daemon")]

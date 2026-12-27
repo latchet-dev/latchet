@@ -76,6 +76,18 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
     })
 }
 
+/// True when a datagram of the transport itself would go into this host's own
+/// TUN device.
+///
+/// A subnet router's LAN address lies in the subnet it routes, so a node that
+/// uses the route finds that address behind the route. A probe sent there is
+/// carried through the tunnel and answered, but the tunnel cannot run over
+/// itself.
+#[cfg(feature = "daemon")]
+pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
+    matches!(to.ip().to_canonical(), IpAddr::V4(ip) if enters_own_device(ip))
+}
+
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if block.contains(ip))
 }
