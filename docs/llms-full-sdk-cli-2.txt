@@ -298,6 +298,11 @@ the call does not choose a block again, even after the device switches networks.
 To move to another block, detach and attach again, then configure the interface
 from a fresh call.
 
+The `packet-extension` build is for a system extension with little memory. It
+takes a network map of up to 1 MiB, which is about 2,000 devices with three
+addresses and three published ports each. A node whose map is larger fails with
+`netmap_too_large`; other networks on the interface go on.
+
 Each peer name keeps its address across restarts when the node has a state
 directory: the library keeps a random seed in `node-config.json` and the
 address of every name in `local-names.txt`.
@@ -320,7 +325,9 @@ state directory.
 4. `latchet_packet_describe()` returns the configuration for the interface as a
    whole. It has the fields above and `networks`, with the `id`, `suffix`,
    `exit`, `address_v6`, `overlay_v6` and `refused` of each. Configure the IPv6
-   address and range of every network that has them.
+   address and range of every network that has them. A network that cannot be
+   reached can have `overlay_v6` alone: route that range to the interface too,
+   so that traffic for the network does not leave outside of it.
 5. `latchet_packet_changed()` waits on a worker thread until the configuration
    may have changed.
 
