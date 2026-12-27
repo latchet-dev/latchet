@@ -103,6 +103,10 @@ commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
 - `docs/` and `agent-kit/` share their pages: edit the agent kit and run
   `python3 scripts/gen-docs.py`. Chinese pages under `docs/zh/` carry the
   hash of their English source and must be updated with it.
+- A change that users notice adds one line under "Unreleased" in
+  `docs/changelog.md` and `docs/zh/changelog.md`. Say what they can do now or
+  what no longer goes wrong, not how it was built. A release renames that
+  section to its version and date.
 - Paths and commands in documents must exist and run. When you rename or
   delete a file, fix every reference.
 - User-facing text is plain English, one idea per sentence. Error messages say
