@@ -2428,7 +2428,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     .await;
                     // The daemon is gone; the saved identity can still log out.
                     let outcome = if state_dir.join(naming::NETWORKS_FILE).exists()
-                        || !crate::joined::further_dirs(&state_dir).is_empty()
+                        || !latchet_tun::joined::further_dirs(&state_dir).is_empty()
                     {
                         if daemon::log_out_offline(&state_dir).await? {
                             latchet_core::control::SavedLogout::Removed

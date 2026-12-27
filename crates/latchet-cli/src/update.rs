@@ -295,7 +295,7 @@ fn check_target(scope: InstallScope) -> Result<(), ErrorObject> {
         .with_hint("Run latchet update without sudo."));
     }
     // A folder this account cannot read says nothing about the node.
-    if crate::joined::is_joined(&layout.default_state_dir) == Some(false) {
+    if latchet_tun::joined::is_joined(&layout.default_state_dir) == Some(false) {
         return Err(ErrorObject::new(
             ErrorCode::NotRunning,
             "This machine is not signed in to a network, so there is no node to update.",

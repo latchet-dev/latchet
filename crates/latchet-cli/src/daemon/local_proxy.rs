@@ -17,7 +17,7 @@ use latchet_proto::names::{lookup_name, NameEntry};
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteTarget;
 
-use crate::networks::{Networks, View};
+use latchet_tun::networks::{Networks, View};
 
 /// The documents of the local port: key in the JSON view, path, content type.
 ///

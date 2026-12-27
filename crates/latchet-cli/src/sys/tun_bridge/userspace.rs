@@ -25,7 +25,6 @@ use super::exit::ExitNode;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
-use crate::networks::Networks;
 use crate::tun::{
     self, BridgeStartError, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge,
     TunOptions, UdpPipes, UDP_QUEUE,
@@ -33,6 +32,7 @@ use crate::tun::{
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
 use crate::tun_names::{lock_files, LocalNames, NameSync};
+use latchet_tun::networks::Networks;
 
 /// A running TUN bridge with the tasks that keep it attached to the node.
 pub struct Bridge {

@@ -338,7 +338,7 @@ pub struct InstalledDaemon {
 ///
 /// Returns `None` when the caller lacks permission to inspect `dir`.
 pub fn registration_state(dir: &Path) -> Option<bool> {
-    crate::joined::is_joined(dir)
+    latchet_tun::joined::is_joined(dir)
 }
 
 /// True when a system-wide Latchet service (unit, installer drop-in, launchd

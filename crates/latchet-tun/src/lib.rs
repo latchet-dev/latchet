@@ -27,8 +27,11 @@
 
 pub mod block;
 pub mod dns;
+pub mod facts;
 mod flow;
+pub mod joined;
 pub mod mapping;
+pub mod networks;
 pub mod ownership;
 mod packet;
 pub mod pinned;

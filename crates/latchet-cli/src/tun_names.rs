@@ -24,11 +24,11 @@ use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
 use latchet_tun::{LocalBlock, MappingTable, Ownership, PinnedNames};
 
-use crate::networks::View;
 use crate::sys::proxy_detect::SystemProxy;
 use crate::sys::resolver::ResolverConflict;
 use crate::tun::{plain_reason, HostsBlock, HostsClaim, Resolver};
 use crate::tun_check::SharedChecks;
+use latchet_tun::networks::View;
 
 /// Most names the hosts block carries.
 ///

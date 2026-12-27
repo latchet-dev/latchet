@@ -60,8 +60,8 @@ use crate::daemon::view::{
     ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
-use crate::networks::{Member, Networks};
 use crate::sys::{socket, tun_bridge};
+use latchet_tun::networks::{Member, Networks};
 
 /// Most connection events the daemon keeps for `latchet events`.
 pub const EVENT_BUFFER: usize = 256;
@@ -774,7 +774,7 @@ async fn run_session(
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let (ended_tx, mut ended_rx) = mpsc::channel(crate::joined::MAX_NETWORKS);
+    let (ended_tx, mut ended_rx) = mpsc::channel(latchet_tun::joined::MAX_NETWORKS);
     let machine = Arc::new(Machine {
         state_dir: state_dir.clone(),
         socket_address,
@@ -1026,7 +1026,7 @@ fn read_immediate_join_token(
             return Some(Some(trimmed.to_owned()));
         }
     }
-    if crate::joined::is_joined(state_dir) == Some(true) {
+    if latchet_tun::joined::is_joined(state_dir) == Some(true) {
         return Some(None);
     }
     let Some(path) = join_file else {

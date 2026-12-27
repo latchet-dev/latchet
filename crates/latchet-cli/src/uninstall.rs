@@ -824,7 +824,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         if !logged_out {
             logged_out = offline_logout(&state_dir, expected_uid, &mut warnings).await;
         }
-        for dir in crate::joined::further_dirs(&state_dir) {
+        for dir in latchet_tun::joined::further_dirs(&state_dir) {
             logged_out |= offline_logout(&dir, expected_uid, &mut warnings).await;
         }
     }

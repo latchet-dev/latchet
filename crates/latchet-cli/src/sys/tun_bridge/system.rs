@@ -40,7 +40,6 @@ use latchet_tun::{LocalBlock, LOCAL_DEVICE_IPV6};
 use super::exit::{ExitClock, ExitNode};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
-use crate::networks::{Networks, View};
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun::{
     self, CommandRunner, HostsBlock, Resolver, RoutePlan, SystemRunner, TunOptions, UDP_QUEUE,
@@ -48,6 +47,7 @@ use crate::tun::{
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
 use crate::tun_names::{lock_files, LocalNames, NameFiles, NameSync};
+use latchet_tun::networks::{Networks, View};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
 const POLL_TICK_MS: u64 = 5;

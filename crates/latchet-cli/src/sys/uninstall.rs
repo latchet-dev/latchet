@@ -2362,7 +2362,7 @@ pub fn purge_state_dir(
         return Ok(false);
     }
 
-    for dir in crate::joined::further_dirs(state_dir) {
+    for dir in latchet_tun::joined::further_dirs(state_dir) {
         purge_state_dir(&dir, expected_uid, false, None, removed, skipped, warnings)?;
     }
     // Stays, and is reported below, when something else is in it.

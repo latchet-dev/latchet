@@ -7,10 +7,10 @@
 use std::io;
 use std::path::Path;
 
+use crate::ownership::Claims;
 use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::naming::CLAIMS_FILE;
-use latchet_tun::ownership::Claims;
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;

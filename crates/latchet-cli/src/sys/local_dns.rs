@@ -13,7 +13,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_tun::dns::{Records, Responder};
 use tokio::task::JoinHandle;
 
-use crate::networks::{Networks, View};
+use latchet_tun::networks::{Networks, View};
 
 /// A running answerer. Dropping it stops it.
 pub struct LocalDns {

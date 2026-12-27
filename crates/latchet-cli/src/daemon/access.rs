@@ -25,12 +25,12 @@ use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
-use crate::networks::Networks;
 use crate::sys::local_dns::LocalDns;
 use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
 use crate::tun_guard::BlockMove;
 use crate::tun_names::LocalNames;
+use latchet_tun::networks::Networks;
 
 /// Where the local proxy listens when TUN mode falls back and none was
 /// configured.

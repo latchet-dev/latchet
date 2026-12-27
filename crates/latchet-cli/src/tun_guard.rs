@@ -16,16 +16,15 @@ use tracing::{error, info, warn};
 use latchet_core::node::Node;
 use latchet_core::state::StateLocation;
 use latchet_proto::identity::NetworkId;
-use latchet_proto::netmap::Netmap;
 use latchet_tun::{choose, Blocked, LocalBlock};
 
-use crate::networks::{Networks, Target, View};
 use crate::sys::host_net;
 use crate::sys::tun_bridge::StartError;
 use crate::tun_check::{
     block_facts, check_egress, check_egress_v6, check_takeover, egress_probes, partition_targets,
     Conflict, Egress, EgressState, HostFacts, Takeover, TunChecks,
 };
+use latchet_tun::networks::{Networks, Target, View};
 
 pub use crate::tun_check::SharedChecks;
 
@@ -847,29 +846,6 @@ fn ranges(targets: &[Target]) -> Vec<(Ipv4Addr, u8)> {
         .collect()
 }
 
-/// The addresses of the relays in a map.
-pub fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
-    map.relays
-        .iter()
-        .flat_map(|relay| relay.udp.iter().chain(relay.tcp.iter()))
-        .filter_map(|address| address.ipv4())
-        .collect()
-}
-
-/// The IP and CIDR targets of the routes this node may use, without the exit
-/// route: the block must stay clear of them, and only they become kernel
-/// routes.
-pub fn route_targets(map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
-    map.self_node
-        .routes_out
-        .as_deref()
-        .map(latchet_tun::mapping::ipv4_route_targets)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, prefix)| *prefix != 0)
-        .collect()
-}
-
 fn takeover_for(block: LocalBlock, relays: Vec<Ipv4Addr>) -> Takeover {
     Takeover {
         mapping: vec![(String::from("local address block"), block.cidr())],
@@ -933,8 +909,8 @@ pub fn preflight_report(
     let Some(map) = node.netmap() else {
         return checks;
     };
-    let relays = relay_addresses(&map);
-    let targets = route_targets(&map);
+    let relays = latchet_tun::facts::relay_addresses(&map);
+    let targets = latchet_tun::facts::route_targets(&map);
     let host = block_facts(&facts, device, &relays, &targets);
     let candidates = LocalBlock::candidates();
     match choose(&candidates, kept_block(state_dir), &host) {
@@ -1290,5 +1266,30 @@ mod tests {
         .expect("keep the block");
         assert_eq!(kept_block(&directory), Some(all[1]));
         std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn a_route_is_judged_again_when_a_control_server_is_found() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::routes::RouteTarget;
+
+        let first = latchet_tun::dns::block_fixture().2;
+        let mut second = first.clone();
+        second.network.id = NetworkId::from_bytes([2; 16]);
+        second.network.suffix = String::from("b.example");
+        let route = &mut second.self_node.routes_out.as_mut().unwrap()[0];
+        route.targets = vec![RouteTarget::parse("203.0.113.0/24").unwrap()];
+        let both = View::of_parts(&[
+            (first.network.id, "control.test", Some(&first), None),
+            (second.network.id, "", Some(&second), None),
+        ]);
+        let guard = TunGuard::bare_for_test();
+        let unknown = guard.target_inputs(&both);
+        let server = [203, 0, 113, 9].into();
+        guard.find_control(&[("control.test", server)]);
+        let known = guard.target_inputs(&both);
+        assert_ne!(known, unknown);
+        // The later network's route has to leave out the server of the first.
+        assert_eq!(known.1[1].1, [server]);
     }
 }

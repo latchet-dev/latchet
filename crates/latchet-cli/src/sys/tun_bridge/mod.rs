@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 use crate::daemon::view::TunView;
-use crate::networks::Networks;
 use crate::tun_guard::{BlockMove, TunGuard};
 use crate::tun_names::LocalNames;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::networks::Networks;
 use latchet_tun::{Blocked, LocalBlock, Responder};
 
 /// A running TUN bridge of either termination mode.

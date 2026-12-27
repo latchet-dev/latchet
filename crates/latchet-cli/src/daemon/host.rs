@@ -6,7 +6,7 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::daemon::view::{InactiveView, JoinedView, NetworkStateView, NetworkView};
-use crate::joined::{self, Further, Joined};
+use latchet_tun::joined::{self, Further, Joined};
 
 /// How the first network is started: only it has roles on this machine and the
 /// ports a config file declares.

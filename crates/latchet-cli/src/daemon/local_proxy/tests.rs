@@ -428,3 +428,43 @@ fn a_second_network_is_reached_by_its_full_names() {
         std::slice::from_ref(&first.network.suffix)
     );
 }
+
+/// Before the server of a network answers, its names are not looked up in
+/// public.
+#[test]
+fn the_names_of_a_network_that_is_away_stay_private() {
+    use latchet_proto::identity::NetworkId;
+    use latchet_proto::ip::Ipv4Cidr;
+    use latchet_tun::ownership::Claims;
+
+    let mut second = latchet_tun::dns::block_fixture().2;
+    second.network.suffix = String::from("beta-owl");
+    let had = Claims {
+        suffix: String::from("alpha-fox"),
+        held_suffix: true,
+        names: vec![
+            String::from("wiki.corp.example"),
+            String::from("*.lab.example"),
+        ],
+        routes: vec![Ipv4Cidr::parse("10.9.0.0/16").unwrap()],
+        ..Claims::default()
+    };
+    let away = View::of_parts(&[
+        (NetworkId::from_bytes([1; 16]), "", None, Some(had)),
+        (NetworkId::from_bytes([2; 16]), "", Some(&second), None),
+    ]);
+    for host in [
+        "db.alpha-fox",
+        "wiki.corp.example",
+        "a.lab.example",
+        "10.9.1.2",
+    ] {
+        assert_eq!(private_network(&away, host), Some(0), "{host}");
+    }
+    assert_eq!(private_network(&away, "www.example.net"), None);
+    let names = PrivateNames::from_view(&away);
+    assert!(names.suffixes.contains(&String::from("alpha-fox")));
+    assert!(names.exact.contains(&String::from("wiki.corp.example")));
+    assert!(names.wildcards.contains(&String::from("lab.example")));
+    assert!(names.cidrs.contains(&String::from("10.9.0.0/16")));
+}

@@ -1,5 +1,4 @@
 use super::*;
-use latchet_proto::routes::RouteTarget;
 
 /// A network without a node: away until it is given a map.
 struct Fixture {
@@ -8,7 +7,7 @@ struct Fixture {
 }
 
 fn fixture(byte: u8, suffix: &str, dir: Option<&Path>) -> Fixture {
-    let mut map = latchet_tun::dns::block_fixture().2;
+    let mut map = crate::dns::block_fixture().2;
     map.network.id = NetworkId::from_bytes([byte; 16]);
     map.network.suffix = suffix.to_owned();
     let member = Member {
@@ -91,56 +90,4 @@ fn a_network_without_ipv6_leaves_that_of_the_others() {
     assert_eq!(networks(&first), [first.member.id, second.member.id]);
     first.member.without_ipv6 = true;
     assert_eq!(networks(&first), [second.member.id]);
-}
-
-/// Before the server of a network answers, its names are not looked up in
-/// public.
-#[test]
-fn the_names_of_a_network_that_is_away_stay_private() {
-    use crate::daemon::local_proxy::{private_network, PrivateNames};
-    let mut first = fixture(1, "alpha-fox", None);
-    let second = fixture(2, "beta-owl", None);
-    first.member.saved = Some(Arc::new(Claims {
-        suffix: String::from("alpha-fox"),
-        held_suffix: true,
-        names: vec![
-            String::from("wiki.corp.example"),
-            String::from("*.lab.example"),
-        ],
-        routes: vec![Ipv4Cidr::parse("10.9.0.0/16").unwrap()],
-        ..Claims::default()
-    }));
-    let away = view(&[(&first, false), (&second, true)], None);
-    for host in [
-        "db.alpha-fox",
-        "wiki.corp.example",
-        "a.lab.example",
-        "10.9.1.2",
-    ] {
-        assert_eq!(private_network(&away, host), Some(0), "{host}");
-    }
-    assert_eq!(private_network(&away, "www.example.net"), None);
-    let names = PrivateNames::from_view(&away);
-    assert!(names.suffixes.contains(&String::from("alpha-fox")));
-    assert!(names.exact.contains(&String::from("wiki.corp.example")));
-    assert!(names.wildcards.contains(&String::from("lab.example")));
-    assert!(names.cidrs.contains(&String::from("10.9.0.0/16")));
-}
-
-#[test]
-fn a_route_is_judged_again_when_a_control_server_is_found() {
-    let mut first = fixture(1, "a.example", None);
-    first.member.control_host = String::from("control.test");
-    let mut second = fixture(2, "b.example", None);
-    let route = &mut second.map.self_node.routes_out.as_mut().unwrap()[0];
-    route.targets = vec![RouteTarget::parse("203.0.113.0/24").unwrap()];
-    let both = view(&[(&first, true), (&second, true)], None);
-    let guard = crate::tun_guard::TunGuard::bare_for_test();
-    let unknown = guard.target_inputs(&both);
-    let server = [203, 0, 113, 9].into();
-    guard.find_control(&[("control.test", server)]);
-    let known = guard.target_inputs(&both);
-    assert_ne!(known, unknown);
-    // The later network's route has to leave out the server of the first.
-    assert_eq!(known.1[1].1, [server]);
 }

@@ -45,14 +45,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use latchet_proto::netmap::Netmap;
-use latchet_proto::routes::RouteTarget;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::networks::View;
 use crate::sys::host_net::{parse_netstat_routes, BsdRoute};
 use crate::tun::{CommandOutput, CommandRunner, RouteTool};
+use latchet_tun::networks::View;
 
 /// The routing table that holds the default route into the TUN device.
 pub const EXIT_TABLE: u32 = super::EXIT_MARK;
@@ -281,46 +279,6 @@ pub fn taken_elsewhere(
     others.sort_unstable();
     others.dedup();
     (others, all)
-}
-
-/// True when a route this node may use offers to carry everything.
-pub fn offered(map: &Netmap) -> bool {
-    map.self_node
-        .routes_out
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|route| route.targets.iter())
-        .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
-}
-
-/// The public endpoint addresses of the peers, which the daemon may reach
-/// directly through the default route.
-///
-/// Private, shared and link-local addresses are left out: they are reached
-/// through a more specific route (the LAN, another VPN) or not at all.
-pub fn peer_endpoints(map: &Netmap) -> Vec<Ipv4Addr> {
-    let mut found: Vec<Ipv4Addr> = map
-        .peers
-        .iter()
-        .flat_map(|peer| peer.endpoints.iter())
-        .filter_map(|endpoint| endpoint.addr.ipv4())
-        .filter(|address| is_public(*address))
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    found
-}
-
-fn is_public(address: Ipv4Addr) -> bool {
-    let shared = latchet_proto::ip::Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
-    !(address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_unspecified()
-        || address.is_broadcast()
-        || address.is_multicast()
-        || shared.contains(address))
 }
 
 /// How the original default route leaves the machine.
@@ -1287,7 +1245,8 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use latchet_proto::routes::RouteOut;
+    use latchet_proto::netmap::Netmap;
+    use latchet_proto::routes::{RouteOut, RouteTarget};
 
     #[derive(Default)]
     struct Recorder {
@@ -2496,14 +2455,5 @@ mod tests {
             taken_elsewhere("utun5", part),
             (vec![String::from("utun7")], false)
         );
-    }
-
-    #[test]
-    fn only_public_peer_endpoints_are_transport_addresses() {
-        assert!(is_public(Ipv4Addr::new(203, 0, 113, 7)));
-        assert!(!is_public(Ipv4Addr::new(192, 168, 1, 4)));
-        assert!(!is_public(Ipv4Addr::new(100, 100, 1, 4)));
-        assert!(!is_public(Ipv4Addr::new(169, 254, 1, 4)));
-        assert!(!is_public(Ipv4Addr::new(10, 0, 0, 1)));
     }
 }

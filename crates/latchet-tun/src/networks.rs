@@ -14,13 +14,13 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::ownership::Claims;
+use crate::Ownership;
 use latchet_core::node::{Node, NodeEvent};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteOut;
-use latchet_tun::ownership::Claims;
-use latchet_tun::Ownership;
 
 mod claims;
 
@@ -367,27 +367,39 @@ impl View {
     }
 
     /// The view of a device in one network.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn of(map: &Netmap) -> Self {
         Self::of_all(&[map])
     }
 
     /// The view of a device in several networks, in join order.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn of_all(maps: &[&Netmap]) -> Self {
+        let parts: Vec<_> = maps
+            .iter()
+            .map(|map| (map.network.id, "", Some(*map), None))
+            .collect();
+        Self::of_parts(&parts)
+    }
+
+    /// The view of networks given as id, control plane, map and what the
+    /// network had before. One without a map is away.
+    #[doc(hidden)]
+    pub fn of_parts(parts: &[(NetworkId, &str, Option<&Netmap>, Option<Claims>)]) -> Self {
         Self::new(
-            maps.iter()
-                .map(|map| Entry {
+            parts
+                .iter()
+                .map(|(id, control_host, map, saved)| Entry {
                     member: Member {
                         node: None,
-                        id: map.network.id,
-                        control_host: String::new(),
+                        id: *id,
+                        control_host: (*control_host).to_owned(),
                         dir: None,
-                        saved: None,
+                        saved: saved.clone().map(Arc::new),
                         without_ipv6: false,
                     },
                     held_suffix: false,
-                    map: Some(Arc::new((*map).clone())),
+                    map: map.map(|map| Arc::new(map.clone())),
                 })
                 .collect(),
             None,
@@ -482,7 +494,7 @@ impl View {
     pub fn targets(&self) -> Vec<Target> {
         self.maps()
             .flat_map(|(network, map)| {
-                crate::tun_guard::route_targets(map)
+                crate::facts::route_targets(map)
                     .into_iter()
                     .map(move |(address, prefix)| Target {
                         cidr: Ipv4Cidr::new(address, prefix),
@@ -497,7 +509,7 @@ impl View {
     pub fn relays_up_to(&self, last: usize) -> Vec<Ipv4Addr> {
         self.maps()
             .filter(|(index, _)| *index <= last)
-            .flat_map(|(_, map)| crate::tun_guard::relay_addresses(map))
+            .flat_map(|(_, map)| crate::facts::relay_addresses(map))
             .collect()
     }
 
@@ -506,7 +518,7 @@ impl View {
     pub fn relays(&self) -> Vec<Ipv4Addr> {
         let mut parts: Vec<_> = self
             .maps()
-            .map(|(_, map)| crate::tun_guard::relay_addresses(map).into_iter())
+            .map(|(_, map)| crate::facts::relay_addresses(map).into_iter())
             .collect();
         let mut relays = Vec::new();
         loop {
@@ -522,7 +534,7 @@ impl View {
     pub fn peer_endpoints(&self) -> Vec<Ipv4Addr> {
         let mut seen = HashSet::new();
         self.maps()
-            .flat_map(|(_, map)| crate::sys::tun_bridge::exit::peer_endpoints(map))
+            .flat_map(|(_, map)| crate::facts::peer_endpoints(map))
             .filter(|address| seen.insert(*address))
             .collect()
     }
@@ -573,7 +585,7 @@ impl View {
     /// True when a route of the exit network offers to carry everything.
     pub fn exit_offered(&self) -> bool {
         self.maps()
-            .any(|(index, map)| index == self.exit && crate::sys::tun_bridge::exit::offered(map))
+            .any(|(index, map)| index == self.exit && crate::facts::offers_exit(map))
     }
 }
 
