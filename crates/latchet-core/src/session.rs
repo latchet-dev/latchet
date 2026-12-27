@@ -2701,7 +2701,7 @@ impl Inner {
         }
         #[cfg(feature = "daemon")]
         if let Some(slot) = listeners.get(&ANY_PORT) {
-            if crate::own_ports::is_own(port) {
+            if crate::own_ports::is_own(Proto::Tcp, port) {
                 return None;
             }
             let (_, permits) = slot.backend.as_ref()?;
@@ -4445,7 +4445,8 @@ impl Inner {
         // the connection was being made.
         #[cfg(feature = "daemon")]
         let published = published
-            && (slot_port != ANY_PORT || (backend.is_some() && !crate::own_ports::is_own(port)));
+            && (slot_port != ANY_PORT
+                || (backend.is_some() && !crate::own_ports::is_own(Proto::Tcp, port)));
         if !published || tx.is_closed() {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
@@ -4966,7 +4967,10 @@ impl Inner {
         };
         // A UDP association has one destination; the first allowed address is
         // the one the datagrams go to.
-        if socket.connect(addresses[0]).await.is_err() {
+        let routes_version = router::own_routes_version();
+        if socket.connect(addresses[0]).await.is_err()
+            || router::left_by_own_device(socket.local_addr())
+        {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         }
@@ -5008,7 +5012,17 @@ impl Inner {
         }
         let spawn = self.spawner();
         spawn_udp_via(
-            shared, send, recv, state, socket, flow_id, incoming, conn, permit, &spawn,
+            shared,
+            send,
+            recv,
+            state,
+            socket,
+            routes_version,
+            flow_id,
+            incoming,
+            conn,
+            permit,
+            &spawn,
         );
     }
 
@@ -5752,6 +5766,8 @@ fn spawn_udp_via(
     mut recv: RecvStream,
     state: Arc<ConnectionState>,
     socket: tokio::net::UdpSocket,
+    // Read before the socket was connected.
+    mut routes_version: u32,
     flow_id: u64,
     mut incoming: mpsc::Receiver<QueuedUdp>,
     conn: PeerConn,
@@ -5775,6 +5791,9 @@ fn spawn_udp_via(
                 // A datagram from the source node goes to the target.
                 payload = incoming.recv() => match payload {
                     Some(payload) => {
+                        if !still_outside(&socket, &mut routes_version) {
+                            break;
+                        }
                         let _ = socket.send(&payload.payload).await;
                     }
                     None => break,
@@ -5795,6 +5814,9 @@ fn spawn_udp_via(
                     Ok(None) | Err(_) => {
                         state.flush_datagrams().await;
                         while let Ok(payload) = incoming.try_recv() {
+                            if !still_outside(&socket, &mut routes_version) {
+                                break;
+                            }
                             let _ = socket.send(&payload.payload).await;
                         }
                         break;
@@ -5806,6 +5828,22 @@ fn spawn_udp_via(
         shared.cancel.send_replace(true);
         drop(permit);
     }))
+}
+
+/// False when a route installed since the last look sends the association's
+/// datagrams into this host's own TUN device. A connected UDP socket follows
+/// the routing table, unlike the check made when it was opened.
+#[cfg(feature = "router")]
+fn still_outside(socket: &tokio::net::UdpSocket, seen: &mut u32) -> bool {
+    let version = router::own_routes_version();
+    if version == *seen {
+        return true;
+    }
+    *seen = version;
+    match socket.peer_addr() {
+        Ok(std::net::SocketAddr::V4(target)) => !router::enters_own_device(*target.ip()),
+        _ => false,
+    }
 }
 
 /// True when the peer has already written another byte that the protocol does

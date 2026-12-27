@@ -260,6 +260,7 @@ impl Attached {
             if let Err(error) = self.bridge.update_routes(&allowed) {
                 warn!(%error, "the routed target routes could not be updated");
             }
+            latchet_core::routes::own_routes_changed();
         }
         self.guard.set_active(self.names.active());
         self.guard.recheck();
@@ -281,6 +282,7 @@ impl Attached {
             let guard = &self.guard;
             self.exit
                 .apply(&map, || guard.transport_addresses(&map), &SystemRunner);
+            latchet_core::routes::own_routes_changed();
         }
     }
 }

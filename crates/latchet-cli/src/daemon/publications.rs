@@ -808,6 +808,9 @@ async fn run_udp_forward(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    let _own = socket.local_addr().map(|local| {
+        latchet_core::own_ports::OwnPort::claim(latchet_proto::policy::Proto::Udp, local.port())
+    });
     let socket = Arc::new(socket);
     let mut buffer = vec![0; latchet_core::udp::MAX_PAYLOAD + 1];
     let mut associations: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();

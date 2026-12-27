@@ -392,6 +392,9 @@ async fn serve_dns(
     limited: bool,
     forwarder: Option<Arc<forward::Forwarder>>,
 ) {
+    let _own = socket.local_addr().map(|local| {
+        latchet_core::own_ports::OwnPort::claim(latchet_proto::policy::Proto::Udp, local.port())
+    });
     let mut buffer = vec![0u8; crate::sys::local_dns::RECEIVE_BUFFER];
     let mut limit = SourceLimit::default();
     // The forwarding tasks do not hold the socket: they hand their answer
