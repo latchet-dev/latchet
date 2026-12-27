@@ -6,6 +6,39 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
+### Keyless OIDC exchange (recommended on Latchet Cloud)
+
+Instead of storing a static `LATCHET_JOIN` key or `LATCHET_API_TOKEN` in CI
+secrets, ask the network administrator to create a network-scoped **OIDC trust
+rule** for your CI provider (`github_actions`, `gitlab_ci`, or `circleci`) with
+exact claim matches (for example `repository` and `ref`) and the job's tag (for
+example `ci`). Note the trust rule ID (`LATCHET_OIDC_RULE_ID`).
+
+In the CI job, request a signed runner OIDC JWT with the configured audience
+and exchange it for a single-use, ephemeral-only join key (valid for at most
+300 seconds) before starting the unchanged Latchet SDK or CLI:
+
+```sh
+# Example on GitHub Actions (job requires `permissions: { id-token: write }`)
+oidc_jwt=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+  "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://app.latchet.dev" |
+  jq -r '.value')
+
+LATCHET_JOIN=$(curl -fsS -X POST \
+  -H 'content-type: application/json' \
+  "https://app.latchet.dev/api/v1/oidc/exchange" \
+  -d "$(jq -cn --arg rule_id "$LATCHET_OIDC_RULE_ID" --arg token "$oidc_jwt" \
+    '{rule_id: $rule_id, token: $token}')" |
+  jq -r '.key')
+export LATCHET_JOIN
+```
+
+The exchange endpoint returns a single-use `ephemeral_only` join key once and
+rejects replayed tokens. Pass `LATCHET_JOIN` directly in the environment to the
+unchanged SDK or CLI—do not echo it to CI logs.
+
+### Static ephemeral join key (fallback)
+
 Create an ephemeral-only join key in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
 You can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
