@@ -7,7 +7,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::ownership::Claims;
+use crate::ownership::{Claims, Served};
 use latchet_core::state::{self, StateLocation};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
@@ -33,6 +33,8 @@ struct Saved {
     /// Whether it offered an exit node.
     #[serde(default)]
     exit: bool,
+    #[serde(default, skip_serializing_if = "Served::is_empty")]
+    served: Served,
 }
 
 /// Writes what the network has.
@@ -46,6 +48,7 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
         nodes: claims.nodes.clone(),
         routes: claims.routes.clone(),
         exit: claims.exit,
+        served: claims.served.clone(),
     };
     let mut bytes = serde_json::to_vec(&saved)?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -78,6 +81,7 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         nodes: saved.nodes,
         routes: saved.routes,
         exit: saved.exit,
+        served: saved.served,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
     })
 }

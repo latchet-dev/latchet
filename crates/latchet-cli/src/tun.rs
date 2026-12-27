@@ -847,7 +847,12 @@ fn sync_routes_with(
             continue;
         }
         match plan.add_with(tool, runner) {
-            Ok(()) => installed.push(plan),
+            Ok(()) => {
+                installed.push(plan);
+                // At once: the rest can take long, and an open association
+                // must not enter the device meanwhile.
+                latchet_core::routes::own_routes_changed();
+            }
             Err(error) => warn!(route = %plan.cidr(), %error, "a route could not be added"),
         }
     }

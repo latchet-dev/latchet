@@ -3283,7 +3283,7 @@ async fn leave_network(
         ErrorCode::NotRunning => error.with_hint(
             "Start it to leave one network, or run latchet logout --all to leave every one.",
         ),
-        ErrorCode::ControlUnavailable if !force => {
+        ErrorCode::ControlUnavailable | ErrorCode::ServerKeyChanged if !force => {
             let hint = format!(
                 "{} To leave without telling the server, add --force.",
                 error.hint

@@ -394,7 +394,10 @@ fn a_second_network_is_reached_by_its_full_names() {
     second.network.id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
     second.network.suffix = String::from("beta-owl");
     second.names = None;
-    second.self_node.routes_out = Some(vec![route("lab", &["10.99.0.0/16", "lab.beta.example"])]);
+    second.self_node.routes_out = Some(vec![route(
+        "lab",
+        &["*.apps.beta.example", "10.99.0.0/16", "lab.beta.example"],
+    )]);
     let view = View::of_all(&[&first, &second]);
     let peer = first.peers[0].name.as_str();
     let of = |host: &str| private_network(&view, host);
@@ -405,6 +408,7 @@ fn a_second_network_is_reached_by_its_full_names() {
     // A name the second network does not have is still its own to refuse.
     assert_eq!(of("nobody.beta-owl"), Some(1));
     assert_eq!(of("lab.beta.example"), Some(1));
+    assert_eq!(of("my_app.apps.beta.example"), Some(1));
     assert_eq!(of("10.99.1.2"), Some(1));
     assert_eq!(of("www.example.net"), None);
     assert_eq!(of("localhost"), None);
@@ -460,6 +464,7 @@ fn the_names_of_a_network_that_is_away_stay_private() {
         "db.alpha-fox",
         "wiki.corp.example",
         "a.lab.example",
+        "my_app.lab.example",
         "10.9.1.2",
     ] {
         assert_eq!(private_network(&away, host), Some(0), "{host}");

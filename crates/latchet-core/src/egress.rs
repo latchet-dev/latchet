@@ -27,6 +27,8 @@ use std::time::Duration;
 use tokio::net::TcpSocket;
 use tokio::net::{lookup_host, TcpStream, ToSocketAddrs, UdpSocket};
 
+use latchet_proto::identity::NodeId;
+
 use crate::sys::Markable;
 
 /// RFC 8305 Section 5 connection attempt delay before starting the next
@@ -255,18 +257,38 @@ where
         .map(|(stream, _)| stream)
 }
 
-/// What is known of one control server.
+/// What is known of the control servers.
+#[cfg(feature = "daemon")]
+struct ControlServers {
+    /// What lookups found, by host name.
+    found: Vec<(String, Vec<IpAddr>)>,
+    /// Where each node of this process gets on. By node: the server of one
+    /// network can name the host of another as its own.
+    nodes: Vec<(NodeId, Reached)>,
+}
+
+/// Where one node reaches its control server.
 #[cfg(feature = "daemon")]
 #[derive(Default)]
-struct ControlServer {
-    /// Where a server proved the key of the network last.
-    proven: Option<IpAddr>,
-    /// What lookups found.
-    found: Vec<IpAddr>,
+struct Reached {
+    /// The address of the open connection.
+    connected: Option<IpAddr>,
+    /// Where a server proved the key of the network last, by host name.
+    proven: Vec<(String, IpAddr)>,
+    /// What the lookups gave since the connection was lost.
+    tried: Vec<IpAddr>,
 }
 
 #[cfg(feature = "daemon")]
-static CONTROL: Mutex<Vec<(String, ControlServer)>> = Mutex::new(Vec::new());
+static CONTROL: Mutex<ControlServers> = Mutex::new(ControlServers {
+    found: Vec::new(),
+    nodes: Vec::new(),
+});
+
+/// Told when a node lost its control server, found new addresses to try or got
+/// on again.
+#[cfg(feature = "daemon")]
+static CONTROL_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Whether an exit node may carry the lookups of this host, see
 /// [set_exit_in_use].
@@ -324,14 +346,62 @@ pub fn add_control<T: PartialEq + Copy>(known: &mut Vec<T>, found: impl IntoIter
 }
 
 #[cfg(feature = "daemon")]
-fn with_control<T>(host: &str, use_it: impl FnOnce(&mut ControlServer) -> T) -> T {
-    let mut all = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
-    let place = all.iter().position(|(name, _)| name == host);
-    let place = place.unwrap_or_else(|| {
-        all.push((host.to_owned(), ControlServer::default()));
-        all.len() - 1
-    });
-    use_it(&mut all[place].1)
+fn control_servers() -> std::sync::MutexGuard<'static, ControlServers> {
+    CONTROL.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(feature = "daemon")]
+impl ControlServers {
+    fn add_found(&mut self, host: &str, found: impl IntoIterator<Item = IpAddr>) {
+        let place = self.found.iter().position(|(name, _)| name == host);
+        let place = place.unwrap_or_else(|| {
+            self.found.push((host.to_owned(), Vec::new()));
+            self.found.len() - 1
+        });
+        add_control(&mut self.found[place].1, found);
+    }
+
+    fn node(&mut self, node: NodeId) -> &mut Reached {
+        let place = self.nodes.iter().position(|(id, _)| *id == node);
+        let place = place.unwrap_or_else(|| {
+            self.nodes.push((node, Reached::default()));
+            self.nodes.len() - 1
+        });
+        &mut self.nodes[place].1
+    }
+
+    fn found(&self, host: &str) -> Vec<IpAddr> {
+        let mut all = self.found.iter();
+        let known = all.find(|(name, _)| name == host);
+        known.map(|(_, found)| found.clone()).unwrap_or_default()
+    }
+
+    fn proven(&self, node: NodeId, host: &str) -> Option<IpAddr> {
+        let (_, reached) = self.nodes.iter().find(|(id, _)| *id == node)?;
+        reached.proven_at(host)
+    }
+
+    fn candidates(&self, host: &str) -> Vec<IpAddr> {
+        let at_host = |(_, reached): &&(NodeId, Reached)| reached.proven_at(host).is_some();
+        let nodes: Vec<_> = self.nodes.iter().filter(at_host).collect();
+        let proven = nodes.iter().filter_map(|(_, it)| it.proven_at(host));
+        let tried = nodes.iter().flat_map(|(_, it)| it.tried.iter().copied());
+        let mut all = Vec::new();
+        for address in proven.chain(tried) {
+            if !all.contains(&address) {
+                all.push(address);
+            }
+        }
+        all
+    }
+}
+
+#[cfg(feature = "daemon")]
+impl Reached {
+    fn proven_at(&self, host: &str) -> Option<IpAddr> {
+        let mut all = self.proven.iter();
+        all.find(|(name, _)| name == host).map(|(_, at)| *at)
+    }
 }
 
 /// Keeps the addresses of a control server for when its name cannot be looked
@@ -340,36 +410,102 @@ fn with_control<T>(host: &str, use_it: impl FnOnce(&mut ControlServer) -> T) -> 
 #[cfg(feature = "daemon")]
 pub fn remember_control(host: &str, addresses: &[Ipv4Addr]) {
     let addresses = addresses.iter().copied().map(IpAddr::V4);
-    with_control(host, |known| add_control(&mut known.found, addresses));
+    control_servers().add_found(host, addresses);
 }
 
-/// Keeps the address a control server proved its key at.
-pub(crate) fn prove_control(host: &str, address: IpAddr) {
+/// Says that a node is not connected and tries these addresses next.
+pub(crate) fn try_control(node: NodeId, addresses: &[SocketAddr]) {
     #[cfg(feature = "daemon")]
-    with_control(host, |known| {
-        let before = known.proven.replace(address);
-        add_control(&mut known.found, before.filter(|before| *before != address));
-    });
+    {
+        let mut servers = control_servers();
+        let reached = servers.node(node);
+        let was_connected = reached.connected.take().is_some();
+        let before = reached.tried.clone();
+        add_control(&mut reached.tried, addresses.iter().map(SocketAddr::ip));
+        if was_connected || reached.tried != before {
+            CONTROL_CHANGED.notify_one();
+        }
+    }
     #[cfg(not(feature = "daemon"))]
-    let _ = (host, address);
+    let _ = (node, addresses);
 }
 
-/// The address a control server proved its key at last.
-pub fn proven_control(host: &str) -> Option<IpAddr> {
+/// Keeps the address the control server of a node proved its key at.
+pub(crate) fn prove_control(node: NodeId, host: &str, address: IpAddr) {
     #[cfg(feature = "daemon")]
-    return with_control(host, |known| known.proven);
+    {
+        let mut servers = control_servers();
+        servers.set_proven(node, host, address);
+        let reached = servers.node(node);
+        reached.tried.clear();
+        if reached.connected.replace(address) != Some(address) {
+            CONTROL_CHANGED.notify_one();
+        }
+    }
+    #[cfg(not(feature = "daemon"))]
+    let _ = (node, host, address);
+}
+
+#[cfg(feature = "daemon")]
+impl ControlServers {
+    /// Keeps the address before it as well, among those that were found.
+    fn set_proven(&mut self, node: NodeId, host: &str, address: IpAddr) {
+        let before = self.proven(node, host);
+        let proven = &mut self.node(node).proven;
+        proven.retain(|(name, _)| name != host);
+        // The server names the hosts, so there is a limit.
+        proven.truncate(MAX_CONTROL - 1);
+        proven.insert(0, (host.to_owned(), address));
+        if let Some(before) = before.filter(|before| *before != address) {
+            self.add_found(host, [before]);
+        }
+    }
+}
+
+/// The address the control server of a node proved its key at last.
+pub fn proven_control(node: NodeId, host: &str) -> Option<IpAddr> {
+    #[cfg(feature = "daemon")]
+    return control_servers().proven(node, host);
     #[cfg(not(feature = "daemon"))]
     {
-        let _ = host;
+        let _ = (node, host);
         None
     }
 }
 
 /// Takes up the address a control server proved its key at in an earlier run.
-pub fn recall_control(host: &str, address: IpAddr) {
-    if proven_control(host).is_none() {
-        prove_control(host, address);
+pub fn recall_control(node: NodeId, host: &str, address: IpAddr) {
+    #[cfg(feature = "daemon")]
+    {
+        let mut servers = control_servers();
+        if servers.proven(node, host).is_none() {
+            servers.set_proven(node, host, address);
+        }
     }
+    #[cfg(not(feature = "daemon"))]
+    let _ = (node, host, address);
+}
+
+/// The address a node is connected to its control server at.
+#[cfg(feature = "daemon")]
+pub fn connected_control(node: NodeId) -> Option<IpAddr> {
+    let servers = control_servers();
+    let mut nodes = servers.nodes.iter();
+    nodes.find(|(id, _)| *id == node)?.1.connected
+}
+
+/// Where a control server proved a key, and what the nodes that go there try
+/// while they are not connected.
+#[cfg(feature = "daemon")]
+pub fn control_candidates(host: &str) -> Vec<IpAddr> {
+    control_servers().candidates(host)
+}
+
+/// Waits until a node lost its control server, found new addresses to try or
+/// got on again. For one caller.
+#[cfg(feature = "daemon")]
+pub async fn control_changed() {
+    CONTROL_CHANGED.notified().await;
 }
 
 /// The addresses to reach a control server at.
@@ -386,15 +522,25 @@ pub(crate) struct ControlAddresses {
     pub parts: Vec<Vec<SocketAddr>>,
 }
 
-pub(crate) async fn control_addresses(host: &str, port: u16) -> io::Result<ControlAddresses> {
+pub(crate) async fn control_addresses(
+    node: Option<NodeId>,
+    host: &str,
+    port: u16,
+) -> io::Result<ControlAddresses> {
     let lookup = async { Ok(lookup_host((host, port)).await?.collect::<Vec<_>>()) };
     #[cfg(feature = "daemon")]
     {
         let at = |address| SocketAddr::new(address, port);
-        let (proven, mut earlier) = with_control(host, |known| {
-            let earlier: Vec<_> = known.found.iter().copied().map(at).collect();
-            (known.proven.map(at), earlier)
-        });
+        let (proven, mut earlier) = {
+            let servers = control_servers();
+            let proven = node.and_then(|node| servers.proven(node, host)).map(at);
+            let mut earlier = Vec::new();
+            if node.is_none() {
+                earlier = servers.candidates(host);
+            }
+            earlier.extend(servers.found(host));
+            (proven, earlier.into_iter().map(at).collect::<Vec<_>>())
+        };
         if proven.is_some() || !earlier.is_empty() {
             let found = match tokio::time::timeout(CONTROL_LOOKUP_WAIT, lookup).await {
                 Ok(Ok::<_, io::Error>(found)) => found,
@@ -411,6 +557,8 @@ pub(crate) async fn control_addresses(host: &str, port: u16) -> io::Result<Contr
             });
         }
     }
+    #[cfg(not(feature = "daemon"))]
+    let _ = node;
     let found: io::Result<_> = lookup.await;
     Ok(ControlAddresses {
         proven: None,
@@ -423,7 +571,7 @@ pub(crate) async fn control_addresses(host: &str, port: u16) -> io::Result<Contr
 /// one, on the interface of the transport.
 pub(crate) async fn connect_control(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for addresses in control_addresses(host, port).await?.parts {
+    for addresses in control_addresses(None, host, port).await?.parts {
         match connect_relay(addresses).await {
             Ok((stream, _)) => return Ok(stream),
             Err(error) => last = error,
@@ -755,19 +903,48 @@ mod tests {
     #[test]
     fn found_addresses_do_not_replace_the_ones_that_worked() {
         let host = "kept.latchet-test.invalid";
-        let at = |last| Ipv4Addr::new(192, 0, 2, last);
-        prove_control(host, IpAddr::V4(at(1)));
+        let node = NodeId::from_bytes([1; 32]);
+        let at = |last| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last));
+        prove_control(node, host, at(1));
         for last in 2..200 {
-            remember_control(host, &[at(last)]);
+            remember_control(host, &[Ipv4Addr::new(192, 0, 2, last)]);
         }
-        prove_control(host, IpAddr::V4(at(250)));
-        assert_eq!(proven_control(host), Some(IpAddr::V4(at(250))));
-        let found = with_control(host, |known| known.found.clone());
+        prove_control(node, host, at(250));
+        assert_eq!(proven_control(node, host), Some(at(250)));
+        let found = control_servers().found(host);
         assert_eq!(found.len(), MAX_CONTROL);
-        assert_eq!(found.last(), Some(&IpAddr::V4(at(1))));
+        assert_eq!(found.last(), Some(&at(1)));
         // What an earlier run saw is older than what this one saw.
-        recall_control(host, IpAddr::V4(at(9)));
-        assert_eq!(proven_control(host), Some(IpAddr::V4(at(250))));
+        recall_control(node, host, at(9));
+        assert_eq!(proven_control(node, host), Some(at(250)));
+    }
+
+    /// The server of one network can name the host of another as its own.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_node_keeps_where_its_own_server_is() {
+        let host = "shared.latchet-test.invalid";
+        let [node, other] = [2, 3].map(|byte| NodeId::from_bytes([byte; 32]));
+        let at = |last| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last));
+        prove_control(node, host, at(1));
+        prove_control(other, host, at(2));
+        assert_eq!(proven_control(node, host), Some(at(1)));
+        assert_eq!(connected_control(node), Some(at(1)));
+        // Without a connection, what is tried now counts too.
+        try_control(node, &[SocketAddr::new(at(3), 443)]);
+        assert_eq!(connected_control(node), None);
+        assert_eq!(connected_control(other), Some(at(2)));
+        assert_eq!(control_candidates(host), [at(1), at(2), at(3)]);
+        prove_control(node, host, at(3));
+        assert_eq!(connected_control(node), Some(at(3)));
+        assert_eq!(control_candidates(host), [at(3), at(2)]);
+        // The server names the hosts, so only so many are kept.
+        for number in 0..40 {
+            prove_control(other, &format!("{number}.{host}"), at(2));
+        }
+        let servers = control_servers();
+        let (_, reached) = servers.nodes.iter().find(|(id, _)| *id == other).unwrap();
+        assert_eq!(reached.proven.len(), MAX_CONTROL);
     }
 
     #[tokio::test]

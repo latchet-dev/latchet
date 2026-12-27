@@ -2881,7 +2881,7 @@ impl DaemonState {
                 host: host.clone(),
                 port: view.port,
             };
-            self.forward_via(params).await.map(|_| ())
+            self.forward_via(params).await?;
         } else {
             let params = ForwardParams {
                 local_port: if view.unix { None } else { Some(local_port()?) },
@@ -2890,8 +2890,17 @@ impl DaemonState {
                 unix: view.unix.then(|| view.local.clone()),
                 udp: view.udp,
             };
-            self.forward(params).await.map(|_| ())
+            self.forward(params).await?;
         }
+        // Taken back while the port was opened: it does not stay open.
+        let mut publications = self.inner.publications.lock().expect("publications");
+        if !publications
+            .saved()
+            .has_forward(&view.local, view.udp, view.unix)
+        {
+            let _ = publications.remove_forward(&view.local, view.udp, view.unix);
+        }
+        Ok(())
     }
 
     fn check_expose_not_duplicate(

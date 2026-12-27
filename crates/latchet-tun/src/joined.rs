@@ -65,8 +65,8 @@ impl Default for Joined {
 }
 
 /// In place of a network: the one whose exit node was in use is gone, and no
-/// other is used before one is chosen. None has this id.
-pub const NO_EXIT: NetworkId = NetworkId::from_bytes([0; 16]);
+/// other is used before one is chosen.
+pub const NO_EXIT: NetworkId = NetworkId::NONE;
 
 impl Joined {
     /// Reads the list; a machine in one network has none.
@@ -264,7 +264,7 @@ pub fn control_host(state_dir: &Path) -> Option<String> {
     let state = state::load(&location).ok().flatten()?;
     let host = state.reached_host()?;
     if let Some(address) = state.control_address {
-        latchet_core::egress::recall_control(&host, address);
+        latchet_core::egress::recall_control(state.node_id, &host, address);
     }
     Some(host)
 }

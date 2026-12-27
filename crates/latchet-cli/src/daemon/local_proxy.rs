@@ -146,8 +146,12 @@ impl PrivateNames {
                 ownership.network_of_name(name) == Some(network)
                     || (network == 0 && !name.contains('.'))
             };
-            all.suffixes
-                .extend(names.suffixes.into_iter().filter(owned));
+            all.suffixes.extend(
+                names
+                    .suffixes
+                    .into_iter()
+                    .filter(|name| ownership.network_of_name(name) == Some(network)),
+            );
             all.exact.extend(names.exact.into_iter().filter(owned));
             all.wildcards.extend(
                 names

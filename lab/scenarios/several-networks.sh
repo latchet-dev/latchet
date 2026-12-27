@@ -18,6 +18,8 @@
 #                      status says so
 #   no-passage         a node of one network does not reach the other through
 #                      the device
+#   served             a subnet the device serves as a router in the first
+#                      network is not routed into the second
 #   logout-asks        logout without a network leaves nothing
 #   first-stream       a connection in the first network lived through all this
 #   first-away         with the first server down, a restarted device uses the
@@ -335,7 +337,7 @@ run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
  "routes": [
   {"name": "shared", "via": "node:db", "src": ["tag:client"], "targets": ["198.51.100.0/24"], "ports": ["*"]},
   {"name": "through", "via": "node:both1", "src": ["tag:db"],
-   "targets": ["$LATCHET_LAB_WAN_IP/32", "$second_address/32", "db.$SUFFIX2"], "ports": ["*"]}]}
+   "targets": ["$LATCHET_LAB_WAN_IP/32", "$second_address/32", "10.77.0.0/16", "db.$SUFFIX2"], "ports": ["*"]}]}
 EOF
 apply_policy admin1 || fail_step no-passage "the policy was not applied"
 for pair in "31000 $LATCHET_LAB_WAN_IP" "31001 $second_address" "31002 db.$SUFFIX2"; do
@@ -349,6 +351,25 @@ for port in 31001 31002; do
     [ -z "$answer" ] || problems+=" $port answered $answer"
 done
 check no-passage "$problems"
+
+second_routes() { # NETWORKS
+    run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
+{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [],
+ "routes": [{"name": "shared", "via": "node:db", "src": ["*"], "targets": [$1], "ports": ["*"]}]}
+EOF
+    apply_policy admin2 || echo "the policy was not applied"
+}
+into_device() { run_on node_a ip route get "$1" 2>/dev/null | grep -o 'dev latchet'; }
+problems="$(second_routes '"198.51.100.0/24", "10.77.5.0/24", "10.78.0.0/16"')"
+# The other new route is there, so the policy has arrived.
+problems+="$(wait_for "dev latchet" 20 into_device 10.78.0.1)"
+[ -z "$(into_device 10.77.5.1)" ] || problems+=" 10.77.5.1 goes into the second network"
+inactive="$(both --json status --network "$SUFFIX2" | python3 -c '
+import json, sys
+print(sorted([one["value"], one.get("owner")] for one in json.load(sys.stdin).get("inactive", [])))' 2>&1)"
+[ "$inactive" = "[['10.77.5.0/24', '$SUFFIX1'], ['198.51.100.0/24', '$SUFFIX1']]" ] || problems+=" inactive: $inactive"
+problems+="$(second_routes '"198.51.100.0/24"')"
+check served "$problems"
 both set router off >/dev/null 2>&1
 
 problems=""

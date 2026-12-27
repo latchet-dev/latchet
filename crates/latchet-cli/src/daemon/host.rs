@@ -158,6 +158,16 @@ impl Found {
             list.networks
                 .retain(|further| further.id != saved.network.id);
         }
+        // Cleared before the list says that no exit node is used, so a setting
+        // that is on was made afterwards, and is about the first network: by an
+        // earlier release, or by a change that was cut short.
+        if list.exit == Some(NO_EXIT) && first.is_some() {
+            let chosen = latchet_core::state::load_preferences(&root)?.exit_node;
+            if chosen {
+                list.exit = None;
+                list.save(state_dir)?;
+            }
+        }
         let exit_left = match list.exit {
             Some(id) => !list.networks.iter().any(|further| further.id == id),
             None => first.is_none(),
@@ -500,18 +510,26 @@ impl Host {
             .transpose()?;
         let _changing = self.inner.changing.lock().await;
         // The key is meant to join that network again, not to add one.
-        for unit in self.units() {
-            let status = unit.inner.node.status();
-            if matches!(&status.state, ConnectionState::Failed(error) if error.code == ErrorCode::ServerKeyChanged)
-            {
-                return Err(ErrorObject::new(
-                    ErrorCode::ServerKeyChanged,
-                    "This device is still in a network whose server has another key now.",
-                )
-                .with_hint(
-                    "Leave it with latchet logout --network NAME --force first, then join again.",
-                ));
-            }
+        let other_key = self.entries().iter().any(|entry| {
+            let state = entry
+                .unit
+                .as_ref()
+                .map(|unit| unit.state.inner.node.status().state);
+            let error = match &state {
+                Some(ConnectionState::Failed(error)) => Some(error),
+                Some(_) => None,
+                None => entry.error.as_ref(),
+            };
+            error.is_some_and(|error| error.code == ErrorCode::ServerKeyChanged)
+        });
+        if other_key {
+            return Err(ErrorObject::new(
+                ErrorCode::ServerKeyChanged,
+                "This device is still in a network whose server has another key now.",
+            )
+            .with_hint(
+                "Leave it with latchet logout --network NAME --force first, then join again.",
+            ));
         }
         let root = self.inner.machine.state_dir.clone();
         let mut list = Joined::load(&root)?;
@@ -839,6 +857,15 @@ impl Host {
             if error.code != ErrorCode::NotFound {
                 tracing::warn!(error = %error.message, "the server was not told that this device left");
                 result = self.forget_all();
+            }
+        }
+        // The only network is away and its server cannot be told: the device is
+        // still in it, and stopping would not change that.
+        let places = self.places();
+        if let ([place], Err(error)) = (places.as_slice(), &result) {
+            if error.code != ErrorCode::NotFound && self.unit_of(place.id).is_none() {
+                self.supervise(place);
+                return Err(error.clone());
             }
         }
         machine.stop_soon();
@@ -1692,6 +1719,27 @@ mod tests {
             assert!(!found.exit_on && found.exit == Some(NO_EXIT));
         }
         assert_eq!(Joined::load(&root).unwrap().exit, Some(NO_EXIT));
+
+        // An earlier release switches on the exit node of the first network
+        // and leaves the list alone.
+        let map = latchet_tun::dns::block_fixture().2;
+        let state = json!({
+            "version": 1,
+            "node_id": map.self_node.key,
+            "name": map.self_node.name,
+            "control": "one.example:443",
+            "server_key": map.self_node.key,
+            "network": map.network,
+        });
+        std::fs::write(root.join(naming::STATE_FILE), state.to_string()).unwrap();
+        let mut saved = latchet_core::state::load_preferences(&location).unwrap();
+        saved.exit_node = true;
+        latchet_core::state::save_preferences(&location, &saved).unwrap();
+        for _ in 0..2 {
+            assert_eq!(Found::load(&root).unwrap().unwrap().exit, None);
+        }
+        let saved = latchet_core::state::load_preferences(&location).unwrap();
+        assert!(saved.exit_node);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -171,6 +171,8 @@ the one joined first has it:
 
 * a short name such as `db` always means the first network;
 * a subnet route that overlaps a route of an earlier network is not used;
+* what this device serves as a router or an exit node is not routed into another
+  network;
 * while an exit node is on, only its network gives routes to public addresses;
 * a network whose suffix equals or contains that of an earlier one has no names
   on this device. Use node keys there.

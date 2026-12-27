@@ -14,12 +14,52 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteTarget;
+use serde::{Deserialize, Serialize};
 
 use crate::mapping::{ipv4_route_targets, normalize, LOCAL_RESERVED_IPV6_PREFIX_BYTES};
 
 /// Most routes a network has on a device that is in several, so that one
 /// network cannot hold up or fill the routing the others need as well.
 pub const MAX_SHARED_ROUTES: usize = 512;
+
+/// The targets of the routes this device is a router for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Served {
+    /// Host names, exact or `*.base`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+    /// Addresses, without a catch-all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Ipv4Cidr>,
+    /// Whether it is an exit node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit: bool,
+}
+
+impl Served {
+    fn from_map(map: &Netmap) -> Self {
+        let routes = map.self_node.routes_in.iter().flatten();
+        let mut served = Self::default();
+        for target in routes.flat_map(|route| &route.targets) {
+            match target {
+                RouteTarget::Host(pattern) => served.names.push(pattern.as_str().to_owned()),
+                RouteTarget::Ip(address) => served.routes.push(Ipv4Cidr::new(*address, 32)),
+                RouteTarget::Cidr(cidr) if cidr.prefix() == 0 => served.exit = true,
+                RouteTarget::Cidr(cidr) => served.routes.push(*cidr),
+            }
+        }
+        served.names.sort_unstable();
+        served.names.dedup();
+        served.routes.sort_unstable();
+        served.routes.dedup();
+        served
+    }
+
+    /// Whether there is nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// What one network asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,6 +85,10 @@ pub struct Claims {
     pub routes: Vec<Ipv4Cidr>,
     /// Whether it offers an exit node.
     pub exit: bool,
+    /// What this device carries for others in the network, as its router. It
+    /// has to reach these itself, so no network joined later gets them. Only
+    /// counts for the first network: a device is a router for no other.
+    pub served: Served,
     /// The first 48 bits of its IPv6 addresses.
     pub overlay_v6: Option<[u8; 6]>,
 }
@@ -89,6 +133,7 @@ impl Claims {
                 .map(|(address, prefix)| Ipv4Cidr::new(address, prefix))
                 .collect(),
             exit: crate::facts::offers_exit(map),
+            served: Served::from_map(map),
             overlay_v6: Some(latchet_proto::names::network_prefix(&map.network.id)),
         }
     }
@@ -177,6 +222,28 @@ fn bounds(cidr: Ipv4Cidr) -> (u32, u32) {
     (first, first | hosts)
 }
 
+/// The owner of the range that overlaps `first..=last`, among ranges that are
+/// sorted and apart.
+fn range_owner(ranges: &[(u32, u32, usize)], first: u32, last: u32) -> Option<usize> {
+    let after = ranges.partition_point(|range| range.0 <= last);
+    let range = ranges[..after].last()?;
+    (range.1 >= first).then_some(range.2)
+}
+
+/// The ranges of the first network, sorted and with those that overlap joined.
+fn apart(ranges: &[Ipv4Cidr]) -> Vec<(u32, u32, usize)> {
+    let mut ranges: Vec<_> = ranges.iter().map(|cidr| bounds(*cidr)).collect();
+    ranges.sort_unstable();
+    let mut apart: Vec<(u32, u32, usize)> = Vec::new();
+    for (first, last) in ranges {
+        match apart.last_mut() {
+            Some(before) if first <= before.1 => before.1 = before.1.max(last),
+            _ => apart.push((first, last, 0)),
+        }
+    }
+    apart
+}
+
 /// Whether every address of a range is one the public internet does not use.
 pub fn is_private(cidr: Ipv4Cidr) -> bool {
     const PRIVATE: [([u8; 4], u8); 6] = [
@@ -198,6 +265,52 @@ fn name_claim(name: &str) -> Option<(String, bool)> {
     match name.strip_prefix("*.") {
         Some(base) => normalize(base).map(|base| (base, true)),
         None => normalize(name).map(|name| (name, false)),
+    }
+}
+
+/// The owner of the closest of these wildcards over a name; `labels` has the
+/// [label_bit] of each of them.
+fn wildcard_above(wildcards: &HashMap<String, usize>, labels: u128, name: &str) -> Option<usize> {
+    let mut dots = name.bytes().filter(|byte| *byte == b'.').count();
+    parents(name).find_map(|parent| {
+        dots -= 1;
+        let some = labels >> dots.min(127) & 1 == 1;
+        some.then(|| wildcards.get(parent)).flatten().copied()
+    })
+}
+
+/// The host names the device looks up as a router of the first network. They
+/// have no answer of their own here.
+#[derive(Default)]
+struct ServedNames {
+    exact: HashMap<String, usize>,
+    wildcard: HashMap<String, usize>,
+    wildcard_labels: u128,
+}
+
+impl ServedNames {
+    fn add(&mut self, served: &Served, below: &mut BTreeMap<String, usize>) {
+        for (name, wildcard) in served.names.iter().filter_map(|name| name_claim(name)) {
+            below.entry(backwards(&name)).or_insert(0);
+            if wildcard {
+                self.wildcard_labels |= label_bit(&name);
+                self.wildcard.insert(name, 0);
+            } else {
+                self.exact.insert(name, 0);
+            }
+        }
+    }
+
+    /// The network that a claim would take a name from. What is below a
+    /// claimed wildcard is not looked at.
+    fn owner(&self, name: &str, wildcard: bool) -> Option<usize> {
+        let same = if wildcard {
+            &self.wildcard
+        } else {
+            &self.exact
+        };
+        let same = same.get(name).copied();
+        same.or_else(|| wildcard_above(&self.wildcard, self.wildcard_labels, name))
     }
 }
 
@@ -277,6 +390,7 @@ impl Ownership {
         // The names of the networks looked at, backwards. A server chooses
         // names with many labels, so not every parent of each is kept.
         let mut below: BTreeMap<String, usize> = BTreeMap::new();
+        let mut served = ServedNames::default();
         let last = networks.len().saturating_sub(1);
         for (index, network) in networks.iter().enumerate() {
             let mut taken = Vec::new();
@@ -309,6 +423,7 @@ impl Ownership {
                     .or_else(|| wildcard.then(|| self.suffix_below(&name)).flatten())
                     .filter(|owner| *owner != index)
                     .or_else(|| self.wildcard_above(&name))
+                    .or_else(|| served.owner(&name, wildcard))
                     .or_else(|| {
                         if !wildcard {
                             return self.exact.get(&name).copied();
@@ -340,17 +455,27 @@ impl Ownership {
                 };
                 names.insert(name, index);
             }
+            if index == 0 && last > 0 {
+                served.add(&network.served, &mut below);
+            }
         }
     }
 
     fn take_addresses(&mut self, networks: &[Claims], exit: Option<usize>) {
+        let served = networks.first().map(|network| &network.served);
+        let carried = apart(served.map_or(&[], |served| &served.routes));
+        let carries_exit = served.is_some_and(|served| served.exit);
         for (index, network) in networks.iter().enumerate() {
             let mut taken = Vec::new();
             let mut over = false;
             for cidr in &network.routes {
                 let (first, last) = bounds(*cidr);
                 let other_exit = exit.filter(|exit| *exit != index && !is_private(*cidr));
-                if let Some(owner) = self.route_owner(first, last) {
+                let is_carried = index > 0
+                    && (range_owner(&carried, first, last).is_some()
+                        || carries_exit && !is_private(*cidr));
+                let owner = self.route_owner(first, last);
+                if let Some(owner) = owner.or(is_carried.then_some(0)) {
                     self.refuse(index, Claim::Route(*cidr), Some(owner));
                 } else if other_exit.is_some() {
                     self.refuse_route(index, *cidr, other_exit, Why::Exit);
@@ -388,9 +513,7 @@ impl Ownership {
 
     /// The owner of a range that overlaps `first..=last`.
     fn route_owner(&self, first: u32, last: u32) -> Option<usize> {
-        let after = self.routes.partition_point(|range| range.0 <= last);
-        let range = self.routes[..after].last()?;
-        (range.1 >= first).then_some(range.2)
+        range_owner(&self.routes, first, last)
     }
 
     /// The network that has the suffix of a full name in lower case.
@@ -422,8 +545,10 @@ impl Ownership {
     pub fn network_of_name(&self, name: &str) -> Option<usize> {
         let Some(name) = normalize(name) else {
             // Not the name of a node, `_dns.db.corp` for one, but still below
-            // a suffix, so nobody else is asked for it.
-            return self.suffix_owner(&name.trim_end_matches('.').to_ascii_lowercase());
+            // a suffix or a wildcard, so nobody else is asked for it.
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            let owner = self.suffix_owner(&name);
+            return owner.or_else(|| self.wildcard_above(&name));
         };
         if let Some(owner) = self.suffix_owner(&name) {
             return Some(owner);
@@ -437,12 +562,7 @@ impl Ownership {
 
     /// The owner of the closest wildcard over a name.
     fn wildcard_above(&self, name: &str) -> Option<usize> {
-        let mut labels = name.bytes().filter(|byte| *byte == b'.').count();
-        parents(name).find_map(|parent| {
-            labels -= 1;
-            let some = self.wildcard_labels >> labels.min(127) & 1 == 1;
-            some.then(|| self.wildcard.get(parent)).flatten().copied()
-        })
+        wildcard_above(&self.wildcard, self.wildcard_labels, name)
     }
 
     /// The network whose route takes an address, if any does.
@@ -504,11 +624,14 @@ fn would_lose_a_name(networks: &[Claims], index: usize, suffix: &str) -> Option<
     let others = networks.iter().enumerate();
     others
         .filter(|(other, _)| *other != index)
-        .find(|(_, network)| {
+        .find(|(other, network)| {
+            let served = networks.first().filter(|_| *other == 0);
+            let served = served.into_iter().flat_map(|first| &first.served.names);
             normalize(&network.control_host).is_some_and(|host| covers(suffix, &host))
                 || network
                     .names
                     .iter()
+                    .chain(served)
                     .filter_map(|name| name_claim(name))
                     .any(|(name, wildcard)| {
                         covers(suffix, &name) || (wildcard && covers(&name, suffix))
@@ -533,6 +656,7 @@ mod tests {
                 .map(|text| Ipv4Cidr::parse(text).unwrap())
                 .collect(),
             exit: false,
+            served: Served::default(),
             overlay_v6: None,
         }
     }
@@ -878,6 +1002,7 @@ mod tests {
                     names,
                     routes,
                     exit: false,
+                    served: Served::default(),
                     overlay_v6: Some([0xfd, 0, 0, 0, 0, pick(3) as u8]),
                 });
             }
@@ -988,5 +1113,81 @@ mod tests {
         assert_eq!(held(&table), MAX_SHARED_ROUTES);
         assert!(table.holds_route(1, "10.200.0.0/16".parse().unwrap()));
         assert_eq!(table.refused().len(), 1, "one line stands for all of them");
+    }
+
+    /// A router has to reach what it carries for others by itself. A network
+    /// joined later would take that away from the first one.
+    #[test]
+    fn what_the_device_carries_as_a_router_goes_to_no_later_network() {
+        let mut first = network("one", &[], &["10.9.0.0/16"]);
+        first.served = Served {
+            names: vec!["db.corp.example".into(), "*.lab.example".into()],
+            routes: ["10.0.0.0/16", "10.0.5.0/24", "203.0.113.0/24"]
+                .map(|text| Ipv4Cidr::parse(text).unwrap())
+                .to_vec(),
+            exit: false,
+        };
+        let names = [
+            "db.corp.example",
+            "a.lab.example",
+            "*.corp.example",
+            "*.a.lab.example",
+            "web.corp.example",
+        ];
+        let routes = [
+            "10.0.2.0/24",
+            "10.0.200.0/24",
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "203.0.113.9/32",
+            "198.51.100.0/24",
+        ];
+        let second = network("two", &names, &routes);
+        let table = Ownership::resolve(&[first.clone(), second.clone()]);
+        let refused: Vec<String> = refusals(&table).into_iter().map(|it| it.1).collect();
+        assert_eq!(
+            [&refused[..4], &refused[4..]],
+            [
+                &names[..4],
+                &[
+                    "10.0.2.0/24",
+                    "10.0.200.0/24",
+                    "10.0.0.0/8",
+                    "203.0.113.9/32",
+                ]
+            ]
+        );
+        assert!(refusals(&table).iter().all(|it| it.2 == Some(0)));
+        // The device reaches them itself: they are no part of the network.
+        let at = |last| table.network_of_ipv4(Ipv4Addr::from(last));
+        assert_eq!((at([10, 0, 2, 1]), at([10, 1, 0, 1])), (None, Some(1)));
+        assert_eq!(table.network_of_name("db.corp.example"), None);
+
+        // The network joined first keeps its routes, and a suffix is a claim
+        // like the others.
+        first.routes.clear();
+        let table = Ownership::resolve(&[second.clone(), first.clone()]);
+        assert!(refusals(&table).is_empty(), "{:?}", refusals(&table));
+        let table = Ownership::resolve(&[first.clone(), network("corp.example", &[], &[])]);
+        assert_eq!(refusals(&table), [(1, "corp.example".into(), Some(0))]);
+
+        // The device is a router for the first network only.
+        let networks = [network("zero", &[], &[]), first.clone(), second.clone()];
+        let table = Ownership::resolve(&networks);
+        assert!(refusals(&table).is_empty(), "{:?}", refusals(&table));
+
+        // An exit node carries every public address.
+        first.served.exit = true;
+        let table = Ownership::resolve(&[first, network("two", &[], &routes[3..])]);
+        let refused: Vec<String> = refusals(&table).into_iter().map(|it| it.1).collect();
+        assert_eq!(refused, ["203.0.113.9/32", "198.51.100.0/24"]);
+    }
+
+    /// Such a name is still not one of the public internet.
+    #[test]
+    fn a_name_no_node_can_have_belongs_to_the_wildcard_above_it() {
+        let table = Ownership::resolve(&[network("one", &["*.corp.example"], &[])]);
+        assert_eq!(table.network_of_name("My_App.corp.example."), Some(0));
+        assert_eq!(table.network_of_name("my_app.other.example"), None);
     }
 }

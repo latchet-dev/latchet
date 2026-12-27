@@ -2339,8 +2339,10 @@ async fn connect_transport_with(
             .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
         return authenticate(&params, &endpoint, stream).await;
     }
+    let node = NodeId::from_bytes(params.identity.node_key());
+    crate::egress::try_control(node, &[]);
     let before = crate::egress::exit_in_use();
-    let addresses = crate::egress::control_addresses(host, endpoint.port())
+    let addresses = crate::egress::control_addresses(Some(node), host, endpoint.port())
         .await
         .map_err(ConnectionError::Io)?;
     let lookup = if before || crate::egress::exit_in_use() {
@@ -2350,6 +2352,11 @@ async fn connect_transport_with(
     } else {
         Lookup::Own
     };
+    if let (true, Some(found)) = (addresses.answered, addresses.parts.first()) {
+        if lookup != Lookup::Doubtful {
+            crate::egress::try_control(node, found);
+        }
+    }
     connect_parts(&params, &endpoint, addresses, lookup).await
 }
 
@@ -2374,7 +2381,8 @@ const MAX_SPOKEN: usize = 6;
 /// A server with a new key ends the connection for good, and what only looks
 /// like one must not. So the lookup has to work without an exit node and, when
 /// other networks may have a hand in it, the address that had the key before
-/// has to have another one as well.
+/// has to have another one as well. Otherwise it has to be where the name leads
+/// now: somebody else can have an earlier address of the server.
 async fn connect_parts(
     params: &TransportParams,
     endpoint: &ControlEndpoint,
@@ -2386,9 +2394,12 @@ async fn connect_parts(
         answered,
         parts,
     } = addresses;
+    let named = parts.first().filter(|_| answered).cloned();
+    let named = named.unwrap_or_default();
     let mut parts = std::collections::VecDeque::from(parts);
     let mut last = ConnectionError::Io(io::Error::from(io::ErrorKind::NotFound));
     let mut other_key = false;
+    let mut other_key_named = false;
     let mut proven_holds = proven.is_some();
     let mut spoken = 0;
     // An address in two parts is not worth waiting for twice.
@@ -2420,11 +2431,13 @@ async fn connect_parts(
         };
         match authenticate(params, endpoint, stream).await {
             Ok(done) => {
-                crate::egress::prove_control(endpoint.host(), address.ip());
+                let node = NodeId::from_bytes(params.identity.node_key());
+                crate::egress::prove_control(node, endpoint.host(), address.ip());
                 return Ok(done);
             }
             Err(ConnectionError::ServerKeyChanged) => {
                 other_key = true;
+                other_key_named |= named.contains(&address);
                 proven_holds &= Some(address) != proven;
                 last = ConnectionError::Io(io::Error::other(format!(
                     "what answers at {address} does not have the key of the network"
@@ -2442,7 +2455,7 @@ async fn connect_parts(
         }
     }
     let certain = match lookup {
-        Lookup::Own => true,
+        Lookup::Own => other_key_named,
         Lookup::Shared => !proven_holds,
         Lookup::Doubtful => false,
     };

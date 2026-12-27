@@ -154,7 +154,7 @@ impl LocalNames {
             now.get(view.ownership().suffix_owner(name)?).copied()
         });
         // A device that has not joined yet has a network without an id.
-        if now.is_empty() || now.contains(&NetworkId::from_bytes([0; 16])) {
+        if now.is_empty() || now.contains(&NetworkId::NONE) {
             return;
         }
         // The names of a network nothing is known about yet may be among the

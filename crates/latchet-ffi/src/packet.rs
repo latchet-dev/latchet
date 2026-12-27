@@ -1721,9 +1721,8 @@ pub unsafe extern "C" fn latchet_packet_choose_exit(
     })
 }
 
-/// Stands for an exit network that is not on the interface. No network has it:
-/// an ID is random or a hash.
-const NOBODY: NetworkId = NetworkId::from_bytes([0; 16]);
+/// Stands for an exit network that is not on the interface.
+const NOBODY: NetworkId = NetworkId::NONE;
 
 /// Who carries the traffic when the host opts into an approved exit route.
 #[derive(Serialize)]

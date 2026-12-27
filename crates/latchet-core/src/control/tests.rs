@@ -1320,6 +1320,11 @@ async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
         connect(Some(gone), vec![vec![wrong], vec![gone]], Lookup::Own).await,
         Err(ConnectionError::ServerKeyChanged)
     ));
+    // Somebody else has an earlier address of a server that is down now.
+    assert!(matches!(
+        connect(None, vec![vec![gone], vec![wrong]], Lookup::Own).await,
+        Err(ConnectionError::Io(_))
+    ));
 }
 
 #[tokio::test]
@@ -1789,8 +1794,9 @@ async fn access_request_update_interrupting_netmap_part_triggers_resync_and_flus
 #[tokio::test]
 async fn the_proven_address_of_a_control_server_has_its_own_turn() {
     let here = std::net::IpAddr::from([127, 0, 0, 1]);
-    crate::egress::prove_control("localhost", here);
-    let found = crate::egress::control_addresses("localhost", 9)
+    let node = NodeId::from_bytes([91; 32]);
+    crate::egress::prove_control(node, "localhost", here);
+    let found = crate::egress::control_addresses(Some(node), "localhost", 9)
         .await
         .unwrap();
     assert_eq!(found.proven, Some((here, 9).into()));

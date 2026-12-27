@@ -51,6 +51,11 @@ fn a_network_that_is_away_keeps_its_names() {
     assert_eq!(both.ownership().network_of_name(name), Some(0));
     let had = Claims {
         held_suffix: true,
+        served: crate::ownership::Served {
+            names: vec![String::from("db.corp.example")],
+            routes: vec![latchet_proto::ip::Ipv4Cidr::parse("10.4.0.0/16").unwrap()],
+            exit: true,
+        },
         ..both.entries[0].claims()
     };
     claims::save(&dir, first.member.id, &had).unwrap();
@@ -124,6 +129,7 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
         nodes: vec!["db".to_owned()],
         routes: vec![cidr("10.9.0.0/16")],
         exit: false,
+        served: Default::default(),
         overlay_v6: Some([0xfd, 1, 2, 3, 4, 5]),
     }));
     let second = fixture(2, "office.example", None);

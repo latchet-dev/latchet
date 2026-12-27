@@ -18,7 +18,7 @@ use crate::names::Pace;
 use crate::ownership::Claims;
 use crate::Ownership;
 use latchet_core::node::{Node, NodeEvent};
-use latchet_proto::identity::NetworkId;
+use latchet_proto::identity::{NetworkId, NodeId};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteOut;
@@ -509,16 +509,17 @@ impl View {
 
     /// The host names of the control planes.
     pub fn control_hosts(&self) -> Vec<String> {
-        let hosts = self.control_hosts_by_network().into_iter();
+        let hosts = self.control_servers().into_iter().map(|(host, _)| host);
         hosts.filter(|host| !host.is_empty()).collect()
     }
 
-    /// The host name of the control plane of every network, empty when it is
-    /// not known.
-    pub fn control_hosts_by_network(&self) -> Vec<String> {
+    /// The control plane of every network: its host name, empty when it is not
+    /// known, and the node that goes there, if it runs.
+    pub fn control_servers(&self) -> Vec<(String, Option<NodeId>)> {
+        let node = |entry: &Entry| entry.member.node.as_ref().map(Node::node_id);
         let entries = self.entries.iter();
         entries
-            .map(|entry| entry.member.control_host.clone())
+            .map(|entry| (entry.member.control_host.clone(), node(entry)))
             .collect()
     }
 

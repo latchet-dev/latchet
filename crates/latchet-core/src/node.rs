@@ -3628,6 +3628,12 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         .as_ref()
         .map(|registered| registered.network.id)
         .or(inner.joined);
+    if result.network.id == NetworkId::NONE {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server sent a network ID that is not valid.",
+        ));
+    }
     if known.is_some_and(|id| id != result.network.id) {
         return Err(ErrorObject::new(
             ErrorCode::NetmapInvalid,
@@ -3654,7 +3660,7 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     );
     state.control_address = reached
         .as_ref()
-        .and_then(|endpoint| crate::egress::proven_control(endpoint.host()));
+        .and_then(|endpoint| crate::egress::proven_control(inner.node_id(), endpoint.host()));
     state.control_reached = reached
         .map(|endpoint| endpoint.to_string())
         .filter(|reached| *reached != state.control);
