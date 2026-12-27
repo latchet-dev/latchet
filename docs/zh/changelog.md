@@ -7,7 +7,7 @@
 
 ### 新增
 
-- 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](../reference/cli.md#several-networks)。
+- 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。

@@ -390,7 +390,15 @@ jobs:
             local wanted="$1" got
             shift
             got="$(reply_of "$@")"
-            [ "$got" = "$wanted" ] || { echo "::error::$* gave '$got', not '$wanted'"; exit 1; }
+            [ "$got" = "$wanted" ] && return
+            echo "::error::$* gave '$got', not '$wanted'"
+            local host="${*: -1}"
+            host="${host#http://}"
+            dscacheutil -q host -a name "${host%%:*}" || true
+            curl -v --max-time 5 "$@" || true
+            sed -n '/latchet/,$p' /etc/hosts
+            sudo "$BIN/latchet" doctor --state-dir "$D/client" || true
+            exit 1
           }
           expect 'hello from the second db' "http://db.$SECOND:18080/"
           expect 'hello from the second db' -6 "http://db.$SECOND:18080/"
