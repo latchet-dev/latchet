@@ -281,6 +281,7 @@ class SyncTests(unittest.TestCase):
                     self.assertIn('data-stale-translation="true"', banner)
                     self.assertIn(sync.UI[locale]["stale_link"], banner)
                     self.assertIn('href="/quickstart"', banner)
+                    self.assertIn('data-lang="en"', banner)
                     self.assertNotIn("banner", front(os.path.join(content, locale, "operator", "install.md")))
             finally:
                 shutil.rmtree(site)
@@ -363,6 +364,11 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertIn("latchet-docs-lang", home)
         self.assertIn("if(s==='en')return;", home)
         self.assertIn("bot|crawl|spider", home)
+        self.assertIn("[data-lang]", home)
+        self.assertIn("getAttribute('data-lang')", home)
+        zh_page = self.page("zh/quickstart")
+        self.assertIn("[data-lang]", zh_page)
+        self.assertIn("getAttribute('data-lang')", zh_page)
 
     def test_build_leftovers_are_not_published(self):
         found = [f for _b, _d, names in os.walk(DIST) for f in names if f.endswith(".map")]
