@@ -1709,6 +1709,18 @@ impl Server {
         })
     }
 
+    /// [`Self::commit_published`] for a change whose later steps have to run
+    /// once it is in effect: a repeated call would find the change made already
+    /// and never reach them.
+    fn update_published<T>(
+        &self,
+        bump_maps: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<(T, Result<(), ErrorObject>), ErrorObject> {
+        let _commit = self.lock_commit_gate();
+        self.commit_published(bump_maps, false, |state| Ok((change(state)?, true)))
+    }
+
     /// Applies one change, optionally persists it and bumps the map generation.
     fn update<T>(
         &self,
@@ -3398,7 +3410,7 @@ impl Server {
     pub fn remove_node(&self, name: &NodeName) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
-        self.update(true, true, |state| {
+        let (open_key, synced) = self.update_published(true, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -3418,7 +3430,16 @@ impl Server {
                 .iter()
                 .find(|record| Some(record.id) == join_key_id && record.check(now).is_ok())
                 .map(JoinKeyRecord::display_id))
-        })
+        })?;
+        if let (Err(error), Some(id)) = (&synced, &open_key) {
+            let hint = format!(
+                "{} The join key {id} is still valid, so whoever holds it can join again.",
+                error.hint
+            );
+            return Err(error.clone().with_hint(hint));
+        }
+        synced?;
+        Ok(open_key)
     }
 
     /// Adds and removes tags of a registered node while it stays registered.
@@ -3834,7 +3855,7 @@ impl Server {
         // Asked first: a persisted change copies the whole state, which a node
         // that may not mint must not be able to cause.
         check_delegation(&self.lock(), parent_id, &params, now)?;
-        let (record, secret) = self.update(true, false, |state| {
+        let ((record, secret), synced) = self.update_published(false, |state| {
             let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_child_key(
@@ -3852,6 +3873,11 @@ impl Server {
             state.join_keys.push(record.clone());
             Ok((record, secret))
         })?;
+        // The key works and holds one of the parent's child slots. Without its
+        // token the parent could neither use it nor free the slot.
+        if let Err(error) = synced {
+            tracing::warn!(%error, "a child key is in effect but not flushed to disk");
+        }
         let config = self.config();
         let endpoints = control_endpoints(&config)
             .map_err(|message| ErrorObject::new(ErrorCode::Internal, message))?;
@@ -8373,6 +8399,21 @@ mod tests {
     }
 
     #[test]
+    fn a_minted_key_that_is_not_flushed_is_still_returned() {
+        let (directory, _) = initialized("mint-not-flushed");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+        server.fail_next_sync.store(true, Ordering::Release);
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("the only child slot must not go to a key nobody has");
+        let child_secret = secret_from_token(&minted.token);
+        register_node(&server, 2, "child", child_secret.as_str());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_refused_mint_does_not_copy_the_state() {
         let (directory, report) = initialized("mint-refused");
         let secret = secret_from_token(&report.token);
@@ -12157,10 +12198,9 @@ mod tests {
         // that it is not safely stored.
         let before = server.current_netmap_version();
         server.fail_next_sync.store(true, Ordering::Release);
-        assert_eq!(
-            server.remove_node(&gone).unwrap_err().code,
-            ErrorCode::IoError
-        );
+        let error = server.remove_node(&gone).unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert!(error.hint.contains("is still valid"), "{}", error.hint);
         assert!(!on_disk() && !in_memory());
         assert!(server.current_netmap_version() > before);
         assert!(
