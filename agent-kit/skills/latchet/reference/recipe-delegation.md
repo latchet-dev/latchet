@@ -37,24 +37,6 @@ and set **Sub-credential tags** (for example `agent`), **Maximum sub-credential
 lifetime**, and **Maximum sub-nodes**. The panel asks the administrator to
 confirm their identity before issuing the key.
 
-To automate creating delegable join keys over the REST API instead, authenticate
-with an API token that has `keys:create`, `key_allow_delegation: true`, and
-`key_allowed_tags` covering the tags (the panel does not offer
-`key_allow_delegation` when creating a token, so that token must be created via
-the API). Set `ORG` and `NETWORK` to the organization and network IDs:
-
-```sh
-response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
-  curl -fsS -X POST -H @- \
-  -H 'content-type: application/json' \
-  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
-  -d '{"name":"orchestrator","tags":["orchestrator"],"ttl_seconds":3600,"allow_delegation":true,"delegable_tags":["agent"],"delegable_max_ttl_seconds":600,"delegable_max_children":4}')
-```
-
-Setting `allow_delegation: true` without explicit bounds fails with `400
-invalid_delegation_scope`. API tokens without `key_allow_delegation: true` fail
-with `403 token_limit`.
-
 ### Self-hosted
 
 The administrator creates the delegable key on the administration machine (see
@@ -193,7 +175,7 @@ attempting second-hop delegation fails with `delegation_denied`.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `invalid_delegation_scope` | `allow_delegation: true` without valid bounds | pass non-empty `delegable_tags` and positive `delegable_max_ttl_seconds` and `delegable_max_children` |
-| `token_limit` | the key request is outside the API token's limits or missing `key_allow_delegation` | request inside the limits, or ask a person to create a wider token |
+| `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
 | `delegation_denied` | the orchestrator's key has no delegation scope, a reusable admitting key was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
 | `delegation_tag_denied` | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
 | `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
