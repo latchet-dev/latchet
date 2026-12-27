@@ -1502,7 +1502,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `sudo` when a system install needs it.
 - SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
   traffic goes through a relay.
-- Packet mode: IPv6 between nodes, and a choice of exit node.
+- Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
+  one interface.
 - Kubernetes operator: with a hosted network, every proxy it starts joins with a
   key of its own.
 
