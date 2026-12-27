@@ -163,7 +163,8 @@ same suffix. `status`, `peers`, `services`
 and `routes` show every network without it. Adding or removing with `expose`
 and `forward`, and `set exit-node`, use the network that was joined first,
 unless a forward names its target in full. `logout` asks for `--network` or `--all`. Joining or leaving
-a network does not interrupt the others.
+a network does not interrupt the others. On Windows, adding one to the system
+service needs an administrator.
 
 A name or an address belongs to one network. When two networks claim the same,
 the one joined first has it:
@@ -177,7 +178,8 @@ the one joined first has it:
 `latchet status` and `latchet doctor` list what does not work and which network
 has it. A network whose server is away keeps what it has. If its exit node was in
 use, public addresses stay unreachable until the network is back or you run
-`latchet set exit-node off`. To change the order,
+`latchet set exit-node off`. When you leave the network of the exit node, no
+other exit node takes over until you choose one. To change the order,
 leave a network and join it again.
 
 Nodes of one network cannot reach another network through this device. Each
@@ -189,7 +191,8 @@ Only the network joined first can use this device as a router or a gateway.
 
 With `--json`, the fields are those of the first network, and `networks` has one
 entry per network with its `id` and `suffix`. `networks` is only there when the
-device is in several.
+device is in several. `expose list` and `forward list` stay one list: each entry
+names its network, and one that is away has an entry with an `error`.
 
 ### Settings
 

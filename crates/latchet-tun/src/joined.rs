@@ -64,6 +64,10 @@ impl Default for Joined {
     }
 }
 
+/// In place of a network: the one whose exit node was in use is gone, and no
+/// other is used before one is chosen. None has this id.
+pub const NO_EXIT: NetworkId = NetworkId::from_bytes([0; 16]);
+
 impl Joined {
     /// Reads the list; a machine in one network has none.
     pub fn load(state_dir: &Path) -> Result<Self, ErrorObject> {
@@ -110,6 +114,11 @@ impl Joined {
             return Err(damaged("is damaged"));
         }
         Ok(list)
+    }
+
+    /// Whether the exit node of a further network is in use.
+    pub fn exit_on(&self) -> bool {
+        self.exit.is_some_and(|exit| exit != NO_EXIT)
     }
 
     /// Forgets that the exit node of a further network is in use.

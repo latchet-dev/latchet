@@ -1270,37 +1270,41 @@ async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
     let config = test_config(right);
     let endpoint = config.endpoint.clone();
     let params = ControlClient::new(config).transport_params();
-    let connect_when = |proven, parts, answered, trusted| {
+    let connect_when = |proven, parts, answered, lookup| {
         let addresses = crate::egress::ControlAddresses {
             proven,
             answered,
             parts,
         };
-        connect_parts(&params, &endpoint, addresses, trusted)
+        connect_parts(&params, &endpoint, addresses, lookup)
     };
-    let connect = |proven, parts, trusted| connect_when(proven, parts, true, trusted);
+    let connect = |proven, parts, lookup| connect_when(proven, parts, true, lookup);
     let known = Some(right);
-    assert!(connect(known, vec![vec![wrong], vec![right]], false)
+    assert!(
+        connect(known, vec![vec![wrong], vec![right]], Lookup::Doubtful)
+            .await
+            .is_ok()
+    );
+    // The right one is in the same answer, where the wrong one can be faster.
+    assert!(connect(None, vec![vec![wrong, right]], Lookup::Doubtful)
         .await
         .is_ok());
-    // The right one is in the same answer, where the wrong one can be faster.
-    assert!(connect(None, vec![vec![wrong, right]], false).await.is_ok());
     assert!(matches!(
-        connect(None, vec![vec![wrong]], true).await,
+        connect(None, vec![vec![wrong]], Lookup::Shared).await,
         Err(ConnectionError::ServerKeyChanged)
     ));
     assert!(matches!(
-        connect(None, vec![vec![wrong]], false).await,
+        connect(None, vec![vec![wrong]], Lookup::Doubtful).await,
         Err(ConnectionError::Io(_))
     ));
     // The server that had the key has another one now.
     assert!(matches!(
-        connect(Some(wrong), vec![vec![wrong]], true).await,
+        connect(Some(wrong), vec![vec![wrong]], Lookup::Shared).await,
         Err(ConnectionError::ServerKeyChanged)
     ));
     // Without a lookup, somebody else may have the old address by now.
     assert!(matches!(
-        connect_when(Some(wrong), vec![vec![wrong]], false, true).await,
+        connect_when(Some(wrong), vec![vec![wrong]], false, Lookup::Own).await,
         Err(ConnectionError::Io(_))
     ));
     // The right one only does not answer now.
@@ -1308,8 +1312,13 @@ async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
     let gone = silent.local_addr().unwrap();
     drop(silent);
     assert!(matches!(
-        connect(Some(gone), vec![vec![wrong], vec![gone]], true).await,
+        connect(Some(gone), vec![vec![wrong], vec![gone]], Lookup::Shared).await,
         Err(ConnectionError::Io(_))
+    ));
+    // Nobody else is there who could have answered.
+    assert!(matches!(
+        connect(Some(gone), vec![vec![wrong], vec![gone]], Lookup::Own).await,
+        Err(ConnectionError::ServerKeyChanged)
     ));
 }
 

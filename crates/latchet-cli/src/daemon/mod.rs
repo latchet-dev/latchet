@@ -61,6 +61,7 @@ use crate::daemon::view::{
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
+use latchet_tun::joined::NO_EXIT;
 use latchet_tun::networks::{Member, Networks};
 
 /// Most connection events the daemon keeps for `latchet events`.
@@ -506,7 +507,12 @@ async fn run_session(
             return Err(settings::exit_node_needs_tun());
         }
         mark_for_exit()?;
-        if !options.ephemeral && !saved.exit_node && !further_exit {
+        // The option does not say whose exit node. Once the chosen one is gone,
+        // no other network takes its place by itself.
+        let none = found
+            .as_ref()
+            .is_some_and(|found| found.exit == Some(NO_EXIT));
+        if !options.ephemeral && !saved.exit_node && !further_exit && !none {
             saved.exit_node = true;
             latchet_core::state::save_preferences(
                 &StateLocation::directory(options.state_dir.clone()),
@@ -2817,6 +2823,15 @@ impl DaemonState {
                     error = %error.message,
                     "could not restore a saved published port"
                 );
+            } else {
+                // Taken back while the server was asked: it does not stay open.
+                let mut publications = self.inner.publications.lock().expect("publications");
+                if !publications
+                    .saved()
+                    .has_expose(&view.proto, view.overlay_port)
+                {
+                    let _ = publications.remove_expose(proto_of(&view.proto), view.overlay_port);
+                }
             }
         }
         for view in &saved.forward {

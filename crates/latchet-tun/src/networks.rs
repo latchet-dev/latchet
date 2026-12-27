@@ -182,6 +182,9 @@ impl Networks {
                 None => {
                     member.keep_suffix(current.members.is_empty());
                     current.members.push(member);
+                    if current.members.len() > 1 {
+                        latchet_core::egress::set_several_networks();
+                    }
                 }
             }
         }

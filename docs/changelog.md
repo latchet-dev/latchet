@@ -44,6 +44,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   left that one. Before uninstalling with an older version, leave the further
   networks, or their keys stay in the `networks` folder of the state directory.
   It also leaves `claims.json` behind, which lists names and routes but no keys.
+- A node that was joined to one network stops with `netmap_invalid` when its
+  server says it is in another one.
 - An older version does not use an exit node of a further network. That choice
   comes back with the next upgrade; switch it off first if you do not want it.
 - Building the Rust crates from source needs Rust 1.91.

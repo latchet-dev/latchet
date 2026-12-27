@@ -139,7 +139,13 @@ impl PrivateNames {
         let mut all = Self::default();
         for (network, map) in view.maps() {
             let names = Self::from_netmap(map);
-            let owned = |name: &String| private_network(view, name) == Some(network);
+            let ownership = view.ownership();
+            // By the tables and not by looking each name up in the map, which
+            // takes too long with thousands of them.
+            let owned = |name: &String| {
+                ownership.network_of_name(name) == Some(network)
+                    || (network == 0 && !name.contains('.'))
+            };
             all.suffixes
                 .extend(names.suffixes.into_iter().filter(owned));
             all.exact.extend(names.exact.into_iter().filter(owned));
@@ -271,7 +277,7 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
 ///
 /// Short names are those of the first network only, as everywhere else.
 pub fn private_network(view: &View, host: &str) -> Option<usize> {
-    let owner = match host.parse::<Ipv4Addr>() {
+    let owner = match host.trim_end_matches('.').parse::<Ipv4Addr>() {
         Ok(ip) => view.ownership().network_of_ipv4(ip),
         Err(_) => view.ownership().network_of_name(host),
     };

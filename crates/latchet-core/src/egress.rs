@@ -287,6 +287,22 @@ pub fn set_exit_in_use(on: bool) {
     EXIT_IN_USE.store(on, Ordering::SeqCst);
 }
 
+/// Whether the device was in several networks since the process started, see
+/// [set_several_networks].
+static SEVERAL_NETWORKS: AtomicBool = AtomicBool::new(false);
+
+/// Says that the device is in several networks. From then on, one of them may
+/// have had a hand in what the system's resolver says of another, which can
+/// also come from its cache long after.
+pub fn set_several_networks() {
+    SEVERAL_NETWORKS.store(true, Ordering::SeqCst);
+}
+
+/// Whether the device is or was in several networks.
+pub fn several_networks() -> bool {
+    SEVERAL_NETWORKS.load(Ordering::SeqCst)
+}
+
 /// Whether an exit node may have answered a lookup.
 pub fn exit_in_use() -> bool {
     EXIT_IN_USE.load(Ordering::SeqCst)

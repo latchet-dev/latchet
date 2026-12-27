@@ -512,17 +512,14 @@ impl PinnedNames {
         }
     }
 
-    /// Keeps only the names of these networks, and with `unknown` also gives
-    /// up those whose network is not known. None of the addresses given up
-    /// leads to a machine of another network later, also not after a restart.
-    pub fn retain_networks(&mut self, networks: &[NetworkId], unknown: bool) {
+    /// Gives up the names of the networks that were `left`, and with `unknown`
+    /// also those whose network is not known. None of their addresses leads to
+    /// a machine of another network later, also not after a restart.
+    pub fn retire_networks(&mut self, left: impl Fn(NetworkId) -> bool, unknown: bool) {
         let gone: Vec<u16> = self
             .slots
             .iter()
-            .filter(|(_, slot)| {
-                slot.owner
-                    .map_or(unknown, |owner| !networks.contains(&owner))
-            })
+            .filter(|(_, slot)| slot.owner.map_or(unknown, &left))
             .map(|(index, _)| *index)
             .collect();
         for index in gone {
@@ -1262,7 +1259,7 @@ mod tests {
         let mut table = PinnedNames::new(block(0), SEED);
         table.sync_owned(owned(&first, 1), 2);
         let kept: HashSet<_> = table.iter().map(|(_, address)| address).collect();
-        table.retain_networks(&[network(2)], true);
+        table.retire_networks(|id| id == network(1), true);
         assert!(table.is_empty());
         fill_with_new_names(&mut table, &kept, 2, 1);
     }
@@ -1314,7 +1311,7 @@ mod tests {
         for id in 1..=2 {
             let names: Vec<_> = (0..8_191).map(|index| format!("n{id}-{index}")).collect();
             table.sync_owned(owned(&names, id), 1);
-            table.retain_networks(&[], true);
+            table.retire_networks(|_| true, true);
         }
         assert_eq!(table.taken.next_absent(0), None);
         let mut table = restart(&table);

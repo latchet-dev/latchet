@@ -2343,8 +2343,25 @@ async fn connect_transport_with(
     let addresses = crate::egress::control_addresses(host, endpoint.port())
         .await
         .map_err(ConnectionError::Io)?;
-    let trusted = !before && !crate::egress::exit_in_use();
-    connect_parts(&params, &endpoint, addresses, trusted).await
+    let lookup = if before || crate::egress::exit_in_use() {
+        Lookup::Doubtful
+    } else if crate::egress::several_networks() {
+        Lookup::Shared
+    } else {
+        Lookup::Own
+    };
+    connect_parts(&params, &endpoint, addresses, lookup).await
+}
+
+/// Who can have a hand in the lookup of a control server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// The device is in no other network.
+    Own,
+    /// Another network may have left something in a cache.
+    Shared,
+    /// An exit node may have answered it.
+    Doubtful,
 }
 
 /// Most servers one attempt speaks to before it fails.
@@ -2355,14 +2372,14 @@ const MAX_SPOKEN: usize = 6;
 /// their turn after the later parts.
 ///
 /// A server with a new key ends the connection for good, and what only looks
-/// like one must not. So the lookup has to work and be `trusted`, which it is
-/// when no exit node may have answered it, and the address that had the key
-/// before has to have another one as well.
+/// like one must not. So the lookup has to work without an exit node and, when
+/// other networks may have a hand in it, the address that had the key before
+/// has to have another one as well.
 async fn connect_parts(
     params: &TransportParams,
     endpoint: &ControlEndpoint,
     addresses: crate::egress::ControlAddresses,
-    trusted: bool,
+    lookup: Lookup,
 ) -> TransportResult {
     let crate::egress::ControlAddresses {
         proven,
@@ -2374,15 +2391,23 @@ async fn connect_parts(
     let mut other_key = false;
     let mut proven_holds = proven.is_some();
     let mut spoken = 0;
+    // An address in two parts is not worth waiting for twice.
+    let mut tried: Vec<std::net::SocketAddr> = Vec::new();
     while let Some(mut addresses) = parts.pop_front() {
+        addresses.retain(|address| !tried.contains(address));
+        if addresses.is_empty() {
+            continue;
+        }
         let connect = crate::egress::connect_relay(addresses.clone());
         let (stream, address) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(connected)) => connected,
             Ok(Err(error)) => {
+                tried.extend(addresses);
                 last = ConnectionError::Io(error);
                 continue;
             }
             Err(_) => {
+                tried.extend(addresses);
                 last = ConnectionError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -2411,12 +2436,17 @@ async fn connect_parts(
         if spoken == MAX_SPOKEN {
             break;
         }
-        addresses.retain(|other| *other != address);
+        tried.push(address);
         if !addresses.is_empty() {
             parts.push_back(addresses);
         }
     }
-    if other_key && !proven_holds && answered && trusted {
+    let certain = match lookup {
+        Lookup::Own => true,
+        Lookup::Shared => !proven_holds,
+        Lookup::Doubtful => false,
+    };
+    if other_key && answered && certain {
         return Err(ConnectionError::ServerKeyChanged);
     }
     Err(last)

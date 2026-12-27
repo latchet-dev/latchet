@@ -4757,6 +4757,10 @@ fn set_saved(
         let left = !state_dir.join(naming::STATE_FILE).exists();
         let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
         saved.exit_node &= through.is_none();
+        // In the order in which a crash in between never leaves none on.
+        if through.is_none() {
+            state::save_preferences(&location, &saved)?;
+        }
         if list.exit != through {
             list.exit = through;
             list.save(state_dir)?;
@@ -4774,7 +4778,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit.is_some(),
+        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit_on(),
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),

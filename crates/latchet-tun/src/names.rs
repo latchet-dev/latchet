@@ -89,6 +89,8 @@ pub struct LocalNames {
     writer: Option<LocalNamesWriter>,
     /// Who owned the names at the last [forget_moved](Self::forget_moved).
     owners: Mutex<Owners>,
+    /// The networks at the last call.
+    networks: Mutex<Vec<NetworkId>>,
 }
 
 impl LocalNames {
@@ -102,6 +104,7 @@ impl LocalNames {
             ip6: AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
             owners: Mutex::default(),
+            networks: Mutex::default(),
         }
     }
 
@@ -139,12 +142,13 @@ impl LocalNames {
     /// of a network the device left.
     ///
     /// A bridge calls it before it has a map: a saved table may not say whose
-    /// its names are, and later another network can have their suffix.
+    /// its names are, and later another network can have their suffix. The view
+    /// has every network the device is in: the names of any other go.
     pub fn adopt(&self, view: &View) {
-        self.adopt_in(&mut self.pinned(), view);
+        self.adopt_in(&mut self.pinned(), view, true);
     }
 
-    fn adopt_in(&self, pinned: &mut PinnedNames, view: &View) {
+    fn adopt_in(&self, pinned: &mut PinnedNames, view: &View, complete: bool) {
         let now: Vec<NetworkId> = view.networks().collect();
         pinned.adopt(now.len() > 1, |name| {
             now.get(view.ownership().suffix_owner(name)?).copied()
@@ -155,7 +159,15 @@ impl LocalNames {
         }
         // The names of a network nothing is known about yet may be among the
         // unknown ones, and it gets their addresses back when it returns.
-        pinned.retain_networks(&now, view.is_known_whole());
+        // A packet interface gets its networks one after the other, so one that
+        // is missing there was only left when it was there before.
+        let mut before = self
+            .networks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let left = |owner| !now.contains(&owner) && (complete || before.contains(&owner));
+        pinned.retire_networks(left, view.is_known_whole());
+        *before = now;
     }
 
     /// Takes the names of every network: pins new peer names, keeps the old
@@ -168,7 +180,7 @@ impl LocalNames {
         read: impl FnOnce(&PinnedNames, bool, &Records) -> T,
     ) -> (Records, T) {
         let mut pinned = self.pinned();
-        self.adopt_in(&mut pinned, view);
+        self.adopt_in(&mut pinned, view, false);
         let ownership = view.ownership();
         // Without any map there is nothing to change.
         if view.is_ready() {
@@ -500,6 +512,22 @@ mod tests {
                 assert!(new.is_some() && new != old, "{left}");
                 assert_eq!(names.name_of(old.unwrap()), None);
             }
+        }
+    }
+
+    /// As a packet interface does at every start.
+    #[test]
+    fn networks_added_one_after_the_other_keep_their_addresses() {
+        let saved = Saved::new("one-by-one");
+        let (first, second) = (alpha(), map_of(2, "beta-owl", NODES.map(String::from)));
+        let mut before = None;
+        for start in 0..3 {
+            let names = saved.start();
+            names.apply(&view(&[(&first, true)]), |_, _, _| ());
+            names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+            let now = (addresses(&names), names.address_of("db.beta-owl"));
+            assert!(now.1.is_some());
+            assert_eq!(*before.get_or_insert(now), now, "{start}");
         }
     }
 

@@ -508,7 +508,7 @@ impl TunGuard {
             !view.is_away(target.network)
                 || hosts
                     .get(target.network)
-                    .is_some_and(|host| !self.control_of(std::slice::from_ref(host)).is_empty())
+                    .is_some_and(|host| self.knows_control(host))
         });
         let last = targets.iter().map(|target| target.network).max();
         let count = last.map_or(0, |last| last + 1);
@@ -552,7 +552,8 @@ impl TunGuard {
     /// Whether an address of this control server is known, so that it can be
     /// reached while its name cannot be looked up.
     pub fn knows_control(&self, host: &str) -> bool {
-        !self.control_of(&[host.to_owned()]).is_empty()
+        latchet_core::egress::proven_control(host).is_some()
+            || !self.control_of(&[host.to_owned()]).is_empty()
     }
 
     #[cfg(test)]
@@ -567,25 +568,19 @@ impl TunGuard {
     }
 
     /// The known addresses of control servers, in turn from each: where only
-    /// so many can be used, no network goes without. The one a server proved
-    /// its key at comes first.
+    /// so many can be used, no network goes without. Once a server proved its
+    /// key at one, only that counts: an exit node can have answered the
+    /// lookups, and what it said stays in caches after it is switched off.
     fn control_of(&self, hosts: &[String]) -> Vec<Ipv4Addr> {
         let Ok(known) = self.control.lock() else {
             return Vec::new();
         };
         let lists: Vec<Vec<Ipv4Addr>> = hosts
             .iter()
-            .map(|host| {
-                let mut list = Vec::new();
-                if let Some(IpAddr::V4(proven)) = latchet_core::egress::proven_control(host) {
-                    list.push(proven);
-                }
-                for address in known.get(host).into_iter().flatten() {
-                    if !list.contains(address) {
-                        list.push(*address);
-                    }
-                }
-                list
+            .map(|host| match latchet_core::egress::proven_control(host) {
+                Some(IpAddr::V4(proven)) => vec![proven],
+                Some(IpAddr::V6(_)) => Vec::new(),
+                None => known.get(host).cloned().unwrap_or_default(),
             })
             .collect();
         let most = lists.iter().map(Vec::len).max().unwrap_or(0);
@@ -730,7 +725,9 @@ impl TunGuard {
             relays,
             resolver: own_resolver(&self.spec, self.block),
             check6: self.checks6(),
-            probe: direct && probe_is_ours(view),
+            // Another network may have left an answer in a cache, and a wrong
+            // one takes the addresses of all of them.
+            probe: direct && !latchet_core::egress::several_networks() && probe_is_ours(view),
             fake_ip: Arc::clone(&self.fake_ip),
         }
     }
@@ -1166,7 +1163,12 @@ mod tests {
         let host = [String::from("proven.example")];
         assert_eq!(guard.control_of(&host), [proven]);
         learn("proven.example", &many);
-        assert_eq!(guard.control_of(&host)[0], proven);
+        assert_eq!(guard.control_of(&host), [proven]);
+        // One without an IPv4 address is known as well.
+        assert!(!guard.knows_control("proven6.example"));
+        let proven = std::net::Ipv6Addr::LOCALHOST.into();
+        latchet_core::egress::recall_control("proven6.example", proven);
+        assert!(guard.knows_control("proven6.example"));
     }
 
     /// The name of the fake-ip probe is answered from the local block when a
@@ -1176,6 +1178,9 @@ mod tests {
         let mut map = latchet_tun::dns::block_fixture().2;
         let guard = bare_guard();
         let view = View::of(&map);
+        if latchet_core::egress::several_networks() {
+            return; // Another test of this process has several.
+        }
         assert!(guard.round_inputs(&view, true).probe);
         // An exit node may answer it as well.
         assert!(!guard.round_inputs(&view, false).probe);

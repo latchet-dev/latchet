@@ -6,7 +6,8 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::daemon::view::{InactiveView, JoinedView, NetworkStateView, NetworkView};
-use latchet_tun::joined::{self, Further, Joined};
+use latchet_core::node::ConnectionState;
+use latchet_tun::joined::{self, Further, Joined, NO_EXIT};
 
 /// How the first network is started: only it has roles on this machine and the
 /// ports a config file declares.
@@ -115,7 +116,7 @@ struct LeaveParams {
 /// The networks a start finds in the state directory.
 pub(super) struct Found {
     places: Vec<Place>,
-    exit: Option<NetworkId>,
+    pub(super) exit: Option<NetworkId>,
     /// The exit node of a further network is in use.
     pub(super) exit_on: bool,
 }
@@ -161,20 +162,17 @@ impl Found {
             Some(id) => !list.networks.iter().any(|further| further.id == id),
             None => first.is_none(),
         };
-        let exit_on = list.exit.is_some() && !exit_left;
+        let exit_on = list.exit_on() && !exit_left;
         if exit_left && count > 0 {
-            let on = list.exit.is_some() || latchet_core::state::load_preferences(&root)?.exit_node;
+            let on = list.exit_on() || latchet_core::state::load_preferences(&root)?.exit_node;
             if on {
                 tracing::warn!("the network whose exit node was used is gone, so none is used now; choose one with latchet set exit-node on --network NAME");
             }
             save_exit_off(state_dir)?;
-            // No network has this id, so none is used before one is chosen.
-            list.exit = Some(NetworkId::from_bytes([0; 16]));
+            list.exit = Some(NO_EXIT);
         }
         if list.networks.len() != count {
-            let mut saved = list.clone();
-            saved.exit = saved.exit.filter(|_| !exit_left);
-            saved.save(state_dir)?;
+            list.save(state_dir)?;
             for path in gone {
                 joined::remove_dir(&path)?;
             }
@@ -501,6 +499,20 @@ impl Host {
             })
             .transpose()?;
         let _changing = self.inner.changing.lock().await;
+        // The key is meant to join that network again, not to add one.
+        for unit in self.units() {
+            let status = unit.inner.node.status();
+            if matches!(&status.state, ConnectionState::Failed(error) if error.code == ErrorCode::ServerKeyChanged)
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServerKeyChanged,
+                    "This device is still in a network whose server has another key now.",
+                )
+                .with_hint(
+                    "Leave it with latchet logout --network NAME --force first, then join again.",
+                ));
+            }
+        }
         let root = self.inner.machine.state_dir.clone();
         let mut list = Joined::load(&root)?;
         let (dir, path) = list.new_dir(&root)?;
@@ -607,7 +619,12 @@ impl Host {
             }
         }
         if places.len() == 1 {
-            return self.stop(true, params.forget, Some(changing)).await;
+            return match self.stop(true, params.forget, Some(changing)).await {
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    value(json!({ "stopped": true, "logged_out": true, "removed": true }))
+                }
+                stopped => stopped,
+            };
         }
         self.stop_starting(id).await;
         let told = match &unit {
@@ -1365,13 +1382,14 @@ impl Host {
             return machine.set_setting(change, self.root_unit().as_ref(), &self.units());
         };
         if !on {
-            let off = machine.set_exit_node(false, false).await;
+            // Refused, the exit node stays on, and so does the choice of it.
+            let off = machine.set_exit_node(false, false).await?;
             self.follow_exit();
             if !self.inner.single {
                 let _changing = self.inner.changing.lock().await;
                 Joined::forget_exit(&machine.state_dir)?;
             }
-            return off;
+            return Ok(off);
         }
         let _changing = self.inner.changing.lock().await;
         let places = self.places();
@@ -1399,8 +1417,12 @@ impl Host {
                 list.save(&machine.state_dir)?;
             }
         }
+        let exit_before = self.inner.networks.current().exit_network();
         self.inner.networks.set_exit(id);
         let on = machine.set_exit_node(true, through.is_some()).await;
+        if on.is_err() {
+            self.inner.networks.set_exit(exit_before.or(Some(NO_EXIT)));
+        }
         self.follow_exit();
         if let Some(mut list) = before {
             if through.is_none() && on.is_ok() {
@@ -1520,7 +1542,7 @@ fn unlist(state_dir: &Path, place: &Place) -> Result<(), ErrorObject> {
     list.networks.retain(|further| further.id != place.id);
     if list.exit == Some(place.id) {
         save_exit_off(state_dir)?;
-        list.exit = None;
+        list.exit = Some(NO_EXIT);
     }
     list.save(state_dir)?;
     joined::remove_dir(&place.path)
@@ -1646,6 +1668,30 @@ mod tests {
 
         Joined::forget_exit(&root).unwrap();
         assert!(!Found::load(&root).unwrap().unwrap().exit_on);
+
+        // Once that network is left, no start option makes another one's exit
+        // node take its place.
+        let mut list = Joined::load(&root).unwrap();
+        let other = Further {
+            id: NetworkId::from_bytes([3; 16]),
+            dir: String::from("3"),
+        };
+        std::fs::create_dir_all(other.path(&root)).unwrap();
+        std::fs::write(other.path(&root).join(naming::STATE_FILE), "{}").unwrap();
+        list.exit = Some(NetworkId::from_bytes([2; 16]));
+        list.networks.push(other);
+        list.save(&root).unwrap();
+        let place = Place {
+            id: NetworkId::from_bytes([2; 16]),
+            path: dir,
+            root: false,
+        };
+        unlist(&root, &place).unwrap();
+        for _ in 0..2 {
+            let found = Found::load(&root).unwrap().unwrap();
+            assert!(!found.exit_on && found.exit == Some(NO_EXIT));
+        }
+        assert_eq!(Joined::load(&root).unwrap().exit, Some(NO_EXIT));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
