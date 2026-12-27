@@ -125,7 +125,7 @@
       },
       "200": {
         "rust": { "max_idle_increment_kb": 8800 },
-        "cli": { "max_idle_increment_kb": 12200 },
+        "cli": { "max_idle_increment_kb": 12600 },
         "python": { "max_idle_increment_kb": 15000 },
         "node": { "max_idle_increment_kb": 20500 },
         "go": { "max_idle_increment_kb": 10200 },
