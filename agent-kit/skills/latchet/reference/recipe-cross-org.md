@@ -108,20 +108,28 @@ requirement, not a replacement.
 latchet cross-org revoke --draft rev.json --out rev.corev \
   --key /secure/cak.pem --role customer
 
-# Or issue a single-command emergency revocation directly with flags.
+# Or issue an emergency revocation directly with flags. Always use a
+# --list-version higher than any version the connector has already accepted
+# (connectors ignore versions they have already passed) and repeat every
+# earlier entry that must stay revoked.
 latchet cross-org revoke --key /secure/cak.pem --role customer --out rev.corev \
-  --list-version 1 --network-id <customer-network-id> \
+  --list-version <next-version> --network-id <customer-network-id> \
   --authorization-id <32-hex-authorization-id>
 
-# Drop one vendor node key (vendor only).
+# Drop one vendor node key (vendor only). Again, raise --list-version above
+# the last accepted version and keep all earlier entries.
 latchet cross-org revoke --key /secure/vak.pem --role vendor --out rev.corev \
-  --list-version 1 --network-id <vendor-network-id> \
+  --list-version <next-version> --network-id <vendor-network-id> \
   --vendor-subject <64-hex-vendor-node-key>
 ```
 
 Put the signed list into the connector's `customer/` or `vendor/`
-subdirectory. It takes effect once the file arrives; a lower list version is
-refused, and narrowing means signing a new authorization.
+subdirectory. It takes effect once the file arrives. Revocation lists are
+cumulative and monotonic: connectors ignore versions they have already passed,
+so each new list must use a higher `--list-version` and keep all earlier
+entries that should remain revoked (use `--draft` or repeat the flags).
+Narrowing an active authorization means signing a new authorization with a
+higher `version`.
 
 ## Security rules
 

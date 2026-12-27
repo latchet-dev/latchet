@@ -868,7 +868,7 @@ pub enum CrossOrgCommand {
         /// Cumulative JSON revocation draft file, or `-` to read from standard input.
         #[arg(long, value_name = "FILE")]
         draft: Option<PathBuf>,
-        /// Monotonic revocation list version (>= 1) for direct CLI revocations.
+        /// Monotonic revocation list version (higher than any version already accepted by the connector) for direct CLI revocations.
         #[arg(long, value_name = "VERSION")]
         list_version: Option<u64>,
         /// Publisher network ID for direct CLI revocations.
@@ -2570,8 +2570,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     println!("version: {}", report.version);
                     println!(
                         "validity: {} -> {}",
-                        crate::cross_org::format_utc_timestamp(report.not_before),
-                        crate::cross_org::format_utc_timestamp(report.not_after)
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_before),
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_after)
                     );
                     println!(
                         "subjects: {}, services: {}",
@@ -2597,8 +2597,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                         let connector_key =
                             crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
                         let not_before_utc =
-                            crate::cross_org::format_utc_timestamp(auth.not_before);
-                        let not_after_utc = crate::cross_org::format_utc_timestamp(auth.not_after);
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before)
+                                .to_string();
+                        let not_after_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after)
+                                .to_string();
                         let subjects: Vec<String> = auth
                             .subjects
                             .iter()
@@ -2687,7 +2690,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     }
                     crate::cross_org::InspectedObject::Revocation(info) => {
                         let rev = &info.revocation;
-                        let issued_at_utc = crate::cross_org::format_utc_timestamp(rev.issued_at);
+                        let issued_at_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at)
+                                .to_string();
                         let entries: Vec<Value> = rev
                             .entries
                             .iter()

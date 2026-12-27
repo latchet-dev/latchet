@@ -97,6 +97,7 @@ fn create_parent(path: &Path) -> Result<(), ErrorObject> {
 }
 
 /// What the sign command reports.
+#[derive(Debug)]
 pub struct SignedReport {
     /// The authorization id that was signed.
     pub authorization_id: [u8; 16],
@@ -376,6 +377,23 @@ fn build_authorization_body(
         )
         .with_hint("Wrap the authorization fields in a top-level JSON object.")
     })?;
+    reject_unknown_fields(
+        obj,
+        &[
+            "authorization_id",
+            "version",
+            "customer_network_id",
+            "vendor_network_id",
+            "connector_vendor_key",
+            "not_before",
+            "not_after",
+            "subjects",
+            "services",
+            "max_streams",
+            "max_new_streams_per_sec",
+        ],
+        "authorization draft",
+    )?;
 
     let id_text = required_str(obj, "authorization_id")?;
     let id = decode_hex_array::<AUTHORIZATION_ID_LEN>(id_text, "authorization_id")?;
@@ -483,6 +501,11 @@ fn build_authorization_body(
         };
         let target = match kind {
             1 => {
+                reject_unknown_fields(
+                    svc,
+                    &["kind", "address", "port"],
+                    &format!("services[{index}]"),
+                )?;
                 let addr_str = svc.get("address").and_then(Value::as_str).ok_or_else(|| {
                     ErrorObject::new(
                         ErrorCode::InvalidArgument,
@@ -500,6 +523,11 @@ fn build_authorization_body(
                 ServiceTarget::Address(ip)
             }
             2 => {
+                reject_unknown_fields(
+                    svc,
+                    &["kind", "host", "port"],
+                    &format!("services[{index}]"),
+                )?;
                 let host = svc.get("host").and_then(Value::as_str).ok_or_else(|| {
                     ErrorObject::new(
                         ErrorCode::InvalidArgument,
@@ -1007,18 +1035,6 @@ pub fn revoke(request: RevokeRequest<'_>) -> Result<RevokeReport, ErrorObject> {
     sign_and_write_revocation(revocation, request.key, request.role, request.out)
 }
 
-/// Builds, role-validates, and signs a `.corev` revocation list from a JSON
-/// draft string directly.
-pub fn revoke_from_draft_str(
-    draft_json: &str,
-    key: &Path,
-    role: Role,
-    out: &Path,
-) -> Result<RevokeReport, ErrorObject> {
-    let revocation = parse_revocation_draft(draft_json)?;
-    sign_and_write_revocation(revocation, key, role, out)
-}
-
 fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorObject> {
     let value: Value = serde_json::from_str(draft_json).map_err(|error| {
         ErrorObject::new(
@@ -1034,6 +1050,11 @@ fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorO
         )
         .with_hint("Wrap list_version, network_id, and entries in a top-level JSON object.")
     })?;
+    reject_unknown_fields(
+        obj,
+        &["list_version", "network_id", "issued_at", "entries"],
+        "revocation draft",
+    )?;
 
     let list_version = required_u64(obj, "list_version")?;
     let network_id = NetworkId::parse(required_str(obj, "network_id")?).map_err(|error| {
@@ -1092,6 +1113,11 @@ fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorO
         };
         let entry = match kind {
             1 => {
+                reject_unknown_fields(
+                    entry_obj,
+                    &["kind", "authorization_id"],
+                    &format!("entries[{index}]"),
+                )?;
                 let text = entry_obj
                     .get("authorization_id")
                     .and_then(Value::as_str)
@@ -1109,6 +1135,11 @@ fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorO
                 RevocationEntry::Authorization(id)
             }
             2 => {
+                reject_unknown_fields(
+                    entry_obj,
+                    &["kind", "subject"],
+                    &format!("entries[{index}]"),
+                )?;
                 let text = entry_obj
                     .get("subject")
                     .and_then(Value::as_str)
@@ -1202,6 +1233,15 @@ fn sign_and_write_revocation(
     role: Role,
     out: &Path,
 ) -> Result<RevokeReport, ErrorObject> {
+    if revocation.entries.is_empty() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Refusing to sign an empty revocation list.",
+        )
+        .with_hint(
+            "Provide at least one entry via --draft, --authorization-id, or --vendor-subject.",
+        ));
+    }
     let body = revocation.sign_bytes().map_err(explain_cross_org_error)?;
     // Validate role permissions and every structural rule locally before
     // loading or using the private signing key.
@@ -1317,6 +1357,26 @@ fn read_binary_input(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u
     Ok(bytes)
 }
 
+fn reject_unknown_fields(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), ErrorObject> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Unknown field \"{key}\" in {context}."),
+            )
+            .with_hint(format!(
+                "Allowed fields in {context} are: {}.",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn required_str<'a>(
     obj: &'a serde_json::Map<String, Value>,
     field: &str,
@@ -1401,63 +1461,51 @@ fn decode_hex_array<const N: usize>(text: &str, field: &str) -> Result<[u8; N], 
 }
 
 fn explain_cross_org_error(error: CrossOrgError) -> ErrorObject {
-    let hint = match error {
+    let hint: String = match error {
         CrossOrgError::TypePrefix => {
-            "Pass a valid .coa authorization or .corev revocation file."
+            "Pass a valid .coa authorization or .corev revocation file.".to_owned()
         }
         CrossOrgError::Truncated => {
-            "The file ended unexpectedly; re-export or re-build the object."
+            "The file ended unexpectedly; re-export or re-build the object.".to_owned()
         }
         CrossOrgError::Trailing => {
-            "The file has unexpected trailing bytes; re-build without extra data."
+            "The file has unexpected trailing bytes; re-build without extra data.".to_owned()
         }
         CrossOrgError::ObjectTooLarge => {
-            "Reduce the number of subjects, services, or revocation entries so the object fits within the protocol size limit."
+            "Reduce the number of subjects, services, or revocation entries so the object fits within the protocol size limit.".to_owned()
         }
-        CrossOrgError::TooMany => {
-            "Ensure subjects (1..=1024), services (1..=256), and revocation entries stay within protocol bounds."
-        }
+        CrossOrgError::TooMany => format!(
+            "Ensure subjects (1..={MAX_SUBJECTS}), services (1..={MAX_SERVICES}), and revocation entries (<= {MAX_REVOCATION_ENTRIES}) stay within protocol bounds."
+        ),
         CrossOrgError::NotSorted => {
-            "Sort subjects, services, and revocation entries in canonical ascending order with no duplicates."
+            "Sort subjects, services, and revocation entries in canonical ascending order with no duplicates.".to_owned()
         }
-        CrossOrgError::BadVersion => {
-            "Set version / list_version to 1 or higher."
-        }
-        CrossOrgError::BadValidityWindow => {
-            "Set not_before < not_after with a validity window of at most 30 days (2592000 seconds)."
-        }
+        CrossOrgError::BadVersion => "Set version / list_version to 1 or higher.".to_owned(),
+        CrossOrgError::BadValidityWindow => format!(
+            "Set not_before < not_after with a validity window of at most 30 days ({MAX_TTL_SECS} seconds)."
+        ),
         CrossOrgError::BadTarget => {
-            "Use an exact IPv4 address (kind 1) or exact lowercase DNS host name (kind 2); CIDRs and IP-shaped host names are not allowed."
+            "Use an exact IPv4 address (kind 1) or exact lowercase DNS host name (kind 2); CIDRs and IP-shaped host names are not allowed.".to_owned()
         }
         CrossOrgError::BadHostName => {
-            "Use an exact lowercase ASCII DNS host name without wildcards or trailing dots."
+            "Use an exact lowercase ASCII DNS host name without wildcards or trailing dots.".to_owned()
         }
-        CrossOrgError::BadPort => {
-            "Use a TCP port between 1 and 65535."
-        }
+        CrossOrgError::BadPort => "Use a TCP port between 1 and 65535.".to_owned(),
         CrossOrgError::UnknownKind => {
-            "Use revocation entry kind 1 (authorization) or kind 2 (vendor subject)."
+            "Use revocation entry kind 1 (authorization) or kind 2 (vendor subject).".to_owned()
         }
         CrossOrgError::KindNotAllowed => {
-            "Customer revocations may only contain kind 1 (authorization) entries; kind 2 (vendor subject) requires --role vendor."
+            "Customer revocations may only contain kind 1 (authorization) entries; kind 2 (vendor subject) requires --role vendor.".to_owned()
         }
         CrossOrgError::BadCount => {
-            "Ensure subjects, services, max_streams, and max_new_streams_per_sec are non-zero and within protocol caps."
+            "Ensure subjects, services, max_streams, and max_new_streams_per_sec are non-zero and within protocol caps.".to_owned()
         }
-        CrossOrgError::Utf8 => {
-            "Ensure host names are valid ASCII/UTF-8."
-        }
+        CrossOrgError::Utf8 => "Ensure host names are valid ASCII/UTF-8.".to_owned(),
     };
     let mut message = format!("{error}.");
     if let Some(first) = message.get_mut(0..1) {
         first.make_ascii_uppercase();
     }
-    let _ = (
-        MAX_SUBJECTS,
-        MAX_SERVICES,
-        MAX_REVOCATION_ENTRIES,
-        MAX_TTL_SECS,
-    );
     ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(hint)
 }
 
@@ -1475,28 +1523,6 @@ fn explain_revocation_error(error: CrossOrgError, role: Role) -> ErrorObject {
         );
     }
     explain_cross_org_error(error)
-}
-
-/// Formats UNIX seconds as an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
-pub(crate) fn format_utc_timestamp(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn bad_object() -> ErrorObject {
@@ -1521,9 +1547,31 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Refuses to overwrite an existing PKCS#8 Ed25519 private key file with `--out`.
+fn refuse_existing_key_file(out: &Path) -> Result<(), ErrorObject> {
+    let Ok(handle) = fs::File::open(out) else {
+        return Ok(());
+    };
+    let mut existing = Vec::new();
+    if handle.take(4096).read_to_end(&mut existing).is_ok()
+        && Ed25519KeyPair::from_pkcs8(&existing).is_ok()
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{} is an existing private key file, so nothing was written and the file is unchanged.",
+                out.display()
+            ),
+        )
+        .with_hint("Pass a different path with --out; private key files are never overwritten."));
+    }
+    Ok(())
+}
+
 pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), ErrorObject> {
     use std::io::Write;
 
+    refuse_existing_key_file(path)?;
     create_parent(path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -2121,12 +2169,18 @@ mod tests {
             "entries": [{"kind": 2, "subject": subject_hex}]
         })
         .to_string();
-        let err = revoke_from_draft_str(
-            &kind2_draft,
-            &customer_key,
-            Role::Customer,
-            &dir.join("bad-cust-draft.corev"),
-        )
+        let kind2_draft_path = dir.join("kind2-draft.json");
+        std::fs::write(&kind2_draft_path, &kind2_draft).expect("write kind2 draft");
+        let err = revoke(RevokeRequest {
+            key: &customer_key,
+            role: Role::Customer,
+            out: &dir.join("bad-cust-draft.corev"),
+            draft: Some(&kind2_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
         .expect_err("customer draft cannot issue kind 2");
         assert!(err.message.contains("kind 2"), "{}", err.message);
 
@@ -2137,9 +2191,20 @@ mod tests {
             "entries": [{"kind": 2, "subject": subject_hex}]
         })
         .to_string();
+        let vendor_draft_path = dir.join("vendor-draft.json");
+        std::fs::write(&vendor_draft_path, &vendor_draft).expect("write vendor draft");
         let vendor_corev = dir.join("vendor.corev");
-        let rep = revoke_from_draft_str(&vendor_draft, &vendor_key, Role::Vendor, &vendor_corev)
-            .expect("vendor revoke");
+        let rep = revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &vendor_corev,
+            draft: Some(&vendor_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect("vendor revoke");
         assert_eq!(rep.entries, 1);
         let raw = std::fs::read(&vendor_corev).expect("read vendor corev");
         let (decoded, _) =
@@ -2173,12 +2238,186 @@ mod tests {
         })
         .is_err());
 
+        // Empty revocation lists are refused both via direct flags and via JSON draft.
+        let err = revoke(RevokeRequest {
+            key: &customer_key,
+            role: Role::Customer,
+            out: &dir.join("empty-flags.corev"),
+            draft: None,
+            list_version: Some(3),
+            network_id: Some(&customer_net.to_text()),
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("empty flag revocation must be refused");
+        assert!(err.message.contains("empty"), "{}", err.message);
+
+        let empty_draft_path = dir.join("empty-rev.json");
+        std::fs::write(
+            &empty_draft_path,
+            serde_json::json!({
+                "list_version": 3,
+                "network_id": customer_net.to_text(),
+                "entries": []
+            })
+            .to_string(),
+        )
+        .expect("write empty rev draft");
+        let err = revoke(RevokeRequest {
+            key: &customer_key,
+            role: Role::Customer,
+            out: &dir.join("empty-draft.corev"),
+            draft: Some(&empty_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("empty draft revocation must be refused");
+        assert!(err.message.contains("empty"), "{}", err.message);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn utc_timestamp_formats_known_dates() {
-        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    fn drafts_reject_unknown_fields() {
+        let dir = temp_dir("unknown-fields");
+        let customer_net = NetworkId::from_bytes([0xAA; 16]);
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+        let out_file = dir.join("body.coa");
+
+        // Typo like "max_stream" instead of "max_streams" must be rejected, not silently defaulted.
+        let mut typo_auth: Value = serde_json::from_str(&sample_draft_json(
+            &customer_net,
+            &vendor_net,
+            1_800_000_000,
+            1_800_086_400,
+        ))
+        .unwrap();
+        typo_auth.as_object_mut().unwrap().remove("max_streams");
+        typo_auth["max_stream"] = serde_json::json!(1);
+        let err = draft_from_str(&typo_auth.to_string(), &out_file)
+            .expect_err("unknown top-level field must fail");
+        assert!(err.message.contains("max_stream"), "{}", err.message);
+
+        // Unknown field inside services[0].
+        let mut typo_svc: Value = serde_json::from_str(&sample_draft_json(
+            &customer_net,
+            &vendor_net,
+            1_800_000_000,
+            1_800_086_400,
+        ))
+        .unwrap();
+        typo_svc["services"][0]["extra"] = serde_json::json!(true);
+        let err = draft_from_str(&typo_svc.to_string(), &out_file)
+            .expect_err("unknown service field must fail");
+        assert!(err.message.contains("extra"), "{}", err.message);
+
+        // Unknown field in revocation draft top-level and entry.
+        let key_file = dir.join("cak.pem");
+        keygen(&key_file).expect("keygen");
+        let bad_rev_path = dir.join("bad-rev.json");
+        std::fs::write(
+            &bad_rev_path,
+            serde_json::json!({
+                "list_version": 1,
+                "network_id": customer_net.to_text(),
+                "entries": [{"kind": 1, "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d"}],
+                "unexpected": 1
+            })
+            .to_string(),
+        )
+        .expect("write bad rev");
+        let err = revoke(RevokeRequest {
+            key: &key_file,
+            role: Role::Customer,
+            out: &dir.join("rev.corev"),
+            draft: Some(&bad_rev_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("unknown revocation field must fail");
+        assert!(err.message.contains("unexpected"), "{}", err.message);
+
+        let bad_entry_path = dir.join("bad-entry-rev.json");
+        std::fs::write(
+            &bad_entry_path,
+            serde_json::json!({
+                "list_version": 1,
+                "network_id": customer_net.to_text(),
+                "entries": [{"kind": 1, "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d", "subject": "11".repeat(32)}]
+            })
+            .to_string(),
+        )
+        .expect("write bad entry rev");
+        let err = revoke(RevokeRequest {
+            key: &key_file,
+            role: Role::Customer,
+            out: &dir.join("rev2.corev"),
+            draft: Some(&bad_entry_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("unknown revocation entry field must fail");
+        assert!(err.message.contains("subject"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_refuses_to_overwrite_existing_key_file() {
+        let dir = temp_dir("protect-key-out");
+        let key_file = dir.join("cak.pem");
+        keygen(&key_file).expect("keygen");
+        let original_key = std::fs::read(&key_file).expect("read key");
+
+        let customer_net = NetworkId::from_bytes([0xAA; 16]);
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+
+        // draft --out <existing key> must refuse and leave key untouched.
+        let err = draft_from_str(
+            &sample_draft_json(&customer_net, &vendor_net, 1_800_000_000, 1_800_086_400),
+            &key_file,
+        )
+        .expect_err("draft must not overwrite key");
+        assert!(err.message.contains("private key"), "{}", err.message);
+        assert_eq!(std::fs::read(&key_file).expect("read key"), original_key);
+
+        // sign --out <existing key> must refuse and leave key untouched.
+        let body_file = dir.join("body.coa");
+        std::fs::write(&body_file, body()).expect("body");
+        let err = sign(&key_file, &body_file, &key_file, Role::Customer, None)
+            .expect_err("sign must not overwrite key");
+        assert!(err.message.contains("private key"), "{}", err.message);
+        assert_eq!(std::fs::read(&key_file).expect("read key"), original_key);
+
+        // revoke --out <existing key> must refuse and leave key untouched.
+        let err = revoke(RevokeRequest {
+            key: &key_file,
+            role: Role::Customer,
+            out: &key_file,
+            draft: None,
+            list_version: Some(1),
+            network_id: Some(&customer_net.to_text()),
+            authorization_ids: &["0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d".to_owned()],
+            vendor_subjects: &[],
+        })
+        .expect_err("revoke must not overwrite key");
+        assert!(err.message.contains("private key"), "{}", err.message);
+        assert_eq!(std::fs::read(&key_file).expect("read key"), original_key);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn too_many_hint_matches_protocol_limits() {
+        let err = explain_cross_org_error(CrossOrgError::TooMany);
+        assert!(err.hint.contains("1..=256"), "{}", err.hint);
+        assert!(err.hint.contains("1..=64"), "{}", err.hint);
+        assert!(err.hint.contains("4096"), "{}", err.hint);
     }
 }
