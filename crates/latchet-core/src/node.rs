@@ -814,6 +814,7 @@ impl Join {
 }
 
 struct Inner {
+    _map: crate::netmap_view::MapHolder,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -1499,6 +1500,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
+                _map: crate::netmap_view::MapHolder::default(),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,

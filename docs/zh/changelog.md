@@ -1,4 +1,4 @@
-<!-- source-sha256: 89f257c1a83c9b5bf6d03f2a36a3deb3d537c6fb38eaa89d95129a7e33f4c114 -->
+<!-- source-sha256: db86787b763ef6ace89ac8cfdc0a49ff5f2019077603c19ec7798a531deb357c -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -30,7 +30,7 @@
 - 发布端口时，如果目标是本机自己要经 Latchet 才能到的地方，就不再转发过去。请在运行那个服务的节点上发布端口。
 - macOS 上开着出口节点时，另一块网卡或另一个 VPN 后面的节点改走中继，不再直连。
 - `latchet doctor --report` 只写文件，不再同时把报告打印出来。要打印请用 `latchet doctor --report -`。
-- `packet-extension` 构建最多接受 1 MiB 的网络地图，约 2,000 台设备。超过时节点会停止，并报错 `netmap_too_large`。
+- `packet-extension` 构建最多接受 1 MiB 的网络地图，约 2,000 台设备；加入多个网络时由它们平分。超过时节点会停止，并报错 `netmap_too_large`。
 
 ## 0.2.7（2026-12-26）
 
