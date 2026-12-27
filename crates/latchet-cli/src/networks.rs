@@ -65,10 +65,9 @@ pub struct Networks {
     current: RwLock<Current>,
     /// The count of applied maps the view was made at.
     seen: AtomicU64,
-    /// Counts the maps applied and the networks joined and left.
-    applied: watch::Receiver<u64>,
-    /// Held by the watchers, so `applied` closes with the last node.
-    changes: Weak<watch::Sender<u64>>,
+    /// Counts the maps applied and the networks joined and left. It stays
+    /// open while every network is away.
+    changes: Arc<watch::Sender<u64>>,
     watchers: Mutex<JoinSet<()>>,
 }
 
@@ -84,16 +83,13 @@ impl Networks {
     /// The networks the device is in. `exit` names the one whose exit nodes
     /// may carry the machine's traffic when it is not the first.
     pub fn new(members: Vec<Member>, exit: Option<NetworkId>) -> Arc<Self> {
-        let (sender, applied) = watch::channel(0u64);
-        let sender = Arc::new(sender);
         let networks = Self {
             current: RwLock::new(Current {
                 exit,
                 ..Current::default()
             }),
             seen: AtomicU64::new(0),
-            applied,
-            changes: Arc::downgrade(&sender),
+            changes: Arc::new(watch::channel(0u64).0),
             watchers: Mutex::default(),
         };
         for member in members {
@@ -106,15 +102,11 @@ impl Networks {
     }
 
     /// Adds a network the device joined, or the node of one that was away.
-    /// False when every other node is closed already.
-    pub fn add(&self, member: Member) -> bool {
-        let Some(sender) = self.changes.upgrade() else {
-            return false;
-        };
+    pub fn add(&self, member: Member) {
         if let Some(node) = &member.node {
             // Subscribed before the first map is read, so none is missed.
             let mut events = node.events();
-            let sender = Arc::clone(&sender);
+            let changes = Arc::clone(&self.changes);
             let mut watchers = self
                 .watchers
                 .lock()
@@ -123,7 +115,7 @@ impl Networks {
             watchers.spawn(async move {
                 while let Some(event) = events.recv().await {
                     if matches!(event, NodeEvent::NetmapApplied { .. }) {
-                        sender.send_modify(|count| *count = count.wrapping_add(1));
+                        changes.send_modify(|count| *count = count.wrapping_add(1));
                     }
                 }
             });
@@ -136,8 +128,7 @@ impl Networks {
                 None => current.members.push(member),
             }
         }
-        sender.send_modify(|count| *count = count.wrapping_add(1));
-        true
+        self.changed();
     }
 
     /// Takes out a network the device left.
@@ -153,9 +144,8 @@ impl Networks {
     }
 
     fn changed(&self) {
-        if let Some(sender) = self.changes.upgrade() {
-            sender.send_modify(|count| *count = count.wrapping_add(1));
-        }
+        self.changes
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Current> {
@@ -170,16 +160,15 @@ impl Networks {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Changes whenever a node applied a map or the networks changed; an error
-    /// means that every node is closed.
+    /// Changes whenever a node applied a map or the networks changed.
     pub fn applied(&self) -> watch::Receiver<u64> {
-        self.applied.clone()
+        self.changes.subscribe()
     }
 
     /// Reads the current maps and decides again who owns what.
     pub fn refresh(&self) -> Arc<View> {
         let mut current = self.write();
-        self.seen.store(*self.applied.borrow(), Ordering::Release);
+        self.seen.store(*self.changes.borrow(), Ordering::Release);
         let entries = current
             .members
             .iter()
@@ -212,7 +201,7 @@ impl Networks {
     /// The view of the maps in force now, for a caller that follows no
     /// changes itself.
     pub fn current(&self) -> Arc<View> {
-        if self.seen.load(Ordering::Acquire) == *self.applied.borrow() {
+        if self.seen.load(Ordering::Acquire) == *self.changes.borrow() {
             self.view()
         } else {
             self.refresh()
@@ -379,12 +368,14 @@ impl View {
         )
     }
 
+    fn position(&self, id: NetworkId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.member.id == id)
+    }
+
     /// The suffix a network holds, or none when it holds none.
-    fn held_suffix(&self, id: NetworkId) -> Option<&str> {
+    pub fn held_suffix(&self, id: NetworkId) -> Option<&str> {
         let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.member.id == id)
+            .position(id)
             .filter(|index| self.ownership.holds_suffix(*index))?;
         let entry = &self.entries[index];
         match (&entry.map, &entry.member.saved) {
@@ -404,7 +395,17 @@ impl View {
 
     /// The first network.
     pub fn first(&self) -> Option<NetworkId> {
-        self.entries.first().map(|entry| entry.member.id)
+        self.networks().next()
+    }
+
+    /// Every network, in the order they were joined.
+    pub fn networks(&self) -> impl Iterator<Item = NetworkId> + '_ {
+        self.entries.iter().map(|entry| entry.member.id)
+    }
+
+    /// The network whose exit nodes may carry this machine's traffic.
+    pub fn exit_network(&self) -> Option<NetworkId> {
+        self.entries.get(self.exit).map(|entry| entry.member.id)
     }
 
     /// The node of a network, by its place in the join order.

@@ -3903,6 +3903,7 @@ mod tests {
                 ingress: None,
                 source: None,
                 message: None,
+                network: None,
             },
             EventView {
                 seq: 2,
@@ -3917,6 +3918,7 @@ mod tests {
                 ingress: None,
                 source: Some(String::from("198.51.100.77:54321")),
                 message: None,
+                network: None,
             },
         ];
 

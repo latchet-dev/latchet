@@ -330,6 +330,25 @@ impl PinnedNames {
         }
     }
 
+    /// Gives up the names of a network the device left. None of their
+    /// addresses leads to a machine of another network later, also not after
+    /// a restart. A name nobody has now, and whose network is not known any
+    /// more, counts as one of them.
+    pub fn retire_network(&mut self, network: NetworkId) {
+        let gone: Vec<u16> = self
+            .slots
+            .iter()
+            .filter(|(index, slot)| match slot.owner {
+                Some(owner) => owner == network,
+                None => slot.tombstone.is_some() && !is_retired(**index, &slot.name),
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in gone {
+            self.retire(index);
+        }
+    }
+
     /// The address of a live name.
     pub fn address_of(&self, name: &str) -> Option<Ipv4Addr> {
         let name = mapping::normalize(name)?;
@@ -423,7 +442,8 @@ impl PinnedNames {
         let Some(slot) = self.slots.get_mut(&index) else {
             return;
         };
-        let retired = format!("retired-{index}.invalid");
+        let retired = retired_name(index);
+        slot.owner = None;
         let old = std::mem::replace(&mut slot.name, retired.clone());
         self.by_name.remove(&old);
         self.by_name.insert(retired.clone(), index);
@@ -503,6 +523,15 @@ impl PinnedNames {
     fn tombstone_count(&self) -> usize {
         self.tombstones.len()
     }
+}
+
+/// The name of a slot no name comes back to.
+fn retired_name(index: u16) -> String {
+    format!("retired-{index}.invalid")
+}
+
+fn is_retired(index: u16, name: &str) -> bool {
+    name == retired_name(index)
 }
 
 /// A short value that tells whether a saved table belongs to a seed, without

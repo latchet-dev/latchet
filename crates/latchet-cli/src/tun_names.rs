@@ -317,6 +317,8 @@ pub struct LocalNames {
     writer: Option<LocalNamesWriter>,
     /// Who owned the names at the last [forget_moved](Self::forget_moved).
     owners: Mutex<Owners>,
+    /// The networks at the last [apply](Self::apply).
+    networks: Mutex<Vec<NetworkId>>,
 }
 
 impl LocalNames {
@@ -330,6 +332,7 @@ impl LocalNames {
             ip6: std::sync::atomic::AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
             owners: Mutex::default(),
+            networks: Mutex::default(),
         }
     }
 
@@ -362,6 +365,17 @@ impl LocalNames {
     /// write.
     pub fn apply(&self, view: &View) -> (Records, NameSet) {
         let mut pinned = self.pinned();
+        {
+            let now: Vec<NetworkId> = view.networks().collect();
+            let mut before = self
+                .networks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for left in before.iter().filter(|id| !now.contains(id)) {
+                pinned.retire_network(*left);
+            }
+            *before = now;
+        }
         let ownership = view.ownership();
         let names: Vec<(String, NetworkId)> = view
             .maps()

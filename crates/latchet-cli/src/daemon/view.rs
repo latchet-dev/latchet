@@ -27,6 +27,38 @@ pub struct NetworkView {
     pub suffix: String,
 }
 
+/// One network of a device that can be in several.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkStateView {
+    /// The network.
+    #[serde(flatten)]
+    pub network: NetworkView,
+    /// Whether its node runs. One that does not is started again until its
+    /// server answers.
+    pub running: bool,
+    /// Whether its names work on this device. They do not while another
+    /// network has the same suffix.
+    pub names: bool,
+    /// Whether this machine's traffic goes through its exit node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit: bool,
+    /// Why the last start failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+/// The answer to a join.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinedView {
+    /// The network.
+    pub network: NetworkView,
+    /// The NodeId this device has in it.
+    pub node: String,
+    /// The node name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// State of the control connection, as the CLI shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlView {
@@ -804,6 +836,9 @@ pub struct EventView {
     /// What happened, for an event of this host's TUN mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Id of the network, while the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The answer of the events command.

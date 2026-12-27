@@ -113,25 +113,41 @@ impl Machine {
             return Err(settings::declared_error(change.name()));
         }
         if on {
-            settings::exit_node_supported()?;
-            if !self.access.wants_tun() {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "exit-node needs TUN mode, which is off: the traffic goes to the exit node through the TUN device.",
-                )
-                .with_hint("Run latchet set tun on, then latchet set exit-node on."));
-            }
+            self.check_exit_node()?;
             mark_for_exit()?;
         }
+        self.apply_exit_node(on).await?;
+        *self.setting_error.lock().expect("setting error") = None;
+        value(json!({ "name": change.name(), "restart": false }))
+    }
+
+    /// Whether this machine can use an exit node at all.
+    pub(super) fn check_exit_node(&self) -> Result<(), ErrorObject> {
+        settings::exit_node_supported()?;
+        if self.access.wants_tun() {
+            return Ok(());
+        }
+        Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "exit-node needs TUN mode, which is off: the traffic goes to the exit node through the TUN device.",
+        )
+        .with_hint("Run latchet set tun on, then latchet set exit-node on."))
+    }
+
+    /// Stops using the exit node of a network the device is not in any more.
+    pub(super) async fn switch_exit_off(&self) -> Result<(), ErrorObject> {
+        self.apply_exit_node(false).await
+    }
+
+    async fn apply_exit_node(&self, on: bool) -> Result<(), ErrorObject> {
         if self.persist {
-            let after = change.applied_to(self.saved_preferences()?);
+            let after = settings::Change::ExitNode(on).applied_to(self.saved_preferences()?);
             let location = StateLocation::directory(self.state_dir.clone());
             latchet_core::state::save_preferences(&location, &after)?;
         }
         let bridge_runs = self.access.view().mode == "tun";
         self.exit.set(on, bridge_runs).await;
-        *self.setting_error.lock().expect("setting error") = None;
-        value(json!({ "name": change.name(), "restart": false }))
+        Ok(())
     }
 
     /// The exit node part of status. While the routing is in place the system

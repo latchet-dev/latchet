@@ -755,7 +755,7 @@ pub const NETWORK_FILES: [&str; 8] = [
 ///
 /// The settings of the machine go with its last network. While the machine is
 /// in others, they stay.
-pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
+pub fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
     };

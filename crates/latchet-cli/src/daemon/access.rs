@@ -332,6 +332,7 @@ impl Runner {
             ingress: None,
             source: None,
             message: Some(message.to_owned()),
+            network: None,
         });
     }
 

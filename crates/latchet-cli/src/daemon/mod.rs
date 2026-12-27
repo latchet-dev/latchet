@@ -11,6 +11,7 @@
 //! stops the TUN bridge and logs the node out.
 
 mod access;
+mod host;
 pub mod local_proxy;
 mod machine;
 pub mod protocol;
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use latchet_core::node::{ConnectionState, Node, NodeConfig, NodeEvent, Target};
@@ -46,6 +47,7 @@ use latchet_proto::policy::Proto;
 use crate::config::{
     self, DeclarativeConfig, DeclarativeExpose, DeclarativeForward, ForwardKey, ForwardTarget,
 };
+use crate::daemon::host::{has_ended, Ended, Host};
 use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
     Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
@@ -453,6 +455,24 @@ async fn run_session(
     }
     let secret_sync = secret_sync.as_ref();
 
+    // Each of these keeps the state of one node in one place.
+    let single = options.ephemeral
+        || options.state_secret.is_some()
+        || options.status_configmap.is_some()
+        || options.cross_org_dir.is_some();
+    let found = if options.ephemeral {
+        None
+    } else {
+        host::Found::load(&state_dir)?
+    };
+    if single && found.is_some() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "This state directory is in several networks, and these start options allow one.",
+        )
+        .with_hint("Use another --state-dir for a node with --state-secret, --status-configmap or --cross-org-dir."));
+    }
+
     let mut saved = if options.ephemeral {
         latchet_core::state::NodePreferences::default()
     } else {
@@ -525,11 +545,18 @@ async fn run_session(
         started_unix,
         shutdown_tx.clone(),
     );
-    let immediate_token = read_immediate_join_token(
-        options.join.as_deref(),
-        options.join_file.as_deref(),
-        &state_dir,
-    );
+    let immediate_token = if found.is_some() {
+        if options.join.is_some() && !state_dir.join(naming::STATE_FILE).exists() {
+            tracing::warn!("the join key is not used: this device is in other networks already");
+        }
+        Some(None)
+    } else {
+        read_immediate_join_token(
+            options.join.as_deref(),
+            options.join_file.as_deref(),
+            &state_dir,
+        )
+    };
     let initial_phase = if immediate_token.is_some() {
         HandlerPhase::Starting(waiting.clone())
     } else {
@@ -567,121 +594,94 @@ async fn run_session(
     } else {
         StateLocation::directory(state_dir.clone())
     };
-    let mut config = NodeConfig::new(location).with_daemon(true);
-    if let Some(name) = &options.name {
-        let name = match NodeName::parse(name) {
-            Ok(name) => name,
-            Err(_) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidName,
-                    format!("{name} is not a valid node name."),
-                ));
-            }
-        };
-        config = config.with_name(name);
-    }
-    if let Some(hostname) = &options.hostname {
-        config = config.with_hostname(hostname.clone());
-    }
-    if let Some(token) = &join_token {
-        let credential = match JoinCredential::parse(token) {
-            Ok(credential) => credential,
-            Err(_) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidJoinToken,
-                    "The join key could not be read.",
-                ));
-            }
-        };
-        if let JoinCredential::Token(full) = &credential {
-            waiting.set_control_target(
-                full.endpoints().first().map(ToString::to_string),
-                Some(full.server_key().to_hex()),
-            );
-            // Only a first join is probed; see `probe_first_join`. `Node::start`
-            // gives up after its own start-up timeout, so while the control
-            // plane is not reachable the daemon keeps probing here instead:
-            // one that starts alongside it (compose, CI, a reboot) must not
-            // exit before it answers, and a failed start would report a
-            // timeout where the real cause is the unreachable control plane.
-            if matches!(latchet_core::state::load(&config.location), Ok(None))
-                && !wait_for_control_plane(
-                    &full.endpoints(),
-                    options.json,
-                    &waiting,
-                    shutdown_rx.clone(),
-                )
-                .await
-            {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                return Ok(SessionEnd::Stopped);
-            }
-        }
-        config = config.with_join(credential);
-    }
-    if options.gateway {
-        config = config.with_gateway(true);
-    }
-    if options.router || initial_desired.router == Some(true) {
-        config = config.with_router(true);
-        if let Some(text) = options.router_cidrs.as_deref() {
-            let invalid = || {
-                ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "Set --router-cidrs to 1 to 32 comma-separated IPv4 networks.",
-                )
-            };
-            if text.len() > 608 {
-                return Err(invalid());
-            }
-            let ranges = text
-                .split(',')
-                .take(33)
-                .map(|s| latchet_proto::ip::Ipv4Cidr::parse(s).map_err(|_| invalid()))
-                .collect::<Result<Vec<_>, _>>()?;
-            if ranges.len() > 32 {
-                return Err(invalid());
-            }
-            config.router_ranges = Some(ranges.into());
-        }
-    }
-    if let Some(dir) = &options.cross_org_dir {
-        config = config.with_cross_org_dir(dir);
-    }
-    config.data_plane_thread =
-        std::env::var("LATCHET_DATA_PLANE_THREAD").ok().as_deref() == Some("1");
-
-    let saved_node_id = if options.ephemeral {
-        None
-    } else {
-        latchet_core::state::load(&config.location)
-            .ok()
-            .flatten()
-            .map(|state| state.node_id)
-    };
-    let node = match Node::start(config).await {
-        Ok(node) => node,
+    let config = match first_config(options, &initial_desired, location) {
+        Ok(config) => config,
         Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            if join_token.is_none()
-                && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
-            {
-                if let Some(expected) = saved_node_id {
-                    if latchet_core::state::clear_identity_if_matches(
-                        &StateLocation::directory(state_dir.clone()),
-                        expected,
-                    )? {
-                        crate::sys::state_dir::record_removal(&state_dir, removal_message(&error));
-                        if let Some((store, digest)) = secret_sync {
-                            let mut guard = digest.lock().await;
-                            store.push_if_changed(&state_dir, &mut guard).await?;
+            return Err(error);
+        }
+    };
+    let first = host::First {
+        config: config.clone(),
+        desired: initial_desired.clone(),
+        config_file: options.config_file.clone(),
+        static_config: options.static_config.clone(),
+        file_hash: initial_file_hash,
+    };
+    let node = if found.is_some() {
+        None
+    } else {
+        let mut config = config;
+        if let Some(token) = &join_token {
+            let credential = match JoinCredential::parse(token) {
+                Ok(credential) => credential,
+                Err(_) => {
+                    stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidJoinToken,
+                        "The join key could not be read.",
+                    ));
+                }
+            };
+            if let JoinCredential::Token(full) = &credential {
+                waiting.set_control_target(
+                    full.endpoints().first().map(ToString::to_string),
+                    Some(full.server_key().to_hex()),
+                );
+                // Only a first join is probed; see `probe_first_join`. `Node::start`
+                // gives up after its own start-up timeout, so while the control
+                // plane is not reachable the daemon keeps probing here instead:
+                // one that starts alongside it (compose, CI, a reboot) must not
+                // exit before it answers, and a failed start would report a
+                // timeout where the real cause is the unreachable control plane.
+                if matches!(latchet_core::state::load(&config.location), Ok(None))
+                    && !wait_for_control_plane(
+                        &full.endpoints(),
+                        options.json,
+                        &waiting,
+                        shutdown_rx.clone(),
+                    )
+                    .await
+                {
+                    stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                    return Ok(SessionEnd::Stopped);
+                }
+            }
+            config = config.with_join(credential);
+        }
+        let saved_node_id = if options.ephemeral {
+            None
+        } else {
+            latchet_core::state::load(&config.location)
+                .ok()
+                .flatten()
+                .map(|state| state.node_id)
+        };
+        match Node::start(config).await {
+            Ok(node) => Some(node),
+            Err(error) => {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                if join_token.is_none()
+                    && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+                {
+                    if let Some(expected) = saved_node_id {
+                        if latchet_core::state::clear_identity_if_matches(
+                            &StateLocation::directory(state_dir.clone()),
+                            expected,
+                        )? {
+                            crate::sys::state_dir::record_removal(
+                                &state_dir,
+                                removal_message(&error),
+                            );
+                            if let Some((store, digest)) = secret_sync {
+                                let mut guard = digest.lock().await;
+                                store.push_if_changed(&state_dir, &mut guard).await?;
+                            }
                         }
                     }
                 }
+                return Err(missing_key_hint(error, join_token.is_some(), &state_dir));
             }
-            return Err(missing_key_hint(error, join_token.is_some(), &state_dir));
         }
     };
 
@@ -689,23 +689,11 @@ async fn run_session(
         crate::sys::state_dir::clear_removal(&state_dir);
     }
 
-    let want_relay = initial_desired
-        .relay
-        .unwrap_or_else(|| saved.relay_enabled());
-    let mut peer_relay_host_slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
-    node.install_peer_relay_host_with(|local_id, seed| {
-        let host = crate::peer_relay::DaemonPeerRelayHost::new(local_id, seed, want_relay);
-        peer_relay_host_slot = Some(Arc::clone(&host));
-        host
-    });
-    let peer_relay_host = peer_relay_host_slot.expect("daemon peer-relay host installed");
-    node.set_peer_relay_offer_host(want_relay);
-
     if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            let _ = node.shutdown().await;
+            shut_down(node.as_ref()).await;
             return Err(error);
         }
     }
@@ -742,21 +730,21 @@ async fn run_session(
         exit: Arc::clone(&exit),
         state_dir: (!options.ephemeral).then(|| state_dir.clone()),
     });
-    let networks = {
-        let id = node
-            .network()
-            .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
-        let dir = (!options.ephemeral).then_some(state_dir.as_path());
-        let member = Member::new(
-            Some(node.clone()),
-            id,
-            view::control_host(&state_dir).as_deref(),
-            dir,
-        );
-        Networks::new(vec![member], None)
+    let networks = match (&found, &node) {
+        (Some(found), _) => found.networks(),
+        (None, node) => {
+            let id = node
+                .as_ref()
+                .and_then(Node::network)
+                .map_or(NetworkId::from_bytes([0; 16]), |network| network.id);
+            let dir = (!options.ephemeral).then_some(state_dir.as_path());
+            let host = view::control_host(&state_dir);
+            let member = Member::new(node.clone(), id, host.as_deref(), dir);
+            Networks::new(vec![member], None)
+        }
     };
     let (access, access_task) = match access::start(
-        networks,
+        Arc::clone(&networks),
         tun_settings,
         local_addr,
         (!options.ephemeral).then(|| state_dir.clone()),
@@ -768,7 +756,7 @@ async fn run_session(
         Ok(started) => started,
         Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            let _ = node.shutdown().await;
+            shut_down(node.as_ref()).await;
             return Err(error);
         }
     };
@@ -776,7 +764,7 @@ async fn run_session(
         if let Some(error) = tun_not_started(&access.view()) {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             access_task.stop().await;
-            let _ = node.shutdown().await;
+            shut_down(node.as_ref()).await;
             return Err(error);
         }
     }
@@ -785,8 +773,7 @@ async fn run_session(
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let (removed_tx, mut removed_rx) = oneshot::channel::<ErrorObject>();
-    let pump = spawn_event_pump(&node, Arc::clone(&bus), removed_tx);
+    let (ended_tx, mut ended_rx) = mpsc::channel(crate::joined::MAX_NETWORKS);
     let machine = Arc::new(Machine {
         state_dir: state_dir.clone(),
         socket_address,
@@ -801,68 +788,52 @@ async fn run_session(
         setting_error: Mutex::new(failed_change),
         shutdown: shutdown_tx.clone(),
     });
-    let state = DaemonState {
-        inner: Arc::new(StateInner {
-            node: node.clone(),
-            peer_relay_host,
-            state_dir: state_dir.clone(),
-            publications: Mutex::new(Publications::default()),
-            egress_proxy: options.ephemeral
+    let setup = host::Setup {
+        machine: Arc::clone(&machine),
+        networks: Arc::clone(&networks),
+        first,
+        single,
+        ended: ended_tx,
+        shutdown: shutdown_rx.clone(),
+    };
+    let host = match (found, &node) {
+        (Some(found), _) => Host::with_found(setup, found),
+        (None, None) => unreachable!("a device in one network starts its node first"),
+        (None, Some(node)) => {
+            let id = networks
+                .view()
+                .first()
+                .expect("the network that was just added");
+            let relay = initial_desired
+                .relay
+                .unwrap_or_else(|| saved.relay_enabled());
+            let egress_proxy = options.ephemeral
                 && status_publisher.is_some()
-                && !options.forward_bind.is_loopback(),
-            machine: Arc::clone(&machine),
-        }),
-    };
-
-    if !initial_desired.is_empty() {
-        if let Err(error) = state.reconcile_declarative(&initial_desired, true).await {
-            stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            pump.abort();
-            access_task.stop().await;
-            let _ = node.shutdown().await;
-            return Err(error);
-        }
-        if let Some((store, digest)) = secret_sync {
-            let mut guard = digest.lock().await;
-            if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
-                tracing::warn!(error = %error.message, "could not mirror updated node config to Kubernetes Secret");
+                && !options.forward_bind.is_loopback();
+            let state = DaemonState::new(
+                node.clone(),
+                id,
+                relay,
+                state_dir.clone(),
+                egress_proxy,
+                Arc::clone(&machine),
+                networks,
+            );
+            if let Err(error) = state
+                .bring_up(&initial_desired, !options.ephemeral, secret_sync)
+                .await
+            {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                access_task.stop().await;
+                let _ = node.shutdown().await;
+                return Err(error);
             }
+            Host::with_first(setup, state)
         }
-    }
-
-    if !options.ephemeral {
-        if let Err(error) = state.restore_proxy().await {
-            stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            pump.abort();
-            access_task.stop().await;
-            let _ = node.shutdown().await;
-            return Err(error);
-        }
-        if let Err(error) = state.restore_saved(&initial_desired).await {
-            stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-            pump.abort();
-            access_task.stop().await;
-            let _ = node.shutdown().await;
-            return Err(error);
-        }
-    }
-
-    let _ = phase_tx.send(HandlerPhase::Running(state.clone()));
-    print_started(&state, options.json);
-    let saved_forwards = spawn_saved_forwards(state.clone(), shutdown_rx.clone());
-
-    let config_watcher = if options.config_file.is_some() || !initial_desired.forwards.is_empty() {
-        Some(spawn_config_reconciler(
-            state.clone(),
-            options.config_file.clone(),
-            options.static_config.clone(),
-            initial_file_hash,
-            initial_desired,
-            shutdown_rx.clone(),
-        ))
-    } else {
-        None
     };
+
+    let _ = phase_tx.send(HandlerPhase::Running(host.clone()));
+    host.print_started(options.json);
 
     let secret_watcher = secret_sync.map(|(store, digest)| {
         spawn_secret_sync(
@@ -874,39 +845,40 @@ async fn run_session(
     });
 
     let status_watcher = status_publisher
-        .map(|publisher| spawn_status_sync(publisher, node.clone(), shutdown_rx.clone()));
+        .zip(node.clone())
+        .map(|(publisher, node)| spawn_status_sync(publisher, node, shutdown_rx.clone()));
 
     let mut removed_reason: Option<ErrorObject> = None;
     let waiting = wait_shutdown(shutdown_rx);
     let stop = async {
+        let over = async {
+            while let Some(ended) = ended_rx.recv().await {
+                if host.network_ended(&ended).await {
+                    return ended.error;
+                }
+            }
+            std::future::pending().await
+        };
         tokio::select! {
             _ = crate::sys::signal::shutdown() => {}
             _ = waiting => {}
-            Ok(error) = &mut removed_rx => {
+            error = over => {
                 removed_reason = Some(error);
             }
         }
     };
     until_stopped(stop, serve, &shutdown_tx).await;
-    saved_forwards.abort();
-    if let Some(task) = config_watcher {
-        task.abort();
-    }
     if let Some(task) = secret_watcher {
         task.abort();
     }
     if let Some(task) = status_watcher {
         task.abort();
     }
-    pump.abort();
     access_task.stop().await;
-    let _ = node.shutdown().await;
+    host.shutdown(removed_reason.is_some() && !options.ephemeral)
+        .await;
     if let Some(error) = &removed_reason {
         if !options.ephemeral {
-            let _ = latchet_core::state::clear_identity_if_matches(
-                &StateLocation::directory(state_dir.clone()),
-                node.node_id(),
-            );
             crate::sys::state_dir::record_removal(&state_dir, removal_message(error));
         }
         print_removed(error, &state_dir, options.json);
@@ -951,8 +923,66 @@ async fn until_stopped(
     }
 }
 
+async fn shut_down(node: Option<&Node>) {
+    if let Some(node) = node {
+        let _ = node.shutdown().await;
+    }
+}
+
+/// How the node of the first network is started, without a join key.
+fn first_config(
+    options: &UpOptions,
+    desired: &DeclarativeConfig,
+    location: StateLocation,
+) -> Result<NodeConfig, ErrorObject> {
+    let mut config = NodeConfig::new(location).with_daemon(true);
+    if let Some(name) = &options.name {
+        config = config.with_name(NodeName::parse(name).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::InvalidName,
+                format!("{name} is not a valid node name."),
+            )
+        })?);
+    }
+    if let Some(hostname) = &options.hostname {
+        config = config.with_hostname(hostname.clone());
+    }
+    if options.gateway {
+        config = config.with_gateway(true);
+    }
+    if options.router || desired.router == Some(true) {
+        config = config.with_router(true);
+        if let Some(text) = options.router_cidrs.as_deref() {
+            let invalid = || {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Set --router-cidrs to 1 to 32 comma-separated IPv4 networks.",
+                )
+            };
+            if text.len() > 608 {
+                return Err(invalid());
+            }
+            let ranges = text
+                .split(',')
+                .take(33)
+                .map(|s| latchet_proto::ip::Ipv4Cidr::parse(s).map_err(|_| invalid()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if ranges.len() > 32 {
+                return Err(invalid());
+            }
+            config.router_ranges = Some(ranges.into());
+        }
+    }
+    if let Some(dir) = &options.cross_org_dir {
+        config = config.with_cross_org_dir(dir);
+    }
+    config.data_plane_thread =
+        std::env::var("LATCHET_DATA_PLANE_THREAD").ok().as_deref() == Some("1");
+    Ok(config)
+}
+
 async fn stop_before_ready(
-    phase_tx: &watch::Sender<HandlerPhase<DaemonState>>,
+    phase_tx: &watch::Sender<HandlerPhase<Host>>,
     shutdown_tx: &watch::Sender<bool>,
     serve: JoinHandle<()>,
 ) {
@@ -1484,6 +1514,10 @@ impl WaitingStatus {
     }
 
     fn doctor_snapshot(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        value(self.snapshot(control_state))
+    }
+
+    fn snapshot(&self, control_state: &str) -> view::DoctorSnapshot {
         let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) =
             view::daemon_outbound_proxy();
         let control_endpoint = self
@@ -1492,7 +1526,7 @@ impl WaitingStatus {
             .ok()
             .and_then(|guard| guard.clone());
         let server_key = self.server_key.lock().ok().and_then(|guard| guard.clone());
-        value(crate::daemon::view::DoctorSnapshot {
+        view::DoctorSnapshot {
             status: self.status(control_state),
             self_node: None,
             relays: Vec::new(),
@@ -1512,7 +1546,7 @@ impl WaitingStatus {
             outbound_no_proxy,
             control_endpoint,
             server_key,
-        })
+        }
     }
 
     fn stop(&self) -> Result<Value, ErrorObject> {
@@ -1522,14 +1556,14 @@ impl WaitingStatus {
 }
 
 #[derive(Clone)]
-enum HandlerPhase<H: Clone = DaemonState> {
+enum HandlerPhase<H: Clone = Host> {
     Waiting(WaitingStatus),
     Starting(WaitingStatus),
     Running(H),
     Stopped,
 }
 
-struct SwitchableHandler<H: Clone = DaemonState> {
+struct SwitchableHandler<H: Clone = Host> {
     phase: watch::Receiver<HandlerPhase<H>>,
 }
 
@@ -1825,19 +1859,18 @@ impl EventBus {
 
 fn spawn_event_pump(
     node: &Node,
+    network: NetworkId,
     bus: Arc<EventBus>,
-    removed_tx: oneshot::Sender<ErrorObject>,
+    ended: mpsc::Sender<Ended>,
 ) -> JoinHandle<()> {
     let node = node.clone();
+    let id = network.to_string();
     tokio::spawn(async move {
-        let mut removed_tx = Some(removed_tx);
         let mut events = node.events();
         // Catch a terminal removal that arrived before the broadcast receiver subscribed.
         if let ConnectionState::Failed(error) = node.status().state {
-            if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
-                if let Some(tx) = removed_tx.take() {
-                    let _ = tx.send(error);
-                }
+            if has_ended(&error) {
+                let _ = ended.send(Ended { network, error }).await;
                 return;
             }
         }
@@ -1846,10 +1879,8 @@ fn spawn_event_pump(
                 Ok(event) => event,
                 Err(_skipped) => {
                     if let ConnectionState::Failed(error) = node.status().state {
-                        if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
-                            if let Some(tx) = removed_tx.take() {
-                                let _ = tx.send(error);
-                            }
+                        if has_ended(&error) {
+                            let _ = ended.send(Ended { network, error }).await;
                             return;
                         }
                     }
@@ -1857,12 +1888,8 @@ fn spawn_event_pump(
                 }
             };
             match event {
-                NodeEvent::Control(ConnectionState::Failed(error))
-                    if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) =>
-                {
-                    if let Some(tx) = removed_tx.take() {
-                        let _ = tx.send(error);
-                    }
+                NodeEvent::Control(ConnectionState::Failed(error)) if has_ended(&error) => {
+                    let _ = ended.send(Ended { network, error }).await;
                     return;
                 }
                 NodeEvent::Connection(connection) => bus.push(EventView {
@@ -1878,6 +1905,7 @@ fn spawn_event_pump(
                     ingress: None,
                     source: None,
                     message: None,
+                    network: Some(id.clone()),
                 }),
                 NodeEvent::UdpDrop {
                     reason,
@@ -1897,6 +1925,7 @@ fn spawn_event_pump(
                     ingress: None,
                     source: None,
                     message: None,
+                    network: Some(id.clone()),
                 }),
                 NodeEvent::Ingress(ingress) => bus.push(EventView {
                     seq: 0,
@@ -1911,6 +1940,7 @@ fn spawn_event_pump(
                     ingress: Some(ingress.ingress),
                     source: Some(ingress.source.to_string()),
                     message: None,
+                    network: Some(id.clone()),
                 }),
                 NodeEvent::AccessRequestUpdate(update) => bus.push(EventView {
                     seq: 0,
@@ -1928,6 +1958,7 @@ fn spawn_event_pump(
                         Some(note) => format!("{} ({note})", update.id),
                         None => update.id.clone(),
                     }),
+                    network: Some(id.clone()),
                 }),
                 _ => {}
             }
@@ -1952,6 +1983,8 @@ pub struct DaemonState {
 
 struct StateInner {
     node: Node,
+    network: NetworkId,
+    networks: Arc<Networks>,
     peer_relay_host: Arc<crate::peer_relay::DaemonPeerRelayHost>,
     /// Where this network keeps its files.
     state_dir: PathBuf,
@@ -1990,6 +2023,73 @@ struct Machine {
 }
 
 impl DaemonState {
+    /// A network whose node runs. `relay` says whether the device offers to
+    /// carry traffic for other nodes of it.
+    fn new(
+        node: Node,
+        network: NetworkId,
+        relay: bool,
+        state_dir: PathBuf,
+        egress_proxy: bool,
+        machine: Arc<Machine>,
+        networks: Arc<Networks>,
+    ) -> Self {
+        let mut slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
+        node.install_peer_relay_host_with(|local_id, seed| {
+            let host = crate::peer_relay::DaemonPeerRelayHost::new(local_id, seed, relay);
+            slot = Some(Arc::clone(&host));
+            host
+        });
+        node.set_peer_relay_offer_host(relay);
+        Self {
+            inner: Arc::new(StateInner {
+                node,
+                network,
+                networks,
+                peer_relay_host: slot.expect("daemon peer-relay host installed"),
+                state_dir,
+                publications: Mutex::new(Publications::default()),
+                egress_proxy,
+                machine,
+            }),
+        }
+    }
+
+    /// Publishes what the start declares and what earlier commands saved. An
+    /// entry that cannot be used stops the start.
+    async fn bring_up(
+        &self,
+        desired: &DeclarativeConfig,
+        persist: bool,
+        secret_sync: Option<&SecretSync>,
+    ) -> Result<(), ErrorObject> {
+        if !desired.is_empty() {
+            self.reconcile_declarative(desired, true).await?;
+            if let Some((store, digest)) = secret_sync {
+                let mut guard = digest.lock().await;
+                if let Err(error) = store
+                    .push_if_changed(&self.inner.state_dir, &mut guard)
+                    .await
+                {
+                    tracing::warn!(error = %error.message, "could not mirror updated node config to Kubernetes Secret");
+                }
+            }
+        }
+        if persist {
+            self.restore_proxy().await?;
+            self.restore_saved(desired).await?;
+        }
+        Ok(())
+    }
+
+    /// The local addresses of the names of this network. None when another
+    /// network has its suffix on this device: they are that one's.
+    fn names(&self) -> Option<Arc<crate::tun_names::LocalNames>> {
+        let view = self.inner.networks.current();
+        view.held_suffix(self.inner.network)?;
+        self.inner.machine.access.names()
+    }
+
     fn status(&self) -> StatusView {
         let mut view = {
             let publications = self.inner.publications.lock().expect("publications");
@@ -2004,7 +2104,6 @@ impl DaemonState {
         };
         view.replicas = self.inner.node.chosen_replicas();
         view.access = self.inner.machine.access.view();
-        view.settings = self.inner.machine.settings_view(Some(self)).ok();
         view.peer_relay =
             view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
         view
@@ -2216,38 +2315,30 @@ impl DaemonState {
     }
 }
 
-impl Handler for DaemonState {
-    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
-        let state = self.clone();
-        Box::pin(async move { state.execute(method, params).await })
-    }
-}
-
 impl DaemonState {
+    fn doctor(&self) -> view::DoctorSnapshot {
+        let publications = self.inner.publications.lock().expect("publications");
+        let mut snapshot = doctor_snapshot(
+            &self.inner.node,
+            &self.inner.state_dir,
+            &self.inner.machine.socket_address,
+            &publications,
+            self.inner.machine.access.tun_view().as_ref(),
+            self.names().as_deref(),
+            self.inner.machine.started_unix,
+        );
+        snapshot.status.access = self.inner.machine.access.view();
+        snapshot
+    }
+
+    /// Answers a request about this network.
     async fn execute(&self, method: Method, params: Value) -> Result<Value, ErrorObject> {
         match method {
-            Method::Status => {
-                let mut status = self.status();
-                status.exit_node = Some(self.inner.machine.exit_node_view(Some(self)).await);
-                value(status)
-            }
             Method::Stats => value(self.inner.node.stats()),
-            Method::Peers => value(peer_views(
-                &self.inner.node,
-                self.inner.machine.access.names().as_deref(),
-            )),
+            Method::Peers => value(peer_views(&self.inner.node, self.names().as_deref())),
             Method::Services => {
                 let publications = self.inner.publications.lock().expect("publications");
                 value(services_view(&self.inner.node, &publications))
-            }
-            Method::Events => {
-                let params: EventsParams = decode(params)?;
-                let events = self
-                    .inner
-                    .machine
-                    .bus
-                    .query(params.after, params.limit as usize);
-                value(events)
             }
             Method::Expose => {
                 let params: ExposeParams = decode(params)?;
@@ -2356,48 +2447,25 @@ impl DaemonState {
                 self.unforward(params)
             }
             Method::Routes => value(route_views(&self.inner.node)),
-            Method::Set => {
-                let params: settings::SetParams = decode(params)?;
-                match settings::Change::parse(&params)? {
-                    settings::Change::ExitNode(on) => self.inner.machine.set_exit_node(on).await,
-                    change => self.inner.machine.set_setting(change, Some(self)),
-                }
-            }
-            Method::Settings => value(self.inner.machine.settings_view(Some(self))?),
             Method::Proxy => {
                 let params: ProxyParams = decode(params)?;
                 self.proxy(params).await
             }
-            Method::LocalProxy => value(self.inner.machine.access.local_proxy()),
             Method::Ping => {
                 let params: PingParams = decode(params)?;
                 self.ping(params).await
             }
-            Method::Down => self.down(decode(params)?).await,
-            Method::Doctor => {
-                let exit_node = self.inner.machine.exit_node_view(Some(self)).await;
-                let publications = self.inner.publications.lock().expect("publications");
-                let names = self.inner.machine.access.names();
-                let mut snapshot = doctor_snapshot(
-                    &self.inner.node,
-                    &self.inner.state_dir,
-                    &self.inner.machine.socket_address,
-                    &publications,
-                    self.inner.machine.access.tun_view().as_ref(),
-                    names.as_deref(),
-                    self.inner.machine.started_unix,
-                );
-                snapshot.status.access = self.inner.machine.access.view();
-                // Sockets keep the mark after the exit node was switched off,
-                // when no rule looks at it any more.
-                if !exit_node.enabled {
-                    snapshot.bypass_mark = snapshot
-                        .bypass_mark
-                        .filter(|mark| *mark != tun_bridge::EXIT_MARK);
-                }
-                snapshot.status.exit_node = Some(exit_node);
-                value(snapshot)
-            }
+            // About the whole device; the host answers them.
+            Method::Status
+            | Method::Doctor
+            | Method::Events
+            | Method::Set
+            | Method::Settings
+            | Method::LocalProxy
+            | Method::Down
+            | Method::Networks
+            | Method::Join
+            | Method::Leave => Err(ErrorObject::from_code(ErrorCode::UnknownMethod)),
             Method::DialCheck => {
                 let params: DialCheckParams = decode(params)?;
                 self.dial_check(params).await
@@ -3262,22 +3330,6 @@ impl DaemonState {
             rtt_ms,
             elapsed_ms,
         })
-    }
-
-    async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
-        // Restore any system proxy before replying so callers (and browsers)
-        // observe the restored state immediately when `latchet down` returns.
-        self.inner.machine.access.restore_system_proxy().await;
-        let result = if params.logout {
-            self.inner.node.logout().await
-        } else {
-            Ok(())
-        };
-        self.inner.machine.stop_soon();
-        result?;
-        // Say so explicitly: an ephemeral node logging out leaves an older
-        // persistent registration in the same directory, which must stay.
-        value(json!({ "stopped": true, "logged_out": params.logout }))
     }
 
     async fn request_access(
