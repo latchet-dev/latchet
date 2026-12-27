@@ -543,7 +543,7 @@ async fn serve_ingress(
         return;
     };
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-    let _own = OwnPort::claim(Proto::Tcp, port);
+    let _own = OwnPort::claim(Proto::Tcp, bind);
     let listener = match TcpListener::bind(bind).await {
         Ok(listener) => listener,
         Err(error) => {

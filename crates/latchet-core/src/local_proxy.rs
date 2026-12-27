@@ -174,7 +174,7 @@ impl Services {
             )
             .with_hint("Use 127.0.0.1:7378 or another loopback address."));
         }
-        let own = OwnPort::claim(Proto::Tcp, addr.port());
+        let own = OwnPort::claim(Proto::Tcp, addr);
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,

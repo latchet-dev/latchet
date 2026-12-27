@@ -150,6 +150,8 @@ impl RouteState {
             .filter(|plan| !self.routes.contains(plan))
             .collect();
         tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
+        // Now, and not only after the exit rules: those run more commands.
+        latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
         self.exit
             .apply(map, || guard.transport_addresses(map), self.runner.as_ref());

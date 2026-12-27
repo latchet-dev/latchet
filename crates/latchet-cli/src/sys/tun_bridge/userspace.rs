@@ -306,6 +306,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                     attached
                         .exit
                         .check(&map, || guard.transport_addresses(&map), &SystemRunner);
+                    latchet_core::routes::own_routes_changed();
                 }
             }
             changed = lost6.changed() => {

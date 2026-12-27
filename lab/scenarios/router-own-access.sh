@@ -12,7 +12,8 @@
 #                       hub1 had the route to inner1's LAN gets no answer from
 #                       it once the route is there
 #   hub-uses-route      hub1 reaches node_c2 through inner1, TCP and UDP
-#   vendor-uses-hub     vendor1 reaches node_a2 through hub1, TCP and UDP
+#   vendor-uses-hub     vendor1 reaches node_a2 through hub1: TCP, UDP, ping
+#                       and by a name
 #   refused-address     vendor1 does not reach node_c2 through hub1: TCP, UDP
 #                       and ping
 #   refused-name        nor by a name hub1 resolves to node_c2
@@ -33,6 +34,7 @@ HUB_IP=${LAB_NET_LAN_A}.20
 NEAR_IP=${LAB_NET_LAN_A}.21
 INNER_IP=${LAB_NET_LAN_C}.21
 NAME=inner.roa.example
+NEAR_NAME=near.roa.example
 TCP_PORT=18080
 UDP_PORT=18081
 FORWARD_PORT=28080
@@ -127,7 +129,7 @@ apply_policy() { # INNER_SRC
  "tests": [], "endpoints": [],
  "routes": [
   {"name": "wide", "via": "node:hub1", "src": ["tag:vendor"],
-   "targets": ["${LAB_NET_LAN_A}.0/24", "${LAB_NET_LAN_C}.0/24", "$NAME"], "ports": ["*", "icmp"]},
+   "targets": ["${LAB_NET_LAN_A}.0/24", "${LAB_NET_LAN_C}.0/24", "$NAME", "$NEAR_NAME"], "ports": ["*", "icmp"]},
   {"name": "inner", "via": "node:inner1", "src": ["$1"],
    "targets": ["${LAB_NET_LAN_C}.0/24"], "ports": ["*", "icmp"]}]}
 EOF
@@ -174,7 +176,7 @@ start_node node_b vendor1 vendor --tun
 for service in node_a node_c node_b; do
     wait_registered "$service" || { fail_step registered "$service"; exit 1; }
 done
-run_on node_a sh -c "grep -q $NAME /etc/hosts || echo '$INNER_IP $NAME' >> /etc/hosts"
+run_on node_a sh -c "grep -q $NAME /etc/hosts || printf '%s\n' '$INNER_IP $NAME' '$NEAR_IP $NEAR_NAME' >> /etc/hosts"
 
 # --- An association that is older than hub1's own route -------------------------
 apply_policy tag:nobody || { fail_step policy "the first policy was not applied"; exit 1; }
@@ -198,6 +200,9 @@ while True:
     time.sleep(0.2)
 ' "$INNER_IP" "$UDP_PORT" roa-early
 sleep 3
+# Without the association there would be nothing for the new route to catch.
+run_on node_a ss -Hun dst "$INNER_IP" 2>/dev/null | grep -q ":$UDP_PORT" \
+    || fail_step early-association "hub1 has no association open"
 apply_policy tag:hub || { fail_step policy "the second policy was not applied"; exit 1; }
 wait_device_route node_a "$INNER_IP" || { fail_step inner-route "hub1 has no route"; exit 1; }
 sleep 5
@@ -215,8 +220,11 @@ if [ "$tcp" = answer ] && [ "$udp" = roa ]; then pass_step hub-uses-route; else
     fail_step hub-uses-route "tcp=[$tcp] udp=[$udp]"
 fi
 tcp="$(ask_tcp node_b "$NEAR_IP" "$TCP_PORT")" udp="$(ask_udp node_b "$NEAR_IP")"
-if [ "$tcp" = answer ] && [ "$udp" = roa ]; then pass_step vendor-uses-hub; else
-    fail_step vendor-uses-hub "tcp=[$tcp] udp=[$udp]"
+if run_on node_b ping -c 2 -W 2 "$NEAR_IP" >/dev/null 2>&1; then ping=answer; else ping=""; fi
+run_on node_b "$LATCHET" --state-dir "$STATE" forward add 28091 --via hub1 "$NEAR_NAME:$TCP_PORT" >/dev/null 2>&1
+name="$(ask_tcp node_b 127.0.0.1 28091)"
+if [ "$tcp$ping$name" = answeransweranswer ] && [ "$udp" = roa ]; then pass_step vendor-uses-hub; else
+    fail_step vendor-uses-hub "tcp=[$tcp] udp=[$udp] ping=[$ping] name=[$name]"
 fi
 
 # --- What vendor1 may not reach through hub1 -----------------------------------------

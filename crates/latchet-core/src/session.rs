@@ -4930,6 +4930,8 @@ impl Inner {
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
         let routes = self.routes_in();
+        // Read before the first check, so no change after it goes unseen.
+        let routes_version = router::own_routes_version();
         let plan = match router::decide(&routes, peer_id, Proto::Udp, port, &target) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -4967,9 +4969,8 @@ impl Inner {
         };
         // A UDP association has one destination; the first allowed address is
         // the one the datagrams go to.
-        let routes_version = router::own_routes_version();
         if socket.connect(addresses[0]).await.is_err()
-            || router::left_by_own_device(socket.local_addr())
+            || router::reaches_inside(Proto::Udp, socket.local_addr(), socket.peer_addr())
         {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
@@ -5766,7 +5767,7 @@ fn spawn_udp_via(
     mut recv: RecvStream,
     state: Arc<ConnectionState>,
     socket: tokio::net::UdpSocket,
-    // Read before the socket was connected.
+    // Read before the target was checked.
     mut routes_version: u32,
     flow_id: u64,
     mut incoming: mpsc::Receiver<QueuedUdp>,
@@ -5830,9 +5831,10 @@ fn spawn_udp_via(
     }))
 }
 
-/// False when a route installed since the last look sends the association's
-/// datagrams into this host's own TUN device. A connected UDP socket follows
-/// the routing table, unlike the check made when it was opened.
+/// False when, since the last look, a new route sends the association's
+/// datagrams into this host's own TUN device, or this process took the port
+/// they go to. A connected UDP socket follows both, unlike the check made when
+/// it was opened.
 #[cfg(feature = "router")]
 fn still_outside(socket: &tokio::net::UdpSocket, seen: &mut u32) -> bool {
     let version = router::own_routes_version();
@@ -5840,10 +5842,7 @@ fn still_outside(socket: &tokio::net::UdpSocket, seen: &mut u32) -> bool {
         return true;
     }
     *seen = version;
-    match socket.peer_addr() {
-        Ok(std::net::SocketAddr::V4(target)) => !router::enters_own_device(*target.ip()),
-        _ => false,
-    }
+    !router::reaches_inside(Proto::Udp, socket.local_addr(), socket.peer_addr())
 }
 
 /// True when the peer has already written another byte that the protocol does
@@ -6316,6 +6315,20 @@ mod tests {
         map.relay_ticket =
             RelayTicket::from_raw(&serde_json::to_vec(&payload).expect("ticket"), &[0u8; 64]);
         Arc::new(map)
+    }
+
+    #[cfg(feature = "daemon")]
+    #[tokio::test]
+    async fn an_open_routed_udp_association_ends_when_this_process_takes_its_port() {
+        let target = std::net::SocketAddr::from(([127, 0, 0, 1], 28_432));
+        let mut seen = router::own_routes_version();
+        let socket = crate::egress::bind_udp((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        socket.connect(target).await.unwrap();
+        assert!(still_outside(&socket, &mut seen));
+        let _own = crate::own_ports::OwnPort::claim(Proto::Udp, target);
+        assert!(!still_outside(&socket, &mut seen));
     }
 
     #[tokio::test]
