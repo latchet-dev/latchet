@@ -593,11 +593,13 @@ dependencies = [
 name = "latchet-server"
 version = "0.2.7"
 dependencies = [
+ "base64",
  "clap",
  "hex",
  "latchet-audit",
  "latchet-control",
  "latchet-core",
+ "latchet-k8s-operator",
  "latchet-policy",
  "latchet-proto",
  "latchet-relay",

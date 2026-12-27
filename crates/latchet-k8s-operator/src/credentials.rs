@@ -1,16 +1,19 @@
 //! Credential providers for operator-managed proxy nodes.
 //!
-//! Two credential models are defined:
+//! Three credential models are defined:
 //!
-//! 1. **Self-hosted control server (`StaticJoinKeyProvider`):** mounts a
+//! 1. **Self-hosted static Secret (`StaticJoinKeyProvider`):** mounts a
 //!    pre-created Kubernetes Secret in the operator namespace carrying a
 //!    reusable ephemeral join key (`latchet-server admin key create --reusable
-//!    --ephemeral --tags ...`). Join-key minting stays strictly on the server's
-//!    local admin socket.
-//! 2. **Hosted cloud (`HostedCloudTokenProvider`):** interface and HTTP JSON
+//!    --ephemeral --tags ...`).
+//! 2. **Self-hosted delegated key (`SelfHostedDelegatedKeyProvider`):** reads a
+//!    delegable join key from a Kubernetes Secret, persists a non-ephemeral
+//!    Ed25519 parent identity Secret in `proxy_namespace`, and mints/revokes
+//!    isolated per-proxy child keys over the `latchet-ctl/1` mTLS 1.3 control
+//!    channel.
+//! 3. **Hosted cloud (`HostedCloudTokenProvider`):** interface and HTTP JSON
 //!    contract for a scoped operator API token restricted to one network and an
-//!    allowed tag set, with zero policy-mutation authority. The cloud backend
-//!    endpoint is implemented separately.
+//!    allowed tag set, with zero policy-mutation authority.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -18,16 +21,24 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use latchet_proto::identity::Tag;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{JoinToken, NodeId, Tag};
+use latchet_proto::limits::{MAX_MINT_TTL_SECS, MAX_MINT_USES, MAX_TAGS_PER_NODE};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::config::{ProxyMode, ServicePlan};
+use crate::config::{ProxyMode, ServicePlan, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE};
+use crate::control::{ControlClientConfig, DelegatedControlClient, ParentIdentity};
+use crate::k8s::K8sApi;
 
 const CLOUD_API_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
@@ -169,6 +180,422 @@ impl CredentialProvider for StaticJoinKeyProvider {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Self-hosted delegated key provider over mTLS 1.3 (ALPN `latchet-ctl/1`)
+// ---------------------------------------------------------------------------
+
+const IDENTITY_SECRET_DATA_KEY: &str = "ed25519.pkcs8";
+
+/// Configuration for [`SelfHostedDelegatedKeyProvider`].
+#[derive(Debug, Clone)]
+pub struct SelfHostedDelegatedKeyConfig {
+    /// Logical Kubernetes cluster name reported in the parent node name.
+    pub cluster_name: String,
+    /// Namespace containing both the delegable join Secret and the parent identity Secret.
+    pub proxy_namespace: String,
+    /// Name of the pre-created Secret holding the parent delegable join key.
+    pub delegated_join_secret: String,
+    /// Key inside `delegated_join_secret` holding the delegable join token.
+    pub delegated_join_secret_key: String,
+    /// Name of the dedicated Secret persisting the operator's Ed25519 parent keypair.
+    pub identity_secret: String,
+    /// Default tags requested when a Service does not set `latchet.dev/tags`.
+    pub default_tags: Vec<Tag>,
+    /// Requested lifetime in seconds for each minted child join key.
+    pub child_key_ttl: u64,
+    /// Maximum uses requested per minted child join key (default `1`).
+    pub child_key_max_uses: u32,
+}
+
+impl SelfHostedDelegatedKeyConfig {
+    /// Validates static delegated-provider settings before contacting Kubernetes or the server.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.delegated_join_secret.trim().is_empty() {
+            return Err("delegated join Secret name must not be empty".to_owned());
+        }
+        if self.delegated_join_secret_key.trim().is_empty() {
+            return Err("delegated join Secret key must not be empty".to_owned());
+        }
+        if self.identity_secret.trim().is_empty() {
+            return Err("delegated identity Secret name must not be empty".to_owned());
+        }
+        if self.identity_secret == self.delegated_join_secret {
+            return Err(
+                "delegated identity Secret must be separate from the delegable join Secret"
+                    .to_owned(),
+            );
+        }
+        if self.default_tags.len() > MAX_TAGS_PER_NODE {
+            return Err(format!(
+                "--default-tags may contain at most {MAX_TAGS_PER_NODE} tags"
+            ));
+        }
+        if self.child_key_ttl == 0 || self.child_key_ttl > MAX_MINT_TTL_SECS {
+            return Err(format!(
+                "--child-key-ttl must be between 1 and {MAX_MINT_TTL_SECS} seconds"
+            ));
+        }
+        if self.child_key_max_uses == 0 || self.child_key_max_uses > MAX_MINT_USES {
+            return Err(format!(
+                "--child-key-max-uses must be between 1 and {MAX_MINT_USES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Self-hosted credential provider that mints and revokes isolated child join keys
+/// directly over `latchet-ctl/1` mTLS 1.3 using a delegable parent join key.
+#[derive(Clone)]
+pub struct SelfHostedDelegatedKeyProvider {
+    control: DelegatedControlClient,
+    default_tags: Vec<Tag>,
+    child_key_ttl: u64,
+    child_key_max_uses: u32,
+    scope_id: String,
+}
+
+impl SelfHostedDelegatedKeyProvider {
+    /// Initializes the delegated provider: reads the parent delegable join Secret,
+    /// loads or persists the Ed25519 parent identity Secret in `proxy_namespace`,
+    /// and registers as a non-ephemeral parent node on the control server.
+    pub async fn init<A: K8sApi>(
+        api: &A,
+        cfg: SelfHostedDelegatedKeyConfig,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+
+        let join_token = read_delegable_join_token(
+            api,
+            &cfg.proxy_namespace,
+            &cfg.delegated_join_secret,
+            &cfg.delegated_join_secret_key,
+        )
+        .await?;
+
+        let (identity, identity_existed) =
+            load_or_create_parent_identity(api, &cfg.proxy_namespace, &cfg.identity_secret).await?;
+        let parent_node_id = identity.node_id();
+        info!(
+            parent_node_id = %parent_node_id.short(),
+            identity_secret = %cfg.identity_secret,
+            persisted = identity_existed,
+            "loaded operator parent identity"
+        );
+
+        let control = DelegatedControlClient::connect(ControlClientConfig {
+            join_token,
+            identity,
+            identity_existed,
+            cluster_name: cfg.cluster_name.clone(),
+        })
+        .await
+        .map_err(|e| {
+            format!(
+                "could not register delegated operator parent node ({}): {}",
+                e.code.as_str(),
+                e.message
+            )
+        })?;
+
+        let scope_id = compute_delegated_scope_id(
+            control.server_key(),
+            control.parent_node_id(),
+            &cfg.default_tags,
+            cfg.child_key_ttl,
+            cfg.child_key_max_uses,
+        );
+
+        Ok(Self {
+            control,
+            default_tags: cfg.default_tags,
+            child_key_ttl: cfg.child_key_ttl,
+            child_key_max_uses: cfg.child_key_max_uses,
+            scope_id,
+        })
+    }
+
+    /// Returns the persisted Ed25519 `NodeId` of this operator parent node.
+    pub fn parent_node_id(&self) -> NodeId {
+        self.control.parent_node_id()
+    }
+
+    /// Sends a liveness `ping` on the control channel.
+    pub async fn ping(&self) -> Result<(), String> {
+        self.control
+            .ping()
+            .await
+            .map_err(|e| format!("control ping failed ({}): {}", e.code.as_str(), e.message))
+    }
+}
+
+impl CredentialProvider for SelfHostedDelegatedKeyProvider {
+    fn kind(&self) -> &'static str {
+        "self-hosted-delegated"
+    }
+
+    fn scope_id(&self) -> Result<String, String> {
+        Ok(self.scope_id.clone())
+    }
+
+    fn provision<'a>(
+        &'a self,
+        req: &'a ProxyIdentityRequest,
+    ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+        Box::pin(async move {
+            let tags: Vec<Tag> = if !req.requested_tags.is_empty() {
+                req.requested_tags.clone()
+            } else if !self.default_tags.is_empty() {
+                self.default_tags.clone()
+            } else {
+                return Err(format!(
+                    "Service {}/{}: no tags requested and --default-tags is not set (delegation_tags_required). Set latchet.dev/tags on the Service or configure --default-tags on the operator.",
+                    req.namespace, req.service
+                ));
+            };
+
+            let res = self
+                .control
+                .mint_child_key(tags.clone(), self.child_key_ttl, self.child_key_max_uses)
+                .await
+                .map_err(|err| format_delegation_error(req, &err))?;
+
+            if res.token.trim().is_empty() {
+                return Err("control server returned an empty child join token".to_owned());
+            }
+
+            Ok(ProxyJoinSource::MintedKey {
+                token: Zeroizing::new(res.token),
+                key_id: res.key_id,
+                expires_at: res.expires_at,
+                granted_tags: tags.iter().map(|t| t.as_str().to_owned()).collect(),
+            })
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        key_id: &'a str,
+        previous_account: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            match self.control.revoke_child_key(key_id.to_owned()).await {
+                Ok(()) => Ok(()),
+                Err(err) if err.code == ErrorCode::NotFound => {
+                    if previous_account {
+                        warn!(
+                            key_id,
+                            "child key was not found under current operator parent identity"
+                        );
+                    } else {
+                        debug!(key_id, "child key already absent on control server");
+                    }
+                    Ok(())
+                }
+                Err(err) if err.code == ErrorCode::UnknownMethod => {
+                    warn!(
+                        key_id,
+                        "control server does not support revoke_child_key; skipping revocation"
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(format!(
+                    "control server failed to revoke child key {key_id} ({}): {}",
+                    err.code.as_str(),
+                    err.message
+                )),
+            }
+        })
+    }
+}
+
+/// Maps a delegated-provider provisioning error string to a Kubernetes Warning Event reason.
+pub fn delegation_event_reason(err: &str) -> Option<&'static str> {
+    if err.contains("(delegation_tag_denied)") {
+        Some("DelegationTagDenied")
+    } else if err.contains("(delegation_limit)") {
+        Some("DelegationLimit")
+    } else if err.contains("(delegation_ttl_denied)") {
+        Some("DelegationTtlDenied")
+    } else if err.contains("(delegation_denied)") {
+        Some("DelegationDenied")
+    } else if err.contains("(unsupported)") {
+        Some("DelegationUnsupported")
+    } else if err.contains("(delegation_tags_required)") {
+        Some("DelegationTagsRequired")
+    } else {
+        None
+    }
+}
+
+fn format_delegation_error(req: &ProxyIdentityRequest, err: &ErrorObject) -> String {
+    let ns = &req.namespace;
+    let svc = &req.service;
+    let code = err.code.as_str();
+    match err.code {
+        ErrorCode::DelegationTagDenied => format!(
+            "Service {ns}/{svc}: requested tags are outside the operator's delegation scope ({code}): {}. Request tags allowed by the delegable join key.",
+            err.message
+        ),
+        ErrorCode::DelegationLimit => format!(
+            "Service {ns}/{svc}: operator reached its delegated child limit ({code}): {}. Remove unused Services or raise --delegable-max-children.",
+            err.message
+        ),
+        ErrorCode::DelegationTtlDenied => format!(
+            "Service {ns}/{svc}: requested child key TTL exceeds the operator's delegation scope ({code}): {}. Lower --child-key-ttl or raise --delegable-max-ttl.",
+            err.message
+        ),
+        ErrorCode::DelegationDenied => format!(
+            "Service {ns}/{svc}: operator parent key cannot delegate ({code}): {}. Provision a delegable join key on latchet-server.",
+            err.message
+        ),
+        ErrorCode::Unsupported => format!(
+            "Service {ns}/{svc}: delegated key minting is not supported on this network ({code}): {}. Locked networks require static join keys.",
+            err.message
+        ),
+        _ => format!(
+            "Service {ns}/{svc}: failed to mint child join key ({code}): {}",
+            err.message
+        ),
+    }
+}
+
+fn compute_delegated_scope_id(
+    server_key: NodeId,
+    parent_node_id: NodeId,
+    default_tags: &[Tag],
+    child_key_ttl: u64,
+    child_key_max_uses: u32,
+) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"self-hosted-delegated\0");
+    digest.update(server_key.as_bytes());
+    digest.update(parent_node_id.as_bytes());
+    for tag in default_tags {
+        digest.update(tag.as_str().as_bytes());
+        digest.update(b"\0");
+    }
+    digest.update(&child_key_ttl.to_be_bytes());
+    digest.update(&child_key_max_uses.to_be_bytes());
+    hex::encode(digest.finish())
+}
+
+async fn read_delegable_join_token<A: K8sApi>(
+    api: &A,
+    namespace: &str,
+    secret_name: &str,
+    secret_key: &str,
+) -> Result<JoinToken, String> {
+    let path = format!("/api/v1/namespaces/{namespace}/secrets/{secret_name}");
+    let resp = api.request("GET", &path, None, None).await?;
+    if resp.status != 200 {
+        return Err(format!(
+            "could not read delegable join Secret {namespace}/{secret_name} (HTTP {})",
+            resp.status
+        ));
+    }
+    let encoded = resp.body["data"][secret_key].as_str().ok_or_else(|| {
+        format!("delegable join Secret {namespace}/{secret_name} is missing key `{secret_key}`")
+    })?;
+    let decoded = Zeroizing::new(BASE64.decode(encoded.trim()).map_err(|_| {
+        format!(
+            "delegable join Secret {namespace}/{secret_name} key `{secret_key}` is not valid base64"
+        )
+    })?);
+    let raw = Zeroizing::new(String::from_utf8(decoded.to_vec()).map_err(|_| {
+        format!(
+            "delegable join Secret {namespace}/{secret_name} key `{secret_key}` is not valid UTF-8"
+        )
+    })?);
+    JoinToken::parse(raw.as_str()).map_err(|e| {
+        format!(
+            "delegable join Secret {namespace}/{secret_name} key `{secret_key}` is not a valid Latchet join key: {e}"
+        )
+    })
+}
+
+async fn load_or_create_parent_identity<A: K8sApi>(
+    api: &A,
+    namespace: &str,
+    secret_name: &str,
+) -> Result<(ParentIdentity, bool), String> {
+    let item_path = format!("/api/v1/namespaces/{namespace}/secrets/{secret_name}");
+    let existing = api.request("GET", &item_path, None, None).await?;
+    if existing.status == 200 {
+        let identity = decode_parent_identity_secret(&existing.body, namespace, secret_name)?;
+        return Ok((identity, true));
+    }
+    if existing.status != 404 {
+        return Err(format!(
+            "could not read operator identity Secret {namespace}/{secret_name} (HTTP {})",
+            existing.status
+        ));
+    }
+
+    let generated = ParentIdentity::generate()?;
+    let encoded_key = Zeroizing::new(BASE64.encode(generated.pkcs8_der()));
+    // Explicitly omit `latchet.dev/proxy` so orphan proxy GC never deletes the parent identity Secret.
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": secret_name,
+            "namespace": namespace,
+            "labels": {
+                LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                LABEL_ROLE: "operator-identity",
+            },
+        },
+        "data": {
+            IDENTITY_SECRET_DATA_KEY: encoded_key.as_str(),
+        },
+    });
+    let collection_path = format!("/api/v1/namespaces/{namespace}/secrets");
+    let created = api
+        .request(
+            "POST",
+            &collection_path,
+            Some("application/json"),
+            Some(&secret),
+        )
+        .await?;
+    if (200..300).contains(&created.status) {
+        return Ok((generated, false));
+    }
+    if created.status == 409 {
+        let raced = api.request("GET", &item_path, None, None).await?;
+        if raced.status == 200 {
+            let identity = decode_parent_identity_secret(&raced.body, namespace, secret_name)?;
+            return Ok((identity, true));
+        }
+    }
+    Err(format!(
+        "could not persist operator identity Secret {namespace}/{secret_name} (HTTP {})",
+        created.status
+    ))
+}
+
+fn decode_parent_identity_secret(
+    body: &Value,
+    namespace: &str,
+    secret_name: &str,
+) -> Result<ParentIdentity, String> {
+    let encoded = body["data"][IDENTITY_SECRET_DATA_KEY]
+        .as_str()
+        .ok_or_else(|| {
+            format!(
+                "operator identity Secret {namespace}/{secret_name} is missing key `{IDENTITY_SECRET_DATA_KEY}`"
+            )
+        })?;
+    let pkcs8 = Zeroizing::new(BASE64.decode(encoded.trim()).map_err(|_| {
+        format!(
+            "operator identity Secret {namespace}/{secret_name} key `{IDENTITY_SECRET_DATA_KEY}` is not valid base64"
+        )
+    })?);
+    ParentIdentity::from_pkcs8(pkcs8)
 }
 
 // ---------------------------------------------------------------------------
@@ -681,5 +1108,58 @@ mod tests {
             format_host_header("app.latchet.dev", 8443),
             "app.latchet.dev:8443"
         );
+    }
+
+    #[test]
+    fn delegated_config_validation_and_event_reason_mapping() {
+        let base = SelfHostedDelegatedKeyConfig {
+            cluster_name: "prod".to_owned(),
+            proxy_namespace: "latchet-system".to_owned(),
+            delegated_join_secret: "latchet-delegable-join".to_owned(),
+            delegated_join_secret_key: "LATCHET_JOIN".to_owned(),
+            identity_secret: "latchet-operator-identity".to_owned(),
+            default_tags: vec![Tag::parse("k8s-svc").unwrap()],
+            child_key_ttl: 3600,
+            child_key_max_uses: 1,
+        };
+        assert!(base.validate().is_ok());
+
+        let mut same_secret = base.clone();
+        same_secret.identity_secret = base.delegated_join_secret.clone();
+        assert!(same_secret.validate().is_err());
+
+        let mut zero_ttl = base.clone();
+        zero_ttl.child_key_ttl = 0;
+        assert!(zero_ttl.validate().is_err());
+
+        let mut zero_uses = base.clone();
+        zero_uses.child_key_max_uses = 0;
+        assert!(zero_uses.validate().is_err());
+
+        assert_eq!(
+            delegation_event_reason("failed (delegation_tag_denied): denied"),
+            Some("DelegationTagDenied")
+        );
+        assert_eq!(
+            delegation_event_reason("failed (delegation_limit): full"),
+            Some("DelegationLimit")
+        );
+        assert_eq!(
+            delegation_event_reason("failed (delegation_ttl_denied): too long"),
+            Some("DelegationTtlDenied")
+        );
+        assert_eq!(
+            delegation_event_reason("failed (delegation_denied): no scope"),
+            Some("DelegationDenied")
+        );
+        assert_eq!(
+            delegation_event_reason("failed (unsupported): locked"),
+            Some("DelegationUnsupported")
+        );
+        assert_eq!(
+            delegation_event_reason("failed (delegation_tags_required): empty"),
+            Some("DelegationTagsRequired")
+        );
+        assert_eq!(delegation_event_reason("network timeout"), None);
     }
 }

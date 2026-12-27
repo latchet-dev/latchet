@@ -2,6 +2,7 @@
 //! Latchet Kubernetes operator library.
 
 pub mod config;
+pub mod control;
 pub mod credentials;
 pub mod events;
 pub mod k8s;

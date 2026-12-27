@@ -13,7 +13,9 @@ use crate::config::{
 };
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
-use crate::credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource};
+use crate::credentials::{
+    delegation_event_reason, CredentialProvider, ProxyIdentityRequest, ProxyJoinSource,
+};
 use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
 use crate::resources::{
@@ -323,6 +325,9 @@ impl<A: K8sApi> Reconciler<A> {
                         }
                         if let Err(error) = result {
                             status_maps.remove(&replica.proxy_name);
+                            if let Some(reason) = delegation_event_reason(&error) {
+                                self.report(&svc, reason, &error).await;
+                            }
                             warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
                             summary.needs_fast_requeue = true;
                         }
@@ -2193,5 +2198,115 @@ mod tests {
         api.insert(&at(&numbered), other);
         rec.reconcile_all().await.unwrap();
         assert!(api.get(&mine).is_some());
+    }
+
+    #[tokio::test]
+    async fn delegated_provider_skips_tags_ignored_and_reports_delegation_warning_without_deleting_proxy(
+    ) {
+        struct FakeDelegated {
+            fail_tag: std::sync::Mutex<Option<String>>,
+        }
+        impl CredentialProvider for FakeDelegated {
+            fn kind(&self) -> &'static str {
+                "self-hosted-delegated"
+            }
+            fn provision<'a>(
+                &'a self,
+                req: &'a ProxyIdentityRequest,
+            ) -> crate::credentials::BoxFuture<'a, Result<ProxyJoinSource, String>> {
+                let fail = self.fail_tag.lock().unwrap().clone();
+                let tags: Vec<String> = req
+                    .requested_tags
+                    .iter()
+                    .map(|t| t.as_str().to_owned())
+                    .collect();
+                Box::pin(async move {
+                    if let Some(bad) = fail {
+                        if tags.iter().any(|t| t == &bad) {
+                            return Err(format!(
+                                "Service {}/{}: requested tags are outside the operator's delegation scope (delegation_tag_denied): denied",
+                                req.namespace, req.service
+                            ));
+                        }
+                    }
+                    Ok(ProxyJoinSource::MintedKey {
+                        token: zeroize::Zeroizing::new("latchet1.child-token".to_owned()),
+                        key_id: Some("k1".to_owned()),
+                        expires_at: Some(u64::MAX),
+                        granted_tags: tags,
+                    })
+                })
+            }
+            fn revoke<'a>(
+                &'a self,
+                _key_id: &'a str,
+                _previous_account: bool,
+            ) -> crate::credentials::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let api = Arc::new(FakeK8s::default());
+        let creds = Arc::new(FakeDelegated {
+            fail_tag: std::sync::Mutex::new(Some("forbidden".to_owned())),
+        });
+        let rec = Reconciler::new(api.clone(), creds, test_cfg());
+        let svc_path = "/api/v1/namespaces/shop/services/web";
+        api.insert(
+            svc_path,
+            json!({
+                "metadata": {
+                    "namespace": "shop",
+                    "name": "web",
+                    "uid": "uid-del-1",
+                    "annotations": {
+                        "latchet.dev/expose": "true",
+                        "latchet.dev/tags": "allowed"
+                    }
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "clusterIP": "10.43.0.10",
+                    "ports": [{"port": 80}]
+                }
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        let proxy = proxy_resource_name("shop", "web");
+        let dep_path = format!("/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}");
+        assert!(api.get(&dep_path).is_some());
+
+        let events_before: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains("/events"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert!(
+            !events_before.iter().any(|e| e["reason"] == "TagsIgnored"),
+            "unexpected TagsIgnored event: {events_before:?}"
+        );
+
+        let mut svc = api.get(svc_path).unwrap();
+        svc["metadata"]["annotations"]["latchet.dev/tags"] = json!("forbidden");
+        api.insert(svc_path, svc);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&dep_path).is_some());
+        let events_after: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains("/events"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert!(
+            events_after
+                .iter()
+                .any(|e| e["reason"] == "DelegationTagDenied"),
+            "expected DelegationTagDenied event, got: {events_after:?}"
+        );
     }
 }

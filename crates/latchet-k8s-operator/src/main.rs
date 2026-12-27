@@ -13,11 +13,13 @@ use tracing::{error, info, warn};
 
 use latchet_k8s_operator::config::{default_proxy_image, OperatorConfig};
 use latchet_k8s_operator::credentials::{
-    CredentialProvider, HostedCloudTokenProvider, StaticJoinKeyProvider,
+    CredentialProvider, HostedCloudTokenProvider, SelfHostedDelegatedKeyConfig,
+    SelfHostedDelegatedKeyProvider, StaticJoinKeyProvider,
 };
 use latchet_k8s_operator::k8s::K8sClient;
 use latchet_k8s_operator::reconciler::Reconciler;
 use latchet_k8s_operator::sys;
+use latchet_proto::identity::Tag;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -74,9 +76,33 @@ struct Cli {
     )]
     join_secret: String,
 
-    /// Key inside `join_secret` holding the join token.
+    /// Key inside `join_secret` (or `delegated_join_secret`) holding the join token.
     #[arg(long, env = "LATCHET_JOIN_SECRET_KEY", default_value = "LATCHET_JOIN")]
     join_secret_key: String,
+
+    /// Pre-created Secret in proxy_namespace holding a delegable parent join key (self-hosted delegated mode).
+    #[arg(long, env = "LATCHET_DELEGATED_JOIN_SECRET")]
+    delegated_join_secret: Option<String>,
+
+    /// Dedicated Secret in proxy_namespace persisting the operator's Ed25519 parent identity keypair.
+    #[arg(
+        long,
+        env = "LATCHET_DELEGATED_IDENTITY_SECRET",
+        default_value = "latchet-operator-identity"
+    )]
+    delegated_identity_secret: String,
+
+    /// Comma-separated default tags for Services without `latchet.dev/tags` in self-hosted delegated mode.
+    #[arg(long, env = "LATCHET_DEFAULT_TAGS")]
+    default_tags: Option<String>,
+
+    /// Lifetime in seconds requested for each minted child join key in self-hosted delegated mode.
+    #[arg(long, env = "LATCHET_CHILD_KEY_TTL", default_value_t = 3600)]
+    child_key_ttl: u64,
+
+    /// Maximum uses per minted child join key in self-hosted delegated mode (default 1).
+    #[arg(long, env = "LATCHET_CHILD_KEY_MAX_USES", default_value_t = 1)]
+    child_key_max_uses: u32,
 
     /// Optional hosted-cloud API base URL (`https://...`) for scoped-token key minting.
     #[arg(long, env = "LATCHET_CLOUD_API_URL")]
@@ -220,21 +246,56 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
     };
     cfg.validate()?;
 
-    let creds: Arc<dyn CredentialProvider> = match (cli.cloud_api_url, cli.cloud_token_file) {
-        (Some(url), Some(token_file)) => Arc::new(HostedCloudTokenProvider::new(&url, token_file)?),
-        (Some(_), None) => {
+    let client = Arc::new(K8sClient::from_env()?);
+    let delegated_join_secret = cli
+        .delegated_join_secret
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let creds: Arc<dyn CredentialProvider> = match (
+        cli.cloud_api_url,
+        cli.cloud_token_file,
+        delegated_join_secret,
+    ) {
+        (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            return Err(
+                    "--delegated-join-secret cannot be combined with --cloud-api-url or --cloud-token-file"
+                        .to_owned(),
+                );
+        }
+        (Some(url), Some(token_file), None) => {
+            Arc::new(HostedCloudTokenProvider::new(&url, token_file)?)
+        }
+        (Some(_), None, None) => {
             return Err("--cloud-api-url requires --cloud-token-file".to_owned());
         }
-        (None, Some(_)) => {
+        (None, Some(_), None) => {
             return Err("--cloud-token-file requires --cloud-api-url".to_owned());
         }
-        (None, None) => Arc::new(StaticJoinKeyProvider::new(
+        (None, None, Some(delegated_secret)) => {
+            let default_tags = parse_default_tags(cli.default_tags.as_deref())?;
+            let provider = SelfHostedDelegatedKeyProvider::init(
+                client.as_ref(),
+                SelfHostedDelegatedKeyConfig {
+                    cluster_name: cfg.cluster_name.clone(),
+                    proxy_namespace: cfg.proxy_namespace.clone(),
+                    delegated_join_secret: delegated_secret,
+                    delegated_join_secret_key: cli.join_secret_key.clone(),
+                    identity_secret: cli.delegated_identity_secret,
+                    default_tags,
+                    child_key_ttl: cli.child_key_ttl,
+                    child_key_max_uses: cli.child_key_max_uses,
+                },
+            )
+            .await?;
+            Arc::new(provider)
+        }
+        (None, None, None) => Arc::new(StaticJoinKeyProvider::new(
             cli.join_secret.clone(),
             cli.join_secret_key.clone(),
         )?),
     };
 
-    let client = Arc::new(K8sClient::from_env()?);
     if creds.kind() == "static-join-secret" {
         if std::env::var_os("LATCHET_CONNECTORS").is_some() {
             tokio::spawn(workloads::connectors(
@@ -385,4 +446,23 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
     status_watch_task.abort();
     info!("latchet-k8s-operator stopped");
     Ok(())
+}
+
+fn parse_default_tags(raw: Option<&str>) -> Result<Vec<Tag>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag = Tag::parse(trimmed)
+            .map_err(|e| format!("invalid tag `{trimmed}` in --default-tags: {e}"))?;
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    Ok(tags)
 }
