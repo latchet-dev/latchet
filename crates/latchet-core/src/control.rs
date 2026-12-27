@@ -1680,6 +1680,12 @@ impl ControlClient {
                                             }
                                         }
                                     }
+                                    // Asking again would bring the same map.
+                                    ViewOutcome::Reject(error)
+                                        if error.code == ErrorCode::NetmapTooLarge =>
+                                    {
+                                        return Ok(Attempt::Permanent(error));
+                                    }
                                     ViewOutcome::Reject(error) => {
                                         outbox.push(ControlEvent::NetmapRejected(error));
                                     }

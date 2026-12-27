@@ -1750,7 +1750,9 @@ fn exit_document(map: &Netmap) -> Option<ExitDocument> {
 /// The IPv6 address of a network on the interface and its range.
 #[derive(Serialize)]
 struct Ipv6Document {
-    address_v6: String,
+    /// None while the network is away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address_v6: Option<String>,
     overlay_v6: String,
 }
 
@@ -1759,9 +1761,20 @@ impl Ipv6Document {
         let address = map.self_node.ip6;
         let network = overlay_v6_network(address)?;
         Some(Self {
-            address_v6: address.to_string(),
+            address_v6: Some(address.to_string()),
             overlay_v6: format!("{network}/{OVERLAY_V6_PREFIX}"),
         })
+    }
+
+    /// The range of a network that is away. Routed to the interface, traffic
+    /// for it fails there instead of leaving in the clear.
+    fn away(network: NetworkId) -> Self {
+        let mut octets = [0u8; 16];
+        octets[..6].copy_from_slice(&latchet_proto::names::network_prefix(&network));
+        Self {
+            address_v6: None,
+            overlay_v6: format!("{}/{OVERLAY_V6_PREFIX}", Ipv6Addr::from(octets)),
+        }
     }
 }
 
@@ -1801,9 +1814,10 @@ fn network_documents(view: &View) -> Vec<NetworkDocument> {
             id: id.to_string(),
             suffix: map.map(|map| map.network.suffix.clone()),
             exit: map.and_then(exit_document),
-            ipv6: map
-                .filter(|_| ownership.holds_ipv6(index))
-                .and_then(Ipv6Document::of),
+            ipv6: ownership
+                .holds_ipv6(index)
+                .then(|| map.map_or_else(|| Some(Ipv6Document::away(*id)), Ipv6Document::of))
+                .flatten(),
             refused: refused
                 .map(|refused| {
                     let (kind, value) = match &refused.claim {
@@ -1903,7 +1917,9 @@ fn live_domains(device: &Device) -> Option<Vec<String>> {
 /// network, and with `networks`: one object per network in the order they were
 /// added, each with `id`, `suffix` (null until its first map arrived), `exit`,
 /// `address_v6` and `overlay_v6` as described there, and `refused`. The host
-/// configures the IPv6 address and range of every network that has them.
+/// configures the IPv6 address and range of every network that has them. A
+/// network that is away can have `overlay_v6` alone: route it to the interface
+/// all the same, or traffic for that network leaves outside of it.
 ///
 /// `refused` lists what the network asked for and does not get because another
 /// one has it: `kind` is `suffix`, `name`, `route` or `ipv6`, `value` says
