@@ -5,10 +5,11 @@
 //! address is decided by the ownership table, and the connection is then made
 //! by the node of the network that owns it, under that network's policy.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -70,7 +71,8 @@ pub struct Networks {
     /// Counts the maps applied and the networks joined and left. It stays
     /// open while every network is away.
     changes: Arc<watch::Sender<u64>>,
-    watchers: Mutex<JoinSet<()>>,
+    /// The task that follows the maps of each node. It ends with its set.
+    watchers: Mutex<HashMap<NetworkId, JoinSet<()>>>,
 }
 
 #[derive(Default)]
@@ -133,22 +135,20 @@ impl Networks {
 
     /// Adds a network the device joined, or the node of one that was away.
     pub fn add(&self, member: Member) {
+        self.unwatch(member.id);
         if let Some(node) = &member.node {
             // Subscribed before the first map is read, so none is missed.
             let mut events = node.events();
             let changes = Arc::clone(&self.changes);
-            let mut watchers = self
-                .watchers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while watchers.try_join_next().is_some() {}
-            watchers.spawn(async move {
+            let mut watcher = JoinSet::new();
+            watcher.spawn(async move {
                 while let Some(event) = events.recv().await {
                     if matches!(event, NodeEvent::NetmapApplied { .. }) {
                         changes.send_modify(|count| *count = count.wrapping_add(1));
                     }
                 }
             });
+            self.watchers().insert(member.id, watcher);
         }
         {
             let mut current = self.write();
@@ -163,8 +163,21 @@ impl Networks {
 
     /// Takes out a network the device left.
     pub fn remove(&self, id: NetworkId) {
+        self.unwatch(id);
         self.write().members.retain(|member| member.id != id);
         self.changed();
+    }
+
+    fn watchers(&self) -> MutexGuard<'_, HashMap<NetworkId, JoinSet<()>>> {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Stops following a node. One that is taken off can stay open, and its
+    /// task would then stay as long.
+    fn unwatch(&self, id: NetworkId) {
+        self.watchers().remove(&id);
     }
 
     /// Names the network whose exit nodes may carry this machine's traffic.

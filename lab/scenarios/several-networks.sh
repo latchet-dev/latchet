@@ -204,7 +204,7 @@ answer_on node_a 127.0.0.1 9000 device
 
 start_node node_b db sev-one-db --router --expose "$PORT"
 start_node node_a2 db sev-two-db --router --expose "$PORT"
-start_node node_a both1 sev-one-both --tun --dns=auto
+start_node node_a both1 sev-one-both --tun --dns=resolv-conf
 control_state() { # SERVICE
     run_on "$1" "$LATCHET" --json --state-dir "$STATE" status 2>/dev/null |
         python3 -c 'import json, sys; print(json.load(sys.stdin)["control"]["state"])' 2>/dev/null
@@ -355,7 +355,7 @@ check first-stream "$(moving /tmp/sev-stream1)"
 # --- The first server is away while the device restarts ---------------------------------
 restart_both() {
     both down >/dev/null 2>&1
-    lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --tun --dns=auto >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+    lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --tun --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
 }
 run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA run'; true" >/dev/null 2>&1
 restart_both

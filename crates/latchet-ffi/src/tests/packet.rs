@@ -1725,14 +1725,14 @@ fn one_interface_carries_several_networks() {
     const OK: i32 = crate::error::STATUS_OK;
     let none: *mut *mut c_char = std::ptr::null_mut();
     let rt = runtime().expect("ffi runtime");
-    let first = rt.block_on(PacketTestEnv::start_in(
-        "u7Ql2mYb9Xe4Tz1pRc3aBw",
-        "alpha.internal",
-    ));
-    let second = rt.block_on(PacketTestEnv::start_in(
-        "v8Rm3nZc1Yf5Ua2qSd4bCw",
-        "beta.internal",
-    ));
+    let root = std::env::temp_dir().join(format!("latchet-several-{}", std::process::id()));
+    let start = |id: &str, suffix: &str, name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.block_on(PacketTestEnv::start_at(id, suffix, Some(&dir)))
+    };
+    let first = start("u7Ql2mYb9Xe4Tz1pRc3aBw", "alpha.internal", "1");
+    let second = start("v8Rm3nZc1Yf5Ua2qSd4bCw", "beta.internal", "2");
     let register = |env: &PacketTestEnv| registry().insert(Entry::Node(Arc::clone(&env.node)));
     let handles = [register(&first), register(&second)];
     let [a, b] = handles.map(LatchetNode::from_raw);
@@ -1767,8 +1767,16 @@ fn one_interface_carries_several_networks() {
     let add = |node| unsafe { latchet_packet_add(packet, node, none) };
     // SAFETY: as above.
     let remove = |node| unsafe { latchet_packet_remove(packet, node, none) };
-    // SAFETY: as above, and a null router chooses none.
-    let exit = |node| unsafe { latchet_packet_choose_exit(packet, node, std::ptr::null(), none) };
+    let dir = |env: &PacketTestEnv| {
+        let dir = env.node.runtime_unstable().state_dir().unwrap();
+        std::ffi::CString::new(dir.to_str().unwrap()).unwrap()
+    };
+    let dirs = [dir(&first), dir(&second)];
+    let exit = |dir: Option<&std::ffi::CStr>| {
+        let dir = dir.map_or(std::ptr::null(), std::ffi::CStr::as_ptr);
+        // SAFETY: as above, and a null router chooses none.
+        unsafe { latchet_packet_choose_exit(packet, dir, std::ptr::null(), none) }
+    };
 
     let block = describe()["routes"].clone();
     assert_eq!(describe()["networks"], serde_json::json!([]));
@@ -1828,7 +1836,11 @@ fn one_interface_carries_several_networks() {
     wait("the first network serves both", &|| {
         dialed(&first, shared) == 1 && dialed(&first, public) == 1
     });
-    assert_eq!(exit(b), OK);
+    assert_eq!(exit(Some(&dirs[1])), OK);
+    // While it is on, the first network gives no route to a public address.
+    let refused = &describe()["networks"][0]["refused"];
+    assert_eq!(refused[0]["value"], "93.184.216.34/32");
+    assert_eq!(refused[0]["reason"], "exit");
     send(46003, public);
     wait("the chosen network is the exit", &|| {
         dialed(&second, public) == 1
@@ -1860,29 +1872,37 @@ fn one_interface_carries_several_networks() {
         config["networks"][0]["id"]
     );
 
-    // The exit is not handed to another network.
+    // The exit is not handed to another network, neither as a whole nor in
+    // parts: a route to a public address would be one. Off is something else.
+    let hold = |env: &PacketTestEnv, port: u16| {
+        let before = (dialed(env, public), dialed(env, shared));
+        send(port, public);
+        send(port + 1, shared);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((dialed(env, public), dialed(env, shared)), before);
+    };
     assert_eq!(remove(b), OK);
-    send(46005, public);
-    send(46006, shared);
-    wait("the rest still works", &|| dialed(&first, shared) == 2);
-    assert_eq!(dialed(&first, public), 1);
+    hold(&first, 46010);
+    assert_eq!(exit(None), OK);
+    let before = dialed(&first, public);
+    send(46012, public);
+    send(46013, shared);
+    wait("the rest works again", &|| dialed(&first, shared) == 2);
+    assert_eq!(dialed(&first, public), before);
 
     assert_eq!(remove(a), OK);
     assert_eq!(describe()["routes"], block);
 
-    // Nor when it was never chosen: the first network has it by default.
-    state.device().unwrap().networks.set_exit(None);
-    assert_eq!(add(a), OK);
+    // The directory of no network on the interface holds everything too, and
+    // so does a chosen network once it is gone.
     assert_eq!(add(b), OK);
-    assert_eq!(exit(a), OK);
+    assert_eq!(exit(Some(&dirs[0])), OK);
+    hold(&second, 46020);
+    assert_eq!(add(a), OK);
+    assert_eq!(exit(Some(&dirs[1])), OK);
+    send(46022, shared);
+    wait("the exit network has it", &|| dialed(&second, shared) == 2);
     assert_eq!(remove(a), OK);
-    let before = dialed(&second, public);
-    send(46007, public);
-    send(46008, shared);
-    wait("the second network took over", &|| {
-        dialed(&second, shared) == 2
-    });
-    assert_eq!(dialed(&second, public), before);
     assert_eq!(remove(b), OK);
     drop(state);
     assert_eq!(detach(packet), OK);
@@ -1892,4 +1912,149 @@ fn one_interface_carries_several_networks() {
     }
     rt.block_on(first.shutdown());
     rt.block_on(second.shutdown());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A network that is reserved keeps its names, routes and place while its node
+/// is not there, whichever node comes up first.
+#[test]
+fn a_reserved_network_keeps_its_place_without_a_node() {
+    unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) -> i32 {
+        0
+    }
+    const OK: i32 = crate::error::STATUS_OK;
+    const INVALID: i32 = crate::error::STATUS_INVALID_ARGUMENT;
+    let none: *mut *mut c_char = std::ptr::null_mut();
+    let rt = runtime().expect("ffi runtime");
+    let root = std::env::temp_dir().join(format!("latchet-reserve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs = ["1", "2"].map(|name| root.join(name));
+    let start = |id: &str, suffix: &str, dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        rt.block_on(PacketTestEnv::start_at(id, suffix, Some(dir)))
+    };
+    let first = start("u7Ql2mYb9Xe4Tz1pRc3aBw", "alpha.internal", &dirs[0]);
+    let second = start("v8Rm3nZc1Yf5Ua2qSd4bCw", "beta.internal", &dirs[1]);
+    let register = |env: &PacketTestEnv| registry().insert(Entry::Node(Arc::clone(&env.node)));
+    let handles = [register(&first), register(&second)];
+    let [a, b] = handles.map(LatchetNode::from_raw);
+
+    let open = || {
+        let mut packet = LatchetPacket::from_raw(0);
+        // SAFETY: every pointer is null where that is allowed or points at a local.
+        let opened = unsafe {
+            latchet_packet_open(
+                std::ptr::null(),
+                Some(discard),
+                none.cast(),
+                &mut packet,
+                none,
+            )
+        };
+        assert_eq!(opened, OK);
+        packet
+    };
+    let path = |dir: &Path| std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    // SAFETY: the path is a string that lives through the call.
+    let reserve =
+        |packet, dir: &Path| unsafe { latchet_packet_reserve(packet, path(dir).as_ptr(), none) };
+    // SAFETY: as above.
+    let release =
+        |packet, dir: &Path| unsafe { latchet_packet_release(packet, path(dir).as_ptr(), none) };
+    // SAFETY: a null out_error is allowed.
+    let add = |packet, node| unsafe { latchet_packet_add(packet, node, none) };
+    // SAFETY: as above.
+    let remove = |packet, node| unsafe { latchet_packet_remove(packet, node, none) };
+    let view = |packet: LatchetPacket| {
+        let state = registry().packet(packet.raw()).unwrap();
+        let device = Arc::clone(state.device().unwrap());
+        device.refresh(false)
+    };
+    let shared = Ipv4Addr::new(93, 184, 216, 34);
+    let owner = |packet, address: Ipv4Addr| view(packet).ownership().network_of_ipv4(address);
+    let named = |packet, name: &str| view(packet).ownership().network_of_name(name);
+
+    // Both networks were online together once, which saves what they have.
+    let packet = open();
+    assert_eq!(add(packet, a), OK);
+    assert_eq!(add(packet, b), OK);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dirs[0].join("claims.json").exists() {
+        assert!(Instant::now() < deadline, "the claims were not saved");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(detach(packet), OK);
+
+    // The first network is away at this start, and the second one comes up.
+    let packet = open();
+    assert_eq!(reserve(packet, &root), INVALID, "nothing was joined there");
+    assert_eq!(reserve(packet, &dirs[0]), OK);
+    assert_eq!(reserve(packet, &dirs[1]), OK);
+    assert_eq!(reserve(packet, &dirs[1]), OK, "it is reserved already");
+    assert_eq!(add(packet, b), OK);
+    let now = view(packet);
+    assert_eq!(now.networks().count(), 2);
+    assert_eq!(now.ownership().network_of_ipv4(shared), Some(0));
+    assert_eq!(named(packet, "db.alpha.internal"), Some(0));
+    let state = registry().packet(packet.raw()).unwrap();
+    let device = Arc::clone(state.device().unwrap());
+    assert!(!device.may_forward("db.alpha.internal"));
+    assert!(device.may_forward("example.org"));
+    let config = packet_config(device.names.block, &now, live_domains(&device), true).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["routes"][1], "93.184.216.34/32");
+    let app = device.names.block.self_addr();
+    let bytes = udp_packet(app, 47001, shared, 53, b"dns");
+    // SAFETY: the packet is readable for its length.
+    let status = unsafe { latchet_packet_input(packet, bytes.as_ptr(), bytes.len(), none) };
+    assert_eq!(status, OK);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(second.dials.lock().unwrap().is_empty(), "it went to beta");
+
+    // Its node takes the place, and gives it back when it is taken off.
+    let alpha = view(packet).first();
+    for _ in 0..2 {
+        assert_eq!(add(packet, a), OK);
+        assert_eq!(view(packet).first(), alpha);
+        assert_eq!(owner(packet, shared), Some(0));
+        assert_eq!(remove(packet, a), OK);
+        assert_eq!(view(packet).first(), alpha);
+        assert_eq!(owner(packet, shared), Some(0));
+    }
+
+    // A second identity in a network that is reserved is not let on.
+    let twin = root.join("twin");
+    let extra = start("u7Ql2mYb9Xe4Tz1pRc3aBw", "alpha.internal", &twin);
+    let twin_handle = register(&extra);
+    assert_eq!(add(packet, LatchetNode::from_raw(twin_handle)), INVALID);
+    assert_eq!(reserve(packet, &twin), INVALID);
+
+    // Leaving the network frees what it had, also without its directory.
+    std::fs::remove_dir_all(&dirs[0]).unwrap();
+    assert_eq!(release(packet, &dirs[0]), OK);
+    assert_eq!(release(packet, &dirs[0]), OK, "it is released already");
+    assert_eq!(view(packet).networks().count(), 1);
+    assert_eq!(owner(packet, shared), Some(0));
+    assert_ne!(view(packet).first(), alpha);
+
+    // A node taken off stays open, and nothing of the interface follows it.
+    let tasks = || rt.metrics().num_alive_tasks();
+    let before = tasks();
+    for _ in 0..300 {
+        assert_eq!(remove(packet, b), OK);
+        assert_eq!(add(packet, b), OK);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // Other tests run on the same runtime, so the count moves a little.
+    assert!(tasks() < before + 150, "{before} tasks became {}", tasks());
+
+    drop((state, device));
+    assert_eq!(detach(packet), OK);
+    for handle in handles.into_iter().chain([twin_handle]) {
+        drop(registry().take_node(handle));
+    }
+    for env in [first, second, extra] {
+        rt.block_on(env.shutdown());
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
