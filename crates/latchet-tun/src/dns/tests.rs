@@ -1,5 +1,6 @@
 use super::*;
 use crate::mapping::HOST_MAPPING_CIDR;
+use crate::ownership::Claims;
 
 const RESOLVER: Ipv4Addr = latchet_proto::naming::DNS_OVERLAY_ADDR;
 
@@ -963,4 +964,91 @@ fn the_block_fixture_answers_within_the_message_limit() {
         let reply = answer_with_block_fixture(&query(1, name, qtype), 0).expect("an answer");
         assert!(reply.len() <= MAX_MESSAGE);
     }
+}
+
+/// The answer to one A or AAAA question: its code and its address bytes.
+fn asked(responder: &Responder, name: &str, qtype: u16) -> (u8, Vec<u8>) {
+    let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    encode_name(&mut query, name).unwrap();
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&CLASS_IN.to_be_bytes());
+    let reply = responder.answer(&query, 0).unwrap();
+    let answer = if reply[7] == 0 {
+        Vec::new()
+    } else {
+        reply[query.len() + 12..].to_vec()
+    };
+    (reply[3] & 15, answer)
+}
+
+#[test]
+fn joining_one_network_changes_nothing() {
+    let (block, pinned, map) = block_fixture();
+    let alone = Records::from_block(&map, block, &pinned);
+    let claims = Claims::from_map(&map, "control.example.net", false);
+    let joined = Records::join(vec![alone.clone()], &Ownership::resolve(&[claims]));
+    assert_eq!(joined.domains(), alone.domains());
+    assert_eq!(joined.names, alone.names);
+    assert_eq!(joined.names_v6, alone.names_v6);
+    assert_eq!(joined.reverse, alone.reverse);
+    assert_eq!(joined.reverse_v6, alone.reverse_v6);
+    assert_eq!(joined.custom, alone.custom);
+    assert_eq!(joined.hosts, alone.hosts);
+    assert_eq!(joined.suffix(), alone.suffix());
+}
+
+#[test]
+fn two_networks_answer_their_own_names_from_one_block() {
+    let (block, _, first) = block_fixture();
+    let mut second = first.clone();
+    second.network.id = latchet_proto::identity::NetworkId::from_bytes([8; 16]);
+    second.network.suffix = String::from("beta-owl");
+    for peer in &mut second.peers {
+        peer.ip6 = latchet_proto::names::node_ip6(&second.network.id, &peer.key);
+    }
+    let mut pinned = PinnedNames::new(block, [3; 16]);
+    let full = |map: &Netmap| -> Vec<String> {
+        map.peers
+            .iter()
+            .map(|peer| format!("{}.{}", peer.name.as_str(), map.network.suffix))
+            .collect()
+    };
+    let (names_a, names_b) = (full(&first), full(&second));
+    pinned.sync(names_a.iter().chain(&names_b).map(String::as_str));
+    let ownership = Ownership::resolve(&[
+        Claims::from_map(&first, "control.example.net", true),
+        Claims::from_map(&second, "api.corp.internal", true),
+    ]);
+    let mut responder = Responder::for_block(block, 8, 60_000);
+    responder.set_records(Records::join(
+        vec![
+            Records::from_block(&first, block, &pinned),
+            Records::from_block(&second, block, &pinned),
+        ],
+        &ownership,
+    ));
+    for (map, names) in [(&first, &names_a), (&second, &names_b)] {
+        for (peer, name) in map.peers.iter().zip(names) {
+            let address = pinned.address_of(name).unwrap().octets().to_vec();
+            assert_eq!(asked(&responder, name, TYPE_A), (0, address), "{name}");
+            assert_eq!(
+                asked(&responder, name, TYPE_AAAA),
+                (0, peer.ip6.octets().to_vec()),
+                "{name}"
+            );
+        }
+        let missing = format!("missing.{}", map.network.suffix);
+        assert_eq!(asked(&responder, &missing, TYPE_A).0, RCODE_NXDOMAIN);
+    }
+    // Both claim the same route pattern; the host of the second network's
+    // control plane is under it and is left to the system.
+    assert_eq!(ownership.network_of_name("crm.corp.internal"), Some(0));
+    assert_eq!(asked(&responder, "crm.corp.internal", TYPE_A).0, 0);
+    assert_eq!(
+        asked(&responder, "api.corp.internal", TYPE_A).0,
+        RCODE_REFUSED
+    );
+    let domains = responder.records().domains();
+    assert_eq!(domains.search, std::slice::from_ref(&first.network.suffix));
+    assert!(domains.route.contains(&second.network.suffix));
 }

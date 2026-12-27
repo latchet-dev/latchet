@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use latchet_proto::ip::Ipv4Cidr;
+use latchet_proto::netmap::Netmap;
+use latchet_proto::routes::RouteTarget;
 
-use crate::mapping::{normalize, LOCAL_RESERVED_IPV6_PREFIX_BYTES};
+use crate::mapping::{ipv4_route_targets, normalize, LOCAL_RESERVED_IPV6_PREFIX_BYTES};
 
 /// What one network asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +37,42 @@ pub struct Claims {
     pub routes: Vec<Ipv4Cidr>,
     /// The first 48 bits of its IPv6 addresses.
     pub overlay_v6: Option<[u8; 6]>,
+}
+
+impl Claims {
+    /// What the current map of a network asks for.
+    pub fn from_map(map: &Netmap, control_host: &str, held_suffix: bool) -> Self {
+        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+        let hosts =
+            routes
+                .iter()
+                .flat_map(|route| &route.targets)
+                .filter_map(|target| match target {
+                    RouteTarget::Host(pattern) => Some(pattern.as_str().to_owned()),
+                    RouteTarget::Ip(_) | RouteTarget::Cidr(_) => None,
+                });
+        let mut names: Vec<String> = map
+            .names
+            .iter()
+            .flatten()
+            .map(|entry| entry.name.clone())
+            .chain(hosts)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Self {
+            control_host: control_host.to_owned(),
+            suffix: map.network.suffix.clone(),
+            held_suffix,
+            names,
+            routes: ipv4_route_targets(routes)
+                .into_iter()
+                .filter(|(_, prefix)| *prefix != 0)
+                .map(|(address, prefix)| Ipv4Cidr::new(address, prefix))
+                .collect(),
+            overlay_v6: Some(latchet_proto::names::network_prefix(&map.network.id)),
+        }
+    }
 }
 
 /// One thing a network asked for.
@@ -169,6 +207,7 @@ impl Ownership {
                 }
                 let owner = self
                     .suffix_owner(&name)
+                    .or_else(|| wildcard.then(|| self.suffix_below(&name)).flatten())
                     .filter(|owner| *owner != index)
                     .or_else(|| {
                         parents(&name)
@@ -249,6 +288,15 @@ impl Ownership {
             .copied()
     }
 
+    /// The owner of a suffix that a wildcard over `base` would reach into.
+    fn suffix_below(&self, base: &str) -> Option<usize> {
+        self.suffixes
+            .iter()
+            .filter(|(suffix, _)| parents(suffix).any(|parent| parent == base))
+            .map(|(_, owner)| *owner)
+            .min()
+    }
+
     fn is_control_host(&self, name: &str) -> bool {
         self.control_hosts.iter().flatten().any(|host| host == name)
     }
@@ -289,6 +337,30 @@ impl Ownership {
     /// Whether the managed names of a network work on this device.
     pub fn holds_suffix(&self, network: usize) -> bool {
         self.suffixes.values().any(|owner| *owner == network)
+    }
+
+    /// Whether a custom name or the host name of a route, as claimed, is in
+    /// force for a network.
+    pub fn has_name(&self, network: usize, claimed: &str) -> bool {
+        let Some((name, wildcard)) = name_claim(claimed) else {
+            return false;
+        };
+        let names = if wildcard {
+            &self.wildcard
+        } else {
+            &self.exact
+        };
+        names.get(&name) == Some(&network)
+    }
+
+    /// Whether the IPv6 range of a network is in force.
+    pub fn holds_ipv6(&self, network: usize) -> bool {
+        self.overlay_v6.values().any(|owner| *owner == network)
+    }
+
+    /// The control plane host names, which nothing here may answer for.
+    pub fn control_hosts(&self) -> impl Iterator<Item = &str> {
+        self.control_hosts.iter().flatten().map(String::as_str)
     }
 
     /// The claims that are not in force.
@@ -396,6 +468,15 @@ mod tests {
         let table = Ownership::resolve(&[earlier, later]);
         assert_eq!(table.network_of_name("db.beta-owl"), Some(1));
         assert_eq!(table.refused().len(), 3);
+    }
+
+    #[test]
+    fn a_wildcard_does_not_reach_into_the_suffix_of_another_network() {
+        let mut later = network("owl.example", &[], &[]);
+        later.held_suffix = true;
+        let table = Ownership::resolve(&[network("alpha-fox", &["*.example"], &[]), later]);
+        assert!(!table.has_name(0, "*.example"));
+        assert_eq!(table.network_of_name("db.owl.example"), Some(1));
     }
 
     #[test]
