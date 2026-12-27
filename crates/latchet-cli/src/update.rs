@@ -103,13 +103,10 @@ where
         .find(|scope| layout_binary(*scope).is_some_and(|binary| install::same_file(exe, &binary)))
 }
 
-fn upgrade_command_for<F>(packaged: bool, exe: &Path, layout_binary: F) -> Option<&'static str>
+fn upgrade_command_for<F>(exe: &Path, layout_binary: F) -> Option<&'static str>
 where
     F: Fn(InstallScope) -> Option<PathBuf>,
 {
-    if packaged {
-        return None;
-    }
     if let Some(pm) = detect_package_manager_for_exe(exe) {
         return Some(pm.upgrade_command());
     }
@@ -123,7 +120,7 @@ pub fn upgrade_command() -> Option<&'static str> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    upgrade_command_for(false, &exe, |scope| {
+    upgrade_command_for(&exe, |scope| {
         install::layout_for(scope).ok().map(|layout| layout.binary)
     })
 }
@@ -139,43 +136,6 @@ pub fn installed_scope() -> Option<InstallScope> {
     installed_scope_for(&exe, |scope| {
         install::layout_for(scope).ok().map(|layout| layout.binary)
     })
-}
-
-fn parse_requested_version(version: Option<String>) -> Result<Option<String>, ErrorObject> {
-    match version {
-        Some(version) => {
-            let version = version.trim_start_matches('v').to_owned();
-            if !is_release_version(&version) {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "The version is not a release number.",
-                )
-                .with_hint("Pass one such as 0.2.7, or leave --version out for the latest."));
-            }
-            Ok(Some(version))
-        }
-        None => Ok(None),
-    }
-}
-
-fn resolve_target_version<C, F>(
-    version: Option<String>,
-    check: C,
-    fetch_latest: F,
-) -> Result<Option<String>, ErrorObject>
-where
-    C: FnOnce() -> Result<(), ErrorObject>,
-    F: FnOnce() -> Result<String, ErrorObject>,
-{
-    let requested = parse_requested_version(version)?;
-    check()?;
-    match requested {
-        Some(version) => Ok((version != CURRENT).then_some(version)),
-        None => {
-            let latest = fetch_latest()?;
-            Ok(is_newer_release(&latest, CURRENT).then_some(latest))
-        }
-    }
 }
 
 /// Runs `latchet update`.
@@ -195,10 +155,8 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         .with_hint("Unset it to update from the Latchet download site."));
     }
     let scope = installed_scope().ok_or_else(|| {
-        if !sys_update::is_packaged() {
-            if let Some(pm) = detected_package_manager() {
-                return package_manager_update_error(pm);
-            }
+        if let Some(pm) = detected_package_manager() {
+            return package_manager_update_error(pm);
         }
         ErrorObject::new(
             ErrorCode::Unsupported,
@@ -209,19 +167,29 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             naming::docs_base()
         ))
     })?;
-    let target = resolve_target_version(
-        version,
-        || check_target(scope),
-        || {
+    let target = match version {
+        Some(version) => {
+            let version = version.trim_start_matches('v').to_owned();
+            if !is_release_version(&version) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The version is not a release number.",
+                )
+                .with_hint("Pass one such as 0.2.7, or leave --version out for the latest."));
+            }
+            (version != CURRENT).then_some(version)
+        }
+        None => {
             if !json && io::stderr().is_terminal() {
                 eprintln!("Checking for the latest release.");
             }
             let text = sys_update::fetch(&format!("{base}/VERSION"))
                 .map_err(|reason| download_error(base, &reason))?;
-            published_version(&text)
-                .ok_or_else(|| download_error(base, "the download site did not name a release"))
-        },
-    )?;
+            let latest = published_version(&text)
+                .ok_or_else(|| download_error(base, "the download site did not name a release"))?;
+            is_newer_release(&latest, CURRENT).then_some(latest)
+        }
+    };
     let Some(target) = target else {
         if json {
             println!(
@@ -233,6 +201,8 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         }
         return Ok(ExitCode::SUCCESS);
     };
+
+    check_target(scope)?;
 
     if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
         // As the installer does, ask for the password here. A script gets an
@@ -339,14 +309,7 @@ fn untrusted(message: String) -> ErrorObject {
 /// while the node is stopped.
 fn check_target(scope: InstallScope) -> Result<(), ErrorObject> {
     let layout = install::layout_for(scope)?;
-    check_target_state(
-        &layout.default_state_dir,
-        install::is_root_with_foreign_home(&layout),
-    )
-}
-
-fn check_target_state(state_dir: &Path, foreign_home: bool) -> Result<(), ErrorObject> {
-    if foreign_home {
+    if install::is_root_with_foreign_home(&layout) {
         return Err(ErrorObject::new(
             ErrorCode::PermissionDenied,
             "This Latchet belongs to a user account, so root cannot update it.",
@@ -354,7 +317,10 @@ fn check_target_state(state_dir: &Path, foreign_home: bool) -> Result<(), ErrorO
         .with_hint("Run latchet update without sudo."));
     }
     // A folder this account cannot read says nothing about the node.
-    if matches!(state_dir.join("state.json").try_exists(), Ok(false)) {
+    if matches!(
+        layout.default_state_dir.join("state.json").try_exists(),
+        Ok(false)
+    ) {
         return Err(ErrorObject::new(
             ErrorCode::NotRunning,
             "This machine is not signed in to a network, so there is no node to update.",
@@ -552,92 +518,11 @@ mod tests {
             Some(InstallScope::System)
         );
         assert_eq!(
-            upgrade_command_for(false, &link, |scope| (scope == InstallScope::System)
+            upgrade_command_for(&link, |scope| (scope == InstallScope::System)
                 .then(|| link.clone())),
             Some("brew upgrade latchet-dev/tap/latchet")
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn resolve_target_version_validates_version_before_check_and_checks_before_fetch() {
-        let mut checked = false;
-        let mut fetched = false;
-        let err = resolve_target_version(
-            Some("not-a-version".to_owned()),
-            || {
-                checked = true;
-                Ok(())
-            },
-            || {
-                fetched = true;
-                Ok("9.9.9".to_owned())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidArgument);
-        assert!(!checked);
-        assert!(!fetched);
-
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let state_dir = std::env::temp_dir().join(format!(
-            "latchet-update-precheck.{}.{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let err = resolve_target_version(
-            None,
-            || check_target_state(&state_dir, false),
-            || panic!("VERSION must not be fetched when check_target fails"),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::NotRunning);
-
-        std::fs::write(state_dir.join("state.json"), b"{}").unwrap();
-        let target = resolve_target_version(
-            None,
-            || check_target_state(&state_dir, false),
-            || Ok("99.0.0".to_owned()),
-        )
-        .unwrap();
-        assert_eq!(target.as_deref(), Some("99.0.0"));
-
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_target_state_treats_unreadable_state_dir_as_inconclusive() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let state_dir = std::env::temp_dir().join(format!(
-            "latchet-update-unreadable.{}.{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let foreign = check_target_state(&state_dir, true).unwrap_err();
-        assert_eq!(foreign.code, ErrorCode::PermissionDenied);
-
-        if install::current_uid() != Some(0) {
-            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let result = check_target_state(&state_dir, false);
-            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                result.is_ok(),
-                "unreadable state dir should be inconclusive"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]
@@ -664,16 +549,15 @@ mod tests {
         };
 
         assert_eq!(
-            upgrade_command_for(false, &system_bin, layout),
+            upgrade_command_for(&system_bin, layout),
             Some("latchet update")
         );
         assert_eq!(
-            upgrade_command_for(false, &user_bin, layout),
+            upgrade_command_for(&user_bin, layout),
             Some("latchet update")
         );
         assert_eq!(
             upgrade_command_for(
-                false,
                 Path::new("/opt/homebrew/Cellar/latchet/0.2.7/bin/latchet"),
                 layout,
             ),
@@ -681,23 +565,12 @@ mod tests {
         );
         assert_eq!(
             upgrade_command_for(
-                false,
                 Path::new(r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links\latchet.exe"),
                 layout,
             ),
             Some("winget upgrade Latchet.Latchet")
         );
-        assert_eq!(upgrade_command_for(false, &custom_bin, layout), None);
-        // Container/packaged images never show an upgrade command.
-        assert_eq!(upgrade_command_for(true, &system_bin, layout), None);
-        assert_eq!(
-            upgrade_command_for(
-                true,
-                Path::new("/opt/homebrew/Cellar/latchet/0.2.7/bin/latchet"),
-                layout,
-            ),
-            None
-        );
+        assert_eq!(upgrade_command_for(&custom_bin, layout), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }
