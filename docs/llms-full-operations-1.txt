@@ -1527,6 +1527,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
   directly.
 - A published port no longer leads to a target that this device itself reaches
   through Latchet. Publish the port on the node that has the service.
+- On macOS, while an exit node is on, nodes behind another interface or another
+  VPN are reached through a relay instead of directly.
+- `latchet doctor --report` no longer prints the report as well as writing the
+  file. Use `latchet doctor --report -` to print it.
 - The `packet-extension` build takes a network map of up to 1 MiB, about 2,000
   devices. A node with a larger one fails with `netmap_too_large`.
 
