@@ -23,6 +23,8 @@
 #   first-away         with the first server down, a restarted device uses the
 #                      second network, and nothing of the first moves to it or
 #                      leaves the device
+#   all-away           with both servers down, a restarted device lets nothing of
+#                      either network leave
 #   first-returns      the first network comes back on its own
 #   first-slow         a slow first server with many saved ports does not hold
 #                      up the second network
@@ -356,25 +358,10 @@ problems+="$(wait_for "one registered two registered " 5 states)"
 check logout-asks "$problems"
 check first-stream "$(moving /tmp/sev-stream1)"
 
-# --- The first server is away while the device restarts ---------------------------------
-restart_both() {
-    both down >/dev/null 2>&1
-    lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --tun --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
-}
-run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA run'; true" >/dev/null 2>&1
-restart_both
-problems="$(wait_for second 40 ask node_a "db.$SUFFIX2"
-    wait_for second 5 ask node_a 127.0.0.1 4 28003)"
-now="$(states)"
-case "$now" in
-    "one registered "*) problems+=" states: $now" ;;
-    "one "*" two registered ") ;;
-    *) problems+=" states: $now" ;;
-esac
-[ "$(ask node_a "$SHARED_IP")" != second ] || problems+=" the subnet moved"
-# Its names are not asked outside, where the next name server in the list is,
-# and its route stays, so what is sent to its subnet does not go out in the clear.
-outside="$(run_on node_a python3 - "db.$SUFFIX1" 2>&1 <<'PY' | tr -d '\r'
+# Whether each name is asked at the next name server in the list. The first two
+# answers are for a name that has to be seen, or the rest says nothing.
+asked_outside() { # NAME...
+    run_on node_a python3 - "$@" 2>&1 <<'PY' | tr -d '\r'
 import socket, sys
 # Every packet of the host, also those to a name server on this host.
 sniffer = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
@@ -401,9 +388,29 @@ def seen(name):
             return asked
         asked |= packet[16:20] in others and label in packet
 # The other name has to be seen, or the check says nothing.
-print(len(others) > 0, seen("outside.example"), seen(sys.argv[1]))
+print(len(others) > 0, seen("outside.example"), *map(seen, sys.argv[1:]))
 PY
-)"
+}
+
+# --- The first server is away while the device restarts ---------------------------------
+restart_both() {
+    both down >/dev/null 2>&1
+    lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --tun --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+}
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA run'; true" >/dev/null 2>&1
+restart_both
+problems="$(wait_for second 40 ask node_a "db.$SUFFIX2"
+    wait_for second 5 ask node_a 127.0.0.1 4 28003)"
+now="$(states)"
+case "$now" in
+    "one registered "*) problems+=" states: $now" ;;
+    "one "*" two registered ") ;;
+    *) problems+=" states: $now" ;;
+esac
+[ "$(ask node_a "$SHARED_IP")" != second ] || problems+=" the subnet moved"
+# Its names are not asked outside, and its route stays, so what is sent to its
+# subnet does not go out in the clear.
+outside="$(asked_outside "db.$SUFFIX1")"
 [ "$outside" = "True True False" ] || problems+=" names asked outside: $outside"
 way="$(run_on node_a ip route get "$SHARED_IP" 2>&1 | head -1)"
 case "$way" in *" dev latchet"*) ;; *) problems+=" way to its subnet: $way" ;; esac
@@ -413,6 +420,17 @@ answer="$(both ping "db.$SUFFIX1" 2>&1)"
 printf '%s' "$answer" | grep -q "$SUFFIX1 is not connected" || problems+=" ping: $answer"
 check first-away "$problems"
 
+# The second server goes too. Nothing answers at the next start, and the names
+# and the subnet still belong to the networks.
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA2 run'; true" >/dev/null 2>&1
+restart_both
+held() { run_on node_a ip route get "$SHARED_IP" 2>/dev/null | grep -o 'dev latchet'; }
+problems="$(wait_for "dev latchet" 40 held)"
+outside="$(asked_outside "db.$SUFFIX1" "db.$SUFFIX2" db)"
+[ "$outside" = "True True False False False" ] || problems+=" names asked outside: $outside"
+check all-away "$problems"
+
+start_server2 || fail_step second-server "it did not start again"
 lab_control_run || fail_step first-server "it did not start again"
 problems="$(wait_for "one registered two registered " 60 states
     wait_for first 30 ask node_a "db.$SUFFIX1"
