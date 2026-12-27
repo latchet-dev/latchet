@@ -1503,7 +1503,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
   traffic goes through a relay.
 - Packet mode: IPv6 between nodes, and a choice of exit node.
-- Kubernetes operator: every proxy it starts joins with a key of its own.
+- Kubernetes operator: with a hosted network, every proxy it starts joins with a
+  key of its own.
 
 ### Fixed
 
