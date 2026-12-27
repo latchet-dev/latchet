@@ -692,10 +692,11 @@ impl Records {
             }
         }
         let mut hosts = Vec::new();
+        let mut seen = HashSet::new();
         for route in routes {
             for target in &route.targets {
                 if let RouteTarget::Host(pattern) = target {
-                    if !hosts.contains(pattern) {
+                    if seen.insert(pattern) {
                         hosts.push(pattern.clone());
                     }
                 }

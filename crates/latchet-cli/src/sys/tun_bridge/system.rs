@@ -46,7 +46,7 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync};
+use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync, Pace};
 use latchet_tun::networks::{Networks, View};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
@@ -299,7 +299,7 @@ pub async fn start_system(
         crate::sys::resolver::note_settings(state_dir);
     }
     let guard = TunGuard::preflight(
-        &networks.view(),
+        &networks.current(),
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
@@ -415,11 +415,13 @@ pub async fn start_system(
     }
     let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
+    names.adopt(&view);
     let initial = if view.is_ready() {
         let (records, set) = tun_names::apply(&names, &view);
-        lock_responder(&responder).set_records(records);
+        names.switch(&networks, &view, &responder, records);
         set
     } else {
+        networks.put_in_force(&view);
         Default::default()
     };
     let dns_connection = lock_files(&files).resolver_kind();
@@ -515,7 +517,7 @@ pub async fn start_system(
     // The route targets are routed before the bridge counts as started.
     let now = networks.refresh();
     if now.is_ready() {
-        apply_names(&now, &responder, &names, &name_sync);
+        apply_names(&networks, &now, &responder, &names, &name_sync);
         route_state.apply_view(&now);
     }
     guard.keep_block();
@@ -578,6 +580,7 @@ async fn run(
     let mut lost6 = resources.guard.lost6();
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
+    let mut pace = Pace::default();
     let mut buffer = vec![0u8; engine.mtu() + 4];
     let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
@@ -612,13 +615,15 @@ async fn run(
                     break;
                 }
             },
-            changed = applied.changed() => {
+            changed = pace.changed(&mut applied) => {
                 if changed.is_err() {
                     break;
                 }
-                let view = networks.refresh();
-                apply_names(&view, &responder, &resources.names, &resources.name_sync);
-                pending.view = Some(view);
+                pending.view = Some(pace.update(|| {
+                    let view = networks.refresh();
+                    apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
+                    view
+                }));
                 route_work = route_work.maybe_start(&mut pending, || networks.view());
                 pump(&mut engine, &mut writer).await;
             }
@@ -674,23 +679,27 @@ fn withdraw_ipv6_names(
     lock_files(&resources.files).withdraw_ipv6(reason);
     let view = networks.view();
     pending.withdraw_v6 = true;
-    apply_names(&view, responder, &resources.names, &resources.name_sync);
+    apply_names(
+        networks,
+        &view,
+        responder,
+        &resources.names,
+        &resources.name_sync,
+    );
     pending.view = Some(view);
 }
 
-/// Updates the pinned table, DNS answerer and name files from the network maps.
+/// Updates the pinned table, DNS answerer and name files from the network maps
+/// and puts the maps in force.
 fn apply_names(
-    view: &View,
+    networks: &Networks,
+    view: &Arc<View>,
     responder: &Arc<Mutex<Responder>>,
     names: &LocalNames,
     name_sync: &NameSync,
 ) {
     let (records, set) = tun_names::apply(names, view);
-    {
-        let mut responder = lock_responder(responder);
-        names.forget_moved(view, responder.mapping());
-        responder.set_records(records);
-    }
+    names.switch(networks, view, responder, records);
     name_sync.update(set);
 }
 
@@ -749,11 +758,12 @@ pub(super) fn node_at(
     address: IpAddr,
     mapped: Option<&str>,
 ) -> Option<Node> {
+    let view = networks.view();
     let pinned = match (mapped, names, address) {
         (None, Some(names), IpAddr::V4(address)) => names.name_of(address),
         _ => None,
     };
-    networks.node_behind(address, mapped.or(pinned.as_deref()))
+    view.node(view.behind(address, mapped.or(pinned.as_deref()))?)
 }
 
 /// What a destination address stands for in the local block.

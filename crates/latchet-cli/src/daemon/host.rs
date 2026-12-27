@@ -636,7 +636,7 @@ impl Host {
         let machine = &self.inner.machine;
         // Never handed to the exit node of another network: the user did not
         // pick that one.
-        if self.inner.networks.view().exit_network() == Some(place.id) && machine.exit.wanted() {
+        if self.inner.networks.current().exit_network() == Some(place.id) && machine.exit.wanted() {
             machine.switch_exit_off().await;
             self.follow_exit();
         }
@@ -1281,7 +1281,7 @@ impl Host {
         let through = self
             .inner
             .networks
-            .view()
+            .current()
             .exit_network()
             .and_then(|id| self.unit_of(id));
         self.inner.machine.exit_node_view(through.as_ref()).await

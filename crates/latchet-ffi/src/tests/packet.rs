@@ -198,7 +198,7 @@ fn publishing_a_new_zone_also_changes_the_live_answerer() {
     let networks = Networks::new(Vec::new(), None);
     let device = Device::new(networks, responder, names_for(block, &[]));
     let read = |map: &Netmap| {
-        let view = View::of(map);
+        let view = Arc::new(View::of(map));
         device.publish(&view);
         packet_config(block, &view, live_domains(&device), false).unwrap()
     };

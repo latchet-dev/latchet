@@ -162,3 +162,19 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
         assert!(responder.owns(name), "{name}");
     }
 }
+
+/// Whoever looks at the networks without the device must not change what the
+/// device goes by: its tables still have the addresses of the old owner.
+#[tokio::test]
+async fn a_new_decision_is_in_force_only_when_it_is_put_there() {
+    let network = fixture(1, "alpha-fox", None);
+    let id = network.member.id;
+    let networks = Networks::new(vec![network.member], None);
+    assert_eq!(networks.view().first(), Some(id));
+    networks.remove(id);
+    assert_eq!(networks.current().first(), None);
+    let next = networks.refresh();
+    assert_eq!(networks.view().first(), Some(id));
+    networks.put_in_force(&next);
+    assert_eq!(networks.view().first(), None);
+}

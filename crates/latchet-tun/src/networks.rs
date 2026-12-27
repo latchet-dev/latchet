@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::names::Pace;
 use crate::ownership::Claims;
 use crate::Ownership;
 use latchet_core::node::{Node, NodeEvent};
@@ -82,7 +83,10 @@ struct Current {
     exit: Option<NetworkId>,
     /// Whether that exit node is in use.
     exit_on: bool,
+    /// What the device goes by.
     view: Arc<View>,
+    /// What was decided last, in force or not yet.
+    latest: Arc<View>,
 }
 
 impl Current {
@@ -93,7 +97,7 @@ impl Current {
             .iter()
             .map(|member| {
                 let map = member.node.as_ref().and_then(Node::netmap);
-                let before = self.view.held_suffix(member.id).or_else(|| {
+                let before = self.latest.held_suffix(member.id).or_else(|| {
                     let saved = member.saved.as_deref()?;
                     saved.held_suffix.then_some(saved.suffix.as_str())
                 });
@@ -127,7 +131,8 @@ impl Networks {
         for member in members {
             networks.add(member);
         }
-        networks.refresh();
+        let first = networks.refresh();
+        networks.put_in_force(&first);
         let networks = Arc::new(networks);
         tokio::spawn(keep_claims(Arc::downgrade(&networks), networks.applied()));
         networks
@@ -226,23 +231,36 @@ impl Networks {
     }
 
     /// Reads the current maps and decides again who owns what.
+    ///
+    /// The result is not in force yet: the addresses of names that changed
+    /// hands have to be taken back first, or a new connection to one would go
+    /// to the new owner. [LocalNames::switch](crate::names::LocalNames::switch)
+    /// does both.
     pub fn refresh(&self) -> Arc<View> {
         let mut current = self.write();
         self.seen.store(*self.changes.borrow(), Ordering::Release);
         let next = Arc::new(current.decide());
-        current.view = Arc::clone(&next);
+        current.latest = Arc::clone(&next);
         next
     }
-    /// What the last [refresh](Self::refresh) found.
+
+    /// Has the device go by `view` from now on.
+    pub fn put_in_force(&self, view: &Arc<View>) {
+        self.write().view = Arc::clone(view);
+    }
+
+    /// What is in force. To find the network behind a local address, take the
+    /// view first and look the address up in the tables afterwards: they are
+    /// changed before the view.
     pub fn view(&self) -> Arc<View> {
         Arc::clone(&self.read().view)
     }
 
-    /// The view of the maps in force now, for a caller that follows no
-    /// changes itself.
+    /// The view of the maps the nodes have now, in force or not, for a caller
+    /// that uses no local address and follows no changes itself.
     pub fn current(&self) -> Arc<View> {
         if self.seen.load(Ordering::Acquire) == *self.changes.borrow() {
-            self.view()
+            Arc::clone(&self.read().latest)
         } else {
             self.refresh()
         }
@@ -267,13 +285,8 @@ impl Networks {
 
     /// The node that serves an address outside the local block.
     pub fn node_of_address(&self, address: IpAddr) -> Option<Node> {
-        self.node_behind(address, None)
-    }
-
-    /// The node of [View::behind].
-    pub fn node_behind(&self, address: IpAddr, name: Option<&str>) -> Option<Node> {
         let view = self.view();
-        view.node(view.behind(address, name)?)
+        view.node(view.behind(address, None)?)
     }
 
     /// Saves what each network has while the device is in several, so that no
@@ -326,13 +339,18 @@ impl Networks {
 
 /// Saves the claims after every change, one change at a time.
 async fn keep_claims(networks: Weak<Networks>, mut applied: watch::Receiver<u64>) {
+    let mut pace = Pace::default();
     loop {
         applied.mark_unchanged();
         let Some(networks) = networks.upgrade() else {
             return;
         };
-        let _ = tokio::task::spawn_blocking(move || networks.save_claims()).await;
-        if applied.changed().await.is_err() {
+        let saving = tokio::task::spawn_blocking(move || {
+            pace.update(|| networks.save_claims());
+            pace
+        });
+        pace = saving.await.unwrap_or_default();
+        if pace.changed(&mut applied).await.is_err() {
             return;
         }
     }

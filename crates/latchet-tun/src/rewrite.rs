@@ -1004,6 +1004,9 @@ impl RewriteTerminator {
             return;
         };
         let reset = header.tcp_reset(tcp, 0);
+        // The host picks the node here and not in the task: by then the name
+        // behind the address can belong to another network.
+        let dial = host.dial_tcp(target, port);
         runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
@@ -1027,7 +1030,7 @@ impl RewriteTerminator {
             let dialed = tokio::select! {
                 dialed = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    host.dial_tcp(target, port),
+                    dial,
                 ) => dialed,
                 _ = abort_rx.recv() => return,
             };
@@ -1211,9 +1214,11 @@ impl RewriteTerminator {
         let host = Arc::clone(&self.host);
         let port = dst.port();
         let (to_network, mut from_app) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
+        // Picks the node now, as for TCP.
+        let open = host.open_udp(target, port);
         runtime.spawn(async move {
             let association = tokio::select! {
-                opened = host.open_udp(target, port) => opened,
+                opened = open => opened,
                 _ = abort_rx.recv() => return,
             };
             let mut association = match association {
