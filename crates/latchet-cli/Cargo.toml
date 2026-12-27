@@ -52,6 +52,7 @@ latchet-tun = { version = "0.2.7", path = "../latchet-tun" }
 
 # The Unix TUN device. Windows uses Wintun through its own small binding.
 [target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 tokio-tun = { workspace = true }
 
 # The Wintun binding loads wintun.dll and waits on its events, and reads the
