@@ -854,11 +854,13 @@ impl Host {
     /// The network an id or a suffix names. A suffix that another network has
     /// on this device names that one.
     fn find(&self, text: &str) -> Result<NetworkId, ErrorObject> {
-        let wanted = text.trim().trim_matches('.').to_ascii_lowercase();
         let places = self.places();
-        if let Some(place) = places.iter().find(|place| place.id.to_string() == wanted) {
+        // An id is exact to the letter case, a suffix is not.
+        let by_id = NetworkId::parse(text.trim()).ok();
+        if let Some(place) = places.iter().find(|place| by_id == Some(place.id)) {
             return Ok(place.id);
         }
+        let wanted = text.trim().trim_matches('.').to_ascii_lowercase();
         let mut named = places.iter().filter(|place| {
             self.suffix(place)
                 .is_some_and(|suffix| suffix.eq_ignore_ascii_case(&wanted))
