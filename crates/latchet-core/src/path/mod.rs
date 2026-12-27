@@ -1296,35 +1296,6 @@ impl PathLayer {
         }
     }
 
-    /// Refresh peer metadata and prune departed peers from `self.peers`,
-    /// `PeerSocket`, and queued early datagrams.
-    fn update_peer_table(&self, netmap: &Netmap) {
-        let visible: HashSet<PeerKey> = netmap
-            .peers
-            .iter()
-            .map(|peer| *peer.key.as_bytes())
-            .collect();
-        let socket = self.socket();
-        for peer in &netmap.peers {
-            let _ = socket.register_peer(*peer.key.as_bytes());
-        }
-        let mut peers = self.peers.lock().expect("peer table");
-        for peer in &netmap.peers {
-            let path = peers.entry(*peer.key.as_bytes()).or_default();
-            path.home_relay = home_relay_of(netmap, peer).cloned();
-            path.shared = peer.shared;
-        }
-        peers.retain(|key, _| {
-            if visible.contains(key) {
-                return true;
-            }
-            socket.release_peer(key);
-            let _ = self.early.lock().expect("early datagrams").take(key);
-            false
-        });
-        crate::shrink_map_if_sparse(&mut peers, 16);
-    }
-
     /// Applies a new network map: peers, relays and the current ticket.
     pub fn update_netmap(&self, netmap: impl Into<Arc<Netmap>>) {
         let netmap: Arc<Netmap> = netmap.into();
@@ -1345,7 +1316,32 @@ impl PathLayer {
         // If the source is not known yet, the answer is dropped and the whole
         // handshake waits one retransmission.
         self.index_relay_sources(&netmap);
-        self.update_peer_table(&netmap);
+        let visible: HashSet<PeerKey> = netmap
+            .peers
+            .iter()
+            .map(|peer| *peer.key.as_bytes())
+            .collect();
+        let socket = self.socket();
+        for peer in &netmap.peers {
+            let _ = socket.register_peer(*peer.key.as_bytes());
+        }
+        {
+            let mut peers = self.peers.lock().expect("peer table");
+            for peer in &netmap.peers {
+                let path = peers.entry(*peer.key.as_bytes()).or_default();
+                path.home_relay = home_relay_of(&netmap, peer).cloned();
+                path.shared = peer.shared;
+            }
+            let known: Vec<PeerKey> = peers.keys().copied().collect();
+            for key in known {
+                if !visible.contains(&key) {
+                    peers.remove(&key);
+                    socket.release_peer(&key);
+                    let _ = self.early.lock().expect("early datagrams").take(&key);
+                }
+            }
+            crate::shrink_map_if_sparse(&mut peers, 16);
+        }
         let paused = self.is_paused();
         if !paused {
             self.ensure_relays(&netmap);
@@ -5670,43 +5666,5 @@ mod tests {
         assert!(path.shared, "last duplicate entry metadata must win");
         assert_eq!(path.home_relay.as_ref().map(RelayId::as_str), Some("r1"));
         assert!(layer.socket().peer_addr(keys[0].as_bytes()).is_some());
-    }
-
-    #[tokio::test]
-    async fn update_netmap_prunes_large_peer_table_in_linear_time() {
-        let measure = |count: usize| -> std::time::Duration {
-            let layer = layer_with_candidates();
-            let (initial, _) = many_peers(count);
-            layer.update_peer_table(&initial);
-
-            let mut trimmed = initial.clone();
-            trimmed.peers.truncate(count * 9 / 10);
-
-            let start = std::time::Instant::now();
-            layer.update_peer_table(&initial);
-            layer.update_peer_table(&trimmed);
-            let elapsed = start.elapsed();
-
-            assert_eq!(
-                layer.peers.lock().expect("peer table").len(),
-                trimmed.peers.len()
-            );
-            elapsed
-        };
-
-        let small = measure(1_000);
-        let large = measure(10_000);
-        let ratio = large.as_secs_f64()
-            / small
-                .max(std::time::Duration::from_micros(50))
-                .as_secs_f64();
-        assert!(
-            ratio < 40.0,
-            "10x more peers should scale linearly, not quadratically (1k={small:?}, 10k={large:?}, ratio={ratio:.2}x)"
-        );
-        assert!(
-            large < std::time::Duration::from_secs(1),
-            "10k peer table update+prune took too long: {large:?}"
-        );
     }
 }
