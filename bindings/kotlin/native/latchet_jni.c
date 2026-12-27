@@ -640,6 +640,48 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_setPowerMode(JNIEnv *env, jclass 
     }
 }
 
+JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_mintChildKey(JNIEnv *env, jclass cls, jlong node,
+                                                                  jbyteArray tags_json, jint ttl_secs,
+                                                                  jint max_uses, jint timeout_ms) {
+    (void)cls;
+    char *tags = take_cstr(env, tags_json);
+    if (tags == NULL) {
+        throw_memory(env);
+        return NULL;
+    }
+    char *json = NULL;
+    char *error = NULL;
+    int32_t status = latchet_mint_child_key((latchet_node)node, tags, (uint32_t)ttl_secs, (uint32_t)max_uses,
+                                            timeout_ms, &json, &error);
+    free(tags);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+        return NULL;
+    }
+    jbyteArray result = make_bytes(env, json);
+    if (json != NULL) {
+        memset(json, 0, strlen(json));
+    }
+    drop(json);
+    return result;
+}
+
+JNIEXPORT void JNICALL Java_dev_latchet_Native_revokeChildKey(JNIEnv *env, jclass cls, jlong node,
+                                                              jbyteArray key_id_bytes, jint timeout_ms) {
+    (void)cls;
+    char *key_id = take_cstr(env, key_id_bytes);
+    if (key_id == NULL) {
+        throw_memory(env);
+        return;
+    }
+    char *error = NULL;
+    int32_t status = latchet_revoke_child_key((latchet_node)node, key_id, timeout_ms, &error);
+    free(key_id);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
 JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_mintJoinToken(JNIEnv *env, jclass cls, jlong node,
                                                                    jbyteArray tags_json, jint ttl_secs,
                                                                    jint max_uses, jint timeout_ms) {

@@ -915,9 +915,62 @@ impl RouteInfo {
     }
 }
 
+/// A delegated child join key minted by a parent node.
+///
+/// The `token` is a credential: hand it to the child through an environment
+/// variable or a secret store, never through a log or a commit. `Debug`
+/// redacts `token` so it is not printed accidentally.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChildKey {
+    /// The complete join key for the child node.
+    pub token: String,
+    /// Parent-scoped identifier for this child key (for example `"k42"`), for
+    /// passing to [`crate::Node::revoke_child_key`]. `None` when connected to
+    /// an older control server that omits it.
+    pub key_id: Option<String>,
+    /// UNIX timestamp in seconds when the child node expires, or `None` when
+    /// it does not expire.
+    pub expires_at: Option<u64>,
+}
+
+impl ChildKey {
+    pub(crate) fn from_core(result: proto_control::MintChildKeyResult) -> Self {
+        Self {
+            token: result.token,
+            key_id: result.key_id,
+            expires_at: result.expires_at,
+        }
+    }
+}
+
+impl fmt::Debug for ChildKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildKey")
+            .field("token", &"<redacted>")
+            .field("key_id", &self.key_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_key_debug_redacts_token() {
+        let key = ChildKey::from_core(proto_control::MintChildKeyResult {
+            token: String::from("latchet1.super-secret-token"),
+            expires_at: Some(1_700_000_000),
+            key_id: Some(String::from("k42")),
+        });
+        let rendered = format!("{key:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("k42"), "{rendered}");
+        assert!(rendered.contains("1700000000"), "{rendered}");
+    }
 
     #[test]
     fn library_errors_do_not_send_the_caller_to_the_command_line_tool() {

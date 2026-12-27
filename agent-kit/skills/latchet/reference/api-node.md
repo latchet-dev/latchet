@@ -136,6 +136,12 @@ route covers fails locally with `policy_denied`; a node whose router role is off
 ## Delegation
 
 ```js
+const key = await node.mintChildKey(['agent'], 300, 1)
+if (key.keyId !== null) {
+  await node.revokeChildKey(key.keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 const token = await node.mintJoinToken(['agent'], 300, 1)
 ```
 
@@ -144,7 +150,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in seconds and
 may not exceed the scope, and the number of live children is bounded. The child is
 ephemeral, cannot delegate further and disappears with this node. The token is a
 credential: pass it in the child's environment or a secret store, never on a
-command line, in a log or in a commit.
+command line, in a log or in a commit. `String(key)` and `util.inspect(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 

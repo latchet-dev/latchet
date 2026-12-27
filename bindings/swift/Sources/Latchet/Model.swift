@@ -359,3 +359,50 @@ public struct LoopbackProxy: Sendable, CustomStringConvertible {
     // The URLs are credentials: keep them out of logs.
     public var description: String { "LoopbackProxy(\(host):\(port))" }
 }
+
+/// A delegated child join key minted by a parent node.
+///
+/// `token` is a credential: pass it to the child through an environment
+/// variable or a secret store, never through a log. `description` and
+/// `debugDescription` redact `token`.
+public struct ChildKey: Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    /// The complete join key for the child node.
+    public let token: String
+    /// Parent-scoped identifier for this child key (for example `"k42"`), or `nil` if omitted by an older server.
+    public let keyId: String?
+    /// UNIX timestamp in seconds when the child node expires, or `nil` when it does not expire.
+    public let expiresAt: UInt64?
+
+    public init(token: String, keyId: String? = nil, expiresAt: UInt64? = nil) {
+        self.token = token
+        self.keyId = keyId
+        self.expiresAt = expiresAt
+    }
+
+    init(json: String) throws {
+        guard let object = Json.object(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The minted child key was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        self.token = object.text("token")
+        self.keyId = object["key_id"] as? String
+        if let raw = object["expires_at"], !(raw is Bool), let number = raw as? NSNumber {
+            let value = number.int64Value
+            self.expiresAt = value >= 0 ? UInt64(value) : nil
+        } else {
+            self.expiresAt = nil
+        }
+    }
+
+    public var description: String {
+        let id = keyId.map { "\"\($0)\"" } ?? "nil"
+        let exp = expiresAt.map(String.init) ?? "nil"
+        return "ChildKey(token: <redacted>, keyId: \(id), expiresAt: \(exp))"
+    }
+
+    public var debugDescription: String { description }
+}
