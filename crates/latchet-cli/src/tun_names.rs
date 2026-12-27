@@ -7,6 +7,7 @@
 //! file and process work; it runs in its own task and only when what it would
 //! write changed: the pinned names, the routed domains or the block.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +21,7 @@ use tracing::{debug, warn};
 
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
-pub use latchet_tun::names::{peer_names, LocalNames};
+pub use latchet_tun::names::{peer_names, LocalNames, Pace};
 use latchet_tun::networks::View;
 use latchet_tun::{LocalBlock, PinnedNames};
 
@@ -206,6 +207,7 @@ fn network_names(
             }
         }
     }
+    let peers: HashMap<_, _> = map.peers.iter().map(|peer| (peer.key, peer)).collect();
     for entry in map.names.iter().flatten() {
         if entry.name.starts_with("*.") || !view.ownership().has_name(index, &entry.name) {
             continue;
@@ -218,7 +220,7 @@ fn network_names(
                 if key == map.self_node.key {
                     return Some((true, block.self_addr(), Some(map.self_node.ip6)));
                 }
-                let peer = map.peers.iter().find(|peer| peer.key == key)?;
+                let peer = peers.get(&key)?;
                 // Under a suffix this network does not hold, the name is that
                 // of another network's node.
                 let own = view.ownership().holds_suffix(index);

@@ -343,7 +343,8 @@ impl Ownership {
         (range.1 >= first).then_some(range.2)
     }
 
-    fn suffix_owner(&self, name: &str) -> Option<usize> {
+    /// The network that has the suffix of a full name in lower case.
+    pub(crate) fn suffix_owner(&self, name: &str) -> Option<usize> {
         std::iter::once(name)
             .chain(parents(name))
             .find_map(|part| self.suffixes.get(part))

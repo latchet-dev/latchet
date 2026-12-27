@@ -120,7 +120,7 @@ use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
 use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
-use latchet_tun::names::LocalNames;
+use latchet_tun::names::{LocalNames, Pace};
 use latchet_tun::networks::{Member, Networks, View};
 use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
@@ -741,11 +741,10 @@ impl Device {
     }
 
     /// Has the answerer give the names of these maps from now on.
-    fn publish(&self, view: &View) {
-        let (records, ()) = self.names.table.apply(view, |_, _, _| ());
-        let mut responder = lock_responder(&self.responder);
-        self.names.table.forget_moved(view, responder.mapping());
-        responder.set_records(records);
+    fn publish(&self, view: &Arc<View>) {
+        let table = &self.names.table;
+        let (records, ()) = table.apply(view, |_, _, _| ());
+        table.switch(&self.networks, view, &self.responder, records);
     }
 
     /// Whether the names of the current maps are in force and none of them
@@ -2005,6 +2004,7 @@ struct Way {
 
 /// Finds the network behind a destination address.
 fn way_to(state: &Weak<PacketState>, device: &Device, address: IpAddr) -> Option<Way> {
+    let view = device.networks.view();
     let name = match address {
         IpAddr::V4(address) => {
             match device
@@ -2018,7 +2018,6 @@ fn way_to(state: &Weak<PacketState>, device: &Device, address: IpAddr) -> Option
         }
         IpAddr::V6(_) => None,
     };
-    let view = device.networks.view();
     let place = view.behind(address, name.as_deref())?;
     let network = view.networks().nth(place)?;
     let state = state.upgrade()?;
@@ -2438,10 +2437,11 @@ async fn serve_ping(
 /// Keeps the answerer's names current as network maps arrive.
 async fn watch_netmaps(device: Arc<Device>) {
     let mut applied = device.networks.applied();
+    let mut pace = Pace::default();
     loop {
         applied.mark_unchanged();
-        device.refresh(false);
-        if applied.changed().await.is_err() {
+        pace.update(|| device.refresh(false));
+        if pace.changed(&mut applied).await.is_err() {
             return;
         }
     }

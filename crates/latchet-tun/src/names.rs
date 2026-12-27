@@ -1,15 +1,19 @@
 //! The names of every network on this device and the local address of each.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use latchet_core::state::{LocalNamesWriter, StateLocation};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::netmap::Netmap;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
-use crate::networks::View;
-use crate::{LocalBlock, MappingTable, Ownership, PinnedNames, Records};
+use crate::networks::{Networks, View};
+use crate::{lock_responder, LocalBlock, MappingTable, Ownership, PinnedNames, Records, Responder};
 
 /// The full names of the peers of a map, as keys of the pinned table.
 ///
@@ -85,7 +89,7 @@ pub struct LocalNames {
     writer: Option<LocalNamesWriter>,
     /// Who owned the names at the last [forget_moved](Self::forget_moved).
     owners: Mutex<Owners>,
-    /// The networks at the last [apply](Self::apply).
+    /// The networks at the last [adopt](Self::adopt).
     networks: Mutex<Vec<NetworkId>>,
 }
 
@@ -134,8 +138,34 @@ impl LocalNames {
         self.pinned()
     }
 
+    /// Learns which network the names of the table belong to and gives up those
+    /// of a network the device left.
+    ///
+    /// A bridge calls it before it has a map: a saved table does not say whose
+    /// its names are, and later another network can have their suffix.
+    pub fn adopt(&self, view: &View) {
+        self.adopt_in(&mut self.pinned(), view);
+    }
+
+    fn adopt_in(&self, pinned: &mut PinnedNames, view: &View) {
+        let now: Vec<NetworkId> = view.networks().collect();
+        pinned.adopt(|name| now.get(view.ownership().suffix_owner(name)?).copied());
+        let mut before = self
+            .networks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The names of a network nothing is known about yet may be among the
+        // unknown ones, and it gets their addresses back when it returns.
+        let known = view.maps().count() + view.away().count() == now.len();
+        for left in before.iter().filter(|id| !now.contains(id)) {
+            pinned.retire_network(*left, known);
+        }
+        *before = now;
+    }
+
     /// Takes the names of every network: pins new peer names, keeps the old
-    /// ones and returns the answerer records. `read` sees the table, whether
+    /// ones, also those of a network that is away, and returns the answerer
+    /// records. `read` sees the table, whether
     /// names get IPv6 addresses, and the records before another change.
     pub fn apply<T>(
         &self,
@@ -143,29 +173,29 @@ impl LocalNames {
         read: impl FnOnce(&PinnedNames, bool, &Records) -> T,
     ) -> (Records, T) {
         let mut pinned = self.pinned();
-        {
-            let now: Vec<NetworkId> = view.networks().collect();
-            let mut before = self
-                .networks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for left in before.iter().filter(|id| !now.contains(id)) {
-                pinned.retire_network(*left);
-            }
-            *before = now;
-        }
+        self.adopt_in(&mut pinned, view);
         let ownership = view.ownership();
-        let mut names: Vec<(NetworkId, Vec<String>)> = view
-            .maps()
-            .filter(|(index, _)| ownership.holds_suffix(*index))
-            .map(|(_, map)| (map.network.id, peer_names(map)))
-            .collect();
-        share_room(&mut names, crate::pinned::MAX_REMEMBERED);
-        pinned.sync_owned(
-            names.iter().flat_map(|(network, names)| {
-                names.iter().map(|name| (name.as_str(), Some(*network)))
-            }),
-        );
+        // Without any map there is nothing to change.
+        if view.is_ready() {
+            let maps: HashMap<usize, &Netmap> = view.maps().collect();
+            let mut names: Vec<(NetworkId, Vec<String>)> = view
+                .networks()
+                .enumerate()
+                .filter(|(index, _)| ownership.holds_suffix(*index))
+                .map(|(index, id)| match maps.get(&index) {
+                    Some(map) => (id, peer_names(map)),
+                    None => (id, pinned.names_of(id)),
+                })
+                .collect();
+            let networks = view.networks().count();
+            share_room(&mut names, pinned.room(networks));
+            pinned.sync_owned(
+                names.iter().flat_map(|(network, names)| {
+                    names.iter().map(|name| (name.as_str(), Some(*network)))
+                }),
+                networks,
+            );
+        }
         if let Some(writer) = &self.writer {
             if let Some(bytes) = pinned.take_unsaved() {
                 writer.save(bytes);
@@ -184,9 +214,27 @@ impl LocalNames {
         (records, seen)
     }
 
+    /// Puts `view` in force, after [apply](Self::apply) took its names and
+    /// returned `records`.
+    ///
+    /// The answerer waits meanwhile, so it cannot map a name for its old owner
+    /// once the addresses of that owner are taken back.
+    pub fn switch(
+        &self,
+        networks: &Networks,
+        view: &Arc<View>,
+        responder: &Mutex<Responder>,
+        records: Records,
+    ) {
+        let mut responder = lock_responder(responder);
+        self.forget_moved(view, responder.mapping());
+        networks.put_in_force(view);
+        responder.set_records(records);
+    }
+
     /// Drops the mapped addresses of names another network owns now, so an
     /// address an application kept does not lead into that network. Call it
-    /// before the answerer gets the new records.
+    /// before `view` is in force.
     pub fn forget_moved(&self, view: &View, mapping: &MappingTable) {
         let mut before = self
             .owners
@@ -216,6 +264,47 @@ impl LocalNames {
     }
 }
 
+/// Leaves time for the packets between two updates.
+///
+/// Taking a map in costs time a network can use up by sending one after the
+/// other. The first map is taken in at once; the next one waits so long that
+/// updates get a tenth of the time.
+#[derive(Debug)]
+pub struct Pace {
+    next: Instant,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        let next = Instant::now();
+        Self { next }
+    }
+}
+
+impl Pace {
+    /// Longest wait before the next update.
+    const LONGEST: Duration = Duration::from_millis(500);
+
+    /// Waits for a change that may be taken in now. The caller sees the latest
+    /// state then, so changes in between cost nothing.
+    pub async fn changed(
+        &self,
+        changes: &mut watch::Receiver<u64>,
+    ) -> Result<(), watch::error::RecvError> {
+        tokio::time::sleep_until(self.next).await;
+        changes.changed().await
+    }
+
+    /// Runs one update.
+    pub fn update<T>(&mut self, update: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let done = update();
+        let end = Instant::now();
+        self.next = end + ((end - start) * 9).min(Self::LONGEST);
+        done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +325,197 @@ mod tests {
         assert_eq!(cut(vec![of(1, 90), of(2, 90)]), [50, 50]);
         assert_eq!(cut(vec![of(1, 90), of(2, 40), of(3, 2)]), [65, 33, 2]);
         assert_eq!(cut(Vec::new()), [0; 0]);
+    }
+
+    use crate::ownership::Claims;
+    use latchet_proto::identity::NodeName;
+
+    const NODES: [&str; 2] = ["db", "web"];
+
+    /// A map of the network `id` with these peers.
+    fn map_of(id: u8, suffix: &str, peers: impl IntoIterator<Item = String>) -> Netmap {
+        let mut map = crate::dns::block_fixture().2;
+        map.network.id = NetworkId::from_bytes([id; 16]);
+        map.network.suffix = suffix.to_owned();
+        let peer = map.peers[0].clone();
+        map.peers = peers
+            .into_iter()
+            .map(|name| {
+                let mut peer = peer.clone();
+                peer.name = NodeName::parse(&name).unwrap();
+                peer
+            })
+            .collect();
+        map
+    }
+
+    fn alpha() -> Netmap {
+        map_of(1, "alpha-fox", NODES.map(String::from))
+    }
+
+    /// The view of networks that are here, or away with what they had.
+    fn view(networks: &[(&Netmap, bool)]) -> Arc<View> {
+        let parts: Vec<_> = networks
+            .iter()
+            .map(|(map, here)| {
+                let saved = Claims::from_map(map, "", true);
+                (map.network.id, "", here.then_some(*map), Some(saved))
+            })
+            .collect();
+        Arc::new(View::of_parts(&parts))
+    }
+
+    /// A state directory, removed at the end of the test.
+    struct Saved(std::path::PathBuf);
+
+    impl Saved {
+        fn new(tag: &str) -> Self {
+            let name = format!("latchet-names-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// The table as it is after a start.
+        fn start(&self) -> LocalNames {
+            let block = crate::dns::block_fixture().0;
+            LocalNames::new(block, [7; 16], &StateLocation::directory(&self.0), false)
+        }
+    }
+
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn addresses(names: &LocalNames) -> [Option<Ipv4Addr>; 2] {
+        NODES.map(|node| names.address_of(&format!("{node}.alpha-fox")))
+    }
+
+    #[test]
+    fn another_network_takes_no_address_of_one_that_is_away() {
+        let saved = Saved::new("away");
+        let first = alpha();
+        let second = |round: usize, count| {
+            map_of(2, "beta-owl", (0..count).map(|n| format!("r{round}-{n}")))
+        };
+        let names = saved.start();
+        names.apply(
+            &view(&[(&first, true), (&second(0, 2), true)]),
+            |_, _, _| (),
+        );
+        let before = addresses(&names);
+        assert!(before.iter().all(Option::is_some));
+        drop(names);
+
+        let names = saved.start();
+        names.adopt(&view(&[(&first, false), (&second(0, 2), false)]));
+        for round in 1..4 {
+            let second = second(round, 10_000);
+            names.apply(&view(&[(&first, false), (&second, true)]), |_, _, _| ());
+            assert_eq!(addresses(&names), before, "round {round}");
+        }
+        names.apply(
+            &view(&[(&first, true), (&second(4, 9), true)]),
+            |_, _, _| (),
+        );
+        assert_eq!(addresses(&names), before);
+    }
+
+    #[test]
+    fn leaving_a_network_keeps_the_addresses_of_one_that_is_away() {
+        for known in [true, false] {
+            let saved = Saved::new(&format!("leave-{known}"));
+            let (first, second) = (alpha(), map_of(2, "beta-owl", NODES.map(String::from)));
+            let names = saved.start();
+            names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+            let before = addresses(&names);
+            let gone = names.address_of("db.beta-owl").unwrap();
+            drop(names);
+
+            // What the first network had may not be known either.
+            let away = |networks: &[&Netmap]| {
+                let parts: Vec<_> = networks
+                    .iter()
+                    .map(|map| {
+                        let saved = Claims::from_map(map, "", true);
+                        let saved = (known || map.network.id != first.network.id).then_some(saved);
+                        (map.network.id, "", None, saved)
+                    })
+                    .collect();
+                View::of_parts(&parts)
+            };
+            let names = saved.start();
+            names.adopt(&away(&[&first, &second]));
+            names.adopt(&away(&[&first]));
+            assert_eq!(names.name_of(gone), None);
+            names.apply(&view(&[(&first, true)]), |_, _, _| ());
+            assert_eq!(addresses(&names), before, "{known}");
+        }
+    }
+
+    #[test]
+    fn a_suffix_that_changes_hands_after_a_start_takes_no_address_along() {
+        let saved = Saved::new("suffix");
+        let (first, second) = (alpha(), map_of(2, "beta-owl", NODES.map(String::from)));
+        let names = saved.start();
+        names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+        let before = addresses(&names);
+        drop(names);
+
+        let names = saved.start();
+        names.adopt(&view(&[(&first, false), (&second, false)]));
+        let mut second = second;
+        second.network.suffix = first.network.suffix.clone();
+        names.apply(&view(&[(&second, true)]), |_, _, _| ());
+        for (old, new) in before.into_iter().zip(addresses(&names)) {
+            assert!(new.is_some() && new != old);
+            assert_eq!(names.name_of(old.unwrap()), None);
+        }
+    }
+
+    /// Whoever takes the view and then looks an address up must never get a
+    /// name of the old owner with a view of the new one.
+    #[tokio::test]
+    async fn old_addresses_are_taken_back_before_the_view_changes() {
+        let mut second = map_of(2, "alpha-fox", NODES.map(String::from));
+        second.names = None;
+        let first = alpha();
+        let block = crate::dns::block_fixture().0;
+        let networks = Networks::new(Vec::new(), None);
+        let names = LocalNames::new(block, [7; 16], &StateLocation::Memory, false);
+        let responder = Mutex::new(Responder::for_block(block, 8, 60_000));
+        let both = view(&[(&first, true), (&second, true)]);
+        let (records, ()) = names.apply(&both, |_, _, _| ());
+        names.switch(&networks, &both, &responder, records);
+        let old = addresses(&names)[0].unwrap();
+        let api = lock_responder(&responder)
+            .mapping()
+            .bind("api.example.com", 0)
+            .unwrap();
+
+        let left = view(&[(&second, true)]);
+        let (records, ()) = names.apply(&left, |pinned, _, _| {
+            assert_eq!(networks.view().first(), Some(first.network.id));
+            assert_eq!(pinned.name_of(old), None);
+        });
+        assert_eq!(networks.view().first(), Some(first.network.id));
+        names.switch(&networks, &left, &responder, records);
+        assert_eq!(networks.view().first(), Some(second.network.id));
+        assert_eq!(names.name_of(old), None);
+        assert_eq!(lock_responder(&responder).mapping().lookup(api, 1), None);
+    }
+
+    #[tokio::test]
+    async fn the_first_change_is_taken_in_at_once_and_the_next_after_a_rest() {
+        let (sender, mut changes) = watch::channel(0);
+        let mut pace = Pace::default();
+        assert!(pace.next <= Instant::now());
+        let start = Instant::now();
+        pace.update(|| std::thread::sleep(Duration::from_millis(20)));
+        sender.send_replace(1);
+        pace.changed(&mut changes).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(200));
     }
 }

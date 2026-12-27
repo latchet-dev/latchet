@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2667,7 +2667,7 @@ async fn supervise_flows(
                         // router, exactly as an undeferred flow would be.
                         let dial = async {
                             match mapped_host(&mapping, peer) {
-                                Some(host) => dial_mapped_tcp(&network, &host, remote.port()).await,
+                                Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
                                 None => network.dial_tcp(peer, remote.port()).await,
                             }
                         };
@@ -2888,42 +2888,74 @@ fn mapped_host(mapping: &Option<Arc<MappingTable>>, address: IpAddr) -> Option<S
         .and_then(|table| table.lookup_ip(address, latchet_tun::now_ms()))
 }
 
-/// Opens a TCP connection to a mapped host name through its route.
+/// Opens a TCP connection to the name behind a mapped address.
 async fn dial_mapped_tcp(
     network: &Arc<dyn PeerNetwork>,
+    mapping: &Option<Arc<MappingTable>>,
     host: &str,
-    port: u16,
+    remote: SocketAddr,
 ) -> io::Result<Box<dyn PeerStream>> {
+    let port = remote.port();
     // A custom name picks its target now, so a target that went away or a name
     // that moved takes effect for this connection.
-    if let Some(dial) = network.dial_tcp_name(host, port) {
-        return dial.await;
-    }
-    let routes = network.routes();
-    let Some(route) = route_for_hostname(&routes, host, Proto::Tcp, port) else {
-        return Err(io::Error::other(format!(
-            "no route allows a connection to {host} on port {port}"
-        )));
+    let dial = match network.dial_tcp_name(host, port) {
+        Some(dial) => dial,
+        None => {
+            let router = mapped_router(network, host, Proto::Tcp, port)?;
+            network.dial_tcp_host(router, host, port)
+        }
     };
-    network.dial_tcp_host(route.via, host, port).await
+    still_mapped(mapping, remote.ip(), host)?;
+    dial.await
 }
 
-/// Opens a UDP association to a mapped host name through its route.
+/// Opens a UDP association to the name behind a mapped address.
 async fn open_mapped_udp(
     network: &Arc<dyn PeerNetwork>,
+    mapping: &Option<Arc<MappingTable>>,
     host: &str,
-    port: u16,
+    remote: SocketAddr,
 ) -> io::Result<UdpPipes> {
-    if let Some(open) = network.open_udp_name(host, port) {
-        return open.await;
-    }
-    let routes = network.routes();
-    let Some(route) = route_for_hostname(&routes, host, Proto::Udp, port) else {
-        return Err(io::Error::other(format!(
-            "no route allows a connection to {host} on port {port}"
-        )));
+    let port = remote.port();
+    let open = match network.open_udp_name(host, port) {
+        Some(open) => open,
+        None => {
+            let router = mapped_router(network, host, Proto::Udp, port)?;
+            network.open_udp_host(router, host, port)
+        }
     };
-    network.open_udp_host(route.via, host, port).await
+    still_mapped(mapping, remote.ip(), host)?;
+    open.await
+}
+
+/// The router of the route that covers a host name and port.
+fn mapped_router(
+    network: &Arc<dyn PeerNetwork>,
+    host: &str,
+    proto: Proto,
+    port: u16,
+) -> io::Result<NodeId> {
+    route_for_hostname(&network.routes(), host, proto, port)
+        .map(|route| route.via)
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "no route allows a connection to {host} on port {port}"
+            ))
+        })
+}
+
+/// Fails when an address stands for the name no more. Asked once the network
+/// is picked: a name that went to another network loses its address before
+/// that network is picked for it.
+fn still_mapped(
+    mapping: &Option<Arc<MappingTable>>,
+    address: IpAddr,
+    host: &str,
+) -> io::Result<()> {
+    if mapped_host(mapping, address).as_deref() == Some(host) {
+        return Ok(());
+    }
+    Err(io::Error::from(io::ErrorKind::HostUnreachable))
 }
 
 /// Serves one terminated TCP connection by copying it to a network stream.
@@ -2946,7 +2978,7 @@ async fn run_tcp_flow(
     let stream = match prepared {
         Some(stream) => Ok(stream),
         None => match mapped_host(&mapping, peer) {
-            Some(host) => dial_mapped_tcp(&network, &host, port).await,
+            Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
             None => network.dial_tcp(peer, port).await,
         },
     };
@@ -2973,7 +3005,7 @@ async fn run_udp_flow(
     let peer = remote.ip();
     let port = remote.port();
     let pipes = match mapped_host(&mapping, peer) {
-        Some(host) => open_mapped_udp(&network, &host, port).await,
+        Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
         None => network.open_udp(peer, port).await,
     };
     let mut pipes = match pipes {
@@ -4473,6 +4505,39 @@ mod tests {
             })
         }
     }
+
+    /// The name behind a mapped address goes to another network after the
+    /// flow looked it up: the flow must not follow it there.
+    #[tokio::test]
+    async fn a_flow_does_not_follow_a_mapped_name_to_another_network() {
+        struct Moving(Arc<MappingTable>);
+        impl PeerNetwork for Moving {
+            fn dial_tcp(&self, _: IpAddr, _: u16) -> PeerFuture<Box<dyn PeerStream>> {
+                unreachable!("the address is mapped")
+            }
+            fn open_udp(&self, _: IpAddr, _: u16) -> PeerFuture<UdpPipes> {
+                unreachable!("the address is mapped")
+            }
+            fn dial_tcp_name(&self, _: &str, _: u16) -> Option<PeerFuture<Box<dyn PeerStream>>> {
+                self.0.retain(|_| false);
+                Some(Box::pin(async {
+                    Ok(Box::new(tokio::io::duplex(1).0) as Box<dyn PeerStream>)
+                }))
+            }
+        }
+        let name = "db.corp.example";
+        let mapping = Arc::new(MappingTable::new(
+            LocalBlock::candidates()[0].dynamic(),
+            8,
+            60_000,
+        ));
+        let address = mapping.bind(name, latchet_tun::now_ms()).expect("address");
+        let network: Arc<dyn PeerNetwork> = Arc::new(Moving(Arc::clone(&mapping)));
+        let remote = SocketAddr::from((address, 80));
+        let dialed = dial_mapped_tcp(&network, &Some(mapping), name, remote).await;
+        assert!(dialed.is_err());
+    }
+
     fn v4(address: SocketAddr) -> Ipv4Addr {
         match address.ip() {
             IpAddr::V4(address) => address,

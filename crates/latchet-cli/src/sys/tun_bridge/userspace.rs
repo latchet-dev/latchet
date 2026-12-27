@@ -19,7 +19,7 @@ use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::names::network_prefix;
-use latchet_tun::{lock_responder, LocalBlock};
+use latchet_tun::LocalBlock;
 
 use super::exit::ExitNode;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
@@ -31,7 +31,7 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{self, lock_files, LocalNames, NameSync};
+use crate::tun_names::{self, lock_files, LocalNames, NameSync, Pace};
 use latchet_tun::networks::Networks;
 
 /// A running TUN bridge with the tasks that keep it attached to the node.
@@ -98,7 +98,7 @@ pub async fn start(
         crate::sys::resolver::note_settings(state_dir);
     }
     let guard = TunGuard::preflight(
-        &networks.view(),
+        &networks.current(),
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
@@ -148,17 +148,19 @@ pub async fn start(
         &guard.state_location(),
         ip6,
     ));
-    network.set_names(Arc::clone(&names));
     let responder = bridge.responder();
     let files = bridge.name_files();
     let view = networks.refresh();
+    names.adopt(&view);
     let initial = if view.is_ready() {
         let (records, set) = tun_names::apply(&names, &view);
-        lock_responder(&responder).set_records(records);
+        names.switch(&networks, &view, &responder, records);
         set
     } else {
+        networks.put_in_force(&view);
         Default::default()
     };
+    network.set_names(Arc::clone(&names));
     // A resolver that refuses the write does not stop the device: the hosts
     // file still names the peers, and the failure is published as a note.
     if let Err(error) = lock_files(&files).write(&initial) {
@@ -255,11 +257,8 @@ impl Attached {
         self.mapped |= view.is_ready();
         if self.mapped {
             let (records, set) = tun_names::apply(&self.names, &view);
-            {
-                let mut responder = lock_responder(&self.responder);
-                self.names.forget_moved(&view, responder.mapping());
-                responder.set_records(records);
-            }
+            self.names
+                .switch(&self.networks, &view, &self.responder, records);
             self.name_sync.update(set);
             if self.names.has_ipv6() {
                 latchet_core::routes::set_own_ipv6(view.own_ipv6());
@@ -270,6 +269,9 @@ impl Attached {
                 warn!(%error, "the routed target routes could not be updated");
             }
             latchet_core::routes::own_routes_changed();
+        } else {
+            self.names.adopt(&view);
+            self.networks.put_in_force(&view);
         }
         self.guard.set_active(self.names.active());
         self.guard.recheck();
@@ -299,6 +301,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     let monitor = attached.guard.spawn_monitor(Arc::clone(&attached.networks));
     attached.apply_exit();
     let mut applied = attached.applied.clone();
+    let mut pace = Pace::default();
     let mut lost6 = attached.guard.lost6();
     let mut exit_clock = attached.exit.clock();
     let removed = super::device_removed(attached.bridge.device_name().to_owned());
@@ -328,11 +331,11 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                     break;
                 }
             }
-            changed = applied.changed() => {
+            changed = pace.changed(&mut applied) => {
                 if changed.is_err() {
                     break;
                 }
-                attached.apply_map();
+                pace.update(|| attached.apply_map());
                 attached.apply_exit();
             }
         }
@@ -379,6 +382,16 @@ impl NodePeerNetwork {
         super::system::node_at(&self.networks, names, address, mapped)
     }
 
+    /// The peer name a destination address stands for, if any, and the node
+    /// that serves it.
+    fn way_to(&self, address: IpAddr) -> io::Result<(Option<String>, Node)> {
+        let view = self.networks.view();
+        let name = self.block_name(address)?;
+        let place = view.behind(address, name.as_deref());
+        let node = place.and_then(|place| view.node(place));
+        Ok((name, node.ok_or_else(no_network)?))
+    }
+
     /// The peer name a destination address stands for, `Ok(None)` for an
     /// address outside the block, and an error for an address in the block
     /// that stands for nothing, so the connection is refused at once.
@@ -413,11 +426,9 @@ impl NodePeerNetwork {
 
 impl PeerNetwork for NodePeerNetwork {
     fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
-        let name = self.block_name(peer);
-        let node = self.node_at(peer, None);
+        let way = self.way_to(peer);
         Box::pin(async move {
-            let name = name?;
-            let node = node.ok_or_else(no_network)?;
+            let (name, node) = way?;
             let stream = match name {
                 Some(name) => {
                     node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
@@ -431,11 +442,9 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
-        let name = self.block_name(peer);
-        let node = self.node_at(peer, None);
+        let way = self.way_to(peer);
         Box::pin(async move {
-            let name = name?;
-            let node = node.ok_or_else(no_network)?;
+            let (name, node) = way?;
             let socket = match name {
                 Some(name) => {
                     node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
