@@ -5,7 +5,9 @@
 //! stay out: a peer that reached one would act as this node towards the others.
 //! A router refuses them for the same reason.
 
-use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "router")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 
 use latchet_proto::policy::Proto;
 #[cfg(feature = "daemon")]
