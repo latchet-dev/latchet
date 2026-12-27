@@ -4,7 +4,7 @@ use crate::ownership::Claims;
 
 const RESOLVER: Ipv4Addr = latchet_proto::naming::DNS_OVERLAY_ADDR;
 
-fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+pub(crate) fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut message = Vec::new();
     message.extend_from_slice(&id.to_be_bytes());
     message.extend_from_slice(&0x0100u16.to_be_bytes());

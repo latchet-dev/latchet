@@ -167,7 +167,8 @@ impl LocalNames {
                 .map(|(index, map)| (index, Records::from_block(map, self.block, &pinned)))
                 .collect(),
             ownership,
-        );
+        )
+        .with_away(view.away_names());
         let records = if ip6 { records } else { records.without_v6() };
         let seen = read(&pinned, ip6, &records);
         (records, seen)

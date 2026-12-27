@@ -100,12 +100,13 @@ async fn serve(networks: Arc<Networks>, socket: tokio::net::UdpSocket, mut respo
             .as_ref()
             .is_some_and(|answered| Arc::ptr_eq(answered, &view))
         {
-            responder.set_records(Records::join(
+            let records = Records::join(
                 view.maps()
                     .map(|(network, map)| (network, Records::from_netmap_names(map)))
                     .collect(),
                 view.ownership(),
-            ));
+            );
+            responder.set_records(records.with_away(view.away_names()));
             answered = Some(view);
         }
         if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {

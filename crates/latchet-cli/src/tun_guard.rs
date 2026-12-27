@@ -438,7 +438,16 @@ impl TunGuard {
     }
 
     pub(crate) fn target_inputs(&self, view: &View) -> TargetInputs {
-        let targets = view.targets();
+        let mut targets = view.targets();
+        // Until the control plane of a network that is away is found, its
+        // routes could cover it, and it would never be reached.
+        let hosts = view.control_hosts_by_network();
+        targets.retain(|target| {
+            !view.is_away(target.network)
+                || hosts
+                    .get(target.network)
+                    .is_some_and(|host| !self.control_of(std::slice::from_ref(host)).is_empty())
+        });
         let last = targets.iter().map(|target| target.network).max();
         let servers = |index| {
             let mut control = self.control_of(&view.control_hosts_up_to(index + 1));

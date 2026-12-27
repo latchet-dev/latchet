@@ -219,7 +219,10 @@ fn network_names(
                     return Some((true, block.self_addr(), Some(map.self_node.ip6)));
                 }
                 let peer = map.peers.iter().find(|peer| peer.key == key)?;
-                let address = pinned.address_of(&peer.name.with_suffix(suffix))?;
+                // Under a suffix this network does not hold, the name is that
+                // of another network's node.
+                let own = view.ownership().holds_suffix(index);
+                let address = own.then(|| pinned.address_of(&peer.name.with_suffix(suffix)))??;
                 Some((peer.online, address, Some(peer.ip6)))
             })
             .min_by_key(|(online, _, _)| !*online);
@@ -1106,6 +1109,30 @@ mod tests {
         assert!(set.over_limit);
         let own_b = second.self_node.name.with_suffix("beta-owl");
         assert!(set.hosts.iter().any(|(_, name)| *name == own_b));
+    }
+
+    /// A network that asks for the suffix of another one has peers with the
+    /// same full names. Its custom names must not lead to the other's nodes.
+    #[test]
+    fn a_custom_name_never_points_at_the_node_of_another_network() {
+        let first = map();
+        let mut second = map();
+        second.network.id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+        second.names = Some(vec![latchet_proto::names::NameEntry {
+            name: String::from("app.second.example"),
+            targets: vec![latchet_proto::names::NameTarget::Node {
+                key: second.peers[0].key,
+            }],
+        }]);
+        let names = LocalNames::new(block(), [7; 16], &StateLocation::Memory, true);
+        let named = |maps: &[&Netmap]| {
+            let (_, set) = apply(&names, &View::of_all(maps));
+            set.hosts
+                .iter()
+                .any(|(_, name)| name == "app.second.example")
+        };
+        assert!(named(&[&second]));
+        assert!(!named(&[&first, &second]));
     }
 
     /// Leaving a network hands its names to the next one that has them. An

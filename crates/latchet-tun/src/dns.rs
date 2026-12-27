@@ -374,6 +374,9 @@ pub struct Records {
     overlay_v6: Vec<[u8; 6]>,
     /// Names no pattern here may answer: the hosts of the control planes.
     outside: Vec<String>,
+    /// Names of networks that are not connected, exact or `*.base`. They are
+    /// answered with a failure, so no other server is asked for them.
+    away: Vec<String>,
     /// The local block the IPv4 answers come from. When set, the whole block
     /// is the owned reverse zone and replaces the overlay and mapped ranges.
     block: Option<LocalBlock>,
@@ -557,6 +560,12 @@ impl Records {
         joined
     }
 
+    /// Adds the names of networks that are not connected.
+    pub fn with_away(mut self, names: Vec<String>) -> Self {
+        self.away = names;
+        self
+    }
+
     /// The custom names the records answer.
     pub fn custom_names(&self) -> &[NameEntry] {
         &self.custom
@@ -571,7 +580,11 @@ impl Records {
     /// <address>` finds the name.
     pub fn domains(&self) -> Domains {
         let mut domains = Domains::default();
-        if self.suffixes.is_empty() && self.custom.is_empty() && self.hosts.is_empty() {
+        if self.suffixes.is_empty()
+            && self.custom.is_empty()
+            && self.hosts.is_empty()
+            && self.away.is_empty()
+        {
             return domains;
         }
         fn add(domains: &mut Domains, domain: String) {
@@ -593,6 +606,12 @@ impl Records {
                 .strip_prefix("*.")
                 .unwrap_or(pattern.as_str());
             add(&mut domains, name.to_owned());
+        }
+        for name in &self.away {
+            add(
+                &mut domains,
+                name.strip_prefix("*.").unwrap_or(name).to_owned(),
+            );
         }
         if let Some(overlay) = self.overlay {
             for domain in reverse_domains(overlay) {
@@ -657,6 +676,7 @@ impl Records {
             overlay: None,
             overlay_v6: Vec::new(),
             outside: Vec::new(),
+            away: Vec::new(),
             block: None,
         }
     }
@@ -833,6 +853,9 @@ impl Responder {
             }
             return encode(&query, RCODE_NOERROR, Answer::None);
         }
+        if self.is_away(&query.name) {
+            return encode(&query, RCODE_SERVFAIL, Answer::None);
+        }
         // Under the network suffix nobody else knows the name either: say it
         // does not exist, so the system tries its next search domain and never
         // asks the public DNS for it.
@@ -857,6 +880,9 @@ impl Responder {
             // The name exists; any other type gets an empty successful answer,
             // so no IPv6 address ever leads around the proxy.
             return encode(query, RCODE_NOERROR, Answer::None);
+        }
+        if self.is_away(&query.name) {
+            return encode(query, RCODE_SERVFAIL, Answer::None);
         }
         if self.under_suffix(&query.name) {
             return encode(query, RCODE_NXDOMAIN, Answer::None);
@@ -950,6 +976,7 @@ impl Responder {
             || self.records.names.contains_key(name)
             || self.custom_name(name).is_some()
             || self.covers_host(name)
+            || self.is_away(name)
         {
             return true;
         }
@@ -1002,6 +1029,19 @@ impl Responder {
             .iter()
             .find(|entry| entry.name.split_once('.') == Some((name, search)))
             .map(|entry| entry.name.as_str())
+    }
+
+    /// True for a name of a network that is not connected.
+    fn is_away(&self, name: &str) -> bool {
+        !self.is_outside(name)
+            && self.records.away.iter().any(|away| {
+                let base = away.strip_prefix("*.");
+                name == base.unwrap_or(away)
+                    || base.is_some_and(|base| {
+                        name.strip_suffix(base)
+                            .is_some_and(|rest| rest.ends_with('.'))
+                    })
+            })
     }
 
     /// True for the host of a control plane, which the system has to find
@@ -1263,4 +1303,4 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

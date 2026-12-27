@@ -91,3 +91,56 @@ fn a_network_without_ipv6_leaves_that_of_the_others() {
     first.member.without_ipv6 = true;
     assert_eq!(networks(&first), [second.member.id]);
 }
+
+#[test]
+fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
+    use crate::dns::{Records, Responder, TYPE_A};
+
+    let cidr = |text: &str| -> Ipv4Cidr { text.parse().unwrap() };
+    let mut first = fixture(1, "home.example", None);
+    first.member.control_host = "control.wide.example".to_owned();
+    first.member.saved = Some(Arc::new(Claims {
+        control_host: "control.wide.example".to_owned(),
+        suffix: "home.example".to_owned(),
+        held_suffix: true,
+        names: vec![
+            "db.corp.example".to_owned(),
+            "*.apps.example".to_owned(),
+            "*.wide.example".to_owned(),
+        ],
+        routes: vec![cidr("10.9.0.0/16")],
+        overlay_v6: None,
+    }));
+    let second = fixture(2, "office.example", None);
+    let view = view(&[(&first, false), (&second, true)], None);
+
+    let route = Target {
+        cidr: cidr("10.9.0.0/16"),
+        network: 0,
+    };
+    assert!(view.targets().contains(&route));
+    assert!(view.is_away(0) && !view.is_away(1));
+
+    let block = crate::dns::block_fixture().0;
+    let records = Records::join(Vec::new(), view.ownership()).with_away(view.away_names());
+    let domains = records.domains().route;
+    for domain in ["home.example", "db.corp.example", "apps.example"] {
+        assert!(domains.iter().any(|it| it == domain), "{domain}");
+    }
+    // The way back to its own control plane stays open.
+    assert!(!domains.iter().any(|it| it == "wide.example"));
+
+    let mut responder = Responder::for_block(block, 8, 1000);
+    responder.set_records(records);
+    let code = |name: &str| {
+        let answer = responder.answer(&crate::dns::tests::query(1, name, TYPE_A), 0);
+        answer.unwrap()[3] & 15
+    };
+    for name in ["nas.home.example", "db.corp.example", "x.apps.example"] {
+        assert_eq!(code(name), 2, "{name}");
+        assert!(responder.owns(name), "{name}");
+    }
+    for name in ["corp.example", "control.wide.example", "example.com"] {
+        assert_eq!(code(name), 5, "{name}");
+    }
+}

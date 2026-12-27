@@ -330,6 +330,12 @@ impl Entry {
     }
 }
 
+/// Whether `name` is `base` or a name below it.
+fn under(name: &str, base: &str) -> bool {
+    name.strip_suffix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 /// One route target of a network that is in force on this device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -427,6 +433,15 @@ impl View {
         self.control_hosts_up_to(self.entries.len())
     }
 
+    /// The host name of the control plane of every network, empty when it is
+    /// not known.
+    pub fn control_hosts_by_network(&self) -> Vec<String> {
+        let entries = self.entries.iter();
+        entries
+            .map(|entry| entry.member.control_host.clone())
+            .collect()
+    }
+
     /// The host names of the control planes of the first `count` networks.
     pub fn control_hosts_up_to(&self, count: usize) -> Vec<String> {
         self.entries
@@ -505,18 +520,53 @@ impl View {
     }
 
     /// The route targets in force, without exit routes: only these become
-    /// kernel routes.
+    /// kernel routes. Those of a network that is away stay, so that traffic
+    /// for it fails on this device instead of leaving in the clear.
     pub fn targets(&self) -> Vec<Target> {
-        self.maps()
-            .flat_map(|(network, map)| {
-                crate::facts::route_targets(map)
-                    .into_iter()
-                    .map(move |(address, prefix)| Target {
-                        cidr: Ipv4Cidr::new(address, prefix),
-                        network,
-                    })
-            })
+        let live = self.maps().flat_map(|(network, map)| {
+            crate::facts::route_targets(map)
+                .into_iter()
+                .map(move |(address, prefix)| Target {
+                    cidr: Ipv4Cidr::new(address, prefix),
+                    network,
+                })
+        });
+        let away = self.away().flat_map(|(network, claims)| {
+            let routes = claims.routes.iter().copied();
+            routes.map(move |cidr| Target { cidr, network })
+        });
+        live.chain(away)
             .filter(|target| self.ownership.holds_route(target.network, target.cidr))
+            .collect()
+    }
+
+    /// Whether a network has sent no map yet.
+    pub fn is_away(&self, network: usize) -> bool {
+        let entry = self.entries.get(network);
+        entry.is_some_and(|entry| entry.map.is_none())
+    }
+
+    /// The names in force of the networks that are away: a suffix as
+    /// `*.suffix`, the others as they were claimed.
+    ///
+    /// A name above the host of a control plane is left out. The system would
+    /// send the lookup of that host here as well, and the network that is
+    /// away could then never be reached again.
+    pub fn away_names(&self) -> Vec<String> {
+        let ownership = &self.ownership;
+        self.away()
+            .flat_map(|(network, claims)| {
+                let suffix = ownership
+                    .holds_suffix(network)
+                    .then(|| format!("*.{}", claims.suffix.to_ascii_lowercase()));
+                let names = claims.names.iter();
+                let names = names.filter(move |name| ownership.has_name(network, name));
+                suffix.into_iter().chain(names.cloned())
+            })
+            .filter(|name| {
+                let base = name.strip_prefix("*.").unwrap_or(name);
+                !ownership.control_hosts().any(|host| under(host, base))
+            })
             .collect()
     }
 
