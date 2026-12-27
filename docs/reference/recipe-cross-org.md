@@ -57,20 +57,18 @@ version it has accepted, so an older one is refused after a restart.
 
 ## 3. Sign an authorization
 
-The `customer-connector` program used below is in
-`examples/customer-connector/connector`. Build it with
-`examples/customer-connector/connector/build.sh`.
-
 ```sh
 # The body: build it once from a JSON draft.
-customer-connector body --draft auth.json --out auth.body.coa
+latchet cross-org draft --draft auth.json --out auth.body.coa
 
 # The customer signs first.
 latchet cross-org sign --key /secure/cak.pem \
   --input auth.body.coa --out auth.signed-by-cust.coa --role customer
 
-# Send auth.signed-by-cust.coa to the vendor, who co-signs it after checking
-# the customer signature with the public half they were given.
+# Send auth.signed-by-cust.coa to the vendor, who inspects every field and
+# verifies the customer signature before co-signing.
+latchet cross-org inspect --input auth.signed-by-cust.coa --customer-key cak.pub
+
 latchet cross-org sign --key /secure/vak.pem \
   --input auth.signed-by-cust.coa --out auth.final.coa \
   --role vendor --peer-key cak.pub
@@ -104,13 +102,19 @@ requirement, not a replacement.
 ## 5. Narrow or revoke
 
 ```sh
-# Revoke the whole authorization (either side may).
-customer-connector revocation --draft rev.json --out rev.corev \
+# Revoke the whole authorization from a JSON draft (either side may).
+latchet cross-org revoke --draft rev.json --out rev.corev \
   --key /secure/cak.pem --role customer
 
+# Or issue a single-command emergency revocation directly with flags.
+latchet cross-org revoke --key /secure/cak.pem --role customer --out rev.corev \
+  --list-version 1 --network-id <customer-network-id> \
+  --authorization-id <32-hex-authorization-id>
+
 # Drop one vendor node key (vendor only).
-customer-connector revocation --draft rev.json --out rev.corev \
-  --key /secure/vak.pem --role vendor
+latchet cross-org revoke --key /secure/vak.pem --role vendor --out rev.corev \
+  --list-version 1 --network-id <vendor-network-id> \
+  --vendor-subject <64-hex-vendor-node-key>
 ```
 
 Put the signed list into the connector's `customer/` or `vendor/`

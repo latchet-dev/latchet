@@ -108,8 +108,11 @@ fn build_revocation(
         .map_err(|error| format!("the object could not be encoded: {error}"))
 }
 
-/// The entry point of the revocation subcommand.
+/// The entry point of the deprecated revocation subcommand.
 fn run_revocation(args: &[String]) -> ExitCode {
+    eprintln!(
+        "customer-connector revocation is deprecated; use `latchet cross-org revoke` instead."
+    );
     let mut input = None;
     let mut output = None;
     let mut key = None;
@@ -261,8 +264,9 @@ fn build_body(draft: &str) -> Result<Vec<u8>, String> {
     auth.sign_bytes().map_err(|error| format!("the draft is not encodable: {error}"))
 }
 
-/// The entry point of the body subcommand.
+/// The entry point of the deprecated body subcommand.
 fn run_body(args: &[String]) -> ExitCode {
+    eprintln!("customer-connector body is deprecated; use `latchet cross-org draft` instead.");
     let mut input = None;
     let mut output = None;
     let mut args = args.iter();
