@@ -808,6 +808,7 @@ impl NetmapSnapshot {
                 names: &self.names,
             },
         )
+        .with_shared_names(&self.shared)
     }
 
     fn revision(&self) -> SnapshotVersion {

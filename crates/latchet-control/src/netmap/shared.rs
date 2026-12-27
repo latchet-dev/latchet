@@ -32,7 +32,7 @@ use latchet_proto::names::validate_names;
 use latchet_proto::netmap::{NetmapError, Peer, RelayId};
 
 use super::{
-    buffers, encode_map_event, frame_push, netmap_too_large, visible_names, MapCredentials,
+    buffers, encode_map_event, frame_push, netmap_too_large, MapCredentials, NameIndex,
     NetmapContext, NodeRecord, NodeSource,
 };
 use crate::{NetmapKind, NetmapPush};
@@ -81,6 +81,9 @@ pub struct SharedPeers {
     classes: Mutex<HashMap<ClassKey, Arc<ClassEntries>>>,
     bytes: AtomicUsize,
     previous: OnceLock<Previous>,
+    /// Pre-expanded custom-name candidates for this snapshot only; never
+    /// carried across `continue_from` so name or tag edits cannot go stale.
+    pub(super) names: OnceLock<NameIndex>,
 }
 
 /// The predecessor's entries a snapshot may start from.
@@ -97,6 +100,7 @@ impl Default for SharedPeers {
             classes: Mutex::new(HashMap::new()),
             bytes: AtomicUsize::new(0),
             previous: OnceLock::new(),
+            names: OnceLock::new(),
         }
     }
 }
@@ -177,10 +181,10 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             .left_out
             .is_some_and(|left_out| left_out.values().any(|nodes| nodes.contains(&receiver)))
         {
-            return self.push_full(receiver, credentials);
+            return self.push_full_with_shared(receiver, credentials, shared);
         }
         let Some(class) = self.class_entries(shared, node) else {
-            return self.push_full(receiver, credentials);
+            return self.push_full_with_shared(receiver, credentials, shared);
         };
         let (map_relays, relay_ids) = self.receiver_relays();
         // The first pass fills the entries and measures them; the second copies
@@ -210,7 +214,9 @@ impl<N: NodeSource> NetmapContext<'_, N> {
                     count += 1;
                 }
                 Slot::Invalid(reason) => return Err(map_invalid(reason)),
-                Slot::OverBudget => return self.push_full(receiver, credentials),
+                Slot::OverBudget => {
+                    return self.push_full_with_shared(receiver, credentials, shared);
+                }
             }
         }
         if count > MAX_NETMAP_PEERS {
@@ -221,29 +227,20 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         // A node with routes has no class, so the route check against the peer
         // list, which this map does not carry, never runs here.
         let mut map = self.assemble(node, Vec::new(), map_relays, credentials, Vec::new())?;
-        let names = visible_names(
-            self.inputs.names,
-            node.id,
-            node.tags,
-            class
-                .order
-                .iter()
-                .copied()
-                .filter(|&position| Some(position) != own)
-                .filter(|&position| {
-                    matches!(
+        let names = if self.inputs.names.is_empty() {
+            Vec::new()
+        } else {
+            self.name_index(Some(shared)).resolve(|position| {
+                Some(position) == own
+                    || matches!(
                         class.slots[position].get(),
                         Some(Slot::Entry {
                             allow_out: true,
                             ..
                         })
                     )
-                })
-                .map(|position| {
-                    let peer = self.nodes[position].netmap_node();
-                    (peer.id, peer.tags)
-                }),
-        );
+            })
+        };
         if !names.is_empty() {
             validate_names(&names)
                 .map_err(|error| map_invalid(&NetmapError::from(error).to_string()))?;

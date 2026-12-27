@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use latchet_policy::{CompiledPolicy, PolicyError};
 use latchet_proto::control::{encode_frame, PushEvent, LENGTH_PREFIX_LEN, MIN_FRAME_LEN};
@@ -125,6 +125,11 @@ pub struct NetmapContext<'a, N> {
     inputs: MapInputs<'a>,
     multihop_offers: &'a [MultihopOffer],
     left_out: Option<&'a LeftOut>,
+    /// Context-local fallback index used when no snapshot-level `SharedPeers`
+    /// is attached.
+    local_names: OnceLock<NameIndex>,
+    /// Optional snapshot-level index borrowed from `SharedPeers`.
+    shared_names: Option<&'a OnceLock<NameIndex>>,
 }
 
 impl<'a, N: NodeSource> NetmapContext<'a, N> {
@@ -135,7 +140,16 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
             inputs,
             multihop_offers: &[],
             left_out: None,
+            local_names: OnceLock::new(),
+            shared_names: None,
         }
+    }
+
+    /// Reuses the snapshot-level custom-name index held by `shared` across
+    /// ephemeral contexts built from the same snapshot.
+    pub fn with_shared_names(mut self, shared: &'a SharedPeers) -> Self {
+        self.shared_names = Some(&shared.names);
+        self
     }
 
     /// Hides shared nodes from the nodes that did not fit in their maps
@@ -180,6 +194,21 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
         push_map(&map)
     }
 
+    /// Builds, encodes and frames one full map while reusing `shared`'s
+    /// snapshot-level custom-name index.
+    pub(crate) fn push_full_with_shared(
+        &self,
+        receiver: NodeId,
+        credentials: MapCredentials,
+        shared: &SharedPeers,
+    ) -> Result<NetmapPush, ErrorObject> {
+        let node = self
+            .node(receiver)
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+        let map = self.build_node_with_shared(node, credentials, Some(shared))?;
+        push_map(&map)
+    }
+
     /// Builds one receiver's map from its already signed credentials.
     pub fn build(
         &self,
@@ -189,7 +218,7 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
         let node = self
             .node(receiver)
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
-        self.build_node(node, credentials)
+        self.build_node_with_shared(node, credentials, None)
     }
 }
 
@@ -300,6 +329,15 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         })
     }
 
+    /// Returns the snapshot-level custom-name index, building it at most once.
+    pub(crate) fn name_index<'b>(&'b self, shared: Option<&'b SharedPeers>) -> &'b NameIndex {
+        let slot = shared
+            .map(|s| &s.names)
+            .or(self.shared_names)
+            .unwrap_or(&self.local_names);
+        slot.get_or_init(|| NameIndex::build(self.nodes, self.index, self.inputs.names))
+    }
+
     /// Builds one node's map: its visible peers with the two compiled allow
     /// lists, the relays, a fresh relay ticket and the public ingress assigned
     /// to it.
@@ -308,8 +346,26 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         self_node: NodeRecord<'_>,
         material: MapCredentials,
     ) -> Result<Netmap, ErrorObject> {
+        self.build_node_with_shared(self_node, material, None)
+    }
+
+    fn build_node_with_shared(
+        &self,
+        self_node: NodeRecord<'_>,
+        material: MapCredentials,
+        shared: Option<&SharedPeers>,
+    ) -> Result<Netmap, ErrorObject> {
         let (map_relays, relay_ids) = self.receiver_relays();
         let mut peers = Vec::new();
+        let mut allowed = if self.inputs.names.is_empty() {
+            Vec::new()
+        } else {
+            let mut flags = vec![false; self.nodes.len()];
+            if let Some(&own) = self.index.get(&self_node.id) {
+                flags[own] = true;
+            }
+            flags
+        };
         for peer_id in self.inputs.compiled.visible_peers(self_node.id) {
             let Some(position) = self.index.get(&peer_id).copied() else {
                 continue;
@@ -317,19 +373,19 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             if let Some(entry) =
                 self.peer_entry(self_node, self.nodes[position].netmap_node(), &relay_ids)
             {
+                if !allowed.is_empty() && !entry.allow_out.is_empty() {
+                    allowed[position] = true;
+                }
                 peers.push(entry);
             }
         }
         peers.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-        let names = visible_names(
-            self.inputs.names,
-            self_node.id,
-            self_node.tags,
-            peers
-                .iter()
-                .filter(|peer| !peer.allow_out.is_empty())
-                .map(|peer| (peer.key, peer.tags.as_slice())),
-        );
+        let names = if self.inputs.names.is_empty() {
+            Vec::new()
+        } else {
+            self.name_index(shared)
+                .resolve(|position| allowed[position])
+        };
         self.assemble(self_node, peers, map_relays, material, names)
     }
 
@@ -525,59 +581,131 @@ impl ChainSteps {
     }
 }
 
-/// The custom names one receiver can see.
+/// Pre-expanded custom DNS name candidates for one snapshot.
 ///
-/// A name is kept only when at least one of its targets is the receiver itself
-/// or a peer in the receiver's map, and its target list keeps only those. A tag
-/// expands to the visible nodes that carry it. Visibility, not presence, decides:
-/// a node going offline never changes what a name resolves to.
-fn visible_names<'a>(
-    defs: &[NameDef],
-    receiver: NodeId,
-    receiver_tags: &'a [Tag],
-    outbound_peers: impl IntoIterator<Item = (NodeId, &'a [Tag])>,
-) -> Vec<NameEntry> {
-    if defs.is_empty() {
-        return Vec::new();
-    }
-    let visible: HashMap<NodeId, &[Tag]> = outbound_peers
-        .into_iter()
-        .chain(std::iter::once((receiver, receiver_tags)))
-        .collect();
-    let mut entries = Vec::new();
-    for def in defs {
-        let mut targets: BTreeSet<NodeId> = BTreeSet::new();
-        for source in &def.targets {
-            match source {
-                NameSource::Node { key } => {
-                    if visible.contains_key(key) {
-                        targets.insert(*key);
-                    }
-                }
-                NameSource::Tag { tag } => {
-                    targets.extend(
-                        visible
-                            .iter()
-                            .filter(|(_, tags)| tags.contains(tag))
-                            .map(|(key, _)| *key),
-                    );
+/// Built at most once per snapshot so full-map receivers do not rebuild a peer
+/// tag map or linearly scan peer tags for each `NameSource::Tag` target.
+pub(crate) struct NameIndex {
+    entries: Vec<IndexedName>,
+}
+
+struct IndexedName {
+    name: String,
+    /// Snapshot candidates matching this name's sources, deduplicated and
+    /// sorted by `NodeId`. Each pair holds the node id and its position in the
+    /// snapshot's `nodes` slice.
+    candidates: Vec<(NodeId, usize)>,
+}
+
+impl NameIndex {
+    pub(crate) fn build<N: NodeSource>(
+        nodes: &[N],
+        index: &HashMap<NodeId, usize>,
+        defs: &[NameDef],
+    ) -> Self {
+        if defs.is_empty() {
+            return Self {
+                entries: Vec::new(),
+            };
+        }
+        let mut by_tag: HashMap<&Tag, Vec<(NodeId, usize)>> = HashMap::new();
+        for def in defs {
+            for source in &def.targets {
+                if let NameSource::Tag { tag } = source {
+                    by_tag.entry(tag).or_default();
                 }
             }
         }
-        if targets.is_empty() {
-            continue;
+        if !by_tag.is_empty() {
+            for (pos, node) in nodes.iter().enumerate() {
+                let rec = node.netmap_node();
+                for tag in rec.tags {
+                    if let Some(list) = by_tag.get_mut(&tag) {
+                        list.push((rec.id, pos));
+                    }
+                }
+            }
+            for list in by_tag.values_mut() {
+                list.sort_unstable_by_key(|&(id, _)| id);
+                list.dedup_by_key(|&mut (id, _)| id);
+            }
         }
-        entries.push(NameEntry {
-            name: def.name.clone(),
-            targets: targets
-                .into_iter()
-                .take(MAX_NAME_TARGETS)
-                .map(|key| NameTarget::Node { key })
-                .collect(),
-        });
+        let mut entries = Vec::with_capacity(defs.len());
+        for def in defs {
+            let candidates = match def.targets.as_slice() {
+                [NameSource::Tag { tag }] => by_tag.get(tag).cloned().unwrap_or_default(),
+                [NameSource::Node { key }] => index
+                    .get(key)
+                    .copied()
+                    .map(|pos| vec![(*key, pos)])
+                    .unwrap_or_default(),
+                targets => {
+                    let mut list = Vec::new();
+                    for source in targets {
+                        match source {
+                            NameSource::Node { key } => {
+                                if let Some(&pos) = index.get(key) {
+                                    list.push((*key, pos));
+                                }
+                            }
+                            NameSource::Tag { tag } => {
+                                if let Some(matches) = by_tag.get(tag) {
+                                    list.extend_from_slice(matches);
+                                }
+                            }
+                        }
+                    }
+                    list.sort_unstable_by_key(|&(id, _)| id);
+                    list.dedup_by_key(|&mut (id, _)| id);
+                    list
+                }
+            };
+            if candidates.is_empty() {
+                continue;
+            }
+            entries.push(IndexedName {
+                name: def.name.clone(),
+                candidates,
+            });
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Self { entries }
     }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    entries
+
+    /// Resolves the custom names one receiver can see.
+    ///
+    /// A name is kept only when at least one of its targets is the receiver
+    /// itself or an outbound-allowed peer in the receiver's map, and its target
+    /// list keeps at most `MAX_NAME_TARGETS` entries in ascending `NodeId`
+    /// order. Visibility, not presence, decides: a node going offline never
+    /// changes what a name resolves to.
+    pub(crate) fn resolve(&self, mut is_visible: impl FnMut(usize) -> bool) -> Vec<NameEntry> {
+        let mut entries = Vec::new();
+        for indexed in &self.entries {
+            let mut targets = Vec::new();
+            for &(key, position) in &indexed.candidates {
+                if is_visible(position) {
+                    if targets.is_empty() {
+                        targets.reserve_exact(MAX_NAME_TARGETS.min(indexed.candidates.len()));
+                    }
+                    targets.push(NameTarget::Node { key });
+                    if targets.len() == MAX_NAME_TARGETS {
+                        break;
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                if entries.is_empty() {
+                    entries.reserve(self.entries.len());
+                }
+                entries.push(NameEntry {
+                    name: indexed.name.clone(),
+                    targets,
+                });
+            }
+        }
+        entries
+    }
 }
 
 /// Filters and canonicalises configured multihop offers for one map's relays.
