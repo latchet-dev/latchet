@@ -891,8 +891,10 @@ impl Responder {
             }
             return encode(&query, RCODE_NOERROR, Answer::None);
         }
+        // The name has no address now. A server failure would say so too, but a
+        // resolver with further servers in its list then asks those.
         if self.is_away(&query.name) {
-            return encode(&query, RCODE_SERVFAIL, Answer::None);
+            return encode(&query, RCODE_NOERROR, Answer::None);
         }
         // Under the network suffix nobody else knows the name either: say it
         // does not exist, so the system tries its next search domain and never
@@ -920,7 +922,7 @@ impl Responder {
             return encode(query, RCODE_NOERROR, Answer::None);
         }
         if self.is_away(&query.name) {
-            return encode(query, RCODE_SERVFAIL, Answer::None);
+            return encode(query, RCODE_NOERROR, Answer::None);
         }
         if self.under_suffix(&query.name) {
             return encode(query, RCODE_NXDOMAIN, Answer::None);

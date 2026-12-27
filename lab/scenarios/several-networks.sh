@@ -368,15 +368,39 @@ case "$now" in
     *) problems+=" states: $now" ;;
 esac
 [ "$(ask node_a "$SHARED_IP")" != second ] || problems+=" the subnet moved"
-# "Try again", not "no such name": the network is away. Its route stays, so
-# what is sent to its subnet does not go out in the clear.
-error="$(run_on node_a python3 -c '
+# Its names are not asked outside, where the next name server in the list is,
+# and its route stays, so what is sent to its subnet does not go out in the clear.
+outside="$(run_on node_a python3 - "db.$SUFFIX1" 2>&1 <<'PY' | tr -d '\r'
 import socket, sys
-try:
-    print(socket.getaddrinfo(sys.argv[1], 80))
-except socket.gaierror as error:
-    print(error.errno == socket.EAI_AGAIN)' "db.$SUFFIX1" 2>&1 | tr -d '\r')"
-[ "$error" = True ] || problems+=" name of the first: $error"
+# Every packet of the host, also those to a name server on this host.
+sniffer = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+servers = [line.split()[1] for line in open("/etc/resolv.conf") if line.startswith("nameserver ")]
+others = {socket.inet_aton(server) for server in servers[1:] if ":" not in server}
+def seen(name):
+    sniffer.settimeout(0.5)
+    while True:
+        try:
+            packet = sniffer.recv(65535)
+        except OSError:
+            break
+    try:
+        socket.getaddrinfo(name, 80)
+        print("resolved", name)
+    except socket.gaierror:
+        pass
+    label = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    asked = False
+    while True:
+        try:
+            packet = sniffer.recv(65535)
+        except OSError:
+            return asked
+        asked |= packet[16:20] in others and label in packet
+# The other name has to be seen, or the check says nothing.
+print(len(others) > 0, seen("outside.example"), seen(sys.argv[1]))
+PY
+)"
+[ "$outside" = "True True False" ] || problems+=" names asked outside: $outside"
 way="$(run_on node_a ip route get "$SHARED_IP" 2>&1 | head -1)"
 case "$way" in *" dev latchet"*) ;; *) problems+=" way to its subnet: $way" ;; esac
 both status --ready >/dev/null 2>&1 && problems+=" it says ready"
@@ -398,11 +422,11 @@ for port in 9101 9102 9103 9104 9105 9106; do
     both expose add "$port" --network "$SUFFIX1" >/dev/null 2>&1
 done
 slow() { # add|del
-    run_on node_wan sh -c "tc qdisc del dev eth0 root 2>/dev/null
+    run_on node_a sh -c "tc qdisc del dev eth0 root 2>/dev/null
         [ $1 = del ] || {
             tc qdisc add dev eth0 root handle 1: prio priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 &&
             tc qdisc add dev eth0 parent 1:3 handle 30: netem delay 2000ms &&
-            tc filter add dev eth0 parent 1: protocol ip u32 match ip sport 7300 0xffff flowid 1:3
+            tc filter add dev eth0 parent 1: protocol ip u32 match ip dport 7300 0xffff flowid 1:3
         }"
 }
 saved_of_first() {

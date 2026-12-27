@@ -132,15 +132,19 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
 
     let mut responder = Responder::for_block(block, 8, 1000);
     responder.set_records(records);
-    let code = |name: &str| {
+    let code_and_count = |name: &str| {
         let answer = responder.answer(&crate::dns::tests::query(1, name, TYPE_A), 0);
-        answer.unwrap()[3] & 15
+        let answer = answer.unwrap();
+        (answer[3] & 15, answer[7])
     };
     for name in ["nas.home.example", "db.corp.example", "x.apps.example"] {
-        assert_eq!(code(name), 2, "{name}");
-        assert!(responder.owns(name), "{name}");
+        // Any error code would send a resolver to the next server.
+        assert_eq!(code_and_count(name), (0, 0), "{name}");
     }
     for name in ["corp.example", "control.wide.example", "example.com"] {
-        assert_eq!(code(name), 5, "{name}");
+        assert_eq!(code_and_count(name), (5, 0), "{name}");
+    }
+    for name in ["nas.home.example", "db.corp.example", "x.apps.example"] {
+        assert!(responder.owns(name), "{name}");
     }
 }
