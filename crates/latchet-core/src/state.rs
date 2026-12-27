@@ -724,36 +724,75 @@ pub fn clear_identity_if_matches(
         STATE_FILE,
         SERVER_KEY_NEXT_FILE,
         NODE_KEY_FILE,
-        LOCAL_NAMES_FILE,
         "cross-org-state.json",
     ] {
         remove_saved_file(directory, name)?;
+    }
+    if !has_other_networks(directory) {
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
     }
     Ok(true)
 }
 
+/// The files that belong to one network, the identity last.
+///
+/// Everything else in a state directory belongs to the machine: its settings
+/// and the local addresses of the names.
+pub const NETWORK_FILES: [&str; 8] = [
+    NODE_KEY_FILE,
+    SERVER_KEY_NEXT_FILE,
+    latchet_proto::naming::PUBLISHED_FILE,
+    latchet_proto::naming::PROXY_FILE,
+    latchet_proto::naming::CLAIMS_FILE,
+    crate::lock::LOCK_STATE_FILE,
+    // Keep the constant literal here so SDK builds without the `cross-org`
+    // feature still clean up stale connector files on logout.
+    "cross-org-state.json",
+    STATE_FILE,
+];
+
 /// Forgets a registration after an explicit logout that the server accepted.
+///
+/// The settings of the machine go with its last network. While the machine is
+/// in others, they stay.
 pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    for name in [
-        NODE_KEY_FILE,
-        SERVER_KEY_NEXT_FILE,
-        NODE_CONFIG_FILE,
-        LOCAL_NAMES_FILE,
-        latchet_proto::naming::PUBLISHED_FILE,
-        latchet_proto::naming::PROXY_FILE,
-        crate::lock::LOCK_STATE_FILE,
-        // Keep the constant literal here so SDK builds without the `cross-org`
-        // feature still clean up stale connector files on logout.
-        "cross-org-state.json",
-        SDK_PID_FILE,
-        STATE_FILE,
-    ] {
+    if has_other_networks(directory) {
+        forget_network_roles(location)?;
+    } else {
+        remove_saved_file(directory, NODE_CONFIG_FILE)?;
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
+    }
+    remove_saved_file(directory, SDK_PID_FILE)?;
+    for name in NETWORK_FILES {
         remove_saved_file(directory, name)?;
     }
     Ok(())
+}
+
+fn has_other_networks(directory: &Path) -> bool {
+    directory
+        .join(latchet_proto::naming::NETWORKS_FILE)
+        .is_file()
+}
+
+/// Turns off what the settings let one network do with this machine, so the
+/// next network in the same directory does not get it.
+pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject> {
+    let saved = load_preferences(location)?;
+    let kept = NodePreferences {
+        router: false,
+        gateway: false,
+        // Hosting peer relays is on by default; only the refusal is the user's.
+        relay: saved.relay.filter(|on| !on),
+        ..saved
+    };
+    if kept == saved {
+        return Ok(());
+    }
+    save_preferences(location, &kept)
 }
 
 /// An embedded SDK process currently holding a persistent state directory.
@@ -1566,6 +1605,48 @@ mod tests {
         assert!(!path.join(NODE_KEY_FILE).exists());
         assert!(path.join(NODE_CONFIG_FILE).exists());
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_logout_keeps_the_machine_settings_while_other_networks_are_left() {
+        let path = directory("logout-one-of-several");
+        let location = StateLocation::directory(&path);
+        let machine_files = [NODE_CONFIG_FILE, LOCAL_NAMES_FILE];
+        for others in [true, false] {
+            fs::create_dir_all(&path).unwrap();
+            for name in NETWORK_FILES.into_iter().chain([LOCAL_NAMES_FILE]) {
+                fs::write(path.join(name), "x").unwrap();
+            }
+            let saved = NodePreferences {
+                router: true,
+                gateway: true,
+                tun: true,
+                exit_node: true,
+                relay: Some(false),
+                ..NodePreferences::default()
+            };
+            save_preferences(&location, &saved).unwrap();
+            if others {
+                fs::write(path.join(latchet_proto::naming::NETWORKS_FILE), "{}").unwrap();
+            }
+            clear_registration(&location).unwrap();
+            for name in NETWORK_FILES {
+                assert!(!path.join(name).exists(), "{name}");
+            }
+            for name in machine_files {
+                assert_eq!(path.join(name).exists(), others, "{name}");
+            }
+            if others {
+                let kept = load_preferences(&location).unwrap();
+                let expected = NodePreferences {
+                    router: false,
+                    gateway: false,
+                    ..saved
+                };
+                assert_eq!(kept, expected);
+            }
+            fs::remove_dir_all(&path).unwrap();
+        }
     }
 
     #[cfg(feature = "daemon")]

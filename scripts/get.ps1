@@ -1061,7 +1061,9 @@ switch ($Operation) {
             # --json puts errors on stdout. Both streams are appended to
             # daemon.log, which the installer reads when the node exits at once.
             $arguments = @('--json', 'up', '--state-dir', $state)
-            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
+            # networks.json: the node left its first network and is in others.
+            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+                -not (Test-Path -LiteralPath (Join-Path $state 'networks.json'))) {
                 if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
                 $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
                 $env:LATCHET_JOIN = $join.key

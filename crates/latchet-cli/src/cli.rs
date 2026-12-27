@@ -2931,7 +2931,7 @@ async fn collect_doctor(
                     "connecting" | "reconnecting"
                 )
             {
-                if state_dir.join("state.json").exists() {
+                if sys::state_dir::has_registration(state_dir) {
                     TokenState::NotNeeded
                 } else {
                     TokenState::Unverified

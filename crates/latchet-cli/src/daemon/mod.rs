@@ -983,7 +983,7 @@ fn read_immediate_join_token(
             return Some(Some(trimmed.to_owned()));
         }
     }
-    if state_dir.join("state.json").exists() {
+    if crate::joined::is_joined(state_dir) == Some(true) {
         return Some(None);
     }
     let Some(path) = join_file else {

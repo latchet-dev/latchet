@@ -11,6 +11,7 @@ pub mod cross_org;
 pub mod daemon;
 pub mod docs_link;
 pub mod doctor;
+pub mod joined;
 pub mod k8s_secret;
 pub mod local_proxy;
 pub mod login;
