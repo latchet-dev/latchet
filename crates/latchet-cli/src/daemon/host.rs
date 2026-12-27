@@ -161,7 +161,9 @@ impl Found {
         // Cleared before the list says that no exit node is used, so a setting
         // that is on was made afterwards, and is about the first network: by an
         // earlier release, or by a change that was cut short.
-        if list.exit == Some(NO_EXIT) && first.is_some() {
+        // The same goes for a network that is the first one by now.
+        let is_first = |saved: &latchet_core::state::NodeState| list.exit == Some(saved.network.id);
+        if first.as_ref().is_some_and(is_first) || list.exit == Some(NO_EXIT) && first.is_some() {
             let chosen = latchet_core::state::load_preferences(&root)?.exit_node;
             if chosen {
                 list.exit = None;
@@ -510,7 +512,7 @@ impl Host {
             .transpose()?;
         let _changing = self.inner.changing.lock().await;
         // The key is meant to join that network again, not to add one.
-        let other_key = self.entries().iter().any(|entry| {
+        let other_key = self.entries().iter().find_map(|entry| {
             let state = entry
                 .unit
                 .as_ref()
@@ -520,16 +522,19 @@ impl Host {
                 Some(_) => None,
                 None => entry.error.as_ref(),
             };
-            error.is_some_and(|error| error.code == ErrorCode::ServerKeyChanged)
+            error
+                .is_some_and(|error| error.code == ErrorCode::ServerKeyChanged)
+                .then(|| entry.place.clone())
         });
-        if other_key {
+        if let Some(place) = other_key {
+            let network = self.label(&place);
             return Err(ErrorObject::new(
                 ErrorCode::ServerKeyChanged,
-                "This device is still in a network whose server has another key now.",
+                format!("This device is still in {network}, whose server has another key now."),
             )
-            .with_hint(
-                "Leave it with latchet logout --network NAME --force first, then join again.",
-            ));
+            .with_hint(format!(
+                "Leave it with latchet logout --network {network} --force first, then join again."
+            )));
         }
         let root = self.inner.machine.state_dir.clone();
         let mut list = Joined::load(&root)?;
@@ -828,7 +833,19 @@ impl Host {
                 "Run latchet logout --network NAME to leave one, or latchet logout --all to leave every one.",
             ));
         }
-        self.stop(true, false, Some(changing)).await
+        let stopped = self.stop(true, false, Some(changing)).await;
+        stopped.map_err(|error| match places.as_slice() {
+            // The device is still in the network, whose server is away.
+            [place] if self.unit_of(place.id).is_none() && error.code != ErrorCode::NotFound => {
+                let hint = format!(
+                    "{} To leave without telling the server, run latchet logout --network {} --force.",
+                    error.hint,
+                    self.label(place)
+                );
+                error.with_hint(hint)
+            }
+            _ => error,
+        })
     }
 
     /// Stops the daemon. `forget` drops what is saved here even when a server
@@ -845,9 +862,6 @@ impl Host {
             None if logout => Some(self.inner.changing.lock().await),
             changing => changing,
         };
-        // Restore any system proxy before replying so callers (and browsers)
-        // observe the restored state immediately when `latchet down` returns.
-        machine.access.restore_system_proxy().await;
         let mut result = if logout {
             self.log_out_of_all().await
         } else {
@@ -868,6 +882,9 @@ impl Host {
                 return Err(error.clone());
             }
         }
+        // Restore any system proxy before replying so callers (and browsers)
+        // observe the restored state immediately when `latchet down` returns.
+        machine.access.restore_system_proxy().await;
         machine.stop_soon();
         result?;
         // Say so explicitly: an ephemeral node logging out leaves an older
@@ -1738,6 +1755,11 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(Found::load(&root).unwrap().unwrap().exit, None);
         }
+        // The network of the list can be the first one by now.
+        let mut list = Joined::load(&root).unwrap();
+        list.exit = Some(map.network.id);
+        list.save(&root).unwrap();
+        assert_eq!(Found::load(&root).unwrap().unwrap().exit, None);
         let saved = latchet_core::state::load_preferences(&location).unwrap();
         assert!(saved.exit_node);
         std::fs::remove_dir_all(&root).unwrap();

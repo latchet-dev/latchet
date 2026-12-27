@@ -18,6 +18,7 @@ use crate::names::Pace;
 use crate::ownership::Claims;
 use crate::Ownership;
 use latchet_core::node::{Node, NodeEvent};
+use latchet_core::state::StateLocation;
 use latchet_proto::identity::{NetworkId, NodeId};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
@@ -30,6 +31,8 @@ mod claims;
 pub struct Member {
     /// Its node, or none in a test.
     node: Option<Node>,
+    /// This device in the network, also while the node does not run.
+    node_id: Option<NodeId>,
     id: NetworkId,
     control_host: String,
     /// The state directory of the network, or none when nothing is saved.
@@ -53,7 +56,13 @@ impl Member {
         let saved = dir
             .and_then(|dir| claims::load(dir, id, &control_host))
             .map(Arc::new);
+        let saved_id = || {
+            let location = StateLocation::directory(dir?);
+            let state = latchet_core::state::load(&location).ok().flatten()?;
+            Some(state.node_id)
+        };
         Self {
+            node_id: node.as_ref().map(Node::node_id).or_else(saved_id),
             node,
             id,
             control_host,
@@ -476,6 +485,7 @@ impl View {
                 .map(|(id, control_host, map, saved)| Entry {
                     member: Member {
                         node: None,
+                        node_id: None,
                         id: *id,
                         control_host: (*control_host).to_owned(),
                         dir: None,
@@ -514,12 +524,11 @@ impl View {
     }
 
     /// The control plane of every network: its host name, empty when it is not
-    /// known, and the node that goes there, if it runs.
+    /// known, and the node that goes there.
     pub fn control_servers(&self) -> Vec<(String, Option<NodeId>)> {
-        let node = |entry: &Entry| entry.member.node.as_ref().map(Node::node_id);
-        let entries = self.entries.iter();
-        entries
-            .map(|entry| (entry.member.control_host.clone(), node(entry)))
+        let members = self.entries.iter().map(|entry| &entry.member);
+        members
+            .map(|member| (member.control_host.clone(), member.node_id))
             .collect()
     }
 

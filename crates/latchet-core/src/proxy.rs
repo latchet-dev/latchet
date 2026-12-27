@@ -713,6 +713,9 @@ impl ProxySettings {
                 proxy: self.proxy.to_string(),
                 source,
             })?;
+        if let Ok(address) = stream.peer_addr() {
+            crate::egress::note_proxy(address.ip());
+        }
         stream.set_nodelay(true).ok();
         match self.proxy.scheme {
             ProxyScheme::Http => http_connect(&mut stream, &self.proxy, target).await?,

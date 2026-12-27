@@ -11,6 +11,7 @@ fn fixture(byte: u8, suffix: &str, dir: Option<&Path>) -> Fixture {
     map.network.id = NetworkId::from_bytes([byte; 16]);
     map.network.suffix = suffix.to_owned();
     let member = Member {
+        node_id: None,
         node: None,
         id: map.network.id,
         control_host: String::new(),

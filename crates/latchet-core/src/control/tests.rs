@@ -1218,6 +1218,38 @@ async fn an_address_with_another_server_key_is_skipped() {
     );
 }
 
+/// Another network can claim the name of a backup server this node never
+/// reached, and answer there while the primary one is down.
+#[tokio::test]
+async fn in_several_networks_another_key_does_not_end_a_joined_node() {
+    let other = spawn_server_seeded(Arc::new(Behaviour::default()), &[9u8; 32]).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = test_config(closed.local_addr().unwrap());
+    drop(closed);
+    config.join_secret = None;
+    config
+        .additional_endpoints
+        .push(ControlEndpoint::parse(&other.to_string()).unwrap());
+    crate::egress::set_several_networks();
+    let (events, mut received) = mpsc::channel(8);
+    let (handle, task) = ControlClient::new(config).start(events);
+    let task = tokio::spawn(task);
+    let mut retries = 0;
+    while retries < 2 {
+        match next_event(&mut received).await {
+            ControlEvent::State(ControlState::Reconnecting { code, .. }) => {
+                // It still says why.
+                assert_eq!(code, Some(ErrorCode::ServerKeyChanged));
+                retries += 1;
+            }
+            ControlEvent::State(ControlState::Failed(error)) => panic!("it ended: {error}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
 #[tokio::test]
 async fn a_changed_server_key_is_a_permanent_failure() {
     // The server presents the key of seed 9; the join key pins the key of

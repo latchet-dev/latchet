@@ -55,6 +55,11 @@ What changed for users, newest release first. [What is stable](stability.md) say
   directly.
 - A published port no longer leads to a target that this device itself reaches
   through Latchet. Publish the port on the node that has the service.
+- `latchet set exit-node on` now also works on a node started with
+  `--exit-node`, and saves the setting: the exit node stays on when you remove
+  the flag.
+- After replacing only the program file, restart the daemon: until then,
+  commands other than `latchet down` report that its version differs.
 - On macOS, while an exit node is on, nodes behind another interface or another
   VPN are reached through a relay instead of directly.
 - `latchet doctor --report` no longer prints the report as well as writing the

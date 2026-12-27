@@ -858,6 +858,9 @@ impl ExitRules {
                 self.remove_split(runner);
                 return;
             }
+            // At once, as for the other routes: what this device carries for
+            // others must not enter it meanwhile.
+            latchet_core::routes::own_routes_changed();
         }
         self.installed = true;
         self.problem = None;

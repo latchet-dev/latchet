@@ -519,6 +519,14 @@ impl TunGuard {
             control.sort_unstable();
             control
         };
+        // The user chose these, so no route covers them, whoever sent it.
+        let proxies: Vec<Ipv4Addr> = latchet_core::egress::control_proxies()
+            .into_iter()
+            .filter_map(|address| match address {
+                IpAddr::V4(address) if view.is_shared() => Some(address),
+                _ => None,
+            })
+            .collect();
         let servers = (0..count).map(|index| Servers {
             relays: view.relays_of(index),
             control: control(index),
@@ -534,6 +542,7 @@ impl TunGuard {
                     };
                     control(other).into_iter().chain(relays).filter(keeps)
                 })
+                .chain(proxies.iter().copied())
                 .collect(),
         });
         let servers = servers.collect();
@@ -553,7 +562,7 @@ impl TunGuard {
     /// Whether an address of this control server is known, so that it can be
     /// reached while its name cannot be looked up.
     pub fn knows_control(&self, host: &str) -> bool {
-        !latchet_core::egress::control_candidates(host).is_empty()
+        latchet_core::egress::is_control_proven(host)
             || !self.control_of(&[(host.to_owned(), None)]).is_empty()
     }
 
@@ -589,7 +598,8 @@ impl TunGuard {
                 if let Some(at) = node.and_then(latchet_core::egress::connected_control) {
                     return v4(at).into_iter().collect();
                 }
-                let candidates = latchet_core::egress::control_candidates(host).into_iter();
+                let candidates = node.map(latchet_core::egress::control_candidates);
+                let candidates = candidates.into_iter().flatten();
                 let mut all: Vec<Ipv4Addr> = candidates.filter_map(v4).collect();
                 for found in known.get(host).into_iter().flatten() {
                     if !all.contains(found) {
@@ -1188,7 +1198,7 @@ mod tests {
         let theirs = Ipv4Addr::new(192, 0, 2, 78);
         let other_node = NodeId::from_bytes([78; 32]);
         latchet_core::egress::recall_control(other_node, "proven.example", theirs.into());
-        assert_eq!(guard.control_of(&host), [proven, theirs, known]);
+        assert_eq!(guard.control_of(&host), [proven, known]);
         // One without an IPv4 address is known as well.
         assert!(!guard.knows_control("proven6.example"));
         let proven = std::net::Ipv6Addr::LOCALHOST.into();

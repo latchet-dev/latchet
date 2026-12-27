@@ -54,6 +54,7 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
     if bytes.len() as u64 > MAX_BYTES {
         // The others take nothing of the network without them.
         saved.nodes.clear();
+        saved.served = Served::default();
         bytes = serde_json::to_vec(&saved)?;
     }
     if bytes.len() as u64 > MAX_BYTES {

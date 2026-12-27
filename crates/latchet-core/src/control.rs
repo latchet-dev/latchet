@@ -1089,6 +1089,10 @@ impl ControlClient {
         self.endpoints = deduped;
     }
 
+    fn node_id(&self) -> NodeId {
+        NodeId::from_bytes(self.config.identity.node_key())
+    }
+
     fn transport_params(&self) -> TransportParams {
         TransportParams {
             server_keys: Arc::clone(&self.config.server_keys),
@@ -1220,7 +1224,7 @@ impl ControlClient {
                         BackoffOutcome::Stopped => return ControlEnd::Stopped,
                     }
                 }
-                Err(ConnectionError::ServerKeyChanged) => {
+                Err(ConnectionError::ServerKeyChanged) if self.key_change_is_final() => {
                     // Retrying cannot help: the server's identity changed and
                     // this node only has the old key. The node reports the
                     // error and stops instead of looping forever.
@@ -1275,6 +1279,16 @@ impl ControlClient {
         }
     }
 
+    /// Whether a server with another key ends this client.
+    ///
+    /// In several networks, another one can have a hand in where a name or an
+    /// address leads, also of a server this node never reached before. It would
+    /// end the membership here with it, so the node goes on trying and says why
+    /// it is not connected. A node that is only joining has nothing to lose.
+    fn key_change_is_final(&self) -> bool {
+        self.config.join_secret.is_some() || !crate::egress::several_networks()
+    }
+
     /// Reports the reconnect delay and waits it out.
     async fn reconnect(
         events: &mpsc::Sender<ControlEvent>,
@@ -1324,6 +1338,7 @@ impl ControlClient {
                 Some(staged.previous),
             ),
             None => {
+                crate::egress::set_connected_control(self.node_id(), None);
                 // Connect to the first address that answers. Every address is dialed
                 // and authenticated on its own attempt: its name is resolved again
                 // here (a domain may point somewhere else than it did last time),
@@ -1376,6 +1391,11 @@ impl ControlClient {
             }
         };
         debug!(endpoint = %active_endpoint, "control connection established");
+        // Through a proxy, the address of the server is not known.
+        if self.config.proxy.is_none() {
+            let address = crate::egress::proven_control(self.node_id(), active_endpoint.host());
+            crate::egress::set_connected_control(self.node_id(), address);
+        }
         outbox.push(ControlEvent::KeyExchange(tls::kx_group_name(
             tls.get_ref().1.negotiated_key_exchange_group(),
         )));
@@ -2340,7 +2360,6 @@ async fn connect_transport_with(
         return authenticate(&params, &endpoint, stream).await;
     }
     let node = NodeId::from_bytes(params.identity.node_key());
-    crate::egress::try_control(node, &[]);
     let before = crate::egress::exit_in_use();
     let addresses = crate::egress::control_addresses(Some(node), host, endpoint.port())
         .await
