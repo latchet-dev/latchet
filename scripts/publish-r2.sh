@@ -10,5 +10,9 @@
 #   scripts/publish-r2.sh --android-apk latchet-universal.apk [--dry-run]
 #   scripts/publish-r2.sh --self-test
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-exec python3 "$ROOT/scripts/publish-r2.py" "$@"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [ ! -f "$SCRIPT_DIR/publish-r2.py" ]; then
+    echo "publish-r2.sh: sibling publish-r2.py not found in $SCRIPT_DIR" >&2
+    exit 1
+fi
+exec python3 "$SCRIPT_DIR/publish-r2.py" "$@"
