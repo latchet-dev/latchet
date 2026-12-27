@@ -7,6 +7,9 @@ RUN groupadd --gid 10001 latchet \
     && install -d -m 0700 -o latchet -g latchet /data
 
 COPY latchet-relay /usr/local/bin/latchet-relay
+# glibc keeps freed memory in up to eight arenas per core. Two are enough for
+# a relay and keep its resident memory low on hosts with many cores.
+ENV MALLOC_ARENA_MAX=2
 USER latchet
 EXPOSE 7301/udp
 EXPOSE 7301/tcp
