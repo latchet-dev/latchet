@@ -161,8 +161,6 @@ run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
  "routes": [{"name": "shared", "via": "node:db", "src": ["*"],
    "targets": ["198.51.100.0/24"], "ports": ["*"]}]}
 EOF
-apply_policy admin1 || { fail_step policy "the first network"; exit 1; }
-apply_policy admin2 || { fail_step policy "the second network"; exit 1; }
 
 save_key sev-one-both admin1 --tags client "${lock_args[@]}"
 save_key sev-one-db admin1 --tags db "${lock_args[@]}"
@@ -210,6 +208,9 @@ for service in node_a node_b node_a2; do
     problem="$(wait_for registered 60 control_state "$service")" ||
         { fail_step registered "$service: $problem"; exit 1; }
 done
+# A route names its router, which has to be registered.
+apply_policy admin1 || { fail_step policy "the first network"; exit 1; }
+apply_policy admin2 || { fail_step policy "the second network"; exit 1; }
 problem="$(wait_for first 30 ask node_a "db.$SUFFIX1")" || { fail_step first-network "$problem"; exit 1; }
 
 # A client that counts what one connection brought and says when it ended.
