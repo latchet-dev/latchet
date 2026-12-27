@@ -146,7 +146,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `cargo test -p latchet-tun` | run the device-independent TUN packet stack tests |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
-| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.py`, `scripts/xwin.sh` and `lab/lib/summarize.py` |
+| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/xwin.sh` and `lab/lib/summarize.py` |
 | `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
 | `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |
 | `python3 scripts/test-install-examples.py` | validate Compose YAML in install guides with `docker compose` and Node.js source installs with `npm` |

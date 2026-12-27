@@ -209,8 +209,10 @@ server_key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["server
 join_key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["join_key"])' "$init_json")"
 
 step='audit-perms'
-# Verify every data file created by init (including audit-leaves.bin) is 0600.
+# Verify /data is 0700 and every data file created by init (including audit-leaves.bin) is 0600.
 docker compose -p "$compose_project" -f "$work/compose.yml" run --rm --entrypoint sh server -c '
+dir_mode="$(stat -c "%a" /data)"
+[ "$dir_mode" = "700" ] || { echo "/data has mode $dir_mode, expected 700" >&2; exit 1; }
 for f in server.key server.json audit.key audit-leaves.bin audit-checkpoint.txt; do
     mode="$(stat -c "%a" "/data/$f")"
     [ "$mode" = "600" ] || { echo "/data/$f has mode $mode, expected 600" >&2; exit 1; }
@@ -258,6 +260,8 @@ relay_mounts="$(docker inspect -f '{{len .Mounts}}' "${compose_project}-relay")"
 [ "$relay_mounts" -eq 1 ] || { echo "relay leaked anonymous volume (mounts=$relay_mounts)" >&2; exit 1; }
 key_stat="$(docker compose -p "$compose_project" -f "$work/compose.yml" exec -T relay stat -c '%a %u' /data/relay.key)"
 [ "$key_stat" = "600 10001" ] || { echo "/data/relay.key has stat '$key_stat', expected '600 10001'" >&2; exit 1; }
+relay_arena="$(docker compose -p "$compose_project" -f "$work/compose.yml" exec -T relay printenv MALLOC_ARENA_MAX || true)"
+[ "$relay_arena" = "2" ] || { echo "relay MALLOC_ARENA_MAX='$relay_arena', expected '2'" >&2; exit 1; }
 ver_ctr="${compose_project}-relay-ver"
 docker run --name "$ver_ctr" "$relay_image" --version >/dev/null
 ver_mounts="$(docker inspect -f '{{len .Mounts}}' "$ver_ctr")"
