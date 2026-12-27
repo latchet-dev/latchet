@@ -1,4 +1,4 @@
-<!-- source-sha256: e273ac9ed766343e50b614f923ef17df49c06e9cd3f0dba4c503cb7111656d48 -->
+<!-- source-sha256: 548e01dd52e9081039746baaf8635b194f4f11177aa43041f1347568d704f476 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -14,7 +14,7 @@
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会询问是否用 `sudo` 重新运行。
 - SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点。
-- Kubernetes operator：它启动的每个代理都用自己的加入密钥。
+- Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
 
 ### 修复
 
