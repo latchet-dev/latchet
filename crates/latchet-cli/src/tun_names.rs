@@ -23,6 +23,7 @@ use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
 use latchet_tun::{LocalBlock, PinnedNames};
 
+use crate::networks::View;
 use crate::sys::proxy_detect::SystemProxy;
 use crate::sys::resolver::ResolverConflict;
 use crate::tun::{plain_reason, HostsBlock, HostsClaim, Resolver};
@@ -110,24 +111,15 @@ pub fn peer_names(map: &Netmap) -> Vec<String> {
         .collect()
 }
 
-/// The names this node and its peers answer to, as hosts file entries.
-///
-/// Every node name is written in full and as its short name, since without a
-/// search domain the hosts file is the only thing that makes `ssh db` work.
-/// Peers get their pinned address and this node the adapter address. IPv6
-/// lines are only written when the adapter carries IPv6, so a name never
-/// resolves to an address this host has no route for. An exact custom name
-/// points at the pinned address of the first of its targets that is online, or
-/// the first one when none is; a hosts file cannot choose again per connection
-/// and cannot hold a wildcard. At most [MAX_HOSTS_NAMES] names are written, in
-/// name order.
-pub fn hosts_entries(
-    map: &Netmap,
-    block: LocalBlock,
-    pinned: &PinnedNames,
-    ip6: bool,
-) -> Vec<(IpAddr, String)> {
-    hosts_plan(map, block, pinned, ip6).entries
+/// One name of the hosts block and where it points.
+#[derive(Clone)]
+struct HostName {
+    full: String,
+    short: Option<String>,
+    /// A node's own name, not a custom name.
+    node: bool,
+    address: Ipv4Addr,
+    address6: Option<std::net::Ipv6Addr>,
 }
 
 /// What the hosts block would hold, and what it would hold with this node's
@@ -141,31 +133,94 @@ pub struct HostsPlan {
     pub over_limit: bool,
 }
 
-/// The hosts block of a map, see [hosts_entries].
-pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bool) -> HostsPlan {
+/// The names this node and its peers answer to, as hosts file entries.
+///
+/// The networks follow each other in join order and only the first one has
+/// short names, so a short name means the same with and without a resolver.
+///
+/// Every node name is written in full and as its short name, since without a
+/// search domain the hosts file is the only thing that makes `ssh db` work.
+/// Peers get their pinned address and this node the adapter address. IPv6
+/// lines are only written when the adapter carries IPv6, so a name never
+/// resolves to an address this host has no route for. An exact custom name
+/// points at the pinned address of the first of its targets that is online, or
+/// the first one when none is; a hosts file cannot choose again per connection
+/// and cannot hold a wildcard. At most [MAX_HOSTS_NAMES] names are written, in
+/// name order within a network, and every network keeps this node's own name.
+pub fn hosts_plan(view: &View, block: LocalBlock, pinned: &PinnedNames, ip6: bool) -> HostsPlan {
+    let mut plan = HostsPlan {
+        entries: Vec::new(),
+        local: Vec::new(),
+        over_limit: false,
+    };
+    let networks = view.maps().count();
+    let mut room = MAX_HOSTS_NAMES;
+    for (place, (index, map)) in view.maps().enumerate() {
+        let mut names = network_names(view, index, map, block, pinned);
+        // One place stays free for this node's name in each later network.
+        let limit = room.saturating_sub(networks - 1 - place);
+        plan.over_limit |= names.len() > limit;
+        let own = names
+            .iter()
+            .find(|name| name.node && name.address == block.self_addr())
+            .cloned();
+        names.truncate(limit);
+        // The self-check looks this node's own name up; a cut that dropped it
+        // would report a fault that is not there.
+        if let Some(own) = &own {
+            if !names.iter().any(|name| name.full == own.full) {
+                names.pop();
+                names.push(own.clone());
+            }
+        }
+        room -= names.len().min(room);
+        // A custom name shares its target's address, and a reverse lookup
+        // through the hosts file answers with the first name on an address:
+        // node names go first so that answer is the node's full name, as the
+        // answerer's is.
+        let (mut names, custom): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| name.node);
+        names.extend(custom);
+        let ip6 = ip6 && view.ownership().holds_ipv6(index);
+        add_lines(&mut plan.entries, names, ip6);
+        add_lines(&mut plan.local, own.into_iter().collect(), ip6);
+    }
+    plan
+}
+
+/// The names of one network, in name order.
+fn network_names(
+    view: &View,
+    index: usize,
+    map: &Netmap,
+    block: LocalBlock,
+    pinned: &PinnedNames,
+) -> Vec<HostName> {
     let suffix = map.network.suffix.as_str();
-    // (full name, short name, IPv4, IPv6)
-    let mut names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)> =
-        Vec::with_capacity(map.peers.len() + 1);
-    names.push((
-        map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
-        Some(map.self_node.name.as_str().to_ascii_lowercase()),
-        block.self_addr(),
-        Some(map.self_node.ip6),
-    ));
-    for peer in map.named_peers() {
-        let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
-        if let Some(address) = pinned.address_of(&full) {
-            names.push((
-                full,
-                Some(peer.name.as_str().to_ascii_lowercase()),
-                address,
-                Some(peer.ip6),
-            ));
+    let short = |name: &str| (index == 0).then(|| name.to_ascii_lowercase());
+    let mut names: Vec<HostName> = Vec::with_capacity(map.peers.len() + 1);
+    if view.ownership().holds_suffix(index) {
+        names.push(HostName {
+            full: map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
+            short: short(map.self_node.name.as_str()),
+            node: true,
+            address: block.self_addr(),
+            address6: Some(map.self_node.ip6),
+        });
+        for peer in map.named_peers() {
+            let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
+            if let Some(address) = pinned.address_of(&full) {
+                names.push(HostName {
+                    full,
+                    short: short(peer.name.as_str()),
+                    node: true,
+                    address,
+                    address6: Some(peer.ip6),
+                });
+            }
         }
     }
     for entry in map.names.iter().flatten() {
-        if entry.name.starts_with("*.") {
+        if entry.name.starts_with("*.") || !view.ownership().has_name(index, &entry.name) {
             continue;
         }
         let chosen = entry
@@ -182,57 +237,37 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
             })
             .min_by_key(|(online, _, _)| !*online);
         if let Some((_, address, address6)) = chosen {
-            names.push((entry.name.to_ascii_lowercase(), None, address, address6));
+            names.push(HostName {
+                full: entry.name.to_ascii_lowercase(),
+                short: None,
+                node: false,
+                address,
+                address6,
+            });
         }
     }
     // Windows looks these labels up by itself; a hosts line for one would
     // answer for the whole machine.
-    names.retain(|(full, _, _, _)| {
-        !latchet_proto::identity::is_reserved_label(full.split('.').next().unwrap_or(""))
+    names.retain(|name| {
+        !latchet_proto::identity::is_reserved_label(name.full.split('.').next().unwrap_or(""))
     });
     // A node keeps its name when a custom name says the same.
-    names.sort_unstable_by(|left, right| {
-        (&left.0, left.1.is_none()).cmp(&(&right.0, right.1.is_none()))
-    });
-    names.dedup_by(|left, right| left.0 == right.0);
-    let over_limit = names.len() > MAX_HOSTS_NAMES;
-    let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
-    let own = names.iter().find(|name| name.0 == own_full).cloned();
-    names.truncate(MAX_HOSTS_NAMES);
-    // The self-check looks this node's own name up; a cut that dropped it
-    // would report a fault that is not there.
-    if let Some(own) = &own {
-        if !names.iter().any(|name| name.0 == own.0) {
-            names.pop();
-            names.push(own.clone());
-        }
-    }
-    // A custom name shares its target's address, and a reverse lookup through
-    // the hosts file answers with the first name on an address: node names go
-    // first so that answer is the node's full name, as the answerer's is.
-    let (mut names, custom): (Vec<_>, Vec<_>) = names
-        .into_iter()
-        .partition(|(_, short, _, _)| short.is_some());
-    names.extend(custom);
-    let lines = |names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)>| {
-        let mut entries = Vec::with_capacity(4 * names.len());
-        for (full, short, address, address6) in names {
-            let address6 = address6.filter(|_| ip6);
-            // That name is this machine for every program on it.
-            let short = short.filter(|name| name != "localhost");
-            for name in std::iter::once(full).chain(short) {
-                entries.push((IpAddr::V4(address), name.clone()));
-                if let Some(address6) = address6 {
-                    entries.push((IpAddr::V6(address6), name));
-                }
+    names.sort_unstable_by(|left, right| (&left.full, !left.node).cmp(&(&right.full, !right.node)));
+    names.dedup_by(|left, right| left.full == right.full);
+    names
+}
+
+fn add_lines(entries: &mut Vec<(IpAddr, String)>, names: Vec<HostName>, ip6: bool) {
+    for name in names {
+        let address6 = name.address6.filter(|_| ip6);
+        // That name is this machine for every program on it.
+        let short = name.short.filter(|short| short != "localhost");
+        for text in std::iter::once(name.full).chain(short) {
+            entries.push((IpAddr::V4(name.address), text.clone()));
+            if let Some(address6) = address6 {
+                entries.push((IpAddr::V6(address6), text));
             }
         }
-        entries
-    };
-    HostsPlan {
-        entries: lines(names),
-        local: lines(own.into_iter().collect()),
-        over_limit,
     }
 }
 
@@ -291,11 +326,17 @@ impl LocalNames {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Takes the names of a map: pins new peer names, keeps the old ones and
-    /// returns the answerer records and what the name task should write.
-    pub fn apply(&self, map: &Netmap) -> (Records, NameSet) {
+    /// Takes the names of every network: pins new peer names, keeps the old
+    /// ones and returns the answerer records and what the name task should
+    /// write.
+    pub fn apply(&self, view: &View) -> (Records, NameSet) {
         let mut pinned = self.pinned();
-        let names = peer_names(map);
+        let ownership = view.ownership();
+        let names: Vec<String> = view
+            .maps()
+            .filter(|(index, _)| ownership.holds_suffix(*index))
+            .flat_map(|(_, map)| peer_names(map))
+            .collect();
         pinned.sync(names.iter().map(String::as_str));
         if let Some(writer) = &self.writer {
             if let Some(bytes) = pinned.take_unsaved() {
@@ -303,19 +344,23 @@ impl LocalNames {
             }
         }
         let ip6 = self.ip6.load(std::sync::atomic::Ordering::Acquire);
-        let records = Records::from_block(map, self.block, &pinned);
+        let records = Records::join(
+            view.maps()
+                .map(|(index, map)| (index, Records::from_block(map, self.block, &pinned)))
+                .collect(),
+            ownership,
+        );
         let records = if ip6 { records } else { records.without_v6() };
-        let plan = hosts_plan(map, self.block, &pinned, ip6);
-        let domains = records.domains();
-        let own_name = match domains.search.first() {
-            Some(suffix) => map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
-            None => String::new(),
-        };
+        let plan = hosts_plan(view, self.block, &pinned, ip6);
         let set = NameSet {
             block: Some(self.block),
             hosts: plan.entries,
-            domains,
-            own_name,
+            domains: records.domains(),
+            own_name: plan
+                .local
+                .first()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default(),
             hosts_local: plan.local,
             over_limit: plan.over_limit,
         };
@@ -1108,6 +1153,57 @@ impl Drop for NameSync {
 mod tests {
     use super::*;
 
+    fn hosts_entries(
+        map: &Netmap,
+        block: LocalBlock,
+        pinned: &PinnedNames,
+        ip6: bool,
+    ) -> Vec<(IpAddr, String)> {
+        hosts_plan(&View::of(map), block, pinned, ip6).entries
+    }
+
+    #[test]
+    fn a_second_network_has_full_names_and_keeps_its_own_past_the_limit() {
+        let first = map();
+        let mut second = map();
+        second.network.id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+        second.network.suffix = String::from("beta-owl");
+        let names = LocalNames::new(block(), [7; 16], &StateLocation::Memory, true);
+        let (records, set) = names.apply(&View::of_all(&[&first, &second]));
+        let peer = first.peers[0].name.as_str();
+        let at = |name: &str| {
+            set.hosts
+                .iter()
+                .filter(|(address, entry)| entry == name && address.is_ipv4())
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>()
+        };
+        let own = |map: &Netmap| map.peers[0].name.with_suffix(&map.network.suffix);
+        let (a, b) = (at(&own(&first)), at(&own(&second)));
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_ne!(a, b, "two nodes share no local address");
+        assert_eq!(at(peer), a, "the short name is the first network's");
+        assert_eq!(
+            set.own_name,
+            first.self_node.name.with_suffix(&first.network.suffix)
+        );
+        assert_eq!(
+            records.domains().search,
+            std::slice::from_ref(&first.network.suffix)
+        );
+
+        let mut large = first.clone();
+        for index in 0..MAX_HOSTS_NAMES {
+            let mut peer = large.peers[0].clone();
+            peer.name = NodeName::parse(&format!("n{index:04}")).expect("name");
+            large.peers.push(peer);
+        }
+        let (_, set) = names.apply(&View::of_all(&[&large, &second]));
+        assert!(set.over_limit);
+        let own_b = second.self_node.name.with_suffix("beta-owl");
+        assert!(set.hosts.iter().any(|(_, name)| *name == own_b));
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1137,7 +1233,7 @@ mod tests {
 
     fn names_for(map: &Netmap) -> LocalNames {
         let names = LocalNames::new(block(), [7; 16], &StateLocation::Memory, true);
-        names.apply(map);
+        names.apply(&View::of(map));
         names
     }
 
@@ -1331,7 +1427,7 @@ mod tests {
         )));
         let mut map = map();
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        let (_, first) = names.apply(&map);
+        let (_, first) = names.apply(&View::of(&map));
         lock_files(&files).write(&first).expect("first write");
         let sync = NameSync::start(Arc::clone(&files), first);
 
@@ -1340,7 +1436,7 @@ mod tests {
             kind: EndpointKind::Reflexive,
         }];
         map.peers[0].online = !map.peers[0].online;
-        let (_, same) = names.apply(&map);
+        let (_, same) = names.apply(&View::of(&map));
         sync.update(same);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(
@@ -1354,7 +1450,7 @@ mod tests {
         peer.name = NodeName::parse("newcomer").expect("name");
         peer.key = NodeId::from_bytes([42; 32]);
         grown.peers.push(peer);
-        let (_, changed) = names.apply(&grown);
+        let (_, changed) = names.apply(&View::of(&grown));
         sync.update(changed);
         for _ in 0..50 {
             if lock_files(&files).writes() == 2 {
@@ -1382,7 +1478,7 @@ mod tests {
         let location = StateLocation::directory(&dir);
         let map = map();
         let first = LocalNames::new(block(), [5; 16], &location, false);
-        first.apply(&map);
+        first.apply(&View::of(&map));
         let before: Vec<(String, Ipv4Addr)> = first
             .pinned()
             .iter()
@@ -1398,7 +1494,7 @@ mod tests {
         let restored = restore_pinned(&location, block(), [5; 16]);
         assert_eq!(restored.encode(), saved);
         let second = LocalNames::new(block(), [5; 16], &location, false);
-        second.apply(&map);
+        second.apply(&View::of(&map));
         for (name, address) in &before {
             assert_eq!(second.address_of(name), Some(*address), "{name}");
         }
@@ -1413,7 +1509,7 @@ mod tests {
         .expect("damage");
         assert!(restore_pinned(&location, block(), [5; 16]).is_empty());
         let third = LocalNames::new(block(), [5; 16], &location, false);
-        third.apply(&map);
+        third.apply(&View::of(&map));
         drop(third);
         let rewritten =
             std::fs::read(dir.join(latchet_core::state::LOCAL_NAMES_FILE)).expect("saved");
@@ -1442,7 +1538,7 @@ mod tests {
         )));
         let map = map();
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        let (_, set) = names.apply(&map);
+        let (_, set) = names.apply(&View::of(&map));
         (set, files, hosts_path, map)
     }
 
@@ -1486,7 +1582,7 @@ mod tests {
         std::fs::create_dir_all(&resolvers).expect("resolver dir");
         let map = map();
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        let (_, set) = names.apply(&map);
+        let (_, set) = names.apply(&View::of(&map));
         let domain = set.domains.search[0].clone();
         let foreign = resolvers.join(&domain);
         std::fs::write(&foreign, "nameserver 10.0.0.53\n").expect("foreign file");
@@ -1509,7 +1605,7 @@ mod tests {
         assert!(unused.contains("hosts file names the peers"), "{unused}");
         // Once the other file is gone the answerer is connected again.
         std::fs::remove_file(&foreign).expect("remove");
-        let (_, set) = names.apply(&map);
+        let (_, set) = names.apply(&View::of(&map));
         lock_files(&files).write(&set).expect("write");
         assert_eq!(checks.lock().expect("checks").dns_unused, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1536,7 +1632,7 @@ mod tests {
         *watcher.files.lock().expect("lock") = Some(Arc::downgrade(&files));
         let map = map();
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        let (_, set) = names.apply(&map);
+        let (_, set) = names.apply(&View::of(&map));
         settle(&files, &set, &lookups(|_, _| Probe::Missing), &passed());
         assert_eq!(*watcher.locked.lock().expect("lock"), vec![false]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1786,7 +1882,7 @@ mod tests {
             map.peers.push(peer);
         }
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        let (_, set) = names.apply(&map);
+        let (_, set) = names.apply(&View::of(&map));
         assert!(set.over_limit);
         assert!(set.hosts_local.len() <= 2);
 
@@ -1839,7 +1935,7 @@ mod tests {
             map.peers.push(peer);
         }
         let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
-        names.apply(&map).1
+        names.apply(&View::of(&map)).1
     }
 
     #[test]

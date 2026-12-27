@@ -512,16 +512,16 @@ impl Records {
 
     /// Joins the records of several networks into one answerer.
     ///
-    /// `parts` are in the order of the table and each keeps only what its
-    /// network owns, so no name or address has two answers. Only the suffix
+    /// Every part comes with the place of its network in the table, and keeps
+    /// only what that network owns, so no name or address has two answers. Only the suffix
     /// of the first network is searched: the system tries the search domains
     /// itself, so a second one could answer one half of a name's addresses.
-    pub fn join(parts: Vec<Self>, ownership: &Ownership) -> Self {
+    pub fn join(parts: Vec<(usize, Self)>, ownership: &Ownership) -> Self {
         let mut joined = Self {
             outside: ownership.control_hosts().map(str::to_owned).collect(),
             ..Self::default()
         };
-        for (index, part) in parts.into_iter().enumerate() {
+        for (index, part) in parts {
             joined.block = joined.block.or(part.block);
             joined.overlay = joined.overlay.or(part.overlay);
             if ownership.holds_ipv6(index) {

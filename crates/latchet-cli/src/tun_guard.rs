@@ -18,6 +18,7 @@ use latchet_core::state::StateLocation;
 use latchet_proto::netmap::Netmap;
 use latchet_tun::{choose, Blocked, LocalBlock};
 
+use crate::networks::{Networks, Target, View};
 use crate::sys::host_net;
 use crate::sys::tun_bridge::StartError;
 use crate::tun_check::{
@@ -35,7 +36,11 @@ pub use crate::tun_check::SharedChecks;
 const MONITOR_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The route targets last judged and the routes allowed.
-type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv4Addr, u8)>);
+type TargetCache = (TargetInputs, Vec<(Ipv4Addr, u8)>);
+
+/// What a judgement depends on besides the host: the targets, and the relays
+/// of each network that has one.
+type TargetInputs = (Vec<Target>, Vec<Vec<Ipv4Addr>>);
 
 /// What one bridge asks the guard to protect.
 pub struct GuardSpec {
@@ -232,19 +237,18 @@ impl TunGuard {
     /// that cannot be inspected is not refused: the first open candidate (or
     /// the kept one) is used and the report says the host was not checked.
     pub async fn preflight(
-        node: &Node,
+        view: &View,
         spec: GuardSpec,
         given_up: &[Blocked],
     ) -> Result<Arc<Self>, StartError> {
         let fake_ip = Arc::new(host_net::FakeIpProbe::default());
         let facts = read_facts(&spec, Arc::clone(&fake_ip)).await;
-        let map = node.netmap();
         let location = spec
             .state_dir
             .as_ref()
             .map(|directory| StateLocation::directory(directory.clone()));
-        let relays = map.as_deref().map(relay_addresses).unwrap_or_default();
-        let targets = map.as_deref().map(route_targets).unwrap_or_default();
+        let relays = view.relays();
+        let targets = ranges(&view.targets());
         // The device does not exist yet, so no interface on the host is ours:
         // a device of the same name belongs to another daemon on this host,
         // and its block is as taken as anyone else's.
@@ -368,14 +372,24 @@ impl TunGuard {
     /// The routes to install for the route targets, without the ones that
     /// clash with the host; those are recorded.
     ///
-    /// The host is read again only when the targets changed.
-    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
+    /// A target must not hold the control plane or a relay of its own network
+    /// or an earlier one. One of a later network does not take it away: the
+    /// order the device joined in decides that too.
+    ///
+    /// The host is read again only when the targets or the relays changed.
+    pub fn allow_routes(&self, view: &View) -> Vec<(Ipv4Addr, u8)> {
+        let targets = view.targets();
         if !self.facts_available {
-            return targets.to_vec();
+            return ranges(&targets);
         }
+        let last = targets.iter().map(|target| target.network).max();
+        let relays: Vec<Vec<Ipv4Addr>> = last
+            .map(|last| (0..=last).map(|index| view.relays_up_to(index)).collect())
+            .unwrap_or_default();
+        let inputs = (targets, relays);
         if let Ok(cache) = self.targets.lock() {
             if let Some((seen, allowed)) = cache.as_ref() {
-                if seen == targets {
+                if *seen == inputs {
                     return allowed.clone();
                 }
             }
@@ -389,18 +403,29 @@ impl TunGuard {
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
-            return targets.to_vec();
+            return ranges(&inputs.0);
         };
         facts.control = self.control_addresses();
-        let relays = relay_addresses(map);
         let own = self.device_name();
-        let (allowed, skipped) = partition_targets(
-            targets,
-            &relays,
-            &facts,
-            &own,
-            own_resolver(&self.spec, self.block),
-        );
+        let mut allowed = Vec::new();
+        let mut skipped = Vec::new();
+        for (index, relays) in inputs.1.iter().enumerate() {
+            let of_network: Vec<Target> = inputs
+                .0
+                .iter()
+                .filter(|target| target.network == index)
+                .cloned()
+                .collect();
+            let (kept, conflicts) = partition_targets(
+                &ranges(&of_network),
+                relays,
+                &facts,
+                &own,
+                own_resolver(&self.spec, self.block),
+            );
+            allowed.extend(kept);
+            skipped.extend(conflicts);
+        }
         for conflict in &skipped {
             warn!(conflict = %conflict.text(), "a route target was skipped because it conflicts with the host");
         }
@@ -408,7 +433,7 @@ impl TunGuard {
             checks.skipped_routes = skipped;
         }
         if let Ok(mut cache) = self.targets.lock() {
-            *cache = Some((targets.to_vec(), allowed.clone()));
+            *cache = Some((inputs, allowed.clone()));
         }
         allowed
     }
@@ -427,10 +452,10 @@ impl TunGuard {
     /// the relays and the public endpoints of the peers. An exit node must not
     /// carry them, or the tunnel would carry itself. The ones it cannot do
     /// without come first. It does not wait for a name lookup.
-    pub fn transport_addresses(&self, map: &Netmap) -> Vec<Ipv4Addr> {
+    pub fn transport_addresses(&self, view: &View) -> Vec<Ipv4Addr> {
         let mut addresses = self.control_addresses();
-        addresses.extend(relay_addresses(map));
-        addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
+        addresses.extend(view.relays());
+        addresses.extend(view.peer_endpoints());
         addresses
     }
 
@@ -478,7 +503,7 @@ impl TunGuard {
     /// whether something that appeared after the start now uses the block.
     /// When either fails, the block is given up: [lost](Self::lost) names the
     /// reason and the monitor stops, since the bridge is torn down next.
-    pub fn spawn_monitor(self: &Arc<Self>, node: Node) -> JoinHandle<()> {
+    pub fn spawn_monitor(self: &Arc<Self>, networks: Arc<Networks>) -> JoinHandle<()> {
         let guard = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -486,10 +511,11 @@ impl TunGuard {
                     _ = guard.wake.notified() => {}
                     _ = tokio::time::sleep(MONITOR_PERIOD) => {}
                 }
-                let Some(map) = node.netmap() else {
+                let view = networks.view();
+                if !view.is_ready() {
                     continue;
-                };
-                let inputs = Arc::new(guard.round_inputs(&map));
+                }
+                let inputs = Arc::new(guard.round_inputs(&view));
                 let first = run_round(Arc::clone(&inputs)).await;
                 let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
                     let inputs = Arc::clone(&inputs);
@@ -548,22 +574,21 @@ impl TunGuard {
 
     /// Everything one round of the monitor needs, read once so that the
     /// confirming round asks the same questions.
-    fn round_inputs(&self, map: &Netmap) -> RoundInputs {
+    fn round_inputs(&self, view: &View) -> RoundInputs {
         let active = self
             .active
             .lock()
             .map(|active| active.clone())
             .unwrap_or_default();
-        let relays = relay_addresses(map);
+        let relays = view.relays();
         RoundInputs {
             device: self.device_name(),
             resolv_conf: self.spec.resolv_conf.clone(),
             control_host: self.spec.control_host.clone(),
             block: self.block,
             probes: egress_probes(self.block, &active),
-            own6: Some(map.self_node.ip6),
-            peers6: map.peers.iter().map(|peer| peer.ip6).collect(),
-            targets: route_targets(map),
+            ipv6: view.ipv6().collect(),
+            targets: ranges(&view.targets()),
             takeover: takeover_for(self.block, relays.clone()),
             relays,
             resolver: own_resolver(&self.spec, self.block),
@@ -588,8 +613,8 @@ struct RoundInputs {
     control_host: Option<String>,
     block: LocalBlock,
     probes: Vec<Ipv4Addr>,
-    own6: Option<std::net::Ipv6Addr>,
-    peers6: Vec<std::net::Ipv6Addr>,
+    /// This device's address and its peers' in every network.
+    ipv6: Vec<(std::net::Ipv6Addr, Vec<std::net::Ipv6Addr>)>,
     targets: Vec<(Ipv4Addr, u8)>,
     takeover: Takeover,
     relays: Vec<Ipv4Addr>,
@@ -640,16 +665,13 @@ fn round(inputs: &RoundInputs) -> Round {
         .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
     let mut leak6 = None;
     if checks_ipv6(inputs.check6, ipv6_disabled) {
-        if let Some(own6) = inputs.own6 {
-            let egress6 = check_egress_v6(
-                &inputs.device,
-                own6,
-                &inputs.peers6,
-                &host_net::route_get_v6,
-            );
+        for (own6, peers6) in &inputs.ipv6 {
+            let egress6 = check_egress_v6(&inputs.device, *own6, peers6, &host_net::route_get_v6);
             if egress6.state != EgressState::NotChecked {
-                leak6 = egress6.leaks.first().map(|leak| {
-                    format!("traffic to {} leaves through {}", leak.address, leak.device)
+                leak6 = leak6.or_else(|| {
+                    egress6.leaks.first().map(|leak| {
+                        format!("traffic to {} leaves through {}", leak.address, leak.device)
+                    })
                 });
                 egress.checked += egress6.checked;
                 egress.total += egress6.total;
@@ -745,7 +767,15 @@ fn own_resolver(spec: &GuardSpec, block: LocalBlock) -> Option<Ipv4Addr> {
     spec.dns.then_some(block.dns())
 }
 
-fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
+fn ranges(targets: &[Target]) -> Vec<(Ipv4Addr, u8)> {
+    targets
+        .iter()
+        .map(|target| (target.cidr.network(), target.cidr.prefix()))
+        .collect()
+}
+
+/// The addresses of the relays in a map.
+pub fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
     map.relays
         .iter()
         .flat_map(|relay| relay.udp.iter().chain(relay.tcp.iter()))

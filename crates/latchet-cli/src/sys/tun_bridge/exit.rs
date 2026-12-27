@@ -50,6 +50,7 @@ use latchet_proto::routes::RouteTarget;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::networks::View;
 use crate::sys::host_net::{parse_netstat_routes, BsdRoute};
 use crate::tun::{CommandOutput, CommandRunner, RouteTool};
 
@@ -202,7 +203,7 @@ impl ExitNode {
     /// gateway and on a new address of the control server.
     pub fn check(
         &mut self,
-        map: &Netmap,
+        view: &View,
         transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
@@ -212,10 +213,10 @@ impl ExitNode {
             && if self.rules.installed() {
                 self.rules.moved(runner) || self.rules.stale(&transport(), runner)
             } else {
-                offered(map)
+                view.exit_offered()
             };
         if !settled || due {
-            self.apply(map, transport, runner);
+            self.apply(view, transport, runner);
         } else {
             self.rules.follow_addresses(runner);
         }
@@ -225,12 +226,12 @@ impl ExitNode {
     /// `transport` finds the addresses the daemon itself talks to.
     pub fn apply(
         &mut self,
-        map: &Netmap,
+        view: &View,
         transport: impl Fn() -> Vec<Ipv4Addr>,
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
-        let active = wanted && offered(map);
+        let active = wanted && view.exit_offered();
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
@@ -2353,25 +2354,25 @@ mod tests {
         let mut exit = mac_exit("switch", false, &recorder);
         let switch = Arc::clone(&exit.switch);
         let map = exit_map();
-        exit.apply(&map, Vec::new, &recorder);
-        exit.check(&map, Vec::new, &recorder);
+        exit.apply(&View::of(&map), Vec::new, &recorder);
+        exit.check(&View::of(&map), Vec::new, &recorder);
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
         switch.wanted.send_replace(true);
-        exit.check(&map, Vec::new, &recorder);
+        exit.check(&View::of(&map), Vec::new, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
         assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
 
         let without = latchet_tun::dns::block_fixture().2;
-        exit.apply(&without, Vec::new, &recorder);
+        exit.apply(&View::of(&without), Vec::new, &recorder);
         assert!(!switch.outcome().installed);
         assert!(recorder.halves.lock().expect("lock").is_empty());
-        exit.apply(&map, Vec::new, &recorder);
+        exit.apply(&View::of(&map), Vec::new, &recorder);
         assert!(switch.outcome().installed);
 
         switch.wanted.send_replace(false);
-        exit.check(&map, Vec::new, &recorder);
+        exit.check(&View::of(&map), Vec::new, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
     }
@@ -2386,7 +2387,7 @@ mod tests {
             rules: linux(&recorder, 0x4c54),
         };
         take(&recorder);
-        exit.apply(&exit_map(), Vec::new, &recorder);
+        exit.apply(&View::of(&exit_map()), Vec::new, &recorder);
         assert!(take(&recorder).is_empty());
         assert_eq!(exit.switch.outcome().problem.as_deref(), Some(MARK_REFUSED));
     }
@@ -2403,17 +2404,17 @@ mod tests {
         let mut exit = mac_exit("moved", true, &recorder);
         let map = exit_map();
         let relay = || vec![Ipv4Addr::new(10, 9, 120, 103)];
-        exit.apply(&map, relay, &recorder);
+        exit.apply(&View::of(&map), relay, &recorder);
         recorder.lookups[1].1 =
             "destination: 10.9.120.103\n    gateway: 172.20.10.1\n  interface: en0\n";
         take(&recorder);
-        exit.check(&map, relay, &recorder);
+        exit.check(&View::of(&map), relay, &recorder);
         assert!(take(&recorder).is_empty(), "nothing moved");
 
         recorder.lookups[0].1 =
             "destination: default\n    gateway: 198.51.100.1\n  interface: en0\n";
         recorder.lookups[1].1 = VIA_DEFAULT;
-        exit.check(&map, Vec::new, &recorder);
+        exit.check(&View::of(&map), Vec::new, &recorder);
         assert!(exit.rules.installed());
         assert!(take(&recorder).contains(&String::from(
             "route -n add -inet -host 10.9.120.103 198.51.100.1"
@@ -2463,14 +2464,14 @@ mod tests {
             addresses.extend((0..100).map(|last| Ipv4Addr::new(192, 0, 2, last)));
             addresses
         };
-        exit.apply(&map, || crowd(250), &recorder);
+        exit.apply(&View::of(&map), || crowd(250), &recorder);
         let added = |address: &str| format!("route -n add -inet -host {address} 172.20.10.1");
         assert!(take(&recorder).contains(&added("203.0.113.250")));
         recorder.lookups[1].1 =
             "destination: 203.0.113.250\n    gateway: 172.20.10.1\n  interface: en0\n";
-        exit.check(&map, || crowd(250), &recorder);
+        exit.check(&View::of(&map), || crowd(250), &recorder);
         assert!(take(&recorder).is_empty(), "nothing changed");
-        exit.check(&map, || crowd(251), &recorder);
+        exit.check(&View::of(&map), || crowd(251), &recorder);
         assert!(take(&recorder).contains(&added("203.0.113.251")));
     }
 

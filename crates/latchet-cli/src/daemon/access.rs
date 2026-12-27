@@ -26,6 +26,7 @@ use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
+use crate::networks::Networks;
 use crate::sys::local_dns::LocalDns;
 use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
@@ -154,6 +155,7 @@ impl AccessTask {
 /// Owns the bridge and the proxy.
 struct Runner {
     node: Node,
+    networks: Arc<Networks>,
     tun: Option<TunSettings>,
     shared: Arc<Access>,
     bus: Arc<EventBus>,
@@ -192,8 +194,12 @@ pub async fn start(
         now.view.mode = String::from("none");
         now.state_dir = state_dir.clone();
     }
+    let control_host = tun
+        .as_ref()
+        .and_then(|settings| settings.control_host.as_deref());
     let mut runner = Runner {
         node: node.clone(),
+        networks: Networks::single(node.clone(), control_host),
         tun,
         shared: Arc::clone(&shared),
         bus,
@@ -207,7 +213,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
-        match tun_bridge::start(node.clone(), &settings, &[]).await {
+        match tun_bridge::start(Arc::clone(&runner.networks), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
                 runner.attach(bridge, moved);
@@ -378,7 +384,7 @@ impl Runner {
         let Some(settings) = self.tun.clone() else {
             return;
         };
-        match tun_bridge::start(self.node.clone(), &settings, &self.given_up).await {
+        match tun_bridge::start(Arc::clone(&self.networks), &settings, &self.given_up).await {
             Ok(bridge) => {
                 // Built here, not read from the new bridge: what it knows of
                 // the old block comes from the saved preferences, which are

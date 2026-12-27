@@ -986,7 +986,7 @@ fn joining_one_network_changes_nothing() {
     let (block, pinned, map) = block_fixture();
     let alone = Records::from_block(&map, block, &pinned);
     let claims = Claims::from_map(&map, "control.example.net", false);
-    let joined = Records::join(vec![alone.clone()], &Ownership::resolve(&[claims]));
+    let joined = Records::join(vec![(0, alone.clone())], &Ownership::resolve(&[claims]));
     assert_eq!(joined.domains(), alone.domains());
     assert_eq!(joined.names, alone.names);
     assert_eq!(joined.names_v6, alone.names_v6);
@@ -1022,8 +1022,8 @@ fn two_networks_answer_their_own_names_from_one_block() {
     let mut responder = Responder::for_block(block, 8, 60_000);
     responder.set_records(Records::join(
         vec![
-            Records::from_block(&first, block, &pinned),
-            Records::from_block(&second, block, &pinned),
+            (0, Records::from_block(&first, block, &pinned)),
+            (1, Records::from_block(&second, block, &pinned)),
         ],
         &ownership,
     ));
