@@ -1694,6 +1694,26 @@ fn packet_config_and_stack_config_enable_overlay_v6() {
     assert_eq!(overlay_v6_network(Ipv6Addr::UNSPECIFIED), None);
 }
 
+/// A transfer cut short by taking its network off must not look complete.
+#[tokio::test]
+async fn a_connection_of_a_network_taken_off_is_reset() {
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(StackConfig::for_block(block)).expect("stack");
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let flow = open_tcp_flow_with_data(&mut stack, block.self_addr(), 42001, public, 443, b"x");
+    let (network, on) = watch::channel(());
+    let end = flow.aborter();
+    let task = tokio::spawn(while_on(on, end, async move {
+        let _flow = flow;
+        std::future::pending::<()>().await;
+    }));
+    drop(network);
+    task.await.expect("flow");
+    let mut flags = Vec::new();
+    stack.poll(0, &mut |packet| flags.push(packet[33]));
+    assert!(flags.iter().any(|flags| flags & 0x04 != 0), "{flags:?}");
+}
+
 /// One interface carries two networks: each flow goes to the network that has
 /// its destination, the exit is the chosen network's, and taking one network
 /// off ends its flows and leaves those of the other alone.
@@ -1849,6 +1869,21 @@ fn one_interface_carries_several_networks() {
 
     assert_eq!(remove(a), OK);
     assert_eq!(describe()["routes"], block);
+
+    // Nor when it was never chosen: the first network has it by default.
+    state.device().unwrap().networks.set_exit(None);
+    assert_eq!(add(a), OK);
+    assert_eq!(add(b), OK);
+    assert_eq!(exit(a), OK);
+    assert_eq!(remove(a), OK);
+    let before = dialed(&second, public);
+    send(46007, public);
+    send(46008, shared);
+    wait("the second network took over", &|| {
+        dialed(&second, shared) == 2
+    });
+    assert_eq!(dialed(&second, public), before);
+    assert_eq!(remove(b), OK);
     drop(state);
     assert_eq!(detach(packet), OK);
     assert_ne!(changed(&mut version), OK);

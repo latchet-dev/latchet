@@ -1142,6 +1142,12 @@ mod tests {
             Some("wiki.corp.example"),
             "a name that stays keeps its address"
         );
+
+        // Nor when the last network is left before another one is joined.
+        names.forget_moved(&View::of_all(&[&other]), &mapping);
+        assert!(mapping.lookup(wiki, 1).is_some());
+        names.forget_moved(&View::of_all(&[]), &mapping);
+        assert_eq!(mapping.lookup(wiki, 1), None);
     }
 
     use std::path::PathBuf;

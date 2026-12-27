@@ -37,6 +37,8 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
 struct Owners {
     ownership: Ownership,
     networks: Vec<Option<NetworkId>>,
+    /// Every network the device is in, also those without a map.
+    joined: Vec<NetworkId>,
 }
 
 impl Owners {
@@ -49,6 +51,7 @@ impl Owners {
         Self {
             ownership: view.ownership().clone(),
             networks,
+            joined: view.networks().collect(),
         }
     }
 
@@ -179,7 +182,8 @@ impl LocalNames {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Owners::of(view);
-        if before.networks.len() > 1 || now.networks.len() > 1 {
+        let several = before.networks.len() > 1 || now.networks.len() > 1;
+        if several || before.joined != now.joined {
             mapping.retain(|name| before.of_name(name) == now.of_name(name));
         }
         *before = now;

@@ -120,6 +120,16 @@ impl TcpFlow {
         self.wake.mark(self.handle);
         drop(self.stream);
     }
+
+    /// Resets the connection as [abort](Self::abort) does, for a caller that
+    /// gave the flow away. Drop the flow after the call.
+    pub fn aborter(&self) -> impl FnOnce() + Send + 'static {
+        let (abort, wake, handle) = (self.abort.clone(), self.wake.clone(), self.handle);
+        move || {
+            let _ = abort.try_send(());
+            wake.mark(handle);
+        }
+    }
 }
 
 impl std::fmt::Debug for TcpFlow {

@@ -783,6 +783,16 @@ impl Device {
         self.refresh(true);
         true
     }
+
+    /// Takes a network off. When it had the default route, no other network
+    /// gets that route until one is chosen.
+    fn remove(&self, network: NetworkId) {
+        if self.networks.view().exit_network() == Some(network) {
+            self.networks.set_exit(Some(network));
+        }
+        self.networks.remove(network);
+        self.refresh(true);
+    }
 }
 
 /// Where the interface sends a connection to one destination address.
@@ -1095,8 +1105,7 @@ pub unsafe extern "C" fn latchet_packet_remove(
             place.map(|place| slots.remove(place))
         };
         if let Some(network) = taken.and_then(|slot| slot.network) {
-            device.networks.remove(network);
-            device.refresh(true);
+            device.remove(network);
         }
         Ok(())
     })
@@ -1819,11 +1828,17 @@ fn way_to(state: &Weak<PacketState>, device: &Device, address: IpAddr) -> Option
     })
 }
 
-/// Runs a flow until it ends or its network is taken off the interface.
-async fn while_on(mut on: watch::Receiver<()>, flow: impl std::future::Future<Output = ()>) {
+/// Runs a flow until it ends or its network is taken off the interface, then
+/// calls `end` while the flow still exists.
+async fn while_on(
+    mut on: watch::Receiver<()>,
+    end: impl FnOnce(),
+    flow: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(flow);
     tokio::select! {
-        _ = on.changed() => {}
-        () = flow => {}
+        _ = on.changed() => end(),
+        () = &mut flow => {}
     }
 }
 
@@ -1852,15 +1867,17 @@ async fn pump_flows(
                     }
                     Some(Event::Tcp(flow)) => match way_to(&state, &device, flow.remote_addr().ip()) {
                         Some(way) => {
+                            // Without a reset a cut transfer looks complete.
+                            let end = flow.aborter();
                             let serve = serve_tcp(flow, way.node, names.clone(), exit);
-                            flows.spawn(while_on(way.on, serve));
+                            flows.spawn(while_on(way.on, end, serve));
                         }
                         None => flow.abort(),
                     },
                     Some(Event::Udp(flow)) => {
                         if let Some(way) = way_to(&state, &device, flow.remote_addr().ip()) {
                             let serve = serve_udp(flow, way.node, names.clone(), exit);
-                            flows.spawn(while_on(way.on, serve));
+                            flows.spawn(while_on(way.on, || {}, serve));
                         }
                     }
                     Some(Event::Icmp { destination: IpAddr::V4(destination), packet, .. }) => {
@@ -1869,7 +1886,7 @@ async fn pump_flows(
                         };
                         if let Some(way) = way_to(&state, &device, destination.into()) {
                             let (names, updates) = (names.clone(), updates.clone());
-                            flows.spawn(while_on(way.on, async move {
+                            flows.spawn(while_on(way.on, || {}, async move {
                                 serve_ping(destination, packet, &way.node, &names, &updates, exit).await;
                                 drop(permit);
                             }));
