@@ -382,6 +382,24 @@ Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
 can bind a name on a self-hosted server.
 
+### Direct TCP stream (`nc`)
+
+`latchet nc <host> <port>` pipes `stdin` and `stdout` directly to a peer's
+published TCP port over the running daemon without opening a local listening
+port, saving a forward, or enabling TUN mode. Errors always go to `stderr` so
+`stdout` carries only remote peer bytes.
+
+```sh
+ssh -o ProxyCommand='latchet nc %h %p' api
+```
+
+Or in `~/.ssh/config`:
+
+```text
+Host api
+    ProxyCommand latchet nc %h %p
+```
+
 ### Saved ports and forwards
 
 On a node that keeps its state, `latchet expose add` and `latchet forward add` save what

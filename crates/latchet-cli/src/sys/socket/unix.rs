@@ -102,6 +102,77 @@ pub struct Stream {
     inner: UnixStream,
 }
 
+impl Stream {
+    /// Splits the stream into owned read and write halves.
+    pub fn into_split(self) -> (ReadHalf, WriteHalf) {
+        let (read, write) = self.inner.into_split();
+        (ReadHalf { inner: read }, WriteHalf { inner: write })
+    }
+}
+
+/// Owned read half of a local control stream.
+pub struct ReadHalf {
+    inner: tokio::net::unix::OwnedReadHalf,
+}
+
+impl ReadHalf {
+    /// Resolves once the peer closes the IPC connection, even if unread bytes
+    /// remain in the kernel receive buffer.
+    pub async fn wait_closed(&self) {
+        loop {
+            match self
+                .inner
+                .as_ref()
+                .ready(tokio::io::Interest::WRITABLE)
+                .await
+            {
+                Ok(ready) if ready.is_write_closed() => return,
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+impl AsyncRead for ReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+/// Owned write half of a local control stream.
+pub struct WriteHalf {
+    inner: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl AsyncWrite for WriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,

@@ -384,7 +384,7 @@ error = json.loads(body).get("error") or {}
 print(error.get("code"), "|", error.get("message"), "|", error.get("hint"))
 PY
 }
-explain_ip="$(raw_call '{"v": 3, "id": 1, "method": "policy_explain", "params": {"src": "100.64.0.2", "dst": "b", "port": "tcp:8000"}}')"
+explain_ip="$(raw_call '{"v": 2, "id": 1, "method": "policy_explain", "params": {"src": "100.64.0.2", "dst": "b", "port": "tcp:8000"}}')"
 if printf '%s' "$explain_ip" | grep -q "^invalid_argument | .*IPv4.* | .*name"; then
     pass_step "policy-explain-refuses-an-address"
 else

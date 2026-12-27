@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 3;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest payload carried in a single chunk on an upgraded IPC stream.
 pub const MAX_STREAM_CHUNK: usize = 64 * 1024;
@@ -507,7 +507,21 @@ pub async fn dial_stream(
             Method::Dial,
             serde_json::json!({ "node": node, "port": port }),
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::UnknownMethod {
+                ErrorObject::new(
+                    ErrorCode::VersionUnsupported,
+                    format!(
+                        "The running daemon is from an older release and does not support latchet nc (this latchet is {}). Restart or update the daemon.",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                )
+                .with_hint(RESTART_DAEMON_HINT)
+            } else {
+                error
+            }
+        })?;
     Ok((result, client.stream))
 }
 

@@ -2776,7 +2776,7 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
     }
 
     let (_result, stream) = protocol::dial_stream(state_dir, host, port).await?;
-    let (mut ipc_read, mut ipc_write) = tokio::io::split(stream);
+    let (mut ipc_read, mut ipc_write) = stream.into_split();
 
     // Read stdin on a dedicated OS thread (outside Tokio's blocking pool) so
     // exiting after remote EOF never hangs `drop(runtime)` when stdin is still
@@ -2825,7 +2825,8 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
             let chunk = item?;
             protocol::write_stream_chunk(&mut ipc_write, &chunk).await?;
         }
-        protocol::write_stream_eof(&mut ipc_write).await
+        protocol::write_stream_eof(&mut ipc_write).await?;
+        Ok::<_, std::io::Error>(ipc_write)
     });
 
     let mut ipc_to_stdout = Box::pin(async move {
@@ -2836,27 +2837,50 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
             }
         }
         drop(stdout_tx);
-        match stdout_done_rx.await {
-            Ok(result) => result,
-            Err(_) => Ok(()),
+        if let Ok(result) = stdout_done_rx.await {
+            result?;
         }
+        Ok::<_, std::io::Error>(ipc_read)
     });
 
     let io_result = tokio::select! {
         res = &mut stdin_to_ipc => {
             match res {
                 // Local stdin reached EOF and write EOF was propagated: keep
-                // reading until the peer finishes sending and closes its write half.
-                Ok(()) => ipc_to_stdout.await,
+                // `ipc_write` alive (so OwnedWriteHalf::drop does not send
+                // SHUT_WR prematurely) while reading remaining peer bytes.
+                Ok(_ipc_write) => ipc_to_stdout.await.map(|_| ()),
                 // If IPC write failed because the peer already closed cleanly,
                 // finish draining any remaining remote bytes and EOF frame.
                 Err(write_err) => match ipc_to_stdout.await {
-                    Ok(()) => Ok(()),
+                    Ok(_) => Ok(()),
                     Err(_) => Err(write_err),
                 },
             }
         }
-        res = &mut ipc_to_stdout => res,
+        res = &mut ipc_to_stdout => {
+            match res {
+                // Peer closed its write half cleanly: finish sending all
+                // remaining stdin bytes while watching IPC in case the daemon
+                // or peer closes the connection completely.
+                Ok(mut ipc_read) => {
+                    use tokio::io::AsyncReadExt;
+                    let mut probe = [0u8; 1];
+                    tokio::select! {
+                        res = &mut stdin_to_ipc => res.map(|_| ()),
+                        closed = ipc_read.read(&mut probe) => match closed {
+                            Ok(0) => Ok(()),
+                            Ok(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected bytes after IPC stream EOF",
+                            )),
+                            Err(error) => Err(error),
+                        },
+                    }
+                }
+                Err(read_err) => Err(read_err),
+            }
+        }
     };
 
     io_result.map_err(|error| {

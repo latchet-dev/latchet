@@ -259,8 +259,12 @@ async fn execute_rpc(
 /// Bridges an upgraded IPC connection (length-and-EOF framed) with a raw peer
 /// TCP stream, preserving independent write-half EOF propagation in both
 /// directions on Unix and Windows alike.
+///
+/// The IPC read side stays monitored both while a write to the peer is stalled
+/// and after the client sends its EOF frame, so an abruptly killed client never
+/// leaks the bridge task, peer connection, or stream slot.
 async fn bridge_upgraded_stream(ipc: socket::Stream, remote: BoxedStream) -> std::io::Result<()> {
-    let (mut ipc_read, mut ipc_write) = tokio::io::split(ipc);
+    let (mut ipc_read, mut ipc_write) = ipc.into_split();
     let (mut remote_read, mut remote_write) = tokio::io::split(remote);
 
     let mut ipc_to_remote = Box::pin(async move {
@@ -268,11 +272,27 @@ async fn bridge_upgraded_stream(ipc: socket::Stream, remote: BoxedStream) -> std
         loop {
             match read_stream_chunk(&mut ipc_read, &mut buf).await? {
                 Some(n) => {
-                    remote_write.write_all(&buf[..n]).await?;
+                    tokio::select! {
+                        res = remote_write.write_all(&buf[..n]) => res?,
+                        () = ipc_read.wait_closed() => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "IPC client closed while peer write was stalled",
+                            ));
+                        }
+                    }
                 }
                 None => {
-                    let _ = remote_write.shutdown().await;
-                    return Ok::<(), std::io::Error>(());
+                    tokio::select! {
+                        _ = remote_write.shutdown() => {}
+                        () = ipc_read.wait_closed() => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "IPC client closed while shutting down peer write half",
+                            ));
+                        }
+                    }
+                    return Ok::<socket::ReadHalf, std::io::Error>(ipc_read);
                 }
             }
         }
@@ -284,7 +304,7 @@ async fn bridge_upgraded_stream(ipc: socket::Stream, remote: BoxedStream) -> std
             let n = remote_read.read(&mut buf).await?;
             if n == 0 {
                 write_stream_eof(&mut ipc_write).await?;
-                return Ok::<(), std::io::Error>(());
+                return Ok::<socket::WriteHalf, std::io::Error>(ipc_write);
             }
             write_stream_chunk(&mut ipc_write, &buf[..n]).await?;
         }
@@ -294,43 +314,39 @@ async fn bridge_upgraded_stream(ipc: socket::Stream, remote: BoxedStream) -> std
         res = &mut ipc_to_remote => {
             match res {
                 // Clean client write-half EOF: keep forwarding remote -> client
-                // until the peer finishes sending and closes its write half.
-                Ok(()) => remote_to_ipc.await,
+                // until the peer finishes, while still watching IPC for client
+                // death so a silent peer cannot hold the stream slot forever.
+                Ok(mut ipc_read) => {
+                    let mut probe = [0u8; 1];
+                    tokio::select! {
+                        res = &mut remote_to_ipc => res.map(|_| ()),
+                        closed = ipc_read.read(&mut probe) => match closed {
+                            Ok(0) => Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "IPC client closed after half-close",
+                            )),
+                            Ok(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected bytes after IPC stream EOF",
+                            )),
+                            Err(error) => Err(error),
+                        },
+                    }
+                }
                 // Abrupt IPC disconnect or protocol error: tear down immediately.
                 Err(error) => Err(error),
             }
         }
         res = &mut remote_to_ipc => {
             match res {
-                // Clean peer write-half EOF: keep accepting client -> remote
-                // until the client closes IPC or sends its own EOF frame.
-                Ok(()) => {
-                    let _ = ipc_to_remote.await;
-                    Ok(())
-                }
+                // Clean peer write-half EOF: keep `ipc_write` alive (so Unix
+                // OwnedWriteHalf::drop does not send SHUT_WR prematurely) while
+                // accepting client -> remote until the client sends EOF or closes IPC.
+                Ok(_ipc_write) => ipc_to_remote.await.map(|_| ()),
                 Err(error) => Err(error),
             }
         }
     }
-}
-
-/// Answers one request frame.
-///
-/// The version is checked before the request is decoded: a command from
-/// another release may send a shape this daemon cannot read, and "you are
-/// talking to a daemon of another release" is the useful answer to that, not
-/// "invalid request". No method runs for such a frame.
-#[cfg(test)]
-async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
-    let request = match decode_request(body) {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    let id = request.id;
-    let Some(method) = Method::parse(&request.method) else {
-        return unknown_method_response(id, &request.method);
-    };
-    execute_rpc(handler, id, method, request.params).await
 }
 
 /// Decodes method parameters, reporting a stable invalid_params error.
@@ -345,9 +361,32 @@ pub fn decode<T: DeserializeOwned>(params: Value) -> Result<T, ErrorObject> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-server-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    async fn raw_roundtrip(dir: &std::path::Path, body: &[u8]) -> Response {
+        let mut client = socket::connect(dir).await.expect("connect");
+        write_frame(&mut client, body).await.expect("write frame");
+        let reply = read_frame(&mut client).await.expect("read frame");
+        serde_json::from_slice(&reply).expect("decode response")
+    }
 
     /// A handler that counts how often a method ran.
     struct Counting(AtomicUsize);
@@ -364,7 +403,12 @@ mod tests {
     /// read in the wrong shape.
     #[tokio::test]
     async fn a_request_in_another_version_is_refused_before_any_method_runs() {
+        let dir = test_dir("other-version");
+        let listener = socket::Listener::bind(&dir).expect("bind");
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(listener, handler.clone(), shutdown_rx));
+
         let next = LOCAL_PROTOCOL_VERSION + 1;
         let newer_extra =
             format!(r#"{{"v":{next},"id":5,"method":"status","params":{{}},"deadline_ms":100}}"#);
@@ -377,7 +421,7 @@ mod tests {
             // A command from before the version was stated.
             br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
         ] {
-            let response = respond(handler.clone(), body).await;
+            let response = raw_roundtrip(&dir, body).await;
             let error = response.error.expect("the request is refused");
             assert_eq!(error.code, ErrorCode::VersionUnsupported);
             assert!(error.message.starts_with("The latchet command"));
@@ -386,12 +430,21 @@ mod tests {
             assert!(response.result.is_none());
         }
         assert_eq!(handler.0.load(Ordering::SeqCst), 0, "no method ran");
+
+        let _ = shutdown_tx.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The same version is served as before.
     #[tokio::test]
     async fn a_request_in_this_version_is_served() {
+        let dir = test_dir("same-version");
+        let listener = socket::Listener::bind(&dir).expect("bind");
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(listener, handler.clone(), shutdown_rx));
+
         let request = Request {
             v: LOCAL_PROTOCOL_VERSION,
             id: 9,
@@ -399,7 +452,7 @@ mod tests {
             params: Value::Null,
         };
         let body = serde_json::to_vec(&request).expect("encode");
-        let response = respond(handler.clone(), &body).await;
+        let response = raw_roundtrip(&dir, &body).await;
         assert_eq!(response.id, 9);
         assert_eq!(response.v, LOCAL_PROTOCOL_VERSION);
         assert!(response.error.is_none());
@@ -408,16 +461,88 @@ mod tests {
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
         let malformed = format!(r#"{{"v":{LOCAL_PROTOCOL_VERSION},"nonsense":true}}"#);
-        let response = respond(handler.clone(), malformed.as_bytes()).await;
+        let response = raw_roundtrip(&dir, malformed.as_bytes()).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
         );
         // And so is a body that is not a JSON object.
-        let response = respond(handler, b"{ not json").await;
+        let response = raw_roundtrip(&dir, b"{ not json").await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
         );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping the IPC client after it sends EOF while the peer stays silent
+    /// must tear down the bridge and close the peer stream promptly.
+    #[tokio::test]
+    async fn client_disconnect_after_half_close_tears_down_silent_peer() {
+        let dir = test_dir("half-close-leak");
+        let mut listener = socket::Listener::bind(&dir).expect("bind");
+        let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
+        let mut client = socket::connect(&dir).await.expect("connect");
+        let server_ipc = accept.await.expect("accepted");
+
+        let (peer_end, remote_end) = tokio::io::duplex(1024);
+        let bridge = tokio::spawn(bridge_upgraded_stream(server_ipc, Box::new(remote_end)));
+
+        // Client sends clean EOF frame, then abruptly closes IPC without
+        // waiting for the silent peer.
+        write_stream_eof(&mut client).await.expect("eof");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(client);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must exit promptly after client disconnect")
+            .expect("bridge task join");
+        assert!(result.is_err(), "abrupt client close returns an error");
+
+        // Keep peer_end alive until after the bridge exits so the peer really
+        // was silent throughout.
+        drop(peer_end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping the IPC client while a write to the peer is stalled (and unread
+    /// bytes remain buffered on the IPC socket) must tear down the bridge promptly.
+    #[tokio::test]
+    async fn client_disconnect_during_stalled_peer_write_tears_down_bridge() {
+        let dir = test_dir("stalled-write-leak");
+        let mut listener = socket::Listener::bind(&dir).expect("bind");
+        let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
+        let mut client = socket::connect(&dir).await.expect("connect");
+        let server_ipc = accept.await.expect("accepted");
+
+        // Tiny duplex buffer (64 bytes) with nobody reading `peer_end` forces
+        // `remote_write.write_all` to stall on a 4 KiB chunk.
+        let (peer_end, remote_end) = tokio::io::duplex(64);
+        let bridge = tokio::spawn(bridge_upgraded_stream(server_ipc, Box::new(remote_end)));
+
+        let chunk = vec![0xABu8; 4096];
+        write_stream_chunk(&mut client, &chunk)
+            .await
+            .expect("chunk 1");
+        // Write a second chunk so unread bytes sit in the IPC socket buffer
+        // when the client dies.
+        write_stream_chunk(&mut client, &chunk)
+            .await
+            .expect("chunk 2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(client);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must exit promptly when client dies during stalled write")
+            .expect("bridge task join");
+        assert!(result.is_err(), "abrupt client close returns an error");
+
+        drop(peer_end);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

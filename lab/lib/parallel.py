@@ -68,7 +68,7 @@ TOPOLOGIES = [
     ("a", "proxy", "multiaddr"),
     ("a", "systemd", "uninstall up-guard"),
     ("ab", "",
-        "access-requests cli-diagnostics events-export late-control-plane relay-e2e relay-pool "
+        "access-requests cli-diagnostics events-export late-control-plane nc relay-e2e relay-pool "
         "relay-session token-brand topology tun-avoid-docker tun-avoid-fakeip-dns tun-avoid-fakeip "
         "tun-avoid-routes tun-avoid-runtime-dns-listen tun-avoid-runtime tun-avoid-tailscale "
         "tun-conflicts tun-device-lost tun-fallback-proxy tun-ipv6-leak tun-leak-guard tun-no-dns "

@@ -156,7 +156,7 @@ answers() { # SERVICE LOCAL_PORT TEXT : the body behind a local port
 explain() { # PORT : whether the host's own policy_explain calls the port published
     lab_compose exec -T node_a python3 - "$1" <<'PY' 2>/dev/null
 import json, socket, struct, sys
-request = json.dumps({"v": 3, "id": 1, "method": "policy_explain",
+request = json.dumps({"v": 2, "id": 1, "method": "policy_explain",
                       "params": {"src": "client", "dst": "host", "port": sys.argv[1]}}).encode()
 with socket.socket(socket.AF_UNIX) as sock:
     sock.settimeout(10)

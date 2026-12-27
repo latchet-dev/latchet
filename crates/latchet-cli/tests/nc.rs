@@ -415,31 +415,77 @@ async fn nc_errors_go_only_to_stderr_with_hints_and_nonzero_exit() {
     assert!(stderr.contains("1 to 65535"), "stderr: {stderr}");
 }
 
-/// Protocol version mismatch test:
-/// An older daemon speaking protocol v2 returns a v2 frame; `latchet nc`
-/// prints the version mismatch error and restart hint to stderr, writes 0 bytes
-/// to stdout, and exits non-zero.
+/// Older v2 daemon compatibility test:
+/// Because protocol version remains 2, existing commands such as `status` still
+/// work against a running older daemon, while `latchet nc` (whose `dial` method
+/// the older daemon refuses with `unknown_method`) prints a clear restart/update
+/// message to stderr, writes 0 bytes to stdout, and exits non-zero.
 #[tokio::test]
-async fn nc_reports_daemon_protocol_version_mismatch_to_stderr() {
-    let dir = support::TempDir::new("nc-version-mismatch");
+async fn nc_refuses_older_v2_daemon_while_status_still_works() {
+    let dir = support::TempDir::new("nc-older-v2-daemon");
     let mut listener = Listener::bind(dir.path()).expect("bind");
 
     let old_daemon = tokio::spawn(async move {
-        let mut stream = listener.accept().await.expect("accept");
-        let _req = read_frame(&mut stream).await.expect("read request");
-        let reply = json!({
-            "v": LOCAL_PROTOCOL_VERSION - 1,
-            "id": 1,
-            "error": {
-                "code": "version_unsupported",
-                "message": "The latchet command speaks version 3 of the local protocol, and this daemon speaks version 2.",
-                "hint": "Restart the daemon so it runs the installed release."
-            }
-        });
-        let payload = serde_json::to_vec(&reply).expect("encode");
-        write_frame(&mut stream, &payload).await.expect("write");
+        for _ in 0..2 {
+            let mut stream = listener.accept().await.expect("accept");
+            let body = read_frame(&mut stream).await.expect("read request");
+            let req: Value = serde_json::from_slice(&body).expect("parse request");
+            assert_eq!(req["v"], LOCAL_PROTOCOL_VERSION);
+            let id = req["id"].as_u64().expect("id");
+            let reply = match req["method"].as_str() {
+                Some("status") => json!({
+                    "v": LOCAL_PROTOCOL_VERSION,
+                    "id": id,
+                    "result": {
+                        "version": "0.2.7",
+                        "node": "nd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "name": "old-node",
+                        "control": { "state": "registered" },
+                        "ready": true,
+                        "map_version": 1,
+                        "peers": 0,
+                        "published": 0,
+                        "state_dir": "/tmp/mock",
+                        "socket": "/tmp/mock/daemon.sock",
+                        "started_unix": 1700000000,
+                        "router": false
+                    }
+                }),
+                Some(method) => json!({
+                    "v": LOCAL_PROTOCOL_VERSION,
+                    "id": id,
+                    "error": {
+                        "code": "unknown_method",
+                        "message": format!("The daemon has no method named {method}."),
+                        "hint": "Administration commands are only available on the control server's local admin socket."
+                    }
+                }),
+                None => unreachable!("request must include method"),
+            };
+            let payload = serde_json::to_vec(&reply).expect("encode");
+            write_frame(&mut stream, &payload).await.expect("write");
+        }
     });
 
+    // 1. `latchet status --json` continues to work against the older v2 daemon.
+    let state_dir = dir.path().to_path_buf();
+    let status_out = tokio::task::spawn_blocking(move || {
+        bin()
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(["status", "--json"])
+            .output()
+            .expect("run latchet status")
+    })
+    .await
+    .expect("join status");
+    assert!(
+        status_out.status.success(),
+        "status should still succeed against older v2 daemon: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+
+    // 2. `latchet nc` is refused with a clear restart/update message on stderr.
     let state_dir = dir.path().to_path_buf();
     let out = tokio::task::spawn_blocking(move || {
         bin()
@@ -456,10 +502,92 @@ async fn nc_reports_daemon_protocol_version_mismatch_to_stderr() {
     assert!(!out.status.success());
     assert!(
         out.stdout.is_empty(),
-        "stdout must be empty on version mismatch, got: {}",
+        "stdout must be empty on older-daemon error, got: {}",
         String::from_utf8_lossy(&out.stdout)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("version_unsupported"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Restart or update the daemon"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("Restart the daemon"), "stderr: {stderr}");
+}
+
+/// Upload-only half-close test:
+/// When the peer closes its write half immediately (before the client finishes
+/// sending stdin), `latchet nc` must keep sending until stdin reaches EOF so
+/// the upload is not cut short.
+#[tokio::test]
+async fn nc_finishes_upload_after_peer_closes_write_half_early() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend_addr = backend.local_addr().expect("local_addr");
+
+    let payload: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 73 + 19) & 0xff) as u8)
+        .collect();
+    let expected_len = payload.len();
+
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend.accept().await.expect("accept");
+        // Immediately close the peer's write half while continuing to read
+        // every byte the client uploads.
+        let (mut reader, mut writer) = sock.split();
+        writer.shutdown().await.expect("peer shutdown write");
+        let mut received = Vec::with_capacity(expected_len);
+        reader.read_to_end(&mut received).await.expect("peer read");
+        let _ = received_tx.send(received);
+    });
+
+    let dir = support::TempDir::new("nc-early-peer-eof");
+    let (shutdown, daemon_task) =
+        start_mock_daemon(dir.path(), MockNcDaemon::new(backend_addr)).await;
+
+    let state_dir = dir.path().to_path_buf();
+    let upload = payload.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = bin()
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(["nc", "upload-peer", "9000"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn latchet nc");
+
+        let mut stdin = child.stdin.take().expect("stdin");
+        // Pause briefly so the peer's early FIN arrives at the client before
+        // stdin is written, exercising the race directly.
+        std::thread::sleep(Duration::from_millis(80));
+        stdin.write_all(&upload).expect("write stdin");
+        drop(stdin);
+
+        child.wait_with_output().expect("wait latchet nc")
+    })
+    .await
+    .expect("join cli");
+
+    assert!(
+        out.status.success(),
+        "latchet nc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+
+    let received = tokio::time::timeout(Duration::from_secs(5), received_rx)
+        .await
+        .expect("peer received timeout")
+        .expect("peer received channel");
+    assert_eq!(
+        received.len(),
+        payload.len(),
+        "upload must not be cut short when peer closes its write half early"
+    );
+    assert_eq!(received, payload);
+
+    let _ = shutdown.send(true);
+    let _ = daemon_task.await;
+    let _ = backend_task.await;
 }
