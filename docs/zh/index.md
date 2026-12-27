@@ -1,4 +1,4 @@
-<!-- source-sha256: afb8c2a15c9f02e82847ca46fc262c9b002a4318a1d33467b8df8ddb5b766865 -->
+<!-- source-sha256: f1af95401bea69ae37f211a24ab41c604c0761fbd72f1e1fc0e03be2b4367aa4 -->
 # Latchet
 
 给程序和机器用的私有网络，不在公网开任何端口。
@@ -27,4 +27,4 @@
 
 [CLI](reference/cli.md) · [错误码](reference/error-codes.md) ·
 [协议规范](spec/README.md) · [威胁模型](threat-model.md) ·
-[体积与内存](resource-usage.md) · [校验发布包](verify.md)
+[体积与内存](resource-usage.md) · [校验发布包](verify.md) · [更新记录](changelog.md)

@@ -1,0 +1,179 @@
+# Changelog
+
+What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
+
+## Unreleased
+
+### New
+
+- `latchet completion bash|zsh|fish|powershell` prints a completion script for
+  your shell.
+- `latchet ping <node> -c N` repeats the ping `N` times.
+- `latchet doctor` lists every relay with its reachability and round trip.
+- The installer shows download progress and says when the node starts.
+- Commands that only read, such as `latchet status`, ask to run again through
+  `sudo` when a system install needs it.
+- SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
+  traffic goes through a relay.
+- Packet mode: IPv6 between nodes, and a choice of exit node.
+- Kubernetes operator: every proxy it starts joins with a key of its own.
+
+### Fixed
+
+- A self-hosted server whose disk fails in the middle of a save no longer answers
+  from older data than it has on disk.
+
+### Before you upgrade
+
+- Building the Rust crates from source needs Rust 1.91.
+
+## 0.2.7 (2026-12-26)
+
+### Fixed
+
+- Switching an exit node on or off on macOS no longer interrupts relay connections.
+- A node that a busy server turned away on its first attempt joins again with the
+  same key, instead of saying it was removed.
+- The control server uses less memory on hosts with many cores.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.6 and 0.2.7 work together, so you can upgrade
+them in any order. Install 0.2.7 with the installer once more; after that,
+`latchet update` does it.
+
+- **`latchet update`.** It checks the signature of the new release before it
+  changes anything. `latchet status` says when a newer release is available. See
+  [Update](reference/cli.md#update).
+- **Windows system install.** The node's state moves from
+  `%ProgramFiles%\Latchet\state` to `%ProgramData%\Latchet\state` during the
+  upgrade. Change scripts and backups that use the old path.
+- **Exit node on Linux.** While a machine uses an exit node, its public IPv6
+  traffic is refused instead of leaving past the exit node. Latchet addresses
+  and incoming connections still work. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Go, Kotlin and Swift SDKs.** They now offer the node's events and routes. In
+  Kotlin and Swift, `status.code` says why a node failed, for example because an
+  administrator removed it.
+
+## 0.2.6 (2026-12-25)
+
+### New
+
+- `latchet expose add all` publishes every TCP port of this machine, to the nodes
+  the policy allows.
+- A node can be shared into another network.
+- The network's name can differ from its DNS suffix, and nodes show both.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.5 and 0.2.6 work together, so you can upgrade
+them in any order. Nothing has to change in your setup.
+
+- **Exit node.** `latchet set exit-node on` and `off` switch it while the node
+  runs. A node started with `--exit-node` keeps the option on and refuses the
+  command; remove the option from the start command to switch it this way. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Stalled transfers in TUN mode.** A connection no longer stops when both
+  sides send at once and one of them is slow to read. Upgrade the machines that
+  run TUN mode.
+- **Self-hosted server.** The embedded relay now keeps its key in the data
+  directory. Before, it made a new one at every start.
+
+## 0.2.5 (2026-12-23)
+
+### Upgrading
+
+0.2.5 fixes security problems in the node, the server, the relay, the installers
+and the Kubernetes operator. Upgrade all of them. Nodes, servers and relays of
+0.2.4 and 0.2.5 work together, so you can upgrade them in any order.
+
+- **Kubernetes operator.** A Service of type `ExternalName` can no longer be
+  published. If you published one, the operator removes its proxy. Publish the
+  Service that selects the Pods instead.
+- **Routed host names.** An address that a name resolves to now has to pass the
+  same checks as that address itself. A private address needs a route that covers
+  it, even when another route opens the same port next to an exit route.
+- **macOS system service.** It runs from `/Library/Latchet`. Run the install
+  command again to move an existing service.
+
+## 0.2.4 (2026-12-23)
+
+### New
+
+- The Go SDK also works without cgo.
+- A route can name standby routers, which take over when the first is offline.
+- A Terraform module and a guide for [connecting an AWS VPC](operator/aws-vpc.md).
+
+### Fixed
+
+- Two nodes that dial each other at the same moment both get their connection.
+- A node reconnects to a relay that came back with a new key.
+- C library: data that arrives for a closed stream no longer ends the program.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade
+them in any order.
+
+- **Docker Compose files have project names.** `compose-node.yml` and
+  `compose-sidecar.yml` start a new node with an empty volume if you started them
+  before with an older copy of the file. To keep the node, add `-p docker` to
+  every command (or the name of the directory that held the file).
+- **Kubernetes operator.** Helm does not update CRDs. Run
+  `kubectl apply -f crds/connectors.yaml` from the new chart before
+  `helm upgrade`.
+- **The Go SDK needs Go 1.24**, with cgo as well.
+- **`latchet set tun on` fails when the device cannot start**, and the node keeps
+  its old settings. Before, it went on without TUN mode.
+
+## 0.2.3 (2026-12-22)
+
+### Fixed
+
+- The Windows installer puts `latchet` on `PATH`.
+
+## 0.2.2 (2026-12-21)
+
+### Upgrading
+
+Give each persistent SDK node its own state directory. Stop the daemon
+before starting an SDK node with the same directory.
+
+Check the return value of `latchet_stream_wait_closed`. It now reports
+send failures instead of returning success.
+
+## 0.2.0 (2026-12-16)
+
+### Upgrading from 0.1
+
+Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
+
+- **Nodes have no IPv4 address from the network.** Reach a node by its name or its node ID. Every node
+  still has an `ip6` address, but you can dial it only in TUN mode; the SDKs, the
+  local proxy and `forward` accept names and node IDs, not IP addresses. In TUN
+  mode each machine picks its own local addresses for names. They differ from
+  host to host, so never copy one to another machine. If a script or a
+  configuration file holds a node's old IPv4 address, replace it with the node's
+  name.
+- **These fields and options are gone.** Use `ip6`, or the name, instead.
+  - The `ip` field of the protocol, and the network range that came with it.
+  - SDK status and peers: `status.ip` and `peer.ip` in the Rust, Python, Node.js, Go, Kotlin and Swift SDKs. The peer identity that the SDKs report for an incoming connection carries `ip6` instead of `ip`.
+  - The dial target that was a node IPv4 address (`Target::Ip` in Rust).
+  - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is `tun.ip6_prefix`).
+  - C ABI JSON: the `ip` member of the status, the peers and the peer identity.
+  - `latchet-server init --overlay`.
+- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 server and the
+  other way round. Upgrade the server, the relays and every node together.
+  Stop each old daemon first, then start the new one; run the install script
+  again on each machine to do both.
+- **A network at its node limit refuses further nodes with `node_limit`.**
+  Version 0.1 could tell such a node it was removed (`node_removed`). Handle the
+  code in programs that join nodes, and see the [error code table](spec/errors.md)
+  for the hint.
+- **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
+  the Swift package or the Kotlin library against the new `latchet.h`. The
+  official bindings compare the version for you. A plain C program does not:
+  call `latchet_abi_version()` yourself and compare it with
+  `LATCHET_ABI_VERSION` before any other call. A program built against version 1
+  that skips this check can misread the new JSON.
