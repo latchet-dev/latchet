@@ -73,7 +73,7 @@ TOPOLOGIES = [
         "tun-avoid-routes tun-avoid-runtime-dns-listen tun-avoid-runtime tun-avoid-tailscale "
         "tun-conflicts tun-device-lost tun-fallback-proxy tun-ipv6-leak tun-leak-guard tun-no-dns "
         "tun-refused tun-resolver-fails tun-stale-rule tun-tailscale tun"),
-    ("ab", "node_a2", "lock-members tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
+    ("ab", "node_a2", "lock-members several-networks tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
     ("ab", "node_a2 proxy", "local-proxy"),
     ("ab", "node_b2", "daemon-cli"),
     ("ab", "proxy", "local-proxy-pac"),

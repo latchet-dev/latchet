@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 
 use crate::daemon::protocol::{self, Method};
-use crate::daemon::view::{InactiveView, NetworkStateView, NetworkView};
+use crate::daemon::view::{InactiveView, NetworkStateView, NetworkView, StatusView};
+use crate::doctor::Check;
 
 /// What one of several networks answered.
 pub(crate) struct Answer<T> {
@@ -111,6 +112,50 @@ pub(crate) fn print<T: Default>(
             }
         }
     }
+}
+
+/// What doctor says about one of several networks.
+pub(crate) fn check(suffix: &str, answer: &Result<StatusView, ErrorObject>) -> Check {
+    const NAME: &str = "network";
+    let status = match answer {
+        Ok(status) => status,
+        Err(error) => {
+            return Check::fail_with(
+                NAME,
+                error.code,
+                format!("{suffix}: {}", error.message),
+                error.hint.clone(),
+            )
+        }
+    };
+    if !status.control.is_registered() {
+        let why = match &status.control.error {
+            Some(error) => format!(" {}", error.message),
+            None => String::new(),
+        };
+        return Check::fail_with(
+            NAME,
+            ErrorCode::ControlUnavailable,
+            format!("{suffix} is not connected.{why}"),
+            String::from(
+                "It connects on its own as soon as its server answers. The other networks work without it.",
+            ),
+        );
+    }
+    if status.inactive.is_empty() {
+        return Check::ok(NAME, format!("{suffix} is connected."));
+    }
+    let inactive: Vec<String> = status.inactive.iter().map(inactive_text).collect();
+    Check::warn(
+        NAME,
+        format!(
+            "{suffix} is connected, but not all of it works here: {}.",
+            inactive.join("; ")
+        ),
+        String::from(
+            "Leave the other network, or ask an administrator of one of them to change it.",
+        ),
+    )
 }
 
 /// A line for something of a network that does not work on this device.

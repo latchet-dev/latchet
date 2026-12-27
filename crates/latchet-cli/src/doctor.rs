@@ -130,7 +130,7 @@ impl Check {
         }
     }
 
-    fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
+    pub(crate) fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
         Self {
             name: name.to_owned(),
             verdict: Verdict::Fail,

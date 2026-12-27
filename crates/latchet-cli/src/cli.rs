@@ -1734,7 +1734,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
-                return Err(installed_daemon_error(&installed));
+                let error = installed_daemon_error(&installed);
+                let joined = installed.state == sys::state_dir::InstalledState::Running
+                    && installed.registered != Some(false);
+                return Err(if joined && join.is_some() {
+                    error.with_hint("To join another network with this key as well, run LATCHET_JOIN=KEY latchet login. The node that is running stays in its network.")
+                } else {
+                    error
+                });
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
@@ -2339,7 +2346,21 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let view = list_access_requests(&state_dir).await?;
+                    let networks = network_report::list(&state_dir).await?;
+                    let view = if networks.len() < 2 {
+                        list_access_requests(&state_dir, None).await?
+                    } else {
+                        // A network that is not connected has nothing to add.
+                        let mut all = AccessRequestsView {
+                            requests: Vec::new(),
+                        };
+                        for network in networks.iter().filter(|network| network.running) {
+                            let view =
+                                list_access_requests(&state_dir, Some(&network.network.id)).await?;
+                            all.requests.extend(view.requests);
+                        }
+                        all
+                    };
                     if let Some(wanted_id) = id {
                         let item = view
                             .requests
@@ -2908,12 +2929,15 @@ async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
 
 /// The control server takes one listing a second from a node, so a command
 /// run right after another waits that long and asks once more.
-async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, ErrorObject> {
+async fn list_access_requests(
+    state_dir: &Path,
+    network: Option<&str>,
+) -> Result<AccessRequestsView, ErrorObject> {
     let ask = || {
         protocol::call_typed_once::<AccessRequestsView>(
             state_dir,
             Method::ListAccessRequests,
-            json!({}),
+            network_report::for_network(json!({}), network),
         )
     };
     match ask().await {
@@ -3053,6 +3077,7 @@ async fn doctor(
         || eprintln!("Still checking. This can take up to a minute."),
         async {
             let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            append_network_checks(state_dir, &mut outcome).await;
             append_proxy_checks(state_dir, &mut outcome).await;
             Ok::<_, ErrorObject>(outcome)
         },
@@ -3060,6 +3085,30 @@ async fn doctor(
     .await?;
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
+}
+
+/// Adds a check per network of a device that is in several. The checks before
+/// it are about the network joined first.
+async fn append_network_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
+    if outcome.report.mode != "daemon" {
+        return;
+    }
+    let Ok(Asked::Several(answers)) =
+        network_report::ask::<StatusView>(state_dir, Method::Status, None).await
+    else {
+        return;
+    };
+    for one in answers {
+        outcome
+            .report
+            .checks
+            .push(network_report::check(&one.network.suffix, &one.answer));
+    }
+    outcome.report.ok = outcome
+        .report
+        .checks
+        .iter()
+        .all(|check| check.verdict != Verdict::Fail);
 }
 
 /// Adds the checks about the local proxy and other programs' proxies.
@@ -5352,7 +5401,7 @@ fn print_events(json: bool, view: &EventsView) {
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), short_key);
         match event.kind.as_str() {
-            "tun" => println!(
+            "tun" | "network" => println!(
                 "{:<6} {}",
                 age_text(age),
                 event.message.as_deref().unwrap_or(&event.result)

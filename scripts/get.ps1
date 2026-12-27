@@ -291,7 +291,9 @@ if (-not $User) {
 }
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
-$registered = Test-Path -LiteralPath $stateFile -PathType Leaf
+# networks.json: the node left its first network and is in others.
+$registered = (Test-Path -LiteralPath $stateFile -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf)
 $hadInitialJoinKey = [bool]$Key
 $networkName = ''
 $oldVersion = ''
@@ -299,14 +301,16 @@ $newVersion = ''
 if ($registered) {
     if ($Key) {
         $logout = '& "{0}" logout --state-dir "{1}"' -f $exe, $state
+        $login = '$env:LATCHET_JOIN = "KEY"; & "{0}" login' -f $exe
+        $next = "To rejoin with a new key, run this first:`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
         try { $identity = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
         if ($identity) {
-            throw "This machine is already the node $($identity.name).`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+            throw "This machine is already the node $($identity.name).`n`n$next"
         }
-        throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+        throw "This machine is already a node.`n`n$next"
     }
 }
 # Whether the node serves the local proxy and runs TUN after this run, for the
@@ -899,7 +903,8 @@ function Test-LatchetRemovedOnServer {
             if ($entry.code -in @('node_removed', 'node_expired')) { return $true }
         }
     }
-    if ($StateDir -and -not (Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf)) {
+    if ($StateDir -and -not (Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf) -and
+        -not (Test-Path -LiteralPath (Join-Path $StateDir 'networks.json') -PathType Leaf)) {
         return $true
     }
     return $false
@@ -1106,6 +1111,7 @@ switch ($Operation) {
     }
     'Status' {
         if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+            -not (Test-Path -LiteralPath (Join-Path $state 'networks.json')) -and
             -not (Test-Path -LiteralPath $joinFile)) {
             $result = '{"configured":false}'
             break

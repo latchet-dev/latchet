@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# several-networks: one device is in two networks at the same time.
+#
+# Two control planes that know nothing of each other run on node_wan. both1
+# (node_a, TUN mode) is in the network of the first, then joins the second.
+# Each network has a node named db with the same service, and a route to the
+# same subnet through it: node_b in the first network, node_a2 in the second.
+#
+# Steps:
+#   join               login with a join key adds the second network
+#   join-twice         the same network is not joined a second time
+#   status             status, --ready and peers show both networks
+#   names              a full name reaches the db of its network over IPv4 and
+#                      IPv6, a short name the one of the first network
+#   forward            a forward goes to the network of the full name
+#   expose             a port published in one network is not in the other
+#   route-first        the shared subnet belongs to the first network, and
+#                      status says so
+#   no-passage         a node of one network does not reach the other through
+#                      the device
+#   logout-asks        logout without a network leaves nothing
+#   first-stream       a connection in the first network lived through all this
+#   first-away         with the first server down, a restarted device uses the
+#                      second network, and nothing of the first moves to it
+#   first-returns      the first network comes back on its own
+#   leave-first        leaving the first network gives its subnet to the second
+#   stream             a connection in the second network lived through that
+#   restart-alone      the device starts with the second network only
+#   removed            a network that removes the device takes only itself away
+#   leave-all          logout --all leaves no key behind
+#
+# Usage: lab/scenarios/several-networks.sh
+set -uo pipefail
+source "$(dirname "$0")/../lib.sh"
+
+SCENARIO="several-networks"
+LATCHET="$(lab_binary latchet)"
+SERVER="$(lab_binary latchet-server)"
+DATA="$LATCHET_LAB_DATA"
+DATA2=/tmp/srv-second
+STATE=/tmp/sev-state
+SUFFIX1=one.sev.example
+SUFFIX2=two.sev.example
+SHARED_IP=198.51.100.7
+PORT=8000
+
+detail=""
+ok=true
+fail_step() { detail="${detail}$1:FAIL($2);"; ok=false; }
+pass_step() { detail="${detail}$1:ok;"; }
+check() { # STEP PROBLEMS
+    if [ -z "$2" ]; then pass_step "$1"; else fail_step "$1" "$(printf '%s' "$2" | tr '\n' ' ' | head -c 400)"; fi
+}
+
+run_on() { local service="$1"; shift; lab_compose exec -T "$service" "$@"; }
+json_field() {
+    python3 -c "import json,sys; print(json.load(sys.stdin).get('$1',''))" 2>/dev/null
+}
+admin1() { run_on node_wan "$SERVER" --json --data "$DATA" admin "$@"; }
+admin2() { run_on node_wan "$SERVER" --json --data "$DATA2" admin "$@"; }
+both() { run_on node_a "$LATCHET" --state-dir "$STATE" "$@"; }
+
+cleanup() {
+    for service in node_a node_a2 node_b; do
+        if [ "$ok" != true ]; then
+            run_on "$service" sh -c 'tail -40 /tmp/sev-*.log' >&2 2>/dev/null || true
+        fi
+        run_on "$service" "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
+        run_on "$service" sh -c 'pkill -f "[s]ev-" >/dev/null 2>&1; true' >/dev/null 2>&1 || true
+    done
+    lab_result "$SCENARIO" "$ok" "$detail"
+    [ "$ok" = true ] || exit 1
+}
+trap 'cleanup' EXIT
+
+# The answer of the service at HOST over the address family, or nothing.
+ask() { # SERVICE HOST [4|6] [PORT]
+    run_on "$1" python3 - "$2" "${3:-4}" "${4:-$PORT}" 2>/dev/null <<'PY' | tr -d '\r\n'
+import socket, sys
+family = socket.AF_INET6 if sys.argv[2] == "6" else socket.AF_INET
+try:
+    info = socket.getaddrinfo(sys.argv[1], int(sys.argv[3]), family, socket.SOCK_STREAM)[0]
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(6)
+        sock.connect(info[4])
+        print(sock.recv(64).decode(errors="replace").strip())
+except OSError:
+    pass
+PY
+}
+
+# Waits until the command prints the text.
+wait_for() { # TEXT SECONDS COMMAND...
+    local text="$1" deadline=$((SECONDS + $2)) out=""
+    shift 2
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        out="$("$@" 2>/dev/null)"
+        [ "$out" = "$text" ] && return 0
+        sleep 0.5
+    done
+    echo "$* gave [$out], not [$text]"
+    return 1
+}
+
+# The suffixes and control states of both1's networks, in order.
+states() {
+    both --json status 2>/dev/null | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+for one in status.get("networks", [status]):
+    print(one["network"]["suffix"].split(".")[0], one["control"]["state"], end=" ")' 2>/dev/null
+}
+
+start_server2() {
+    lab_exec_detached node_wan sh -c "$SERVER --data $DATA2 run >/tmp/server2.out 2>/tmp/server2.log"
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        admin2 status >/dev/null 2>&1 && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# Every node may reach every other, and db routes the shared subnet.
+apply_policy() { # ADMIN
+    local id
+    "$1" policy propose /lab-secrets/sev-policy.json >/tmp/sev-proposal.$$ 2>&1
+    id="$(json_field id </tmp/sev-proposal.$$)"
+    [ -n "$id" ] || { cat /tmp/sev-proposal.$$ >&2; return 1; }
+    if [ "$1" = admin1 ]; then
+        lab_embedded_policy_apply "$SERVER" "$DATA" "$id" "${lock_args[@]}" >/dev/null
+    else
+        lab_embedded_policy_apply "$SERVER" "$DATA2" "$id" >/dev/null
+    fi
+}
+
+start_node() { # SERVICE NAME KEY_FILE [flags]
+    local service="$1" name="$2" key="$3"
+    shift 3
+    lab_exec_detached "$service" sh -c "LATCHET_JOIN=\$(cat /lab-secrets/$key) $LATCHET up --name $name --state-dir $STATE $* >/tmp/sev-$name.out 2>>/tmp/sev-$name.log"
+}
+
+save_key() { # FILE ADMIN [flags]
+    local file="$1" admin="$2"
+    shift 2
+    "$admin" key create "$@" | json_field token | run_on node_wan sh -c "umask 077; cat > /lab-secrets/$file"
+}
+
+lab_reset
+if ! lab_network_init || ! lab_server_start; then
+    lab_result "$SCENARIO" false "the first control plane did not start"
+    trap - EXIT
+    exit 1
+fi
+mapfile -t lock_args < <(lab_lock_args)
+run_on node_wan sh -c "rm -rf $DATA2; $SERVER --json --data $DATA2 init --listen 0.0.0.0:7400 --relay 0.0.0.0:7401 --advertise $LATCHET_LAB_WAN_IP" >/dev/null 2>&1
+start_server2 || { fail_step second-server "it did not start"; exit 1; }
+admin1 suffix set "$SUFFIX1" >/dev/null && admin2 suffix set "$SUFFIX2" >/dev/null || { fail_step suffix "it was not set"; exit 1; }
+run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
+{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [],
+ "routes": [{"name": "shared", "via": "tag:db", "src": ["*"],
+   "targets": ["198.51.100.0/24"], "ports": ["*"]}]}
+EOF
+apply_policy admin1 || { fail_step policy "the first network"; exit 1; }
+apply_policy admin2 || { fail_step policy "the second network"; exit 1; }
+
+save_key sev-one-both admin1 --tags client "${lock_args[@]}"
+save_key sev-one-db admin1 --tags db "${lock_args[@]}"
+save_key sev-one-again admin1 --tags client "${lock_args[@]}"
+save_key sev-one-last admin1 --tags client "${lock_args[@]}"
+save_key sev-two-both admin2 --tags client
+save_key sev-two-twice admin2 --tags client
+save_key sev-two-db admin2 --tags db
+
+# One line at once, then one more every 200 ms until the client goes away.
+answer_on() { # SERVICE ADDRESS PORT TEXT
+    lab_exec_detached "$1" python3 -u -c '
+import socket, sys, threading, time
+def serve(conn):
+    try:
+        while True:
+            conn.sendall(sys.argv[3].encode() + b"\n")
+            time.sleep(0.2)
+    except OSError:
+        conn.close()
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind((sys.argv[1], int(sys.argv[2])))
+server.listen(64)
+while True:
+    threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+' "$2" "$3" "$4" sev-answer
+}
+for pair in "node_b first" "node_a2 second"; do
+    read -r service answer <<<"$pair"
+    run_on "$service" ip addr add "$SHARED_IP/32" dev lo >/dev/null 2>&1
+    answer_on "$service" 0.0.0.0 "$PORT" "$answer"
+done
+answer_on node_wan 0.0.0.0 "$PORT" outside
+answer_on node_a 127.0.0.1 9000 device
+
+start_node node_b db sev-one-db --router --expose "$PORT"
+start_node node_a2 db sev-two-db --router --expose "$PORT"
+start_node node_a both1 sev-one-both --tun --dns=auto
+control_state() { # SERVICE
+    run_on "$1" "$LATCHET" --json --state-dir "$STATE" status 2>/dev/null |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["control"]["state"])' 2>/dev/null
+}
+for service in node_a node_b node_a2; do
+    problem="$(wait_for registered 60 control_state "$service")" ||
+        { fail_step registered "$service: $problem"; exit 1; }
+done
+problem="$(wait_for first 30 ask node_a "db.$SUFFIX1")" || { fail_step first-network "$problem"; exit 1; }
+
+# A client that counts what one connection brought and says when it ended.
+watch_stream() { # LOG HOST
+    lab_exec_detached node_a python3 -u -c '
+import socket, sys
+count = 0
+def note(state):
+    with open(sys.argv[1], "w") as log:
+        print(state, count, file=log)
+try:
+    with socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=10) as sock:
+        sock.settimeout(5)
+        while sock.recv(64):
+            count += 1
+            note("open")
+    note("closed")
+except OSError:
+    note("failed")
+' "$1" "$2" "$PORT" sev-stream
+}
+# Whether the connection is open and still brings something.
+moving() { # LOG
+    local before after
+    before="$(run_on node_a cat "$1" 2>/dev/null)"
+    sleep 1.5
+    after="$(run_on node_a cat "$1" 2>/dev/null)"
+    case "$after" in
+        "$before") echo "it stands still: $before" ;;
+        open*) ;;
+        *) echo "$after" ;;
+    esac
+}
+watch_stream /tmp/sev-stream1 "db.$SUFFIX1"
+
+# --- Join ------------------------------------------------------------------------
+join_with() { # KEY_FILE
+    run_on node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/$1) $LATCHET --json --state-dir $STATE login --name both1 2>&1"
+}
+joined="$(join_with sev-two-both)"
+problems=""
+[ "$(printf '%s' "$joined" | json_field login)" = joined ] || problems="login: $joined "
+problems+="$(wait_for "one registered two registered " 20 states)"
+check join "$problems"
+[ -z "$problems" ] || exit 1
+
+twice="$(join_with sev-two-twice)"
+problems=""
+printf '%s' "$twice" | grep -q "already in the network $SUFFIX2" || problems="$twice"
+left="$(run_on node_a ls "$STATE/networks" | tr '\n' ' ')"
+[ "$left" = "2 " ] || problems+=" directories: $left"
+check join-twice "$problems"
+
+problems=""
+both status --ready >/dev/null 2>&1 || problems="not ready"
+peers="$(both --json peers | python3 -c '
+import json, sys
+answer = json.load(sys.stdin)
+print([[one["network"]["suffix"], [peer["name"] for peer in one["peers"]]] for one in answer["networks"]], len(answer["peers"]))' 2>&1)"
+[ "$peers" = "[['$SUFFIX1', ['db']], ['$SUFFIX2', ['db']]] 1" ] || problems+=" peers: $peers"
+text="$(both status 2>&1)"
+for suffix in "$SUFFIX1" "$SUFFIX2"; do
+    printf '%s' "$text" | grep -q "$suffix" || problems+=" status does not name $suffix"
+done
+check status "$problems"
+
+# --- Names, forwards and ports ------------------------------------------------------
+problems="$(wait_for second 20 ask node_a "db.$SUFFIX2"
+    wait_for first 5 ask node_a "db.$SUFFIX1"
+    wait_for first 5 ask node_a db
+    wait_for first 5 ask node_a "db.$SUFFIX1" 6
+    wait_for second 5 ask node_a "db.$SUFFIX2" 6
+    both ping "db.$SUFFIX2" >/dev/null 2>&1 || echo "ping failed")"
+check names "$problems"
+
+problems="$(both forward add 28001 "db.$SUFFIX2:$PORT" 2>&1 >/dev/null
+    both forward add 28002 "db:$PORT" 2>&1 >/dev/null
+    wait_for second 5 ask node_a 127.0.0.1 4 28001
+    wait_for first 5 ask node_a 127.0.0.1 4 28002
+    both forward del 28001 2>&1 >/dev/null)"
+[ -z "$(ask node_a 127.0.0.1 4 28001)" ] || problems+=" it still forwards"
+both forward add 28003 "db.$SUFFIX2:$PORT" >/dev/null 2>&1 || problems+=" add again"
+check forward "$problems"
+
+both expose add 9000 --network "$SUFFIX2" >/dev/null 2>&1
+for service in node_a2 node_b; do
+    run_on "$service" "$LATCHET" --state-dir "$STATE" forward add 29000 both1:9000 >/dev/null 2>&1
+done
+problems="$(wait_for device 10 ask node_a2 127.0.0.1 4 29000)"
+[ -z "$(ask node_b 127.0.0.1 4 29000)" ] || problems+=" also published in the first network"
+check expose "$problems"
+
+# --- The subnet both have -------------------------------------------------------------
+problems="$(wait_for first 20 ask node_a "$SHARED_IP")"
+inactive="$(both --json status --network "$SUFFIX2" | python3 -c '
+import json, sys
+print([[one["kind"], one["value"], one.get("owner")] for one in json.load(sys.stdin).get("inactive", [])])' 2>&1)"
+[ "$inactive" = "[['route', '198.51.100.0/24', '$SUFFIX1']]" ] || problems+=" inactive: $inactive"
+check route-first "$problems"
+
+# --- both1 as a router of the first network -----------------------------------------------
+second_address="$(run_on node_a python3 -c '
+import socket, sys
+print(socket.getaddrinfo(sys.argv[1], 8000, socket.AF_INET)[0][4][0])' "db.$SUFFIX2" | tr -d '\r')"
+both set router on >/dev/null 2>&1
+run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
+{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [],
+ "routes": [
+  {"name": "shared", "via": "tag:db", "src": ["tag:client"], "targets": ["198.51.100.0/24"], "ports": ["*"]},
+  {"name": "through", "via": "node:both1", "src": ["tag:db"],
+   "targets": ["$LATCHET_LAB_WAN_IP/32", "$second_address/32", "db.$SUFFIX2"], "ports": ["*"]}]}
+EOF
+apply_policy admin1 || fail_step no-passage "the policy was not applied"
+for pair in "31000 $LATCHET_LAB_WAN_IP" "31001 $second_address" "31002 db.$SUFFIX2"; do
+    read -r port target <<<"$pair"
+    run_on node_b "$LATCHET" --state-dir "$STATE" forward add "$port" --via both1 "$target:$PORT" >/dev/null 2>&1
+done
+# The router has to work, or the refusals below say nothing.
+problems="$(wait_for outside 20 ask node_b 127.0.0.1 4 31000)"
+for port in 31001 31002; do
+    answer="$(ask node_b 127.0.0.1 4 "$port")"
+    [ -z "$answer" ] || problems+=" $port answered $answer"
+done
+check no-passage "$problems"
+both set router off >/dev/null 2>&1
+
+problems=""
+answer="$(both logout 2>&1)" && problems="it left"
+printf '%s' "$answer" | grep -q "several networks: $SUFFIX1, $SUFFIX2" || problems+=" $answer"
+problems+="$(wait_for "one registered two registered " 5 states)"
+check logout-asks "$problems"
+check first-stream "$(moving /tmp/sev-stream1)"
+
+# --- The first server is away while the device restarts ---------------------------------
+restart_both() {
+    both down >/dev/null 2>&1
+    lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --tun --dns=auto >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+}
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA run'; true" >/dev/null 2>&1
+restart_both
+problems="$(wait_for second 40 ask node_a "db.$SUFFIX2"
+    wait_for second 5 ask node_a 127.0.0.1 4 28003)"
+now="$(states)"
+case "$now" in
+    "one registered "*) problems+=" states: $now" ;;
+    "one "*" two registered ") ;;
+    *) problems+=" states: $now" ;;
+esac
+[ "$(ask node_a "$SHARED_IP")" != second ] || problems+=" the subnet moved"
+both status --ready >/dev/null 2>&1 && problems+=" it says ready"
+both status --ready --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" the second is not ready"
+answer="$(both ping "db.$SUFFIX1" 2>&1)"
+printf '%s' "$answer" | grep -q "$SUFFIX1 is not connected" || problems+=" ping: $answer"
+check first-away "$problems"
+
+lab_control_run || fail_step first-server "it did not start again"
+problems="$(wait_for "one registered two registered " 60 states
+    wait_for first 30 ask node_a "db.$SUFFIX1"
+    wait_for first 10 ask node_a "$SHARED_IP")"
+check first-returns "$problems"
+
+# --- Leave ------------------------------------------------------------------------------
+watch_stream /tmp/sev-stream2 "db.$SUFFIX2"
+sleep 1
+problems=""
+answer="$(both logout --network "$SUFFIX1" 2>&1)" || problems="logout: $answer "
+problems+="$(wait_for "two registered " 10 states
+    wait_for second 30 ask node_a "$SHARED_IP")"
+[ -z "$(ask node_a "db.$SUFFIX1")" ] || problems+=" the first network still answers"
+run_on node_a test -e "$STATE/state.json" && problems+=" its state is still there"
+check leave-first "$problems"
+check stream "$(moving /tmp/sev-stream2)"
+
+restart_both
+problems="$(wait_for "two registered " 30 states
+    wait_for second 20 ask node_a "db.$SUFFIX2")"
+check restart-alone "$problems"
+
+# --- Removed by an administrator ------------------------------------------------------------
+answer="$(join_with sev-one-again)"
+problems="$(wait_for "two registered one registered " 20 states)"
+[ -z "$problems" ] || problems+=" $answer"
+answer="$(admin1 node remove both1 2>&1)" || problems+=" remove: $answer"
+problems+="$(wait_for "two registered " 20 states
+    wait_for second 10 ask node_a "db.$SUFFIX2")"
+both --json events 2>/dev/null | grep -q '"result": "removed"' || problems+=" no event"
+check removed "$problems"
+
+problems=""
+join_with sev-one-last >/dev/null 2>&1
+problems="$(wait_for "two registered one registered " 20 states)"
+answer="$(both logout --all 2>&1)" || problems+=" $answer"
+left="$(run_on node_a sh -c "find $STATE -name state.json -o -name networks.json -o -name '*.key'" | tr '\n' ' ')"
+[ -z "$left" ] || problems+=" left: $left"
+check leave-all "$problems"
