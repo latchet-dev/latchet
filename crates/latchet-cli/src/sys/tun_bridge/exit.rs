@@ -34,11 +34,14 @@
 //! `0.0.0.0/1` and `128.0.0.0/1`: together they cover everything, each is more
 //! specific than the default route, and every route more specific than them
 //! (the LAN, other VPNs) still wins. The sockets of the paths and relays are
-//! bound to the interface of the default route. The control servers would still
+//! bound to the interface of the default route. A bound socket does not find
+//! the default route behind the two halves, so the same halves are added once
+//! more through the original gateway for that interface alone (`-ifscope`);
+//! only bound sockets use those. The control servers would still
 //! be routed into the device, so each address the default route carried gets a
 //! host route through the original gateway first. Relays and peers get none:
 //! every program would use such a route, and the networks name the addresses,
-//! so they could choose what leaves outside the exit node. Host routes outlive a
+//! so they could choose what leaves outside the exit node. These routes outlive a
 //! crash of the daemon (the `/1` routes go with the device), so they are
 //! recorded in a file and the next start removes what the record lists.
 
@@ -542,6 +545,7 @@ impl ExitRules {
             .is_some_and(|(next_hop, interface)| {
                 Some(next_hop) != self.split.next_hop
                     || interface != self.split.interface
+                    || !self.has_scoped(runner)
                     || self
                         .split
                         .bypass
@@ -845,6 +849,14 @@ impl ExitRules {
         }
         self.split.interface = interface;
         self.split.next_hop = Some(next_hop);
+        self.change_scoped(true, runner);
+        if !self.has_scoped(runner) {
+            self.fail(String::from(
+                "the routes of the daemon's own traffic could not be installed",
+            ));
+            self.remove_split(runner);
+            return;
+        }
         self.update_bypass(transport, runner);
         for half in HALVES {
             // macOS's route can fail and still exit with success, so what
@@ -865,6 +877,35 @@ impl ExitRules {
             device = %self.device,
             "traffic that no more specific route claims now goes through the exit node"
         );
+    }
+
+    /// Adds or removes the halves only bound sockets use.
+    fn change_scoped(&self, add: bool, runner: &dyn CommandRunner) {
+        let Some(next_hop) = &self.split.next_hop else {
+            return;
+        };
+        for half in HALVES {
+            let args = scoped_command(half, &self.split.interface, next_hop, add);
+            let _ = run(runner, "route", &args);
+        }
+    }
+
+    /// Whether they are in place. The system removes them when the interface
+    /// loses its address.
+    fn has_scoped(&self, runner: &dyn CommandRunner) -> bool {
+        let Ok(table) = runner.run("netstat", &strings(&["-rn", "-f", "inet"])) else {
+            return false;
+        };
+        let there = |half: &str| {
+            // `0.0.0.0/1` is printed as `0/1`, and `128.0.0.0/1` as `128.0/1`.
+            let short = if half == HALVES[0] { "0/1" } else { "128.0/1" };
+            table.stdout.lines().any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                matches!(words[..], [to, _, flags, interface, ..]
+                    if to == short && flags.contains('I') && interface == self.split.interface)
+            })
+        };
+        HALVES.into_iter().all(there)
     }
 
     /// The next hop and interface of the default route, unless it already is
@@ -967,6 +1008,7 @@ impl ExitRules {
                 let _ = run(runner, "route", &self.half_command(half, false));
             }
         }
+        self.change_scoped(false, runner);
         if let Some(next_hop) = self.split.next_hop.take() {
             for address in std::mem::take(&mut self.split.bypass) {
                 let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
@@ -987,14 +1029,24 @@ impl ExitRules {
         };
         for line in text.lines().take(MAX_BYPASS) {
             let mut words = line.split_whitespace();
+            if let Some(scope) = line.strip_prefix("scope ") {
+                words = scope.split_whitespace();
+            }
             let (Some(address), Some(kind), Some(value)) =
                 (words.next(), words.next(), words.next())
             else {
                 continue;
             };
-            let (Ok(address), Some(next_hop)) =
-                (address.parse::<Ipv4Addr>(), NextHop::parse(kind, value))
-            else {
+            let Some(next_hop) = NextHop::parse(kind, value) else {
+                continue;
+            };
+            if line.starts_with("scope ") && valid_interface(address) {
+                for half in HALVES {
+                    let args = scoped_command(half, address, &next_hop, false);
+                    let _ = run(runner, "route", &args);
+                }
+            }
+            let Ok(address) = address.parse::<Ipv4Addr>() else {
                 continue;
             };
             let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
@@ -1009,7 +1061,12 @@ impl ExitRules {
             let _ = std::fs::remove_file(&self.split.record);
             return;
         }
-        let mut text = format!("device {}\n", self.device);
+        let mut text = format!(
+            "device {}\nscope {} {}\n",
+            self.device,
+            self.split.interface,
+            next_hop.record()
+        );
         text.extend(
             self.split
                 .bypass
@@ -1045,6 +1102,20 @@ fn half_holder(half: &str, runner: &dyn CommandRunner) -> Option<String> {
         .into_iter()
         .find(|route| route.cidr.to_string() == half)
         .map(|route| route.device)
+}
+
+fn scoped_command(half: &str, interface: &str, next_hop: &NextHop, add: bool) -> Vec<String> {
+    let mut args = strings(&[
+        "-n",
+        if add { "add" } else { "delete" },
+        "-inet",
+        "-ifscope",
+        interface,
+        "-net",
+        half,
+    ]);
+    args.extend(next_hop.args());
+    args
 }
 
 fn bypass_command(address: Ipv4Addr, next_hop: &NextHop, add: bool) -> Vec<String> {
@@ -1298,6 +1369,8 @@ mod tests {
         v6_show_stderr: Option<&'static str>,
         /// The half routes of macOS and the interface each goes into.
         halves: Mutex<BTreeMap<String, String>>,
+        /// The halves for one interface alone, and that interface.
+        scoped: Mutex<BTreeMap<String, String>>,
     }
 
     impl Recorder {
@@ -1316,6 +1389,15 @@ mod tests {
                 return;
             };
             let half = args[at + 1].clone();
+            if let Some(scope) = args.iter().position(|arg| arg == "-ifscope") {
+                let mut scoped = self.scoped.lock().expect("lock");
+                if args[1] == "add" {
+                    scoped.insert(half, args[scope + 1].clone());
+                } else {
+                    scoped.remove(&half);
+                }
+                return;
+            }
             let mut halves = self.halves.lock().expect("lock");
             if args[1] == "add" {
                 let interface = args.last().cloned().unwrap_or_default();
@@ -1334,6 +1416,12 @@ mod tests {
                     .replace("0.0.0.0/", "0/")
                     .replace("128.0.0.0/", "128.0/");
                 table.push_str(&format!("{short} {interface} USc {interface}\n"));
+            }
+            for (half, interface) in self.scoped.lock().expect("lock").iter() {
+                let short = half
+                    .replace("0.0.0.0/", "0/")
+                    .replace("128.0.0.0/", "128.0/");
+                table.push_str(&format!("{short} 172.20.10.1 UGScI {interface}\n"));
             }
             table
         }
@@ -1428,8 +1516,12 @@ mod tests {
         ExitRules::with_tool(tool, device, mark, record, bind, runner)
     }
 
+    /// The commands so far, without those for the halves of bound sockets,
+    /// which have a test of their own.
     fn take(recorder: &Recorder) -> Vec<String> {
-        std::mem::take(&mut *recorder.calls.lock().expect("lock"))
+        let calls = std::mem::take(&mut *recorder.calls.lock().expect("lock"));
+        let other = |call: &String| !call.contains("-ifscope");
+        calls.into_iter().filter(other).collect()
     }
 
     fn record_path(tag: &str) -> PathBuf {
@@ -2118,7 +2210,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&record).expect("record"),
-            "device utun5\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
+            "device utun5\nscope en0 gateway 172.20.10.1\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
         );
         // A relay that left the map loses its host route.
         rules.set(true, &transport[..2], &recorder);
@@ -2458,6 +2550,41 @@ mod tests {
         assert_eq!(bound(), [None, Some(String::from("en5"))]);
         rules.set(false, &[], &recorder);
         assert_eq!(bound(), [None]);
+    }
+
+    /// A bound socket finds no way behind the halves without halves of its own:
+    /// they come before those of the device, go after them, are added again
+    /// when the system dropped them, and do not survive a crash for long.
+    #[test]
+    fn macos_gives_bound_sockets_halves_of_their_own() {
+        let record = record_path("scoped");
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let calls = || std::mem::take(&mut *recorder.calls.lock().expect("lock"));
+        let scoped = |verb: &str| {
+            HALVES.map(|half| format!("route -n {verb} -inet -ifscope en0 -net {half} 172.20.10.1"))
+        };
+        let device = |verb: &str| {
+            HALVES.map(|half| format!("route -n {verb} -inet -net {half} -interface utun5"))
+        };
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        rules.set(true, &[], &recorder);
+        assert_eq!(calls(), [scoped("add"), device("add")].concat());
+        assert!(!rules.moved(&recorder));
+        recorder.scoped.lock().expect("lock").clear();
+        assert!(rules.moved(&recorder));
+
+        // Killed here: the routes of the device go with it.
+        recorder.halves.lock().expect("lock").clear();
+        let mut next = with_tool(RouteTool::Bsd, "utun6", 0, record.clone(), &recorder);
+        assert_eq!(calls(), scoped("delete"));
+        assert!(!record.exists());
+        next.set(true, &[], &recorder);
+        calls();
+        next.set(false, &[], &recorder);
+        assert_eq!(calls()[2..], scoped("delete"));
     }
 
     /// Unbound, the transport would enter the tunnel it carries.

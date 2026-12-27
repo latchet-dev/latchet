@@ -177,8 +177,10 @@ socket marks or policy rules, so the daemon works with routes alone:
   cover everything, and each is more specific than the default route, so the
   default route stays in place and every more specific route (the LAN, another
   VPN) still wins.
-- Its own connections to peers and relays stay on the network interface of the
-  default route, so the tunnel never carries itself. A peer behind another
+- Its own connections to peers and relays are bound to the network interface of
+  the default route, so the tunnel never carries itself. For them it adds
+  `0.0.0.0/1` and `128.0.0.0/1` through your original gateway as well, with the
+  `I` flag in `netstat`: other programs do not use those. A peer behind another
   interface or another VPN is reached through a relay while the exit node is on.
 - The control server gets a host route through your original gateway, unless it
   is on your LAN or behind another VPN.
