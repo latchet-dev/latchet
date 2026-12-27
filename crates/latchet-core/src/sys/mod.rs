@@ -117,7 +117,9 @@ mod windows;
 #[cfg(all(windows, feature = "daemon"))]
 pub(crate) use windows::set_socket_mark;
 #[cfg(all(windows, feature = "daemon"))]
-pub use windows::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe};
+pub use windows::{
+    create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,

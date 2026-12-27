@@ -1052,3 +1052,52 @@ fn two_networks_answer_their_own_names_from_one_block() {
     assert_eq!(domains.search, std::slice::from_ref(&first.network.suffix));
     assert!(domains.route.contains(&second.network.suffix));
 }
+
+#[test]
+fn a_network_with_many_names_leaves_room_for_the_domains_of_the_others() {
+    let name = |text: String| NameEntry {
+        name: text,
+        targets: Vec::new(),
+    };
+    let part = |suffix: &str, custom: Vec<NameEntry>, hosts: &[RouteOut]| {
+        let mut records = Records::from_parts(suffix, &[], hosts);
+        records.custom = custom;
+        records
+    };
+    let many: Vec<NameEntry> = (0..1000)
+        .map(|index| name(format!("n{index}.noise.example")))
+        .collect();
+    let route = RouteOut {
+        name: String::from("corp"),
+        via: latchet_proto::identity::NodeId::from_bytes([1; 32]),
+        targets: vec![RouteTarget::parse("*.corp.internal").unwrap()],
+        ports: Default::default(),
+        standby: Vec::new(),
+    };
+    let claims = |suffix: &str, names: Vec<String>| Claims {
+        suffix: suffix.to_owned(),
+        names,
+        ..Claims::default()
+    };
+    let ownership = Ownership::resolve(&[
+        claims("beta-owl", vec![String::from("*.corp.internal")]),
+        claims("alpha-fox", many.iter().map(|it| it.name.clone()).collect()),
+    ]);
+    let joined = Records::join(
+        vec![
+            (0, part("beta-owl", Vec::new(), &[route])),
+            (1, part("alpha-fox", many, &[])),
+        ],
+        &ownership,
+    );
+    let place = |records: &Records, domain: &str| {
+        let route = records.domains().route;
+        route.iter().position(|it| it == domain).unwrap()
+    };
+    assert!(place(&joined, "corp.internal") < 5);
+    // Also while the network with the many names is the only one connected.
+    let away = joined
+        .clone()
+        .with_away(vec![vec![String::from("*.gamma.example")]]);
+    assert!(place(&away, "gamma.example") < 10 && place(&away, "corp.internal") < 10);
+}

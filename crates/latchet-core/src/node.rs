@@ -3577,6 +3577,13 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
             "The server put this node in another network than the one it joined.",
         ));
     }
+    latchet_proto::names::parse_suffix(&result.network.suffix).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            format!("The server sent a network suffix that is not valid: {error}."),
+        )
+    })?;
+    let reached = lock(&inner.join.endpoints).first().cloned();
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }
@@ -3588,6 +3595,9 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         &lock(&inner.join.endpoints),
         primary.as_ref(),
     );
+    state.control_reached = reached
+        .map(|endpoint| endpoint.to_string())
+        .filter(|reached| *reached != state.control);
     // Only the first registration of a new identity asks for a name, and a
     // network that is not locked may hand out another one when it is taken.
     if inner.initial_secret && read(&inner.registered).is_none() {

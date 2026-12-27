@@ -73,6 +73,8 @@ impl SavedPublications {
     /// Writes the file, or removes it when nothing is saved.
     pub fn store(&self, state_dir: &Path) -> Result<(), ErrorObject> {
         let path = state_dir.join(PUBLISHED_FILE);
+        // What a file that cannot be read has would be lost.
+        Self::load(state_dir)?;
         if self.is_empty() {
             return match fs::remove_file(&path) {
                 Ok(()) => Ok(()),

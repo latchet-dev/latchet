@@ -79,6 +79,8 @@ struct Current {
     members: Vec<Member>,
     /// The network whose exit nodes may carry this machine's traffic.
     exit: Option<NetworkId>,
+    /// Whether that exit node is in use.
+    exit_on: bool,
     view: Arc<View>,
 }
 
@@ -104,7 +106,7 @@ impl Current {
                 }
             })
             .collect();
-        View::new(entries, self.exit)
+        View::new(entries, self.exit, self.exit_on)
     }
 }
 
@@ -169,6 +171,13 @@ impl Networks {
     /// Names the network whose exit nodes may carry this machine's traffic.
     pub fn set_exit(&self, exit: Option<NetworkId>) {
         self.write().exit = exit;
+        self.changed();
+    }
+
+    /// Says whether an exit node carries this machine's traffic. While one
+    /// does, no other network gets a route to public addresses.
+    pub fn set_exit_on(&self, on: bool) {
+        self.write().exit_on = on;
         self.changed();
     }
 
@@ -356,20 +365,21 @@ pub struct View {
 }
 
 impl View {
-    fn new(entries: Vec<Entry>, exit: Option<NetworkId>) -> Self {
+    fn new(entries: Vec<Entry>, exit: Option<NetworkId>, exit_on: bool) -> Self {
         let claims: Vec<Claims> = entries.iter().map(Entry::claims).collect();
+        // A network that is not there any more offers no exit, so the traffic
+        // is not handed to another one.
+        let exit = match exit {
+            Some(id) => entries
+                .iter()
+                .position(|entry| entry.member.id == id)
+                .unwrap_or(usize::MAX),
+            None => 0,
+        };
         Self {
-            // A network that is not there any more offers no exit, so the
-            // traffic is not handed to another one.
-            exit: match exit {
-                Some(id) => entries
-                    .iter()
-                    .position(|entry| entry.member.id == id)
-                    .unwrap_or(usize::MAX),
-                None => 0,
-            },
+            exit,
             entries,
-            ownership: Ownership::resolve(&claims),
+            ownership: Ownership::resolve_with_exit(&claims, exit_on.then_some(exit)),
         }
     }
 
@@ -409,6 +419,7 @@ impl View {
                 })
                 .collect(),
             None,
+            false,
         )
     }
 
@@ -430,7 +441,8 @@ impl View {
 
     /// The host names of the control planes.
     pub fn control_hosts(&self) -> Vec<String> {
-        self.control_hosts_up_to(self.entries.len())
+        let hosts = self.control_hosts_by_network().into_iter();
+        hosts.filter(|host| !host.is_empty()).collect()
     }
 
     /// The host name of the control plane of every network, empty when it is
@@ -439,16 +451,6 @@ impl View {
         let entries = self.entries.iter();
         entries
             .map(|entry| entry.member.control_host.clone())
-            .collect()
-    }
-
-    /// The host names of the control planes of the first `count` networks.
-    pub fn control_hosts_up_to(&self, count: usize) -> Vec<String> {
-        self.entries
-            .iter()
-            .take(count)
-            .map(|entry| entry.member.control_host.clone())
-            .filter(|host| !host.is_empty())
             .collect()
     }
 
@@ -546,36 +548,39 @@ impl View {
         entry.is_some_and(|entry| entry.map.is_none())
     }
 
-    /// The names in force of the networks that are away: a suffix as
+    /// The names in force of each network that is away: a suffix as
     /// `*.suffix`, the others as they were claimed.
     ///
     /// A name above the host of a control plane is left out. The system would
     /// send the lookup of that host here as well, and the network that is
     /// away could then never be reached again.
-    pub fn away_names(&self) -> Vec<String> {
+    pub fn away_names(&self) -> Vec<Vec<String>> {
         let ownership = &self.ownership;
         self.away()
-            .flat_map(|(network, claims)| {
+            .map(|(network, claims)| {
                 let suffix = ownership
                     .holds_suffix(network)
                     .then(|| format!("*.{}", claims.suffix.to_ascii_lowercase()));
                 let names = claims.names.iter();
                 let names = names.filter(move |name| ownership.has_name(network, name));
-                suffix.into_iter().chain(names.cloned())
-            })
-            .filter(|name| {
-                let base = name.strip_prefix("*.").unwrap_or(name);
-                !ownership.control_hosts().any(|host| under(host, base))
+                let names = suffix.into_iter().chain(names.cloned());
+                names
+                    .filter(|name| {
+                        let base = name.strip_prefix("*.").unwrap_or(name);
+                        !ownership.control_hosts().any(|host| under(host, base))
+                    })
+                    .collect()
             })
             .collect()
     }
 
-    /// The addresses of the relays of the networks joined up to `last`.
-    pub fn relays_up_to(&self, last: usize) -> Vec<Ipv4Addr> {
-        self.maps()
-            .filter(|(index, _)| *index <= last)
-            .flat_map(|(_, map)| crate::facts::relay_addresses(map))
-            .collect()
+    /// The addresses of the relays of one network.
+    pub fn relays_of(&self, network: usize) -> Vec<Ipv4Addr> {
+        let map = self
+            .entries
+            .get(network)
+            .and_then(|entry| entry.map.as_deref());
+        map.map(crate::facts::relay_addresses).unwrap_or_default()
     }
 
     /// The addresses of every relay, in turn from each network: where only so

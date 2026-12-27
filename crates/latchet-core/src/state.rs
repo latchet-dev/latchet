@@ -135,6 +135,10 @@ pub struct NodeState {
     /// backup endpoint. Omitted when `control` itself is the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_primary: Option<String>,
+    /// The endpoint of the last registration, when it is not `control`: a
+    /// list from the server can start with one that never answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_reached: Option<String>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -182,6 +186,7 @@ impl NodeState {
             control: first.to_string(),
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             control_primary,
+            control_reached: None,
             server_key,
             network: result.network.clone(),
             lock_required: false,
@@ -206,7 +211,15 @@ impl NodeState {
         Ok(all[0].clone())
     }
 
-    /// The control endpoint that answered last.
+    /// The host of the control endpoint this node last registered at, which
+    /// proved to have the server key.
+    pub fn reached_host(&self) -> Option<String> {
+        let reached = self.control_reached.as_ref().unwrap_or(&self.control);
+        let endpoint = ControlEndpoint::parse(reached).ok()?;
+        Some(endpoint.host().to_owned())
+    }
+
+    /// The control endpoint to try first.
     pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
         self.endpoints().map(|mut all| all.remove(0))
     }
@@ -1052,6 +1065,7 @@ mod tests {
             control: "control.example:7000".to_owned(),
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             control_primary: Some("198.51.100.7:7000".to_owned()),
+            control_reached: None,
             server_key: key(2),
             network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),

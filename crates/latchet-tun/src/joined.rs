@@ -236,11 +236,12 @@ fn io_error(action: &str, path: &Path, error: &io::Error) -> ErrorObject {
 }
 
 /// The control plane host this state directory registered with.
+///
+/// Its name belongs to no network on this device, so it is never one the
+/// server only named: that would take a name away from another network.
 pub fn control_host(state_dir: &Path) -> Option<String> {
     let location = StateLocation::directory(state_dir);
-    let state = state::load(&location).ok().flatten()?;
-    let endpoint = state.endpoint().ok()?;
-    Some(endpoint.host().to_owned())
+    state::load(&location).ok().flatten()?.reached_host()
 }
 
 #[cfg(test)]
@@ -360,5 +361,34 @@ mod tests {
         assert_eq!(read(&dir, STATE_FILE), None);
         assert_eq!(read(&dir, "notes.txt").as_deref(), Some("mine"));
         assert_eq!(further_dirs(root.path()), [dir]);
+    }
+
+    /// The host of the control plane belongs to no network. A server must not
+    /// get a name of another network released by listing it as its own.
+    #[test]
+    fn the_control_host_is_the_one_that_answered() {
+        let dir = TempDir::new();
+        let mut map = crate::dns::block_fixture().2;
+        map.network.suffix = "alpha-fox".to_owned();
+        let state = |reached: Option<&str>| {
+            let mut state = serde_json::json!({
+                "version": 1,
+                "node_id": map.self_node.key,
+                "name": map.self_node.name,
+                "control": "db.corp.example:443",
+                "server_key": map.self_node.key,
+                "network": map.network,
+            });
+            if let Some(reached) = reached {
+                state["control_reached"] = reached.into();
+            }
+            std::fs::write(dir.path().join(STATE_FILE), state.to_string()).unwrap();
+            control_host(dir.path())
+        };
+        assert_eq!(
+            state(Some("real.example:443")).as_deref(),
+            Some("real.example")
+        );
+        assert_eq!(state(None).as_deref(), Some("db.corp.example"));
     }
 }

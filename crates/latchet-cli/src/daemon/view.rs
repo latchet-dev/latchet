@@ -56,6 +56,11 @@ pub struct InactiveView {
     /// device's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Set when the owner did not simply have it first: `exit` for a route to
+    /// public addresses while the exit node of the owner is in use, `limit` for
+    /// the routes beyond what one network gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The answer to a join.

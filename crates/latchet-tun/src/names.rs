@@ -31,6 +31,19 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
     PinnedNames::restore(block, seed, saved)
 }
 
+/// Cuts the names of the networks to what fits in `room` together. Each has an
+/// even share, and what one does not need goes to the others in join order.
+fn share_room(names: &mut [(NetworkId, Vec<String>)], room: usize) {
+    let share = room / names.len().max(1);
+    let least = |names: &Vec<String>| names.len().min(share);
+    let mut spare = room - names.iter().map(|(_, names)| least(names)).sum::<usize>();
+    for (_, names) in names {
+        let more = (names.len() - least(names)).min(spare);
+        spare -= more;
+        names.truncate(least(names) + more);
+    }
+}
+
 /// Which network owns a name, by network id: the place in the join order
 /// changes when an earlier network is left.
 #[derive(Default)]
@@ -142,19 +155,16 @@ impl LocalNames {
             *before = now;
         }
         let ownership = view.ownership();
-        let names: Vec<(String, NetworkId)> = view
+        let mut names: Vec<(NetworkId, Vec<String>)> = view
             .maps()
             .filter(|(index, _)| ownership.holds_suffix(*index))
-            .flat_map(|(_, map)| {
-                peer_names(map)
-                    .into_iter()
-                    .map(|name| (name, map.network.id))
-            })
+            .map(|(_, map)| (map.network.id, peer_names(map)))
             .collect();
+        share_room(&mut names, crate::pinned::MAX_REMEMBERED);
         pinned.sync_owned(
-            names
-                .iter()
-                .map(|(name, network)| (name.as_str(), Some(*network))),
+            names.iter().flat_map(|(network, names)| {
+                names.iter().map(|name| (name.as_str(), Some(*network)))
+            }),
         );
         if let Some(writer) = &self.writer {
             if let Some(bytes) = pinned.take_unsaved() {
@@ -203,5 +213,28 @@ impl LocalNames {
     /// Every pinned address in use.
     pub fn active(&self) -> Vec<Ipv4Addr> {
         self.pinned().iter().map(|(_, address)| address).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_network_leaves_the_others_their_share_of_addresses() {
+        let of = |byte, count: usize| {
+            let names = (0..count).map(|index| format!("n{index}")).collect();
+            (NetworkId::from_bytes([byte; 16]), names)
+        };
+        let cut = |mut names: Vec<(NetworkId, Vec<String>)>| {
+            share_room(&mut names, 100);
+            let counts = names.iter().map(|(_, names)| names.len());
+            counts.collect::<Vec<_>>()
+        };
+        assert_eq!(cut(vec![of(1, 90)]), [90]);
+        assert_eq!(cut(vec![of(1, 90), of(2, 10)]), [90, 10]);
+        assert_eq!(cut(vec![of(1, 90), of(2, 90)]), [50, 50]);
+        assert_eq!(cut(vec![of(1, 90), of(2, 40), of(3, 2)]), [65, 33, 2]);
+        assert_eq!(cut(Vec::new()), [0; 0]);
     }
 }

@@ -91,7 +91,7 @@ async fn handle_connection(
     if body.len() > MAX_FRAME {
         return Ok(());
     }
-    let response = respond(handler, &body).await;
+    let response = respond(handler, &body, || stream.may_add_networks()).await;
     let payload = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
     write_frame(&mut stream, &payload).await
 }
@@ -102,7 +102,11 @@ async fn handle_connection(
 /// another release may send a shape this daemon cannot read, and "you are
 /// talking to a daemon of another release" is the useful answer to that, not
 /// "invalid request". No method runs for such a frame.
-async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
+async fn respond(
+    handler: Arc<dyn Handler>,
+    body: &[u8],
+    may_add_networks: impl FnOnce() -> bool,
+) -> Response {
     let refuse = |error| Response {
         v: LOCAL_PROTOCOL_VERSION,
         id: 0,
@@ -116,6 +120,22 @@ async fn respond(handler: Arc<dyn Handler>, body: &[u8]) -> Response {
         Err(_) => return refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)),
     }
     match serde_json::from_slice::<Request>(body) {
+        Ok(request)
+            if Method::parse(&request.method) == Some(Method::Join) && !may_add_networks() =>
+        {
+            Response {
+                v: LOCAL_PROTOCOL_VERSION,
+                id: request.id,
+                result: None,
+                error: Some(
+                    ErrorObject::new(
+                        ErrorCode::PermissionDenied,
+                        "Only an administrator can add a network to this computer.",
+                    )
+                    .with_hint("Run latchet login in a PowerShell opened as an administrator."),
+                ),
+            }
+        }
         Ok(request) => answer(handler, request).await,
         Err(_) => refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)),
     }
@@ -195,7 +215,7 @@ mod tests {
             // A command from before the version was stated.
             br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
         ] {
-            let response = respond(handler.clone(), body).await;
+            let response = respond(handler.clone(), body, || true).await;
             let error = response.error.expect("the request is refused");
             assert_eq!(error.code, ErrorCode::VersionUnsupported);
             assert!(error.message.starts_with("The latchet command"));
@@ -204,6 +224,23 @@ mod tests {
             assert!(response.result.is_none());
         }
         assert_eq!(handler.0.load(Ordering::SeqCst), 0, "no method ran");
+    }
+
+    /// The account the Windows installer recorded has the control pipe, but the
+    /// networks of the computer are for an administrator to choose.
+    #[tokio::test]
+    async fn only_an_administrator_adds_a_network() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let ask = |method: &str| format!(r#"{{"v":3,"id":1,"method":"{method}","params":{{}}}}"#);
+        let refused = respond(handler.clone(), ask("join").as_bytes(), || false).await;
+        let error = refused.error.expect("refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0, "no method ran");
+        for (method, administrator) in [("join", true), ("expose", false), ("leave", false)] {
+            let served = respond(handler.clone(), ask(method).as_bytes(), || administrator).await;
+            assert!(served.error.is_none(), "{method}");
+        }
+        assert_eq!(handler.0.load(Ordering::SeqCst), 3);
     }
 
     /// The same version is served as before.
@@ -217,7 +254,7 @@ mod tests {
             params: Value::Null,
         };
         let body = serde_json::to_vec(&request).expect("encode");
-        let response = respond(handler.clone(), &body).await;
+        let response = respond(handler.clone(), &body, || true).await;
         assert_eq!(response.id, 9);
         assert_eq!(response.v, LOCAL_PROTOCOL_VERSION);
         assert!(response.error.is_none());
@@ -225,13 +262,13 @@ mod tests {
 
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
-        let response = respond(handler.clone(), br#"{"v":3,"nonsense":true}"#).await;
+        let response = respond(handler.clone(), br#"{"v":3,"nonsense":true}"#, || true).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest
         );
         // And so is a body that is not a JSON object.
-        let response = respond(handler, b"{ not json").await;
+        let response = respond(handler, b"{ not json", || true).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest

@@ -131,7 +131,11 @@ impl Found {
         let mut gone = Vec::new();
         list.networks.retain(|further| {
             let path = further.path(state_dir);
-            let there = path.join(naming::STATE_FILE).exists();
+            // Only a file that is certainly gone counts: the key goes with it.
+            let there = match std::fs::symlink_metadata(path.join(naming::STATE_FILE)) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
             if !there {
                 gone.push(path);
             }
@@ -246,7 +250,7 @@ impl Host {
             root: true,
         };
         let host = Self::new(setup, Vec::new());
-        let unit = host.unit(state, &place);
+        let unit = host.unit(state, &place, None);
         host.entries().push(Entry {
             place,
             unit: Some(unit),
@@ -287,9 +291,20 @@ impl Host {
             .collect()
     }
 
-    /// The tasks a running node needs beside it.
-    fn unit(&self, state: DaemonState, place: &Place) -> Unit {
+    /// The tasks a running node needs beside it. `restore` brings back what
+    /// was saved or declared first; without it that is done already.
+    fn unit(
+        &self,
+        state: DaemonState,
+        place: &Place,
+        restore: Option<Arc<DeclarativeConfig>>,
+    ) -> Unit {
         let shutdown = &self.inner.shutdown;
+        // Taken before the tasks that wait for it exist.
+        let restoring = restore.map(|declared| {
+            let turn = Arc::clone(&state.inner.restoring).try_lock_owned();
+            (declared, turn, state.clone(), place.id)
+        });
         let mut tasks = vec![
             spawn_event_pump(
                 &state.inner.node,
@@ -309,6 +324,12 @@ impl Host {
                 first.desired.clone(),
                 shutdown.clone(),
             ));
+        }
+        if let Some((declared, turn, state, network)) = restoring {
+            tasks.push(tokio::spawn(async move {
+                let _turn = turn;
+                state.restore_all(&declared, network).await;
+            }));
         }
         Unit {
             state,
@@ -356,7 +377,7 @@ impl Host {
                         }
                         changing = self.inner.changing.lock() => changing,
                     };
-                    self.open(place, node).await;
+                    self.open(place, node);
                     drop(changing);
                     return;
                 }
@@ -388,11 +409,15 @@ impl Host {
         }
     }
 
-    /// Puts a started node to work. What was saved or declared for it and does
-    /// not come up is logged: it must not take the network away.
-    async fn open(&self, place: &Place, node: Node) {
+    /// Puts a started node to work. What was saved or declared for it comes up
+    /// beside it: each port waits for the server of this network, and the
+    /// other networks must not wait with it.
+    fn open(&self, place: &Place, node: Node) {
         let machine = &self.inner.machine;
-        let desired = place.root.then_some(&self.inner.first.desired);
+        let declared = match place.root {
+            true => self.inner.first.desired.clone(),
+            false => DeclarativeConfig::default(),
+        };
         let relay = self.inner.first.desired.relay.unwrap_or_else(|| {
             machine
                 .saved_preferences()
@@ -409,18 +434,11 @@ impl Host {
             Arc::clone(machine),
             networks,
         );
-        let none = DeclarativeConfig::default();
-        let desired = desired.unwrap_or(&none);
-        let mut failed = Vec::new();
-        if !desired.is_empty() {
-            failed.push(state.reconcile_declarative(desired, false).await);
+        // Known before a command can add to it.
+        if let Err(error) = state.load_saved() {
+            tracing::warn!(network = %place.id, error = %error.message, "the saved ports of this network are not used");
         }
-        failed.push(state.restore_proxy().await);
-        failed.push(state.restore_saved(desired).await);
-        for error in failed.into_iter().filter_map(Result::err) {
-            tracing::warn!(network = %place.id, error = %error.message, "a saved port, forward or proxy of this network is not up");
-        }
-        let unit = self.unit(state, place);
+        let unit = self.unit(state, place, Some(Arc::new(declared)));
         let mut entries = self.entries();
         match entries.iter_mut().find(|entry| entry.place.id == place.id) {
             Some(entry) => {
@@ -510,6 +528,19 @@ impl Host {
             )
             .with_hint(hint));
         }
+        // Without it the next start would take the network for one that was
+        // being left.
+        if let Err(error) = std::fs::symlink_metadata(path.join(naming::STATE_FILE)) {
+            let _ = node.logout().await;
+            joined::remove_dir(&path)?;
+            return Err(ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "The identity in {} could not be saved: {error}.",
+                    path.display()
+                ),
+            ));
+        }
         // An entry that could not be taken off when the device left.
         list.networks.retain(|further| further.id != network.id);
         list.networks.push(Further {
@@ -528,7 +559,7 @@ impl Host {
         };
         let name = node.name().map(|name| name.as_str().to_owned());
         let key = node.node_id().to_hex();
-        self.open(&place, node).await;
+        self.open(&place, node);
         value(JoinedView {
             network: NetworkView {
                 id: network.id.to_string(),
@@ -556,8 +587,7 @@ impl Host {
             }
         }
         if places.len() == 1 {
-            drop(changing);
-            return self.stop(true, params.forget).await;
+            return self.stop(true, params.forget, Some(changing)).await;
         }
         self.stop_starting(id).await;
         let told = match &unit {
@@ -590,6 +620,7 @@ impl Host {
         // pick that one.
         if self.inner.networks.view().exit_network() == Some(place.id) && machine.exit.wanted() {
             machine.switch_exit_off().await;
+            self.follow_exit();
         }
         let entry = {
             let mut entries = self.entries();
@@ -726,13 +757,23 @@ impl Host {
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
-        self.stop(params.logout, false).await
+        self.stop(params.logout, false, None).await
     }
 
     /// Stops the daemon. `forget` drops what is saved here even when a server
-    /// cannot be told.
-    async fn stop(&self, logout: bool, forget: bool) -> Result<Value, ErrorObject> {
+    /// cannot be told. `changing` is the turn of a caller that has it: a join
+    /// that waits for it must not get in between and be logged out as well.
+    async fn stop(
+        &self,
+        logout: bool,
+        forget: bool,
+        changing: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<Value, ErrorObject> {
         let machine = &self.inner.machine;
+        let _changing = match changing {
+            None if logout => Some(self.inner.changing.lock().await),
+            changing => changing,
+        };
         // Restore any system proxy before replying so callers (and browsers)
         // observe the restored state immediately when `latchet down` returns.
         machine.access.restore_system_proxy().await;
@@ -765,7 +806,6 @@ impl Host {
     }
 
     async fn log_out_of_all(&self) -> Result<(), ErrorObject> {
-        let _changing = self.inner.changing.lock().await;
         let told = self.log_out_of_listed().await;
         let left = match &told {
             Ok(()) => true,
@@ -1188,7 +1228,7 @@ impl Host {
     /// What the network of a status has that does not work on this device,
     /// while the device is in several.
     fn inactive(&self, named: Option<&str>) -> Result<Vec<InactiveView>, ErrorObject> {
-        use latchet_tun::ownership::Claim;
+        use latchet_tun::ownership::{Claim, Why};
         let places = self.places();
         if places.len() < 2 {
             return Ok(Vec::new());
@@ -1218,6 +1258,10 @@ impl Host {
                     kind: kind.to_owned(),
                     value,
                     owner: owner(refused.owner),
+                    reason: refused.why.map(|why| match why {
+                        Why::Exit => String::from("exit"),
+                        Why::Limit => String::from("limit"),
+                    }),
                 }
             })
             .collect())
@@ -1278,7 +1322,9 @@ impl Host {
             return machine.set_setting(change, self.root_unit().as_ref(), &self.units());
         };
         if !on {
-            return machine.set_exit_node(false).await;
+            let off = machine.set_exit_node(false).await;
+            self.follow_exit();
+            return off;
         }
         let _changing = self.inner.changing.lock().await;
         let places = self.places();
@@ -1301,7 +1347,16 @@ impl Host {
             }
         }
         self.inner.networks.set_exit(id);
-        machine.set_exit_node(true).await
+        // The routes make way before the traffic moves.
+        self.inner.networks.set_exit_on(true);
+        let on = machine.set_exit_node(true).await;
+        self.follow_exit();
+        on
+    }
+
+    fn follow_exit(&self) {
+        let on = self.inner.machine.exit.wanted();
+        self.inner.networks.set_exit_on(on);
     }
 
     pub(super) fn print_started(&self, json_output: bool) {

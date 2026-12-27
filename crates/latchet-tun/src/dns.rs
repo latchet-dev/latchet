@@ -23,7 +23,7 @@
 //! ignored. The encoder only ever produces an answer built from the question and
 //! one address, so its output is bounded by construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -377,9 +377,28 @@ pub struct Records {
     /// Names of networks that are not connected, exact or `*.base`. They are
     /// answered with a failure, so no other server is asked for them.
     away: Vec<String>,
+    /// The forward domains of each network, when there are several.
+    parts: Vec<Vec<String>>,
     /// The local block the IPv4 answers come from. When set, the whole block
     /// is the owned reverse zone and replaces the overlay and mapped ranges.
     block: Option<LocalBlock>,
+}
+
+/// A name claim without its wildcard.
+fn base_of(name: &str) -> &str {
+    name.strip_prefix("*.").unwrap_or(name)
+}
+
+/// The domains of one network whose queries go to the answerer.
+fn forward_domains(
+    suffixes: &[String],
+    custom: &[NameEntry],
+    hosts: &[latchet_proto::routes::HostPattern],
+) -> Vec<String> {
+    let custom = custom.iter().map(|entry| entry.name.as_str());
+    let hosts = hosts.iter().map(|pattern| pattern.as_str());
+    let names = custom.chain(hosts).map(|name| base_of(name).to_owned());
+    suffixes.iter().cloned().chain(names).collect()
 }
 
 /// The domains the system resolver has to send to the answerer.
@@ -524,7 +543,13 @@ impl Records {
             outside: ownership.control_hosts().map(str::to_owned).collect(),
             ..Self::default()
         };
+        let several = parts.len() > 1;
         for (index, part) in parts {
+            let before = (
+                joined.suffixes.len(),
+                joined.custom.len(),
+                joined.hosts.len(),
+            );
             joined.block = joined.block.or(part.block);
             joined.overlay = joined.overlay.or(part.overlay);
             if ownership.holds_ipv6(index) {
@@ -556,13 +581,29 @@ impl Records {
                     .into_iter()
                     .filter(|entry| ownership.has_name(index, &entry.name)),
             );
+            if several {
+                let (suffixes, custom, hosts) = before;
+                joined.parts.push(forward_domains(
+                    &joined.suffixes[suffixes..],
+                    &joined.custom[custom..],
+                    &joined.hosts[hosts..],
+                ));
+            }
         }
         joined
     }
 
-    /// Adds the names of networks that are not connected.
-    pub fn with_away(mut self, names: Vec<String>) -> Self {
-        self.away = names;
+    /// Adds the names of each network that is not connected.
+    pub fn with_away(mut self, names: Vec<Vec<String>>) -> Self {
+        if !names.is_empty() && self.parts.is_empty() {
+            self.parts
+                .push(forward_domains(&self.suffixes, &self.custom, &self.hosts));
+        }
+        self.parts.extend(names.iter().map(|names| {
+            let bases = names.iter().map(|name| base_of(name).to_owned());
+            bases.collect()
+        }));
+        self.away = names.into_iter().flatten().collect();
         self
     }
 
@@ -587,31 +628,27 @@ impl Records {
         {
             return domains;
         }
-        fn add(domains: &mut Domains, domain: String) {
-            if !domains.route.contains(&domain) {
+        let mut seen = HashSet::new();
+        let mut add = |domains: &mut Domains, domain: String| {
+            if seen.insert(domain.clone()) {
                 domains.route.push(domain);
             }
-        }
+        };
         domains.search.extend(self.search.clone());
-        for suffix in &self.suffixes {
-            add(&mut domains, suffix.clone());
+        if self.parts.is_empty() {
+            for domain in forward_domains(&self.suffixes, &self.custom, &self.hosts) {
+                add(&mut domains, domain);
+            }
         }
-        for entry in &self.custom {
-            let name = entry.name.strip_prefix("*.").unwrap_or(&entry.name);
-            add(&mut domains, name.to_owned());
-        }
-        for pattern in &self.hosts {
-            let name = pattern
-                .as_str()
-                .strip_prefix("*.")
-                .unwrap_or(pattern.as_str());
-            add(&mut domains, name.to_owned());
-        }
-        for name in &self.away {
-            add(
-                &mut domains,
-                name.strip_prefix("*.").unwrap_or(name).to_owned(),
-            );
+        // In turn from each network: where the system takes only so many, one
+        // with many names does not push out those of the others.
+        let most = self.parts.iter().map(Vec::len).max().unwrap_or(0);
+        for place in 0..most {
+            for part in &self.parts {
+                if let Some(domain) = part.get(place) {
+                    add(&mut domains, domain.clone());
+                }
+            }
         }
         if let Some(overlay) = self.overlay {
             for domain in reverse_domains(overlay) {
@@ -677,6 +714,7 @@ impl Records {
             overlay_v6: Vec::new(),
             outside: Vec::new(),
             away: Vec::new(),
+            parts: Vec::new(),
             block: None,
         }
     }

@@ -102,6 +102,14 @@ pub struct Stream {
     inner: UnixStream,
 }
 
+impl Stream {
+    /// Whether the client may choose the networks of this machine: only the
+    /// owner of the state directory can open the socket at all.
+    pub fn may_add_networks(&self) -> bool {
+        true
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,

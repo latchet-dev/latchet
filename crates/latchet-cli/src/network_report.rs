@@ -167,6 +167,13 @@ pub(crate) fn inactive_text(inactive: &InactiveView) -> String {
         _ => inactive.value.clone(),
     };
     let why = match &inactive.owner {
+        Some(owner) if inactive.reason.as_deref() == Some("exit") => {
+            format!("leads to public addresses, which go through the exit node of {owner}")
+        }
+        None if inactive.reason.as_deref() == Some("limit") => format!(
+            "one of more than {} routes; a device in several networks uses no more of one",
+            latchet_tun::ownership::MAX_SHARED_ROUTES
+        ),
         Some(owner) if inactive.kind == "route" => {
             format!("overlaps a route of {owner}, which was joined first")
         }
@@ -206,6 +213,7 @@ mod tests {
                 kind: kind.to_owned(),
                 value: value.to_owned(),
                 owner: owner.map(str::to_owned),
+                reason: None,
             })
         };
         assert_eq!(

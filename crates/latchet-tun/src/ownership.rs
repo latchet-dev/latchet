@@ -8,7 +8,7 @@
 //! has: nothing a later network's administrator or control plane sends can take
 //! a name or an address from it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use latchet_proto::ip::Ipv4Cidr;
@@ -16,6 +16,10 @@ use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteTarget;
 
 use crate::mapping::{ipv4_route_targets, normalize, LOCAL_RESERVED_IPV6_PREFIX_BYTES};
+
+/// Most routes a network has on a device that is in several, so that one
+/// network cannot hold up or fill the routing the others need as well.
+pub const MAX_SHARED_ROUTES: usize = 512;
 
 /// What one network asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,6 +101,18 @@ pub struct Refused {
     pub claim: Claim,
     /// The network that has it, or none when it belongs to the device itself.
     pub owner: Option<usize>,
+    /// Why, when it is not that the owner had it first.
+    pub why: Option<Why>,
+}
+
+/// Why a route is not in force although no other network has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It leads to public addresses, which the exit node of another network
+    /// carries while it is in use.
+    Exit,
+    /// It is beyond [MAX_SHARED_ROUTES]. Stands for every one that is.
+    Limit,
 }
 
 /// The owner of every claimed name and address.
@@ -111,6 +127,7 @@ pub struct Ownership {
     routes: Vec<(u32, u32, usize)>,
     overlay_v6: HashMap<[u8; 6], usize>,
     refused: Vec<Refused>,
+    refused_routes: HashSet<(usize, Ipv4Cidr)>,
 }
 
 /// The names above a name, nearest first, without the name itself.
@@ -129,6 +146,22 @@ fn bounds(cidr: Ipv4Cidr) -> (u32, u32) {
     (first, first | hosts)
 }
 
+/// Whether every address of a range is one the public internet does not use.
+pub fn is_private(cidr: Ipv4Cidr) -> bool {
+    const PRIVATE: [([u8; 4], u8); 6] = [
+        ([10, 0, 0, 0], 8),
+        ([100, 64, 0, 0], 10),
+        ([169, 254, 0, 0], 16),
+        ([172, 16, 0, 0], 12),
+        ([192, 168, 0, 0], 16),
+        ([198, 18, 0, 0], 15),
+    ];
+    PRIVATE.iter().any(|(network, prefix)| {
+        *prefix <= cidr.prefix()
+            && Ipv4Cidr::new(Ipv4Addr::from(*network), *prefix).contains(cidr.network())
+    })
+}
+
 /// A name claim: its text without the wildcard, and whether it had one.
 fn name_claim(name: &str) -> Option<(String, bool)> {
     match name.strip_prefix("*.") {
@@ -140,6 +173,13 @@ fn name_claim(name: &str) -> Option<(String, bool)> {
 impl Ownership {
     /// Decides every claim. The networks are in the order they were joined.
     pub fn resolve(networks: &[Claims]) -> Self {
+        Self::resolve_with_exit(networks, None)
+    }
+
+    /// Decides every claim while the exit node of the network `exit` carries
+    /// this machine's traffic. A route of another network to public addresses
+    /// would take part of that traffic away.
+    pub fn resolve_with_exit(networks: &[Claims], exit: Option<usize>) -> Self {
         let mut table = Self {
             control_hosts: networks
                 .iter()
@@ -149,7 +189,7 @@ impl Ownership {
         };
         table.take_suffixes(networks);
         table.take_names(networks);
-        table.take_addresses(networks);
+        table.take_addresses(networks, exit);
         table
     }
 
@@ -158,6 +198,16 @@ impl Ownership {
             network,
             claim,
             owner,
+            why: None,
+        });
+    }
+
+    fn refuse_route(&mut self, network: usize, cidr: Ipv4Cidr, owner: Option<usize>, why: Why) {
+        self.refused.push(Refused {
+            network,
+            claim: Claim::Route(cidr),
+            owner,
+            why: Some(why),
         });
     }
 
@@ -243,15 +293,27 @@ impl Ownership {
         }
     }
 
-    fn take_addresses(&mut self, networks: &[Claims]) {
+    fn take_addresses(&mut self, networks: &[Claims], exit: Option<usize>) {
         for (index, network) in networks.iter().enumerate() {
             let mut taken = Vec::new();
+            let mut over = false;
             for cidr in &network.routes {
                 let (first, last) = bounds(*cidr);
-                match self.route_owner(first, last) {
-                    Some(owner) => self.refuse(index, Claim::Route(*cidr), Some(owner)),
-                    None => taken.push((first, last, index)),
+                let other_exit = exit.filter(|exit| *exit != index && !is_private(*cidr));
+                if let Some(owner) = self.route_owner(first, last) {
+                    self.refuse(index, Claim::Route(*cidr), Some(owner));
+                } else if other_exit.is_some() {
+                    self.refuse_route(index, *cidr, other_exit, Why::Exit);
+                } else if networks.len() > 1 && taken.len() >= MAX_SHARED_ROUTES {
+                    if !over {
+                        self.refuse_route(index, *cidr, None, Why::Limit);
+                    }
+                    over = true;
+                } else {
+                    taken.push((first, last, index));
+                    continue;
                 }
+                self.refused_routes.insert((index, *cidr));
             }
             taken.sort_unstable();
             for (first, last, index) in taken {
@@ -330,10 +392,7 @@ impl Ownership {
     /// Whether a route, as claimed, is in force for a network.
     pub fn holds_route(&self, network: usize, cidr: Ipv4Cidr) -> bool {
         self.network_of_ipv4(cidr.network()) == Some(network)
-            && !self
-                .refused
-                .iter()
-                .any(|refused| refused.network == network && refused.claim == Claim::Route(cidr))
+            && !self.refused_routes.contains(&(network, cidr))
     }
 
     /// The network an IPv6 address is in, if it is in one.
@@ -735,5 +794,54 @@ mod tests {
                 assert_eq!(after.overlay_v6.get(prefix), Some(owner));
             }
         }
+    }
+
+    #[test]
+    fn public_routes_stay_with_the_exit_in_use() {
+        let networks = [
+            network(
+                "alpha-fox",
+                &[],
+                &["8.0.0.0/7", "10.1.0.0/16", "172.0.0.0/8"],
+            ),
+            network("beta-owl", &[], &["9.9.9.9/32"]),
+        ];
+        let holds = |table: &Ownership, network, cidr: &str| {
+            table.holds_route(network, cidr.parse().unwrap())
+        };
+        let table = Ownership::resolve(&networks);
+        assert!(holds(&table, 0, "8.0.0.0/7") && !holds(&table, 1, "9.9.9.9/32"));
+
+        let table = Ownership::resolve_with_exit(&networks, Some(1));
+        assert!(!holds(&table, 0, "8.0.0.0/7") && !holds(&table, 0, "172.0.0.0/8"));
+        assert!(holds(&table, 0, "10.1.0.0/16") && holds(&table, 1, "9.9.9.9/32"));
+        assert_eq!(table.network_of_ipv4([8, 8, 8, 8].into()), None);
+        assert!(table
+            .refused()
+            .iter()
+            .all(|it| it.why == Some(Why::Exit) && it.owner == Some(1)));
+
+        // The exit's own routes are untouched.
+        let table = Ownership::resolve_with_exit(&networks, Some(0));
+        assert!(holds(&table, 0, "8.0.0.0/7"));
+    }
+
+    #[test]
+    fn one_of_several_networks_gets_only_so_many_routes() {
+        let many: Vec<String> = (0..MAX_SHARED_ROUTES + 50)
+            .map(|index| format!("10.{}.{}.0/24", index / 256, index % 256))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let held = |table: &Ownership| {
+            let routes = many.iter().map(|cidr| cidr.parse().unwrap());
+            routes.filter(|cidr| table.holds_route(0, *cidr)).count()
+        };
+        let first = network("alpha-fox", &[], &many);
+        let alone = Ownership::resolve(std::slice::from_ref(&first));
+        assert_eq!(held(&alone), many.len());
+        let table = Ownership::resolve(&[first, network("beta-owl", &[], &["10.200.0.0/16"])]);
+        assert_eq!(held(&table), MAX_SHARED_ROUTES);
+        assert!(table.holds_route(1, "10.200.0.0/16".parse().unwrap()));
+        assert_eq!(table.refused().len(), 1, "one line stands for all of them");
     }
 }

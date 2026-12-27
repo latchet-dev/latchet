@@ -32,7 +32,7 @@ fn view(networks: &[(&Fixture, bool)], exit: Option<NetworkId>) -> View {
             map: reached.then(|| Arc::new(network.map.clone())),
         })
         .collect();
-    View::new(entries, exit)
+    View::new(entries, exit, false)
 }
 
 #[test]

@@ -24,7 +24,9 @@ use crate::tun_check::{
     block_facts, check_egress, check_egress_v6, check_takeover, egress_probes, partition_targets,
     Conflict, Egress, EgressState, HostFacts, Takeover, TunChecks,
 };
+use latchet_proto::ip::Ipv4Cidr;
 use latchet_tun::networks::{Networks, Target, View};
+use latchet_tun::ownership::is_private;
 
 pub use crate::tun_check::SharedChecks;
 
@@ -40,7 +42,39 @@ type TargetCache = (TargetInputs, Vec<(Ipv4Addr, u8)>);
 
 /// What a judgement depends on besides the host: the targets, and for each
 /// network that has one the relays and the control servers it must not hold.
-pub(crate) type TargetInputs = (Vec<Target>, Vec<(Vec<Ipv4Addr>, Vec<Ipv4Addr>)>);
+pub(crate) type TargetInputs = (Vec<Target>, Vec<Servers>);
+
+/// The servers the routes of one network have to do with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Servers {
+    /// Its own relays and control servers. A route that holds one is skipped.
+    relays: Vec<Ipv4Addr>,
+    control: Vec<Ipv4Addr>,
+    /// Those of other networks, which its routes leave out one by one.
+    others: Vec<Ipv4Addr>,
+}
+
+/// Most relay addresses of one network that the routes of the others leave
+/// out.
+const MAX_RELAYS_LEFT_OUT: usize = 8;
+
+/// Takes single addresses out of the routes that hold them, by routing what is
+/// around each instead.
+fn leave_out(routes: Vec<(Ipv4Addr, u8)>, addresses: &[Ipv4Addr]) -> Vec<(Ipv4Addr, u8)> {
+    let mut left = Vec::with_capacity(routes.len());
+    let mut open = routes;
+    while let Some((network, prefix)) = open.pop() {
+        let range = Ipv4Cidr::new(network, prefix);
+        if !addresses.iter().any(|address| range.contains(*address)) {
+            left.push((network, prefix));
+        } else if prefix < 32 {
+            let half = u32::from(network) | (1 << (31 - prefix));
+            open.push((Ipv4Addr::from(half), prefix + 1));
+            open.push((network, prefix + 1));
+        }
+    }
+    left
+}
 
 /// What one bridge asks the guard to protect.
 pub struct GuardSpec {
@@ -369,15 +403,25 @@ impl TunGuard {
     /// The routes to install for the route targets, without the ones that
     /// clash with the host; those are recorded.
     ///
-    /// A target must not hold the control plane or a relay of its own network
-    /// or an earlier one. One of a later network does not take it away: the
-    /// order the device joined in decides that too.
+    /// A target must not hold the control plane or a relay of its own network.
+    /// Those of the other networks are left out of it one by one, or a network
+    /// could keep another from ever connecting; inside a private range only
+    /// those of earlier networks are.
     ///
     /// The host is read again only when one of these changed.
     pub fn allow_routes(&self, view: &View) -> Vec<(Ipv4Addr, u8)> {
         let inputs = self.target_inputs(view);
+        let unchecked = || {
+            let networks = inputs.1.iter().enumerate();
+            networks
+                .flat_map(|(index, servers)| {
+                    let own = inputs.0.iter().filter(|target| target.network == index);
+                    leave_out(ranges(own), &servers.others)
+                })
+                .collect()
+        };
         if !self.facts_available {
-            return ranges(&inputs.0);
+            return unchecked();
         }
         if let Ok(cache) = self.targets.lock() {
             if let Some((seen, allowed)) = cache.as_ref() {
@@ -395,13 +439,13 @@ impl TunGuard {
             Some(self.block.self_addr()),
             host_net::FakeIp::Skip,
         ) else {
-            return ranges(&inputs.0);
+            return unchecked();
         };
         let own = self.device_name();
         let mut allowed = Vec::new();
         let mut skipped = Vec::new();
-        for (index, (relays, control)) in inputs.1.iter().enumerate() {
-            facts.control.clone_from(control);
+        for (index, servers) in inputs.1.iter().enumerate() {
+            facts.control.clone_from(&servers.control);
             let (inside, of_network): (Vec<Target>, Vec<Target>) = inputs
                 .0
                 .iter()
@@ -417,12 +461,12 @@ impl TunGuard {
             }));
             let (kept, conflicts) = partition_targets(
                 &ranges(&of_network),
-                relays,
+                &servers.relays,
                 &facts,
                 &own,
                 own_resolver(&self.spec, self.block),
             );
-            allowed.extend(kept);
+            allowed.extend(leave_out(kept, &servers.others));
             skipped.extend(conflicts);
         }
         for conflict in &skipped {
@@ -449,15 +493,32 @@ impl TunGuard {
                     .is_some_and(|host| !self.control_of(std::slice::from_ref(host)).is_empty())
         });
         let last = targets.iter().map(|target| target.network).max();
-        let servers = |index| {
-            let mut control = self.control_of(&view.control_hosts_up_to(index + 1));
+        let count = last.map_or(0, |last| last + 1);
+        let control = |index: usize| {
+            let host = hosts.get(index).map(std::slice::from_ref);
+            let mut control = self.control_of(host.unwrap_or_default());
             control.sort_unstable();
-            (view.relays_up_to(index), control)
+            control
         };
-        let kept_out = last
-            .map(|last| (0..=last).map(servers).collect())
-            .unwrap_or_default();
-        (targets, kept_out)
+        let servers = (0..count).map(|index| Servers {
+            relays: view.relays_of(index),
+            control: control(index),
+            others: (0..hosts.len())
+                .filter(|other| *other != index)
+                .flat_map(|other| {
+                    let relays = view.relays_of(other).into_iter();
+                    let relays = relays.take(MAX_RELAYS_LEFT_OUT);
+                    // Inside a private range the order of joining decides.
+                    let keeps = move |address: &Ipv4Addr| {
+                        !address.is_loopback()
+                            && (other < index || !is_private(Ipv4Cidr::new(*address, 32)))
+                    };
+                    control(other).into_iter().chain(relays).filter(keeps)
+                })
+                .collect(),
+        });
+        let servers = servers.collect();
+        (targets, servers)
     }
 
     /// Schedules the egress check; the monitor runs it off the packet loop.
@@ -848,9 +909,9 @@ fn own_resolver(spec: &GuardSpec, block: LocalBlock) -> Option<Ipv4Addr> {
     spec.dns.then_some(block.dns())
 }
 
-fn ranges(targets: &[Target]) -> Vec<(Ipv4Addr, u8)> {
+fn ranges<'a>(targets: impl IntoIterator<Item = &'a Target>) -> Vec<(Ipv4Addr, u8)> {
     targets
-        .iter()
+        .into_iter()
         .map(|target| (target.cidr.network(), target.cidr.prefix()))
         .collect()
 }
@@ -980,6 +1041,69 @@ mod tests {
             fake_ip: Default::default(),
             control: Mutex::default(),
         }
+    }
+
+    /// An earlier network could otherwise keep a later one offline with one
+    /// route to its server.
+    #[test]
+    fn a_route_leaves_out_the_public_servers_of_the_other_networks() {
+        let guard = bare_guard();
+        let mut first = latchet_tun::dns::block_fixture().2;
+        first.network.id = NetworkId::from_bytes([1; 16]);
+        first.relays.clear();
+        let targets = ["203.0.113.0/24", "192.0.9.7/32", "10.0.0.0/8"];
+        first.self_node.routes_out = Some(vec![latchet_proto::routes::RouteOut {
+            name: String::from("office"),
+            via: first.peers[0].key,
+            targets: targets
+                .iter()
+                .map(|text| latchet_proto::routes::RouteTarget::parse(text).unwrap())
+                .collect(),
+            ports: Default::default(),
+            standby: Vec::new(),
+        }]);
+        let mut second = first.clone();
+        second.network.id = NetworkId::from_bytes([2; 16]);
+        second.network.suffix = String::from("beta-owl");
+        second.self_node.routes_out = None;
+        let view = View::of_parts(&[
+            (first.network.id, "a.example", Some(&first), None),
+            (second.network.id, "b.example", Some(&second), None),
+        ]);
+        let at = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        guard.learn_control(ControlAddresses::from([(
+            String::from("b.example"),
+            vec![at("203.0.113.9"), at("192.0.9.7"), at("10.5.5.5")],
+        )]));
+        let routed = |address: &str| {
+            let routes = guard.allow_routes(&view);
+            let holding = routes
+                .iter()
+                .filter(|(network, prefix)| Ipv4Cidr::new(*network, *prefix).contains(at(address)));
+            holding.count()
+        };
+        assert_eq!((routed("203.0.113.9"), routed("192.0.9.7")), (0, 0));
+        for address in [
+            "203.0.113.0",
+            "203.0.113.8",
+            "203.0.113.10",
+            "203.0.113.255",
+        ] {
+            assert_eq!(routed(address), 1, "{address}");
+        }
+        // Inside a private range the network joined first keeps its route.
+        assert_eq!(routed("10.5.5.5"), 1);
+
+        // A later one leaves out the server, and only that address of it.
+        let swapped = View::of_parts(&[
+            (second.network.id, "b.example", Some(&second), None),
+            (first.network.id, "a.example", Some(&first), None),
+        ]);
+        let holds = |address: &str| {
+            let mut routes = guard.allow_routes(&swapped).into_iter();
+            routes.any(|(network, prefix)| Ipv4Cidr::new(network, prefix).contains(at(address)))
+        };
+        assert!(!holds("10.5.5.5") && holds("10.5.5.4") && holds("10.5.5.6"));
     }
 
     /// The exit node's host routes are made for the known addresses, so a
@@ -1299,6 +1423,8 @@ mod tests {
         let known = guard.target_inputs(&both);
         assert_ne!(known, unknown);
         // The later network's route has to leave out the server of the first.
-        assert_eq!(known.1[1].1, [server]);
+        assert_eq!(known.1[1].others, [server]);
+        let routes = guard.allow_routes(&both);
+        assert!(routes.len() > 1 && !routes.contains(&([203, 0, 113, 0].into(), 24)));
     }
 }

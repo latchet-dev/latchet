@@ -744,6 +744,7 @@ async fn run_session(
             Networks::new(vec![member], None)
         }
     };
+    networks.set_exit_on(options.exit_node);
     let (access, access_task) = match access::start(
         Arc::clone(&networks),
         tun_settings,
@@ -1209,6 +1210,17 @@ fn proto_of(text: &str) -> Proto {
     }
 }
 
+fn declares_expose(declared: &DeclarativeConfig, view: &ExposeView) -> bool {
+    let mut exposes = declared.exposes.iter();
+    exposes.any(|spec| spec.proto.as_str() == view.proto && spec.overlay_port == view.overlay_port)
+}
+
+fn declares_forward(declared: &DeclarativeConfig, view: &ForwardView) -> bool {
+    let key = forward_key_of(view);
+    let mut forwards = declared.forwards.iter();
+    forwards.any(|spec| Some(&spec.key) == key.as_ref())
+}
+
 /// The declared-forward key that names the same local endpoint as a saved one.
 fn forward_key_of(view: &ForwardView) -> Option<ForwardKey> {
     if view.unix {
@@ -1244,6 +1256,7 @@ fn spawn_saved_forwards(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        drop(state.inner.restoring.lock().await);
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1290,6 +1303,7 @@ fn spawn_config_reconciler(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        drop(state.inner.restoring.lock().await);
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
@@ -1993,6 +2007,9 @@ struct StateInner {
     /// Where this network keeps its files.
     state_dir: PathBuf,
     publications: Mutex<Publications>,
+    /// Held while saved and declared ports come up beside the running
+    /// network, so that what follows them does not start one twice.
+    restoring: Arc<tokio::sync::Mutex<()>>,
     egress_proxy: bool,
     machine: Arc<Machine>,
 }
@@ -2053,6 +2070,7 @@ impl DaemonState {
                 peer_relay_host: slot.expect("daemon peer-relay host installed"),
                 state_dir,
                 publications: Mutex::new(Publications::default()),
+                restoring: Arc::default(),
                 egress_proxy,
                 machine,
             }),
@@ -2081,9 +2099,27 @@ impl DaemonState {
         }
         if persist {
             self.restore_proxy().await?;
+            self.load_saved()?;
+            if let Some(error) = self.declared_twice(desired).into_iter().next() {
+                return Err(error);
+            }
             self.restore_saved(desired).await?;
         }
         Ok(())
+    }
+
+    /// Brings up what was declared and saved for one of several networks.
+    /// What does not come up is logged: it must not take the network away.
+    async fn restore_all(&self, declared: &DeclarativeConfig, network: NetworkId) {
+        let mut failed = self.declared_twice(declared);
+        if !declared.is_empty() {
+            failed.extend(self.reconcile_declarative(declared, false).await.err());
+        }
+        failed.extend(self.restore_proxy().await.err());
+        failed.extend(self.restore_saved(declared).await.err());
+        for error in failed {
+            tracing::warn!(%network, error = %error.message, "a saved port, forward or proxy of this network is not up");
+        }
     }
 
     /// The local addresses of the names of this network. None when another
@@ -2680,20 +2716,30 @@ impl DaemonState {
         value(removed)
     }
 
-    /// Brings back the ports and forwards that commands saved at an earlier run.
-    ///
-    /// A saved entry on a port or local endpoint that this start also declares
-    /// is an error: the declaration and the saved entry would disagree about
-    /// what runs there, and neither may silently win. An entry that cannot come
-    /// up now (a busy local port, a service name that does not resolve) is
-    /// logged and kept; forwards are tried again until they work.
-    async fn restore_saved(&self, declared: &DeclarativeConfig) -> Result<(), ErrorObject> {
+    /// Reads the ports and forwards that commands saved at an earlier run.
+    fn load_saved(&self) -> Result<(), ErrorObject> {
         let saved = saved::SavedPublications::load(&self.inner.state_dir)?;
+        *self
+            .inner
+            .publications
+            .lock()
+            .expect("publications")
+            .saved_mut() = saved;
+        Ok(())
+    }
+
+    /// An error for every saved entry on a port or local endpoint that this
+    /// start declares as well: the two would disagree about what runs there,
+    /// and neither may silently win.
+    fn declared_twice(&self, declared: &DeclarativeConfig) -> Vec<ErrorObject> {
+        let saved = {
+            let publications = self.inner.publications.lock().expect("publications");
+            publications.saved().clone()
+        };
+        let mut errors = Vec::new();
         for view in &saved.expose {
-            if declared.exposes.iter().any(|spec| {
-                spec.proto.as_str() == view.proto && spec.overlay_port == view.overlay_port
-            }) {
-                return Err(ErrorObject::new(
+            if declares_expose(declared, view) {
+                errors.push(ErrorObject::new(
                     ErrorCode::InvalidArgument,
                     format!(
                         "Port {}/{} is declared with --expose or a config file and also saved by an earlier latchet expose add.",
@@ -2708,13 +2754,8 @@ impl DaemonState {
             }
         }
         for view in &saved.forward {
-            let key = forward_key_of(view);
-            if declared
-                .forwards
-                .iter()
-                .any(|spec| Some(&spec.key) == key.as_ref())
-            {
-                return Err(ErrorObject::new(
+            if declares_forward(declared, view) {
+                errors.push(ErrorObject::new(
                     ErrorCode::InvalidArgument,
                     format!(
                         "{} is declared with --forward or a config file and also saved by an earlier latchet forward add.",
@@ -2727,14 +2768,38 @@ impl DaemonState {
                 )));
             }
         }
-        {
+        errors
+    }
+
+    /// Starts what [load_saved](Self::load_saved) found and `declared` does
+    /// not name. An entry that cannot come up now (a busy local port, a service
+    /// name that does not resolve) is logged and kept; forwards are tried
+    /// again until they work.
+    async fn restore_saved(&self, declared: &DeclarativeConfig) -> Result<(), ErrorObject> {
+        let saved = {
             let mut publications = self.inner.publications.lock().expect("publications");
-            *publications.saved_mut() = saved.clone();
-            if saved.all_tcp {
+            let saved = publications.saved().clone();
+            if saved.all_tcp && publications.all_tcp().is_none() {
                 publications.set_all_tcp(Some(self.inner.node.expose_all_tcp()?));
             }
-        }
+            saved
+        };
+        // A command can take an entry back while the ones before it come up.
+        let kept = |check: &dyn Fn(&saved::SavedPublications) -> bool| {
+            check(
+                self.inner
+                    .publications
+                    .lock()
+                    .expect("publications")
+                    .saved(),
+            )
+        };
         for view in &saved.expose {
+            if declares_expose(declared, view)
+                || !kept(&|saved| saved.has_expose(&view.proto, view.overlay_port))
+            {
+                continue;
+            }
             let params = ExposeParams {
                 port: view.overlay_port,
                 as_port: None,
@@ -2752,6 +2817,11 @@ impl DaemonState {
             }
         }
         for view in &saved.forward {
+            if declares_forward(declared, view)
+                || !kept(&|saved| saved.has_forward(&view.local, view.udp, view.unix))
+            {
+                continue;
+            }
             if let Err(error) = self.restore_forward(view).await {
                 tracing::warn!(
                     local = view.local,

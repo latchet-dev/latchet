@@ -44,6 +44,8 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
     TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::{CheckTokenMembership, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -53,6 +55,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_DATA};
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -394,6 +398,47 @@ pub fn create_private_pipe(
             )
         }
     })
+}
+
+/// Whether the client of a pipe runs with administrator rights.
+///
+/// Call it after a request was read: the system only tells who the client is
+/// once it has sent something.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn pipe_client_is_administrator(pipe: &NamedPipeServer) -> io::Result<bool> {
+    let mut administrators = [0u32; SID_WORDS];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    // SAFETY: The buffer is aligned, writable and as large as `length` says.
+    unsafe {
+        check_bool(CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut length,
+        ))?;
+    }
+    // SAFETY: The pipe handle is live. No await point and no early return lie
+    // between taking the identity of the client on this thread and giving it
+    // back, and the check only reads the SID.
+    unsafe {
+        check_bool(ImpersonateNamedPipeClient(pipe.as_raw_handle()))?;
+        let mut member = 0;
+        // Without a token it checks the one this thread has now. An account
+        // that is an administrator but did not elevate has the group for
+        // refusals only, which does not count.
+        let checked =
+            CheckTokenMembership(null_mut(), administrators.as_mut_ptr().cast(), &mut member);
+        let error = io::Error::last_os_error();
+        if RevertToSelf() == 0 {
+            // The thread would go on with the rights of the client.
+            std::process::abort();
+        }
+        if checked == 0 {
+            return Err(error);
+        }
+        Ok(member != 0)
+    }
 }
 
 /// Opens a daemon pipe as a client.
