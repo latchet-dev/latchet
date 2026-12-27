@@ -756,8 +756,9 @@ impl Device {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let latest = self.networks.current();
-        // Before the first map nothing says whose name it is.
-        latest.is_ready()
+        // Nothing says whose name it is before a network sent its first map.
+        // One that was connected before left word of its names.
+        (latest.is_ready() || latest.is_known_whole())
             // Only the names in force tell a short name.
             && (name.trim_end_matches('.').contains('.')
                 || *applied == self.networks.map_versions())

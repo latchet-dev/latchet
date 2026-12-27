@@ -3652,6 +3652,9 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         &lock(&inner.join.endpoints),
         primary.as_ref(),
     );
+    state.control_address = reached
+        .as_ref()
+        .and_then(|endpoint| crate::egress::proven_control(endpoint.host()));
     state.control_reached = reached
         .map(|endpoint| endpoint.to_string())
         .filter(|reached| *reached != state.control);

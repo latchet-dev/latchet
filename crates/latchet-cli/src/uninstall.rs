@@ -728,7 +728,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     // 1. Ask a running daemon to shut down cleanly (and log out when --purge).
     if plan.daemon_running {
         let params = if plan.purge {
-            json!({ "logout": true })
+            json!({ "logout": true, "all": true })
         } else {
             json!({})
         };

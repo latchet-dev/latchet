@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 #[cfg(feature = "daemon")]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "daemon")]
 use std::sync::{Mutex, Weak};
@@ -255,9 +255,22 @@ where
         .map(|(stream, _)| stream)
 }
 
-/// The addresses control servers are known to have, by host name.
+/// What is known of one control server.
 #[cfg(feature = "daemon")]
-static CONTROL: Mutex<Vec<(String, Vec<IpAddr>)>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct ControlServer {
+    /// Where a server proved the key of the network last.
+    proven: Option<IpAddr>,
+    /// What lookups found.
+    found: Vec<IpAddr>,
+}
+
+#[cfg(feature = "daemon")]
+static CONTROL: Mutex<Vec<(String, ControlServer)>> = Mutex::new(Vec::new());
+
+/// Whether an exit node may carry the lookups of this host, see
+/// [set_exit_in_use].
+static EXIT_IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// Most addresses of a control server kept in mind.
 #[cfg(feature = "daemon")]
@@ -268,11 +281,19 @@ pub const MAX_CONTROL: usize = 8;
 #[cfg(feature = "daemon")]
 const CONTROL_LOOKUP_WAIT: Duration = Duration::from_secs(2);
 
-/// Adds the addresses a lookup found to those known before.
-///
-/// The first half stays whatever is found later: while an exit node is in use,
-/// the lookup can go through it, and whoever runs it could push out the
-/// addresses that work by answering with others.
+/// Says whether an exit node may carry the traffic of this host. Whoever runs
+/// it can then answer any lookup with what suits them.
+pub fn set_exit_in_use(on: bool) {
+    EXIT_IN_USE.store(on, Ordering::SeqCst);
+}
+
+/// Whether an exit node may have answered a lookup.
+pub fn exit_in_use() -> bool {
+    EXIT_IN_USE.load(Ordering::SeqCst)
+}
+
+/// Adds the addresses a lookup found to those known before. The first half
+/// stays whatever is found later: many wrong ones do not push out the right one.
 #[cfg(feature = "daemon")]
 pub fn add_control<T: PartialEq + Copy>(known: &mut Vec<T>, found: impl IntoIterator<Item = T>) {
     for address in found {
@@ -287,14 +308,14 @@ pub fn add_control<T: PartialEq + Copy>(known: &mut Vec<T>, found: impl IntoIter
 }
 
 #[cfg(feature = "daemon")]
-fn with_control<T>(host: &str, change: impl FnOnce(&mut Vec<IpAddr>) -> T) -> T {
+fn with_control<T>(host: &str, use_it: impl FnOnce(&mut ControlServer) -> T) -> T {
     let mut all = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
     let place = all.iter().position(|(name, _)| name == host);
     let place = place.unwrap_or_else(|| {
-        all.push((host.to_owned(), Vec::new()));
+        all.push((host.to_owned(), ControlServer::default()));
         all.len() - 1
     });
-    change(&mut all[place].1)
+    use_it(&mut all[place].1)
 }
 
 /// Keeps the addresses of a control server for when its name cannot be looked
@@ -303,56 +324,90 @@ fn with_control<T>(host: &str, change: impl FnOnce(&mut Vec<IpAddr>) -> T) -> T 
 #[cfg(feature = "daemon")]
 pub fn remember_control(host: &str, addresses: &[Ipv4Addr]) {
     let addresses = addresses.iter().copied().map(IpAddr::V4);
-    with_control(host, |known| add_control(known, addresses));
+    with_control(host, |known| add_control(&mut known.found, addresses));
 }
 
-/// Keeps the address a control server proved its key on in front of the
-/// others.
+/// Keeps the address a control server proved its key at.
 pub(crate) fn prove_control(host: &str, address: IpAddr) {
     #[cfg(feature = "daemon")]
     with_control(host, |known| {
-        known.retain(|other| *other != address);
-        known.insert(0, address);
-        known.truncate(MAX_CONTROL);
+        let before = known.proven.replace(address);
+        add_control(&mut known.found, before.filter(|before| *before != address));
     });
     #[cfg(not(feature = "daemon"))]
     let _ = (host, address);
 }
 
-/// The addresses to reach a control server at: what its name leads to now and,
-/// for when that does not work, the others it is known to have.
-///
-/// The second part matters even after a lookup that worked: the answer can
-/// come from the exit node of another network, which gains by a wrong one.
-pub(crate) async fn control_addresses(host: &str, port: u16) -> io::Result<Vec<Vec<SocketAddr>>> {
+/// The address a control server proved its key at last.
+pub fn proven_control(host: &str) -> Option<IpAddr> {
+    #[cfg(feature = "daemon")]
+    return with_control(host, |known| known.proven);
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = host;
+        None
+    }
+}
+
+/// Takes up the address a control server proved its key at in an earlier run.
+pub fn recall_control(host: &str, address: IpAddr) {
+    if proven_control(host).is_none() {
+        prove_control(host, address);
+    }
+}
+
+/// The addresses to reach a control server at.
+pub(crate) struct ControlAddresses {
+    /// Where it proved its key last.
+    pub proven: Option<SocketAddr>,
+    /// The lookup gave an answer.
+    pub answered: bool,
+    /// The addresses in the order to try them, those of one part at once: what
+    /// the name leads to now, the proven one, and what earlier lookups found.
+    ///
+    /// The later parts matter even after a lookup that worked: the answer can
+    /// come from the exit node of another network, which gains by a wrong one.
+    pub parts: Vec<Vec<SocketAddr>>,
+}
+
+pub(crate) async fn control_addresses(host: &str, port: u16) -> io::Result<ControlAddresses> {
     let lookup = async { Ok(lookup_host((host, port)).await?.collect::<Vec<_>>()) };
     #[cfg(feature = "daemon")]
     {
-        let mut known: Vec<SocketAddr> = with_control(host, |known| known.clone())
-            .into_iter()
-            .map(|address| SocketAddr::new(address, port))
-            .collect();
-        if !known.is_empty() {
+        let at = |address| SocketAddr::new(address, port);
+        let (proven, mut earlier) = with_control(host, |known| {
+            let earlier: Vec<_> = known.found.iter().copied().map(at).collect();
+            (known.proven.map(at), earlier)
+        });
+        if proven.is_some() || !earlier.is_empty() {
             let found = match tokio::time::timeout(CONTROL_LOOKUP_WAIT, lookup).await {
                 Ok(Ok::<_, io::Error>(found)) => found,
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
-            known.retain(|address| !found.contains(address));
-            return Ok([found, known]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect());
+            earlier.retain(|address| !found.contains(address) && Some(*address) != proven);
+            let answered = !found.is_empty();
+            let parts = [found, proven.into_iter().collect(), earlier];
+            let parts = parts.into_iter().filter(|part| !part.is_empty()).collect();
+            return Ok(ControlAddresses {
+                proven,
+                answered,
+                parts,
+            });
         }
     }
     let found: io::Result<_> = lookup.await;
-    Ok(vec![found?])
+    Ok(ControlAddresses {
+        proven: None,
+        answered: true,
+        parts: vec![found?],
+    })
 }
 
 /// Opens a TCP connection to a control server, or to the proxy that leads to
 /// one, on the interface of the transport.
 pub(crate) async fn connect_control(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for addresses in control_addresses(host, port).await? {
+    for addresses in control_addresses(host, port).await?.parts {
         match connect_relay(addresses).await {
             Ok((stream, _)) => return Ok(stream),
             Err(error) => last = error,
@@ -690,9 +745,13 @@ mod tests {
             remember_control(host, &[at(last)]);
         }
         prove_control(host, IpAddr::V4(at(250)));
-        let known = with_control(host, |known| known.clone());
-        assert_eq!(known.len(), MAX_CONTROL);
-        assert_eq!(known[..2], [IpAddr::V4(at(250)), IpAddr::V4(at(1))]);
+        assert_eq!(proven_control(host), Some(IpAddr::V4(at(250))));
+        let found = with_control(host, |known| known.found.clone());
+        assert_eq!(found.len(), MAX_CONTROL);
+        assert_eq!(found.last(), Some(&IpAddr::V4(at(1))));
+        // What an earlier run saw is older than what this one saw.
+        recall_control(host, IpAddr::V4(at(9)));
+        assert_eq!(proven_control(host), Some(IpAddr::V4(at(250))));
     }
 
     #[tokio::test]

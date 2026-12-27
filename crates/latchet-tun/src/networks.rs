@@ -579,6 +579,11 @@ impl View {
         self.is_ready() || self.away().next().is_some()
     }
 
+    /// Whether something is known of every network.
+    pub fn is_known_whole(&self) -> bool {
+        self.maps().count() + self.away().count() == self.entries.len()
+    }
+
     /// The short names of the first network while that one is away.
     pub fn away_short_names(&self) -> Vec<&str> {
         let Some((0, claims)) = self.away().next() else {

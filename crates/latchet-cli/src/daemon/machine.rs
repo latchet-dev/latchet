@@ -115,7 +115,10 @@ impl Machine {
         further: bool,
     ) -> Result<Value, ErrorObject> {
         let change = settings::Change::ExitNode(on);
-        self.refuse_declared(change)?;
+        // A start option says that an exit node is used, not whose.
+        if !on {
+            self.refuse_declared(change)?;
+        }
         if on {
             self.prepare_exit_node()?;
         }
@@ -126,7 +129,6 @@ impl Machine {
 
     /// Does what has to work before the exit node can be switched on.
     pub(super) fn prepare_exit_node(&self) -> Result<(), ErrorObject> {
-        self.refuse_declared(settings::Change::ExitNode(true))?;
         self.check_exit_node()?;
         mark_for_exit()
     }

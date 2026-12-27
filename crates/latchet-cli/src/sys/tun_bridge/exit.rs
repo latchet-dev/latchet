@@ -250,7 +250,11 @@ impl ExitNode {
             self.report(wanted, Some(String::from(MARK_REFUSED)));
             return;
         }
+        if active {
+            latchet_core::egress::set_exit_in_use(true);
+        }
         self.rules.set(active, runner);
+        latchet_core::egress::set_exit_in_use(self.rules.installed());
         let away = (held && self.rules.installed()).then(|| String::from(AWAY));
         self.report(wanted, self.rules.problem.clone().or(away));
     }
@@ -267,6 +271,7 @@ impl ExitNode {
     /// Restores the machine's own routing when the bridge stops.
     pub fn stop(&mut self, runner: &dyn CommandRunner) {
         self.rules.set(false, runner);
+        latchet_core::egress::set_exit_in_use(self.rules.installed());
         self.report(self.switch.wanted(), None);
     }
 

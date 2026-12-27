@@ -3864,6 +3864,9 @@ struct ProxyParams {
 struct DownParams {
     #[serde(default)]
     logout: bool,
+    /// Leaves every network. Without it a device in several leaves none.
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Debug, Deserialize)]

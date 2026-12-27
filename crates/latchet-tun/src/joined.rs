@@ -252,7 +252,12 @@ fn io_error(action: &str, path: &Path, error: &io::Error) -> ErrorObject {
 /// server only named: that would take a name away from another network.
 pub fn control_host(state_dir: &Path) -> Option<String> {
     let location = StateLocation::directory(state_dir);
-    state::load(&location).ok().flatten()?.reached_host()
+    let state = state::load(&location).ok().flatten()?;
+    let host = state.reached_host()?;
+    if let Some(address) = state.control_address {
+        latchet_core::egress::recall_control(&host, address);
+    }
+    Some(host)
 }
 
 #[cfg(test)]

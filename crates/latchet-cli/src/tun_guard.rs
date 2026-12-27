@@ -5,7 +5,7 @@
 //! route targets are installed, after routes exist and whenever the network map
 //! changes) and keeps the result where status and doctor can read it.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -274,7 +274,8 @@ impl TunGuard {
         given_up: &[Blocked],
     ) -> Result<Arc<Self>, StartError> {
         let fake_ip = Arc::new(host_net::FakeIpProbe::default());
-        let mut facts = read_facts(&spec, view.control_hosts(), Arc::clone(&fake_ip)).await;
+        let probe = probe_is_ours(view).then(|| Arc::clone(&fake_ip));
+        let mut facts = read_facts(&spec, view.control_hosts(), probe).await;
         // The operator of each network says where its control server is, and
         // could so take every block from the others.
         if let Some(facts) = facts.as_mut().filter(|_| view.is_shared()) {
@@ -566,13 +567,28 @@ impl TunGuard {
     }
 
     /// The known addresses of control servers, in turn from each: where only
-    /// so many can be used, no network goes without.
+    /// so many can be used, no network goes without. The one a server proved
+    /// its key at comes first.
     fn control_of(&self, hosts: &[String]) -> Vec<Ipv4Addr> {
         let Ok(known) = self.control.lock() else {
             return Vec::new();
         };
-        let lists: Vec<&Vec<Ipv4Addr>> = hosts.iter().filter_map(|host| known.get(host)).collect();
-        let most = lists.iter().map(|list| list.len()).max().unwrap_or(0);
+        let lists: Vec<Vec<Ipv4Addr>> = hosts
+            .iter()
+            .map(|host| {
+                let mut list = Vec::new();
+                if let Some(IpAddr::V4(proven)) = latchet_core::egress::proven_control(host) {
+                    list.push(proven);
+                }
+                for address in known.get(host).into_iter().flatten() {
+                    if !list.contains(address) {
+                        list.push(*address);
+                    }
+                }
+                list
+            })
+            .collect();
+        let most = lists.iter().map(Vec::len).max().unwrap_or(0);
         (0..most)
             .flat_map(|place| lists.iter().filter_map(move |list| list.get(place)))
             .copied()
@@ -618,7 +634,9 @@ impl TunGuard {
                 if !view.is_known() {
                     continue;
                 }
-                let inputs = Arc::new(guard.round_inputs(&view));
+                // What an exit node may have answered says nothing.
+                let direct = !latchet_core::egress::exit_in_use();
+                let inputs = Arc::new(guard.round_inputs(&view, direct));
                 let first = run_round(Arc::clone(&inputs)).await;
                 let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
                     let inputs = Arc::clone(&inputs);
@@ -641,7 +659,9 @@ impl TunGuard {
                     fake_ip,
                 } = round;
                 let before = guard.allow_routes(&view);
-                guard.learn_control(control);
+                if direct && !latchet_core::egress::exit_in_use() {
+                    guard.learn_control(control);
+                }
                 // A route that was allowed may hold a server found just now, or
                 // clash with a local network the host has joined since.
                 if guard.routes_for(&view, true) != before {
@@ -663,7 +683,9 @@ impl TunGuard {
                     checks.egress = egress;
                     checks.conflicts = conflicts;
                     checks.ipv6_disabled = ipv6_disabled;
-                    checks.fake_ip = fake_ip;
+                    if inputs.probe {
+                        checks.fake_ip = fake_ip;
+                    }
                 }
                 if let Some(reason) = lost {
                     warn!(block = %guard.block, %reason, "the local address block is no longer usable on this host");
@@ -688,7 +710,7 @@ impl TunGuard {
 
     /// Everything one round of the monitor needs, read once so that the
     /// confirming round asks the same questions.
-    fn round_inputs(&self, view: &View) -> RoundInputs {
+    fn round_inputs(&self, view: &View, direct: bool) -> RoundInputs {
         let active = self
             .active
             .lock()
@@ -708,9 +730,17 @@ impl TunGuard {
             relays,
             resolver: own_resolver(&self.spec, self.block),
             check6: self.checks6(),
+            probe: direct && probe_is_ours(view),
             fake_ip: Arc::clone(&self.fake_ip),
         }
     }
+}
+
+/// Whether the fake-ip probe asks the host's name server. A network that has
+/// the name answers it itself, with an address of the local block.
+fn probe_is_ours(view: &View) -> bool {
+    let name = latchet_proto::naming::FAKE_IP_PROBE_NAME;
+    view.ownership().network_of_name(name).is_none()
 }
 
 /// What the network map claims of the addresses the local block could use, and
@@ -747,6 +777,8 @@ struct RoundInputs {
     relays: Vec<Ipv4Addr>,
     resolver: Option<Ipv4Addr>,
     check6: bool,
+    /// Whether the fake-ip probe tells something.
+    probe: bool,
     fake_ip: Arc<host_net::FakeIpProbe>,
 }
 
@@ -815,7 +847,11 @@ fn round(inputs: &RoundInputs) -> Round {
         &inputs.resolv_conf,
         &inputs.control_hosts,
         Some(own),
-        host_net::FakeIp::Remembered(&inputs.fake_ip),
+        if inputs.probe {
+            host_net::FakeIp::Remembered(&inputs.fake_ip)
+        } else {
+            host_net::FakeIp::Skip
+        },
     )
     .ok();
     let control = facts
@@ -886,17 +922,15 @@ where
 async fn read_facts(
     spec: &GuardSpec,
     control_hosts: Vec<String>,
-    fake_ip: Arc<host_net::FakeIpProbe>,
+    fake_ip: Option<Arc<host_net::FakeIpProbe>>,
 ) -> Option<HostFacts> {
     let resolv = spec.resolv_conf.clone();
     tokio::task::spawn_blocking(move || {
-        host_net::gather(
-            &resolv,
-            &control_hosts,
-            None,
-            host_net::FakeIp::Remembered(&fake_ip),
-        )
-        .ok()
+        let fake_ip = match &fake_ip {
+            Some(probe) => host_net::FakeIp::Remembered(probe),
+            None => host_net::FakeIp::Skip,
+        };
+        host_net::gather(&resolv, &control_hosts, None, fake_ip).ok()
     })
     .await
     .ok()
@@ -1126,6 +1160,32 @@ mod tests {
         learn("b.example", &many);
         assert_eq!(guard.control_of(&hosts)[..3], [known, many[0], other]);
         assert_eq!(guard.control_of(&hosts[..1]), [known, other]);
+        // What a server proved its key at stays, whatever is looked up.
+        let proven = Ipv4Addr::new(192, 0, 2, 77);
+        latchet_core::egress::recall_control("proven.example", proven.into());
+        let host = [String::from("proven.example")];
+        assert_eq!(guard.control_of(&host), [proven]);
+        learn("proven.example", &many);
+        assert_eq!(guard.control_of(&host)[0], proven);
+    }
+
+    /// The name of the fake-ip probe is answered from the local block when a
+    /// network has it, which says nothing about the host's name server.
+    #[test]
+    fn a_network_that_has_the_name_of_the_probe_switches_it_off() {
+        let mut map = latchet_tun::dns::block_fixture().2;
+        let guard = bare_guard();
+        let view = View::of(&map);
+        assert!(guard.round_inputs(&view, true).probe);
+        // An exit node may answer it as well.
+        assert!(!guard.round_inputs(&view, false).probe);
+        map.names = Some(vec![latchet_proto::names::NameEntry {
+            name: String::from(latchet_proto::naming::FAKE_IP_PROBE_NAME),
+            targets: vec![latchet_proto::names::NameTarget::Node {
+                key: map.peers[0].key,
+            }],
+        }]);
+        assert!(!guard.round_inputs(&View::of(&map), true).probe);
     }
 
     /// A device that could not be given its IPv6 address is not checked for

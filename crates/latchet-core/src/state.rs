@@ -139,6 +139,10 @@ pub struct NodeState {
     /// list from the server can start with one that never answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_reached: Option<String>,
+    /// The address it was reached at, for when its name cannot be looked up at
+    /// the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_address: Option<std::net::IpAddr>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -187,6 +191,7 @@ impl NodeState {
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             control_primary,
             control_reached: None,
+            control_address: None,
             server_key,
             network: result.network.clone(),
             lock_required: false,
@@ -1066,6 +1071,7 @@ mod tests {
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             control_primary: Some("198.51.100.7:7000".to_owned()),
             control_reached: None,
+            control_address: None,
             server_key: key(2),
             network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),

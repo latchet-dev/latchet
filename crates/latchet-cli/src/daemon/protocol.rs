@@ -455,6 +455,11 @@ pub async fn call_once(
     match client.call(method, params.clone()).await {
         Err(error) if error.code == ErrorCode::VersionUnsupported => {
             let mut client = Client::connect(state_dir).await?;
+            // It knows one network, and refuses what it does not know.
+            let mut params = params;
+            if let Some(params) = params.as_object_mut() {
+                params.remove("all");
+            }
             // Its own words when it is not of that version either.
             client
                 .call_as(OLDEST_THAT_STOPS, method, params)

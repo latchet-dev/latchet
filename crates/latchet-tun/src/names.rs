@@ -89,8 +89,6 @@ pub struct LocalNames {
     writer: Option<LocalNamesWriter>,
     /// Who owned the names at the last [forget_moved](Self::forget_moved).
     owners: Mutex<Owners>,
-    /// The networks at the last [adopt](Self::adopt).
-    networks: Mutex<Vec<NetworkId>>,
 }
 
 impl LocalNames {
@@ -104,7 +102,6 @@ impl LocalNames {
             ip6: AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
             owners: Mutex::default(),
-            networks: Mutex::default(),
         }
     }
 
@@ -141,7 +138,7 @@ impl LocalNames {
     /// Learns which network the names of the table belong to and gives up those
     /// of a network the device left.
     ///
-    /// A bridge calls it before it has a map: a saved table does not say whose
+    /// A bridge calls it before it has a map: a saved table may not say whose
     /// its names are, and later another network can have their suffix.
     pub fn adopt(&self, view: &View) {
         self.adopt_in(&mut self.pinned(), view);
@@ -149,18 +146,16 @@ impl LocalNames {
 
     fn adopt_in(&self, pinned: &mut PinnedNames, view: &View) {
         let now: Vec<NetworkId> = view.networks().collect();
-        pinned.adopt(|name| now.get(view.ownership().suffix_owner(name)?).copied());
-        let mut before = self
-            .networks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pinned.adopt(now.len() > 1, |name| {
+            now.get(view.ownership().suffix_owner(name)?).copied()
+        });
+        // A device that has not joined yet has a network without an id.
+        if now.is_empty() || now.contains(&NetworkId::from_bytes([0; 16])) {
+            return;
+        }
         // The names of a network nothing is known about yet may be among the
         // unknown ones, and it gets their addresses back when it returns.
-        let known = view.maps().count() + view.away().count() == now.len();
-        for left in before.iter().filter(|id| !now.contains(id)) {
-            pinned.retire_network(*left, known);
-        }
-        *before = now;
+        pinned.retain_networks(&now, view.is_known_whole());
     }
 
     /// Takes the names of every network: pins new peer names, keeps the old
@@ -473,6 +468,38 @@ mod tests {
         for (old, new) in before.into_iter().zip(addresses(&names)) {
             assert!(new.is_some() && new != old);
             assert_eq!(names.name_of(old.unwrap()), None);
+        }
+    }
+
+    /// The device was renamed out of a suffix, or left its network while no
+    /// bridge ran. Whoever has the suffix next gets none of the addresses.
+    #[test]
+    fn a_suffix_given_up_before_a_start_takes_no_address_along() {
+        for left in [false, true] {
+            let saved = Saved::new(&format!("given-up-{left}"));
+            let mut first = alpha();
+            let mut second = map_of(2, "beta-owl", NODES.map(String::from));
+            let names = saved.start();
+            names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+            let before = addresses(&names);
+            let suffix = std::mem::replace(&mut first.network.suffix, String::from("gamma-elk"));
+            if !left {
+                names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+            }
+            drop(names);
+
+            second.network.suffix = suffix;
+            let names = saved.start();
+            if left {
+                names.adopt(&view(&[(&second, false)]));
+                names.apply(&view(&[(&second, true)]), |_, _, _| ());
+            } else {
+                names.apply(&view(&[(&first, true), (&second, true)]), |_, _, _| ());
+            }
+            for (old, new) in before.into_iter().zip(addresses(&names)) {
+                assert!(new.is_some() && new != old, "{left}");
+                assert_eq!(names.name_of(old.unwrap()), None);
+            }
         }
     }
 

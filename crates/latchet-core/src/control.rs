@@ -2339,46 +2339,87 @@ async fn connect_transport_with(
             .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
         return authenticate(&params, &endpoint, stream).await;
     }
-    let parts = crate::egress::control_addresses(host, endpoint.port())
+    let before = crate::egress::exit_in_use();
+    let addresses = crate::egress::control_addresses(host, endpoint.port())
         .await
         .map_err(ConnectionError::Io)?;
-    connect_parts(&params, &endpoint, parts).await
+    let trusted = !before && !crate::egress::exit_in_use();
+    connect_parts(&params, &endpoint, addresses, trusted).await
 }
 
-/// Tries the addresses of a control endpoint, one part after the other.
+/// Most servers one attempt speaks to before it fails.
+const MAX_SPOKEN: usize = 6;
+
+/// Tries the addresses of a control endpoint, one part after the other. What
+/// answers without the key of the network does not count, and the others get
+/// their turn after the later parts.
+///
+/// A server with a new key ends the connection for good, and what only looks
+/// like one must not. So the lookup has to work and be `trusted`, which it is
+/// when no exit node may have answered it, and the address that had the key
+/// before has to have another one as well.
 async fn connect_parts(
     params: &TransportParams,
     endpoint: &ControlEndpoint,
-    parts: Vec<Vec<std::net::SocketAddr>>,
+    addresses: crate::egress::ControlAddresses,
+    trusted: bool,
 ) -> TransportResult {
-    let refused = |error| Err(ConnectionError::Io(error));
-    // The error of the last part counts. A wrong answer to the lookup must not
-    // look like a server with a new key, which would end the connection for
-    // good, while an address that is known to be right only does not answer.
-    let mut last = refused(io::Error::from(io::ErrorKind::NotFound));
-    for addresses in parts {
-        let connected =
-            tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_relay(addresses)).await;
-        last = match connected {
-            Ok(Ok((stream, address))) => {
-                let done = authenticate(params, endpoint, stream).await;
-                if done.is_ok() {
-                    crate::egress::prove_control(endpoint.host(), address.ip());
-                    return done;
-                }
-                done
+    let crate::egress::ControlAddresses {
+        proven,
+        answered,
+        parts,
+    } = addresses;
+    let mut parts = std::collections::VecDeque::from(parts);
+    let mut last = ConnectionError::Io(io::Error::from(io::ErrorKind::NotFound));
+    let mut other_key = false;
+    let mut proven_holds = proven.is_some();
+    let mut spoken = 0;
+    while let Some(mut addresses) = parts.pop_front() {
+        let connect = crate::egress::connect_relay(addresses.clone());
+        let (stream, address) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            Ok(Ok(connected)) => connected,
+            Ok(Err(error)) => {
+                last = ConnectionError::Io(error);
+                continue;
             }
-            Ok(Err(error)) => refused(error),
-            Err(_) => refused(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "the control endpoint {endpoint} did not accept a connection within {} seconds",
-                    CONNECT_TIMEOUT.as_secs()
-                ),
-            )),
+            Err(_) => {
+                last = ConnectionError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the control endpoint {endpoint} did not accept a connection within {} seconds",
+                        CONNECT_TIMEOUT.as_secs()
+                    ),
+                ));
+                continue;
+            }
         };
+        match authenticate(params, endpoint, stream).await {
+            Ok(done) => {
+                crate::egress::prove_control(endpoint.host(), address.ip());
+                return Ok(done);
+            }
+            Err(ConnectionError::ServerKeyChanged) => {
+                other_key = true;
+                proven_holds &= Some(address) != proven;
+                last = ConnectionError::Io(io::Error::other(format!(
+                    "what answers at {address} does not have the key of the network"
+                )));
+            }
+            Err(error) => last = error,
+        }
+        spoken += 1;
+        if spoken == MAX_SPOKEN {
+            break;
+        }
+        addresses.retain(|other| *other != address);
+        if !addresses.is_empty() {
+            parts.push_back(addresses);
+        }
     }
-    last
+    if other_key && !proven_holds && answered && trusted {
+        return Err(ConnectionError::ServerKeyChanged);
+    }
+    Err(last)
 }
 
 /// Speaks TLS on a connection to a control endpoint and checks the server key.

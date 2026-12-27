@@ -47,8 +47,8 @@ const SAVED_HEADER: &str = "latchet local-names 1";
 const SEED_DOMAIN: &[u8] = b"latchet local-names seed";
 
 /// Largest saved table [PinnedNames::decode] reads: the header lines plus
-/// [MAX_REMEMBERED] entries of the longest name.
-pub const MAX_SAVED_BYTES: usize = 128 + MAX_REMEMBERED * (8 + mapping::MAX_MAPPED_NAME);
+/// [MAX_REMEMBERED] entries of the longest name with its network.
+pub const MAX_SAVED_BYTES: usize = 128 + MAX_REMEMBERED * (8 + mapping::MAX_MAPPED_NAME + 33);
 
 /// Why a saved table was not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,9 @@ pub struct PinnedNames {
     retired: SlotSet,
     /// Occupied and retired slots.
     taken: SlotSet,
+    /// The device is or was in several networks, so the saved table says whose
+    /// each name is.
+    shared: bool,
     /// Counts changes to the slots, so a caller saves only after a change.
     revision: u64,
     /// The revision [take_unsaved](PinnedNames::take_unsaved) last returned.
@@ -176,6 +179,7 @@ impl PinnedNames {
             next_tombstone: 0,
             retired: SlotSet::new(),
             taken: SlotSet::new(),
+            shared: false,
             revision: 0,
             saved: 0,
         }
@@ -237,20 +241,31 @@ impl PinnedNames {
     /// tombstones oldest first. Retired slots come last, many in one line: a
     /// tombstone under a name no network can have, see [retired_name]. A
     /// release that does not know them reads these lines as well.
+    ///
+    /// Once the device was in several networks, the id of its network follows
+    /// each name. A release for one network does not read such a table and
+    /// starts an empty one.
     pub fn encode(&self) -> Vec<u8> {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(96 + self.slots.len() * 48);
         let _ = writeln!(out, "{SAVED_HEADER}");
         let _ = writeln!(out, "block {}", self.block.network());
         let _ = writeln!(out, "seed {}", seed_fingerprint(&self.seed));
+        let mut entry = |kind: char, index: u16, slot: &Slot| {
+            let _ = write!(out, "{kind} {index} {}", slot.name);
+            if let Some(owner) = slot.owner.filter(|_| self.shared) {
+                let _ = write!(out, " {owner}");
+            }
+            out.push('\n');
+        };
         for (index, slot) in &self.slots {
             if slot.tombstone.is_none() {
-                let _ = writeln!(out, "L {index} {}", slot.name);
+                entry('L', *index, slot);
             }
         }
         for index in self.tombstones.values() {
             if let Some(slot) = self.slots.get(index) {
-                let _ = writeln!(out, "T {index} {}", slot.name);
+                entry('T', *index, slot);
             }
         }
         for (part, words) in self.retired.0.chunks(SAVED_WORDS).enumerate() {
@@ -308,9 +323,18 @@ impl PinnedNames {
                 .filter(|index| *index < PINNED_SLOTS)
                 .ok_or(RestoreError::Damaged("bad slot"))?;
             let name = parts.next().ok_or(RestoreError::Damaged("no name"))?;
+            let owner = parts
+                .next()
+                .map(|value| {
+                    value
+                        .parse::<NetworkId>()
+                        .map_err(|_| RestoreError::Damaged("bad network"))
+                })
+                .transpose()?;
             if parts.next().is_some() || mapping::normalize(name).as_deref() != Some(name) {
                 return Err(RestoreError::Damaged("bad name"));
             }
+            table.shared |= owner.is_some();
             if let Some(words) = retired_words(name).filter(|_| !live) {
                 let part = usize::from(index) / WORD_BITS / SAVED_WORDS * SAVED_WORDS;
                 for (word, bits) in table.retired.0[part..].iter_mut().zip(words) {
@@ -334,7 +358,7 @@ impl PinnedNames {
                 Slot {
                     name: name.to_owned(),
                     tombstone,
-                    owner: None,
+                    owner,
                 },
             );
             table.by_name.insert(name.to_owned(), index);
@@ -472,22 +496,33 @@ impl PinnedNames {
         }
     }
 
-    /// Tells the table whose the names are that it was saved with: a saved
-    /// table does not say it. `owner_of` gives the network a name belongs to.
-    pub fn adopt(&mut self, owner_of: impl Fn(&str) -> Option<NetworkId>) {
+    /// Tells the table whose the names are that it was saved with: the table of
+    /// a device in one network does not say it. `owner_of` gives the network a
+    /// name belongs to. `shared` says that the device is in several.
+    pub fn adopt(&mut self, shared: bool, owner_of: impl Fn(&str) -> Option<NetworkId>) {
+        if shared && !self.shared {
+            self.shared = true;
+            self.revision += 1;
+        }
         for slot in self.slots.values_mut() {
-            slot.owner = slot.owner.or_else(|| owner_of(&slot.name));
+            if slot.owner.is_none() {
+                slot.owner = owner_of(&slot.name);
+                self.revision += u64::from(self.shared && slot.owner.is_some());
+            }
         }
     }
 
-    /// Gives up the names of a network the device left, and with `unknown`
-    /// also those whose network is not known. None of their addresses leads to
-    /// a machine of another network later, also not after a restart.
-    pub fn retire_network(&mut self, network: NetworkId, unknown: bool) {
+    /// Keeps only the names of these networks, and with `unknown` also gives
+    /// up those whose network is not known. None of the addresses given up
+    /// leads to a machine of another network later, also not after a restart.
+    pub fn retain_networks(&mut self, networks: &[NetworkId], unknown: bool) {
         let gone: Vec<u16> = self
             .slots
             .iter()
-            .filter(|(_, slot)| slot.owner.map_or(unknown, |owner| owner == network))
+            .filter(|(_, slot)| {
+                slot.owner
+                    .map_or(unknown, |owner| !networks.contains(&owner))
+            })
             .map(|(index, _)| *index)
             .collect();
         for index in gone {
@@ -1202,7 +1237,9 @@ mod tests {
             assert!(saved.len() <= MAX_SAVED_BYTES);
             assert!(saved.split(|byte| *byte == b'\n').count() <= MAX_REMEMBERED + 4);
             *table = PinnedNames::decode(block(0), SEED, &saved).expect("saved");
-            table.adopt(|name| Some(network(if name.ends_with(".beta-owl") { id } else { 1 })));
+            table.adopt(true, |name| {
+                Some(network(if name.ends_with(".beta-owl") { id } else { 1 }))
+            });
         }
     }
 
@@ -1225,7 +1262,7 @@ mod tests {
         let mut table = PinnedNames::new(block(0), SEED);
         table.sync_owned(owned(&first, 1), 2);
         let kept: HashSet<_> = table.iter().map(|(_, address)| address).collect();
-        table.retire_network(network(1), true);
+        table.retain_networks(&[network(2)], true);
         assert!(table.is_empty());
         fill_with_new_names(&mut table, &kept, 2, 1);
     }
@@ -1277,7 +1314,7 @@ mod tests {
         for id in 1..=2 {
             let names: Vec<_> = (0..8_191).map(|index| format!("n{id}-{index}")).collect();
             table.sync_owned(owned(&names, id), 1);
-            table.retire_network(network(id), true);
+            table.retain_networks(&[], true);
         }
         assert_eq!(table.taken.next_absent(0), None);
         let mut table = restart(&table);

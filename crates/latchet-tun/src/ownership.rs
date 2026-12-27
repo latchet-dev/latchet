@@ -288,6 +288,13 @@ impl Ownership {
                     self.refuse(index, Claim::Name(text.clone()), None);
                     continue;
                 }
+                // Short names lead to the nodes of the networks, and the
+                // device has this name itself.
+                let short = index > 0 && !wildcard && !name.contains('.');
+                if short || (networks.len() > 1 && covers("localhost", &name)) {
+                    self.refuse(index, Claim::Name(text.clone()), None);
+                    continue;
+                }
                 // The system sends the lookup of every name below a claimed
                 // one here, and the host of an earlier network's control plane
                 // is not answered: that network could not connect any more.
@@ -913,6 +920,25 @@ mod tests {
                 assert_eq!(after.overlay_v6.get(prefix), Some(owner));
             }
         }
+    }
+
+    #[test]
+    fn a_later_network_gets_no_short_name() {
+        let first = network("one-1", &["intranet"], &[]);
+        let second = network(
+            "two-2",
+            &["db", "localhost", "*.localhost", "db.two.example"],
+            &[],
+        );
+        let both = Ownership::resolve(&[first, second.clone()]);
+        assert_eq!(both.network_of_name("intranet"), Some(0));
+        assert_eq!(both.network_of_name("db.two.example"), Some(1));
+        for name in ["db", "localhost", "a.localhost"] {
+            assert_eq!(both.network_of_name(name), None, "{name}");
+        }
+        assert_eq!(both.refused().len(), 3);
+        let alone = Ownership::resolve(&[second]);
+        assert!(alone.refused().is_empty());
     }
 
     #[test]

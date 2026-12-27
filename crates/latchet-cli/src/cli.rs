@@ -1908,7 +1908,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 Asked::One(status) => all.push(status),
                 Asked::Several(answers) => {
                     for one in answers {
-                        all.push(one.answer?);
+                        match one.answer {
+                            // Left since the networks were listed.
+                            Err(error) if error.code == ErrorCode::NotFound => {}
+                            answer => all.push(answer?),
+                        }
+                    }
+                    if all.is_empty() {
+                        return Err(ErrorObject::from_code(ErrorCode::NotRunning));
                     }
                 }
             }
@@ -2449,10 +2456,23 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                         let mut all = AccessRequestsView {
                             requests: Vec::new(),
                         };
+                        let (mut answered, mut failed) = (false, None);
                         for network in networks.iter().filter(|network| network.running) {
-                            let view =
-                                list_access_requests(&state_dir, Some(&network.network.id)).await?;
-                            all.requests.extend(view.requests);
+                            let id = &network.network.id;
+                            match list_access_requests(&state_dir, Some(id)).await {
+                                Ok(view) => {
+                                    answered = true;
+                                    all.requests.extend(view.requests);
+                                }
+                                // One network does not hide those of the others.
+                                Err(error) => {
+                                    eprintln!("{}: {}", network.network.suffix, error.message);
+                                    failed = Some(error);
+                                }
+                            }
+                        }
+                        if let Some(error) = failed.filter(|_| !answered) {
+                            return Err(error);
                         }
                         all
                     };
@@ -2483,11 +2503,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         } => leave_network(&state_dir, &network, force, json).await,
         command @ (Command::Down | Command::Logout { .. }) => {
             let logout = matches!(command, Command::Logout { .. });
-            if matches!(command, Command::Logout { all: false, .. }) {
+            let all = matches!(command, Command::Logout { all: true, .. });
+            if logout && !all {
                 refuse_unnamed_logout(&state_dir).await?;
             }
             let params = if logout {
-                json!({ "logout": true })
+                json!({ "logout": true, "all": all })
             } else {
                 json!({})
             };
@@ -4728,11 +4749,20 @@ fn set_saved(
         crate::daemon::settings::exit_node_supported()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
-    let saved = change.applied_to(state::load_preferences(&location)?);
-    state::save_preferences(&location, &saved)?;
-    if let crate::daemon::settings::Change::ExitNode(_) = change {
-        latchet_tun::joined::Joined::forget_exit(state_dir)?;
+    let mut saved = change.applied_to(state::load_preferences(&location)?);
+    if let crate::daemon::settings::Change::ExitNode(on) = change {
+        let mut list = latchet_tun::joined::Joined::load(state_dir)?;
+        // The first network the device is in. When the one it joined first was
+        // left, that is one of the list, which says so itself.
+        let left = !state_dir.join(naming::STATE_FILE).exists();
+        let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
+        saved.exit_node &= through.is_none();
+        if list.exit != through {
+            list.exit = through;
+            list.save(state_dir)?;
+        }
     }
+    state::save_preferences(&location, &saved)?;
     let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {
         if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =
@@ -8242,6 +8272,37 @@ mod tests {
         list.save(&dir).unwrap();
         assert!(refuse_unnamed_logout(&dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the first network left, the exit node is that of the next one, as
+    /// it is while the daemon runs, and the setting alone would not say so.
+    #[test]
+    fn an_exit_node_set_while_stopped_is_that_of_the_network_left() {
+        use latchet_tun::joined::{Further, Joined};
+        if crate::daemon::settings::exit_node_supported().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("latchet-set-exit-{}", std::process::id()));
+        let further = Further {
+            id: latchet_proto::identity::NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        };
+        std::fs::create_dir_all(further.path(&dir)).unwrap();
+        let mut list = Joined::default();
+        list.networks.push(further.clone());
+        list.save(&dir).unwrap();
+        let set = |value| {
+            set_saved(&dir, "exit-node", value, true).unwrap();
+            let location = StateLocation::directory(dir.clone());
+            let exit = Joined::load(&dir).unwrap().exit;
+            (exit, state::load_preferences(&location).unwrap().exit_node)
+        };
+        assert_eq!(set("on"), (Some(further.id), false));
+        assert_eq!(set("off"), (None, false));
+        // The network joined first counts while the device is in it.
+        std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
+        assert_eq!(set("on"), (None, true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

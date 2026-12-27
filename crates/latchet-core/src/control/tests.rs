@@ -1270,18 +1270,45 @@ async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
     let config = test_config(right);
     let endpoint = config.endpoint.clone();
     let params = ControlClient::new(config).transport_params();
-    let connect = |parts| connect_parts(&params, &endpoint, parts);
-    assert!(connect(vec![vec![wrong], vec![right]]).await.is_ok());
+    let connect_when = |proven, parts, answered, trusted| {
+        let addresses = crate::egress::ControlAddresses {
+            proven,
+            answered,
+            parts,
+        };
+        connect_parts(&params, &endpoint, addresses, trusted)
+    };
+    let connect = |proven, parts, trusted| connect_when(proven, parts, true, trusted);
+    let known = Some(right);
+    assert!(connect(known, vec![vec![wrong], vec![right]], false)
+        .await
+        .is_ok());
+    // The right one is in the same answer, where the wrong one can be faster.
+    assert!(connect(None, vec![vec![wrong, right]], false).await.is_ok());
     assert!(matches!(
-        connect(vec![vec![wrong]]).await,
+        connect(None, vec![vec![wrong]], true).await,
         Err(ConnectionError::ServerKeyChanged)
+    ));
+    assert!(matches!(
+        connect(None, vec![vec![wrong]], false).await,
+        Err(ConnectionError::Io(_))
+    ));
+    // The server that had the key has another one now.
+    assert!(matches!(
+        connect(Some(wrong), vec![vec![wrong]], true).await,
+        Err(ConnectionError::ServerKeyChanged)
+    ));
+    // Without a lookup, somebody else may have the old address by now.
+    assert!(matches!(
+        connect_when(Some(wrong), vec![vec![wrong]], false, true).await,
+        Err(ConnectionError::Io(_))
     ));
     // The right one only does not answer now.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let gone = silent.local_addr().unwrap();
     drop(silent);
     assert!(matches!(
-        connect(vec![vec![wrong], vec![gone]]).await,
+        connect(Some(gone), vec![vec![wrong], vec![gone]], true).await,
         Err(ConnectionError::Io(_))
     ));
 }
@@ -1746,4 +1773,18 @@ async fn access_request_update_interrupting_netmap_part_triggers_resync_and_flus
 
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// An answer that also has the known address must not take away its own turn.
+#[cfg(feature = "daemon")]
+#[tokio::test]
+async fn the_proven_address_of_a_control_server_has_its_own_turn() {
+    let here = std::net::IpAddr::from([127, 0, 0, 1]);
+    crate::egress::prove_control("localhost", here);
+    let found = crate::egress::control_addresses("localhost", 9)
+        .await
+        .unwrap();
+    assert_eq!(found.proven, Some((here, 9).into()));
+    assert_eq!(found.parts.len(), 2);
+    assert_eq!(found.parts[1], [(here, 9).into()]);
 }

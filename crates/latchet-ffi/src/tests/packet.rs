@@ -2229,6 +2229,9 @@ fn the_only_network_keeps_what_it_has_for_the_next_start() {
             std::fs::remove_file(on.dirs[0].join("claims.json")).unwrap();
         }
         let (packet, device) = on.open();
+        // The resolver of the device serves every app, connected or not.
+        assert!(device.may_forward("example.org"));
+        assert!(!device.may_forward("db.alpha.internal"));
         let other = on.add(packet, &second);
         let view = device.refresh(false);
         let owner = view.ownership();

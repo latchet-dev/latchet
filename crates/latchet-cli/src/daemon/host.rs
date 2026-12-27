@@ -163,6 +163,10 @@ impl Found {
         };
         let exit_on = list.exit.is_some() && !exit_left;
         if exit_left && count > 0 {
+            let on = list.exit.is_some() || latchet_core::state::load_preferences(&root)?.exit_node;
+            if on {
+                tracing::warn!("the network whose exit node was used is gone, so none is used now; choose one with latchet set exit-node on --network NAME");
+            }
             save_exit_off(state_dir)?;
             // No network has this id, so none is used before one is chosen.
             list.exit = Some(NetworkId::from_bytes([0; 16]));
@@ -773,7 +777,23 @@ impl Host {
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
-        self.stop(params.logout, false, None).await
+        if !params.logout || params.all {
+            return self.stop(params.logout, false, None).await;
+        }
+        // Once more here: a network may have been joined since the command
+        // line looked, and it is not left by accident.
+        let changing = self.inner.changing.lock().await;
+        let places = self.places();
+        if places.len() > 1 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "This device is in several networks.",
+            )
+            .with_hint(
+                "Run latchet logout --network NAME to leave one, or latchet logout --all to leave every one.",
+            ));
+        }
+        self.stop(true, false, Some(changing)).await
     }
 
     /// Stops the daemon. `forget` drops what is saved here even when a server
@@ -812,6 +832,10 @@ impl Host {
     }
 
     fn forget_all(&self) -> Result<(), ErrorObject> {
+        // What an ephemeral node finds in the directory is not its own.
+        if !self.inner.machine.persist {
+            return Ok(());
+        }
         for place in self.places().iter().filter(|place| !place.root) {
             self.unlist(place)?;
         }
@@ -1376,8 +1400,6 @@ impl Host {
             }
         }
         self.inner.networks.set_exit(id);
-        // The routes make way before the traffic moves.
-        self.inner.networks.set_exit_on(true);
         let on = machine.set_exit_node(true, through.is_some()).await;
         self.follow_exit();
         if let Some(mut list) = before {
