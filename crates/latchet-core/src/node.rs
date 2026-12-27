@@ -1482,6 +1482,13 @@ impl Node {
             }
         }
 
+        // A node that comes back without a join key can only be in the network
+        // it joined. Its server must not hand it the place of another one.
+        let joined = config.network.or_else(|| {
+            let saved = saved.as_ref().filter(|_| config.token.is_none())?;
+            Some(saved.network.id)
+        });
+
         let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
@@ -1519,7 +1526,7 @@ impl Node {
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
                 initial_secret: saved.is_none(),
-                joined: config.network,
+                joined,
                 connection,
                 registered: RwLock::new(None),
                 netmap: RwLock::new(None),
@@ -3795,12 +3802,19 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         }
     };
     if let Some(registered) = updated_registration {
-        let mut state = NodeState::from_registration(
-            inner.node_id(),
-            inner.server_keys.pinned(),
-            &registered,
-            &lock(&inner.join.endpoints),
-        );
+        // Only the network changed. The endpoint that proved to have the server
+        // key is known from the registration alone and has to stay.
+        let saved = state::load(&inner.location).ok().flatten();
+        let mut state = saved.unwrap_or_else(|| {
+            NodeState::from_registration_with_primary(
+                inner.node_id(),
+                inner.server_keys.pinned(),
+                &registered,
+                &lock(&inner.join.endpoints),
+                inner.join.primary().as_ref(),
+            )
+        });
+        state.network = registered.network;
         state.lock_required = inner.session_admission.is_some();
         if let Err(error) = state::save(&inner.location, &state) {
             warn!(%error, "the updated network suffix could not be saved");

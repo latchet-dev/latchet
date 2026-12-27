@@ -62,6 +62,19 @@ impl Member {
             without_ipv6: false,
         }
     }
+
+    /// Keeps the suffix in the node's own state for a network without saved
+    /// claims. The one joined first had it before any other network could ask
+    /// for it, so it holds the suffix; a further one still has to get it.
+    fn keep_suffix(&mut self, first: bool) {
+        if let (Some(dir), None) = (&self.dir, &self.saved) {
+            let mut claims = claims::suffix_of(dir, self.id, &self.control_host);
+            if let Some(claims) = &mut claims {
+                claims.held_suffix = first;
+            }
+            self.saved = claims.map(Arc::new);
+        }
+    }
 }
 
 /// The networks, in the order the device joined them.
@@ -74,6 +87,8 @@ pub struct Networks {
     changes: Arc<watch::Sender<u64>>,
     /// The task that follows the maps of each node. It ends with its set.
     watchers: Mutex<HashMap<NetworkId, JoinSet<()>>>,
+    /// Held while the claims of one network are written.
+    saving: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -127,6 +142,7 @@ impl Networks {
             seen: AtomicU64::new(0),
             changes: Arc::new(watch::channel(0u64).0),
             watchers: Mutex::default(),
+            saving: Mutex::default(),
         };
         for member in members {
             networks.add(member);
@@ -139,7 +155,7 @@ impl Networks {
     }
 
     /// Adds a network the device joined, or the node of one that was away.
-    pub fn add(&self, member: Member) {
+    pub fn add(&self, mut member: Member) {
         self.unwatch(member.id);
         if let Some(node) = &member.node {
             // Subscribed before the first map is read, so none is missed.
@@ -159,8 +175,14 @@ impl Networks {
             let mut current = self.write();
             // The node of a network that was away takes its place.
             match current.members.iter_mut().find(|now| now.id == member.id) {
-                Some(now) => *now = member,
-                None => current.members.push(member),
+                Some(now) => {
+                    member.saved = member.saved.or(now.saved.take());
+                    *now = member;
+                }
+                None => {
+                    member.keep_suffix(current.members.is_empty());
+                    current.members.push(member);
+                }
             }
         }
         self.changed();
@@ -170,11 +192,19 @@ impl Networks {
     pub fn remove(&self, id: NetworkId) {
         self.unwatch(id);
         self.write().members.retain(|member| member.id != id);
+        // Its files are removed next, and nothing may write one again.
+        drop(self.saving());
         self.changed();
     }
 
     fn watchers(&self) -> MutexGuard<'_, HashMap<NetworkId, JoinSet<()>>> {
         self.watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn saving(&self) -> MutexGuard<'_, ()> {
+        self.saving
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -291,27 +321,13 @@ impl Networks {
         view.node(view.behind(address, None)?)
     }
 
-    /// Saves what each network has while the device is in several, so that no
-    /// other network takes it while one is away.
+    /// Saves what each network has, so that no other network takes it while one
+    /// is away. The only network is saved too: another one can be joined while
+    /// it cannot be reached.
     fn save_claims(&self) {
         // Not put in force from here: the addresses that changed hands have to
         // be taken back first.
         let view = self.read().decide();
-        if let [entry] = view.entries.as_slice() {
-            // A device in one network keeps nothing for others. What is saved
-            // counts until the network is reached again.
-            if let (Some(dir), true, Some(_)) =
-                (&entry.member.dir, entry.member.saved.is_some(), &entry.map)
-            {
-                claims::remove(dir);
-                for member in &mut self.write().members {
-                    if member.id == entry.member.id {
-                        member.saved = None;
-                    }
-                }
-            }
-            return;
-        }
         for (index, entry) in view.entries.iter().enumerate() {
             let (Some(dir), Some(_)) = (&entry.member.dir, &entry.map) else {
                 continue;
@@ -323,16 +339,17 @@ impl Networks {
             if entry.member.saved.as_deref() == Some(&claims) {
                 continue;
             }
+            let _saving = self.saving();
+            let is_this = |member: &Member| member.id == entry.member.id;
+            if !self.read().members.iter().any(is_this) {
+                continue;
+            }
             if let Err(error) = claims::save(dir, entry.member.id, &claims) {
                 tracing::warn!(%error, "what a network has on this device could not be saved");
                 continue;
             }
             let mut current = self.write();
-            if let Some(member) = current
-                .members
-                .iter_mut()
-                .find(|member| member.id == entry.member.id)
-            {
+            if let Some(member) = current.members.iter_mut().find(|member| is_this(member)) {
                 member.saved = Some(Arc::new(claims));
             }
         }

@@ -747,21 +747,24 @@ impl Device {
         table.switch(&self.networks, view, &self.responder, records);
     }
 
-    /// Whether the names of the current maps are in force and none of them
-    /// covers `name`.
+    /// Whether no network has `name`, neither in the names in force nor in the
+    /// maps that came since. Those are not waited for: a network that sends one
+    /// after the other would keep the names of the whole device from resolving.
     fn may_forward(&self, name: &str) -> bool {
         let applied = self
             .applied
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let versions = self.networks.map_versions();
+        let latest = self.networks.current();
         // Before the first map nothing says whose name it is.
-        versions.iter().any(|(_, version)| *version > 0)
-            && *applied == versions
+        latest.is_ready()
+            // Only the names in force tell a short name.
+            && (name.trim_end_matches('.').contains('.')
+                || *applied == self.networks.map_versions())
             && !lock_responder(&self.responder).owns(name)
             // A network that is away has no records yet, but its names stay
             // its own.
-            && self.networks.view().ownership().network_of_name(name).is_none()
+            && latest.ownership().network_of_name(name).is_none()
     }
 
     /// The number of the current state of the networks. It changes whenever

@@ -5073,7 +5073,7 @@ mod tests {
     fn the_route_source_of_a_loopback_destination_is_loopback() {
         let destination: SocketAddr = "127.0.0.1:9".parse().expect("loopback");
         assert_eq!(
-            crate::egress::route_source(destination),
+            crate::egress::transport_source(destination),
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
     }

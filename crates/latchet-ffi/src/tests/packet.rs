@@ -2072,3 +2072,211 @@ fn a_reserved_network_keeps_its_place_without_a_node() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+unsafe extern "C" fn no_output(_: *mut c_void, _: *const u8, _: usize) -> i32 {
+    0
+}
+
+/// Two networks on one device, each with a directory of its own.
+struct TwoNetworks {
+    root: std::path::PathBuf,
+    dirs: [std::path::PathBuf; 2],
+}
+
+impl TwoNetworks {
+    fn new(test: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("latchet-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = ["1", "2"].map(|name| root.join(name));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        Self { root, dirs }
+    }
+
+    fn start(&self, place: usize, id: &str, suffix: &str) -> PacketTestEnv {
+        let runtime = runtime().expect("ffi runtime");
+        runtime.block_on(PacketTestEnv::start_at(id, suffix, Some(&self.dirs[place])))
+    }
+
+    /// An interface with a place for each network that was joined.
+    fn open(&self) -> (LatchetPacket, Arc<Device>) {
+        let none: *mut *mut c_char = std::ptr::null_mut();
+        let mut packet = LatchetPacket::from_raw(0);
+        // SAFETY: every pointer is null where that is allowed or points at a local.
+        let opened = unsafe {
+            latchet_packet_open(
+                std::ptr::null(),
+                Some(no_output),
+                none.cast(),
+                &mut packet,
+                none,
+            )
+        };
+        assert_eq!(opened, crate::error::STATUS_OK);
+        for dir in self
+            .dirs
+            .iter()
+            .filter(|dir| dir.join("state.json").exists())
+        {
+            let dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            // SAFETY: the path is a string that lives through the call.
+            let status = unsafe { latchet_packet_reserve(packet, dir.as_ptr(), none) };
+            assert_eq!(status, crate::error::STATUS_OK);
+        }
+        let state = registry().packet(packet.raw()).unwrap();
+        let device = Arc::clone(state.device().unwrap());
+        (packet, device)
+    }
+
+    /// Puts a node on the interface and returns its handle.
+    fn add(&self, packet: LatchetPacket, env: &PacketTestEnv) -> u64 {
+        let handle = registry().insert(Entry::Node(Arc::clone(&env.node)));
+        // SAFETY: a null out_error is allowed.
+        let status = unsafe {
+            latchet_packet_add(packet, LatchetNode::from_raw(handle), std::ptr::null_mut())
+        };
+        assert_eq!(status, crate::error::STATUS_OK);
+        handle
+    }
+
+    fn end(self, packet: LatchetPacket, nodes: &[u64], envs: Vec<PacketTestEnv>) {
+        assert_eq!(detach(packet), crate::error::STATUS_OK);
+        for node in nodes {
+            drop(registry().take_node(*node));
+        }
+        for env in envs {
+            runtime().unwrap().block_on(env.shutdown());
+        }
+        // The last claims can still be on their way to the disk.
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+const ALPHA: (&str, &str) = ("u7Ql2mYb9Xe4Tz1pRc3aBw", "alpha.internal");
+const BETA: (&str, &str) = ("v8Rm3nZc1Yf5Ua2qSd4bCw", "beta.internal");
+
+#[test]
+fn a_node_that_starts_again_stays_in_its_network() {
+    let rt = runtime().expect("ffi runtime");
+    let on = TwoNetworks::new("other-network");
+    let mut first = on.start(0, BETA.0, BETA.1);
+    let second = on.start(1, ALPHA.0, ALPHA.1);
+    // The server of the first network answers with the second one.
+    first.handler.over.lock().unwrap().network = second.node.runtime_unstable().network().unwrap();
+    let error = rt.block_on(first.try_restart(&on.dirs[0])).unwrap_err();
+    assert_eq!(error.code, latchet::ErrorCode::NetmapInvalid);
+    let (packet, device) = on.open();
+    let place = |name| device.refresh(false).ownership().network_of_name(name);
+    assert_eq!(place("db.beta.internal"), Some(0));
+    assert_eq!(place("db.alpha.internal"), Some(1));
+    drop(device);
+    on.end(packet, &[], vec![first, second]);
+}
+
+#[test]
+fn a_listed_control_server_never_counts_as_the_one_that_was_reached() {
+    let rt = runtime().expect("ffi runtime");
+    let on = TwoNetworks::new("listed-control");
+    let mut first = on.start(0, ALPHA.0, ALPHA.1);
+    let mut second = on.start(1, BETA.0, BETA.1);
+    first.handler.over.lock().unwrap().names = vec!["crm.corp.example".into()];
+    rt.block_on(first.restart(&on.dirs[0]));
+    let reached = joined::control_host(&on.dirs[1]);
+    {
+        let mut over = second.handler.over.lock().unwrap();
+        over.control = Some(vec!["crm.corp.example:7300".into()]);
+        // The suffix changed in between, which saves the state once more.
+        over.map_suffix = Some("beta2.internal".into());
+    }
+    rt.block_on(second.restart(&on.dirs[1]));
+    let saved = std::fs::read_to_string(on.dirs[1].join("state.json")).unwrap();
+    assert!(saved.contains("beta2.internal") && saved.contains("crm.corp.example"));
+    assert_eq!(joined::control_host(&on.dirs[1]), reached);
+
+    let (packet, device) = on.open();
+    let nodes = [on.add(packet, &first), on.add(packet, &second)];
+    let view = device.refresh(false);
+    assert_eq!(
+        view.ownership().network_of_name("crm.corp.example"),
+        Some(0)
+    );
+    drop((view, device));
+    on.end(packet, &nodes, vec![first, second]);
+}
+
+#[test]
+fn the_only_network_keeps_what_it_has_for_the_next_start() {
+    let on = TwoNetworks::new("only-network");
+    let first = on.start(0, ALPHA.0, ALPHA.1);
+    let (packet, device) = on.open();
+    let node = on.add(packet, &first);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !on.dirs[0].join("claims.json").exists() {
+        assert!(Instant::now() < deadline, "nothing was saved");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(device);
+    assert_eq!(detach(packet), crate::error::STATUS_OK);
+
+    // It cannot be reached at the next starts, and the network joined
+    // meanwhile asks for the same suffix and addresses. An earlier release
+    // left no record of what the first one had but its suffix.
+    let second = on.start(1, BETA.0, ALPHA.1);
+    let shared = Ipv4Addr::new(93, 184, 216, 34);
+    for recorded in [true, false] {
+        if !recorded {
+            std::fs::remove_file(on.dirs[0].join("claims.json")).unwrap();
+        }
+        let (packet, device) = on.open();
+        let other = on.add(packet, &second);
+        let view = device.refresh(false);
+        let owner = view.ownership();
+        assert_eq!(owner.network_of_name("db.alpha.internal"), Some(0));
+        if recorded {
+            assert_eq!(owner.network_of_ipv4(shared), Some(0));
+        }
+        assert!(!device.may_forward("db.alpha.internal"));
+        // It has the name again once it is back.
+        let back = on.add(packet, &first);
+        let view = device.refresh(false);
+        assert_eq!(
+            view.ownership().network_of_name("db.alpha.internal"),
+            Some(0)
+        );
+        drop((view, device));
+        assert_eq!(detach(packet), crate::error::STATUS_OK);
+        for node in [other, back] {
+            drop(registry().take_node(node));
+        }
+    }
+    let (packet, device) = on.open();
+    drop(device);
+    on.end(packet, &[node], vec![first, second]);
+}
+
+#[test]
+fn a_network_that_sends_maps_all_the_time_does_not_stop_other_names() {
+    let on = TwoNetworks::new("many-maps");
+    let first = on.start(0, ALPHA.0, ALPHA.1);
+    let second = on.start(1, BETA.0, BETA.1);
+    let (packet, device) = on.open();
+    let nodes = [on.add(packet, &first), on.add(packet, &second)];
+    let version = || device.networks.map_versions();
+    // A map that is not in force yet.
+    let before = version();
+    let applied = device.applied.lock().unwrap().clone();
+    second.handler.over.lock().unwrap().names = vec!["new.corp.example".into()];
+    second.handler.swap_router_names();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while version() == before {
+        assert!(Instant::now() < deadline, "the map did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    *device.applied.lock().unwrap() = applied;
+    assert!(device.may_forward("example.org"));
+    assert!(!device.may_forward("new.corp.example"));
+    assert!(!device.may_forward("new"), "it may be a node of that map");
+    drop(device);
+    on.end(packet, &nodes, vec![first, second]);
+}

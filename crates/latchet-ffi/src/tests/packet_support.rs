@@ -371,10 +371,19 @@ impl Drop for FakeRouter {
 
 #[derive(Clone)]
 pub(super) struct TestControlHandler {
-    network: latchet_proto::netmap::Network,
+    pub(super) over: Arc<Mutex<Over>>,
     signer: Arc<ring::signature::Ed25519KeyPair>,
     state: Arc<Mutex<TestControlState>>,
     notify: watch::Sender<u64>,
+}
+
+/// What the control server says from the next registration or map on.
+#[derive(Clone)]
+pub(super) struct Over {
+    pub(super) network: latchet_proto::netmap::Network,
+    pub(super) map_suffix: Option<String>,
+    pub(super) control: Option<Vec<String>>,
+    pub(super) names: Vec<String>,
 }
 
 struct TestControlState {
@@ -424,7 +433,12 @@ impl TestControlHandler {
             ring::signature::Ed25519KeyPair::from_pkcs8(&identity.to_pkcs8()).expect("ed25519");
         let routes = default_test_routes(primary.key, standby.key);
         Self {
-            network,
+            over: Arc::new(Mutex::new(Over {
+                network,
+                map_suffix: None,
+                control: None,
+                names: vec![],
+            })),
             signer: Arc::new(signer),
             state: Arc::new(Mutex::new(TestControlState {
                 version: 1,
@@ -472,6 +486,7 @@ impl latchet_control::Handler for TestControlHandler {
         _peer: SocketAddr,
     ) -> Result<latchet_proto::control::RegisterResult, ErrorObject> {
         let id = ProtoNodeId::from_bytes(key);
+        let over = self.over.lock().unwrap().clone();
         let name = params
             .name
             .unwrap_or_else(|| latchet_proto::identity::NodeName::parse("client").unwrap());
@@ -484,10 +499,10 @@ impl latchet_control::Handler for TestControlHandler {
         Ok(latchet_proto::control::RegisterResult {
             name,
             tags: Vec::new(),
-            network: self.network.clone(),
+            network: over.network,
             expires_at: None,
             notice: None,
-            control_endpoints: None,
+            control_endpoints: over.control,
             network_name: Some("pkt-test".to_owned()),
             latest_version: None,
         })
@@ -540,6 +555,11 @@ impl latchet_control::Handler for TestControlHandler {
         request: latchet_control::NetmapRequest,
     ) -> Result<Option<latchet_control::NetmapPush>, ErrorObject> {
         let self_id = ProtoNodeId::from_bytes(key);
+        let over = self.over.lock().unwrap().clone();
+        let mut network = over.network.clone();
+        if let Some(suffix) = &over.map_suffix {
+            network.suffix = suffix.clone();
+        }
         let st = self.state.lock().unwrap();
         if !request.force_full && request.last_version >= st.version {
             return Ok(None);
@@ -554,7 +574,7 @@ impl latchet_control::Handler for TestControlHandler {
             |pkey: ProtoNodeId, pname: &str, addr: SocketAddr| latchet_proto::netmap::Peer {
                 key: pkey,
                 name: latchet_proto::identity::NodeName::parse(pname).unwrap(),
-                ip6: latchet_proto::names::node_ip6(&self.network.id, &pkey),
+                ip6: latchet_proto::names::node_ip6(&network.id, &pkey),
                 tags: Vec::new(),
                 online: true,
                 endpoints: vec![latchet_proto::netmap::Endpoint {
@@ -576,7 +596,7 @@ impl latchet_control::Handler for TestControlHandler {
             .unwrap()
             .as_secs();
         let payload =
-            latchet_proto::netmap::RelayTicketPayload::new(self_id, self.network.id, now + 3600)
+            latchet_proto::netmap::RelayTicketPayload::new(self_id, network.id, now + 3600)
                 .encode()
                 .expect("ticket");
         let sig_in = latchet_proto::sign::relay_ticket_signing_input(&payload);
@@ -590,11 +610,11 @@ impl latchet_control::Handler for TestControlHandler {
         let routes = st.routes.clone();
         let netmap = Netmap {
             version: st.version,
-            network: self.network.clone(),
+            network: network.clone(),
             self_node: latchet_proto::netmap::SelfNode {
                 key: self_id,
                 name: latchet_proto::identity::NodeName::parse("client").unwrap(),
-                ip6: latchet_proto::names::node_ip6(&self.network.id, &self_id),
+                ip6: latchet_proto::names::node_ip6(&network.id, &self_id),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: Some(routes),
@@ -607,7 +627,14 @@ impl latchet_control::Handler for TestControlHandler {
             server_time: now,
             server_key_next: None,
             lock_policy: None,
-            names: None,
+            names: (!over.names.is_empty()).then(|| {
+                let target = serde_json::json!({"kind": "node", "key": st.primary_key.to_hex()});
+                let name = |name: &String| {
+                    serde_json::from_value(serde_json::json!({"name": name, "targets": [target]}))
+                        .unwrap()
+                };
+                over.names.iter().map(name).collect()
+            }),
             multihop_offers: None,
         };
         drop(st);
@@ -837,6 +864,22 @@ impl PacketTestEnv {
             shutdown_tx,
             control_task,
         }
+    }
+
+    pub(super) async fn try_restart(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> Result<(), latchet::Error> {
+        let _ = self.node.shutdown().await;
+        let start = Node::builder().state_dir(dir).build();
+        let started = tokio::time::timeout(Duration::from_secs(8), start).await;
+        self.node = Arc::new(started.expect("the start ends")?);
+        Ok(())
+    }
+
+    /// The same device starts its node again from what it saved.
+    pub(super) async fn restart(&mut self, dir: &std::path::Path) {
+        self.try_restart(dir).await.expect("the node starts again");
     }
 
     pub(super) async fn shutdown(self) {

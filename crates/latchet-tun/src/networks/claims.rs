@@ -1,4 +1,4 @@
-//! What a network last had on this device, kept while the device is in several.
+//! What a network last had on this device.
 //!
 //! A network that cannot be reached at a start has no map yet. Without this
 //! file its names and addresses would look free, and another network could take
@@ -8,6 +8,7 @@ use std::io;
 use std::path::Path;
 
 use crate::ownership::Claims;
+use latchet_core::state::{self, StateLocation};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::naming::CLAIMS_FILE;
@@ -58,11 +59,6 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
     latchet_core::sys::write_atomic_private(&dir.join(CLAIMS_FILE), &bytes)
 }
 
-/// Removes the file.
-pub fn remove(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(CLAIMS_FILE));
-}
-
 /// Reads what the network last had. A file that cannot be used counts as none:
 /// it only protects the names until the network is reached.
 pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims> {
@@ -83,5 +79,17 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         routes: saved.routes,
         exit: saved.exit,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
+    })
+}
+
+/// The suffix a node saved with its identity, as all that is known of a
+/// network which an earlier release joined.
+pub fn suffix_of(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims> {
+    let state = state::load(&StateLocation::directory(dir)).ok()??;
+    (state.network.id == network).then(|| Claims {
+        control_host: control_host.to_owned(),
+        suffix: state.network.suffix,
+        overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
+        ..Claims::default()
     })
 }
