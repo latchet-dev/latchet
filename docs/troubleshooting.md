@@ -216,7 +216,8 @@ Run `latchet doctor` and check **`token`**:
 * `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
   its `latchet1.` or `latchet1_` prefix, without extra whitespace.
 * To rejoin an already registered host with a new key, run `latchet logout`
-  first (with `sudo` for a system install).
+  first (with `sudo` for a system install). To add another network and stay in
+  this one, see [Several networks](reference/cli.md#several-networks).
 
 ### How to uninstall Latchet
 

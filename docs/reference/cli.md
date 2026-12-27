@@ -78,7 +78,6 @@ It stops with an error when:
 * the person refuses (`forbidden`);
 * the code runs out (`timeout`; run it again);
 * the service is rate limiting (`rate_limited`);
-* the machine already belongs to a network (run `latchet logout` first);
 * the server is self-hosted (`unsupported`; self-hosted servers use join keys).
 
 For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
@@ -143,6 +142,50 @@ In containers and Kubernetes, declare these at startup:
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional
   `--state-secret-namespace` / `LATCHET_STATE_SECRET_NAMESPACE`): persist node
   state in a Kubernetes Secret instead of a volume.
+
+### Several networks
+
+One device can be in up to 8 networks at once. Run `latchet login` again while
+the node runs, or join with a key:
+
+```sh
+latchet login                                       # sign in and add another network
+LATCHET_JOIN=KEY latchet login                      # add one with a join key
+latchet status                                      # one section per network
+latchet ping db.beta-owl                            # the full name says which network
+latchet expose add 5432 --network beta-owl
+latchet logout --network beta-owl                   # leave only this one
+latchet logout --all                                # leave every network and stop
+```
+
+`--network` takes the network's suffix or its ID. `status`, `peers`, `services`
+and `routes` show every network without it. `expose`, `forward` and
+`set exit-node` use the network that was joined first, unless a forward names
+its target in full. `logout` asks for `--network` or `--all`. Joining or leaving
+a network does not interrupt the others.
+
+A name or an address belongs to one network. When two networks claim the same,
+the one joined first has it:
+
+* a short name such as `db` always means the first network;
+* a subnet route that overlaps a route of an earlier network is not used;
+* a network whose suffix equals or contains that of an earlier one has no names
+  on this device. Use node keys there.
+
+`latchet status` and `latchet doctor` list what does not work and which network
+has it. A network whose server is away keeps what it has. To change the order,
+leave a network and join it again.
+
+Nodes of one network cannot reach another network through this device. Each
+network has its own node key and its own list of published ports. The operators
+of two networks can still see the same public IP address.
+
+Only the network joined first can use this device as a router or a gateway.
+`--ephemeral`, `--state-secret` and `--cross-org-dir` work with one network.
+
+With `--json`, the fields are those of the first network, and `networks` has one
+entry per network with its `id` and `suffix`. `networks` is only there when the
+device is in several.
 
 ### Settings
 

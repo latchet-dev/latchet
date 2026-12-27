@@ -6015,6 +6015,34 @@ mod tests {
     }
 
     #[test]
+    fn a_command_names_one_network_and_logout_one_or_all() {
+        for line in [
+            "status --network beta-owl",
+            "status --ready --network beta-owl",
+            "peers --network beta-owl",
+            "services --network beta-owl",
+            "routes --network beta-owl",
+            "expose add 5432 --network beta-owl",
+            "expose list --network beta-owl",
+            "forward add 5432 db:5432 --network beta-owl",
+            "set exit-node on --network beta-owl",
+            "logout --network beta-owl",
+            "logout --all",
+        ] {
+            let args = std::iter::once("latchet").chain(line.split(' '));
+            assert!(Cli::try_parse_from(args).is_ok(), "{line}");
+        }
+        for line in [
+            "logout --network beta-owl --all",
+            "ping db --network beta-owl",
+            "down --network beta-owl",
+        ] {
+            let args = std::iter::once("latchet").chain(line.split(' '));
+            assert!(Cli::try_parse_from(args).is_err(), "{line}");
+        }
+    }
+
+    #[test]
     fn expose_and_forward_take_add_del_or_nothing() {
         for args in [
             vec!["latchet", "expose"],

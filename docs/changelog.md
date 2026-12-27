@@ -6,6 +6,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- One device can be in several networks at once: run `latchet login` again to
+  add one. See [Several networks](reference/cli.md#several-networks).
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for
   your shell.
 - `latchet ping <node> -c N` repeats the ping `N` times.

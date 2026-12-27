@@ -585,7 +585,7 @@ mod tests {
             network(
                 "beta-owl",
                 &[],
-                &["10.0.0.0/8", "10.0.5.7/32", "10.1.0.0/16", "192.168.0.0/24"],
+                &["10.0.0.0/8", "10.0.5.7/32", "10.1.0.0/16", "198.51.100.0/24"],
             ),
         ]);
         let of = |text: &str| table.network_of_ipv4(text.parse().unwrap());
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(of("10.1.0.0"), Some(1));
         assert_eq!(of("10.2.0.9"), Some(0));
         assert_eq!(of("10.3.0.1"), None);
-        assert_eq!(of("192.168.0.255"), Some(1));
+        assert_eq!(of("198.51.100.255"), Some(1));
         assert_eq!(of("9.255.255.255"), None);
         assert_eq!(
             refusals(&table),

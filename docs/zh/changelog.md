@@ -1,4 +1,4 @@
-<!-- source-sha256: e273ac9ed766343e50b614f923ef17df49c06e9cd3f0dba4c503cb7111656d48 -->
+<!-- source-sha256: be0e3e451ce16cace5ca17a53840541481a7a42e1983a7e7c017c89cc77b3b21 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](../reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
