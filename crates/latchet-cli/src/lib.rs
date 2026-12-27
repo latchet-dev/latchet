@@ -18,6 +18,7 @@ pub mod peer_relay;
 pub mod policy;
 pub mod release;
 pub mod sys;
+mod tls_probe;
 pub mod tun;
 pub mod tun_check;
 pub mod tun_guard;
