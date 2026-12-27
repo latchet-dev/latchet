@@ -4,8 +4,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 RUN groupadd --gid 10001 latchet \
     && useradd --uid 10001 --gid latchet --no-create-home --shell /usr/sbin/nologin latchet \
-    && mkdir -p /data \
-    && chown latchet:latchet /data
+    && install -d -m 0700 -o latchet -g latchet /data
 
 COPY latchet-server /usr/local/bin/latchet-server
 # glibc keeps freed memory in up to eight arenas per core. Two are enough for

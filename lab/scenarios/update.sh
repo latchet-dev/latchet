@@ -20,6 +20,8 @@
 #                 update still finishes: new binary, node back, same identity
 #   installer     the same for the installer run by hand in such a session
 #   up-to-date    a second update changes nothing and does not restart the node
+#   signed-out-current  a signed-out machine already on the latest release still
+#                 answers updated: false
 #
 # Usage: lab/scenarios/update.sh
 set -euo pipefail
@@ -244,3 +246,12 @@ before=$(service_pid)
 answer=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update)
 [ "$(field '["updated"]' <<<"$answer")" = False ]
 [ "$(service_pid)" = "$before" ]
+
+step=signed-out-current
+sysx systemctl stop latchet.service
+sysx mv "$STATE/state.json" "$STATE/state.json.aside"
+answer=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update)
+[ "$(field '["updated"]' <<<"$answer")" = False ]
+answer=$(lab_compose exec -T -e "LATCHET_DOWNLOAD_BASE=$wan_base" systemd "$BIN" --json update --version "$new")
+[ "$(field '["updated"]' <<<"$answer")" = False ]
+sysx mv "$STATE/state.json.aside" "$STATE/state.json"
