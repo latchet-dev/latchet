@@ -1802,4 +1802,129 @@ mod shared_names {
         assert_eq!(actual_err.code, expected_err.code);
         assert_eq!(actual_err.message, expected_err.message);
     }
+
+    #[test]
+    fn visible_names_orders_deduplicates_and_caps_targets() {
+        let web = Tag::parse("web").unwrap();
+        let api = Tag::parse("api").unwrap();
+        let receiver_tags = vec![web.clone(), web.clone()];
+        let peer_tags: Vec<(NodeId, Vec<Tag>)> =
+            [0x30u8, 0x10, 0x25, 0x05, 0x18, 0x40, 0x02, 0x12, 0x50]
+                .into_iter()
+                .map(|b| (key(b), vec![web.clone(), api.clone(), web.clone()]))
+                .collect();
+        let defs = vec![
+            NameDef {
+                name: "z-capped.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag { tag: web.clone() },
+                    NameSource::Node { key: key(0x10) },
+                ],
+            },
+            NameDef {
+                name: "a-mixed.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Node { key: key(0x30) },
+                    NameSource::Tag { tag: api },
+                    NameSource::Node { key: key(0x05) },
+                ],
+            },
+        ];
+
+        let entries = visible_names(
+            &defs,
+            key(0x20),
+            &receiver_tags,
+            peer_tags.iter().map(|(id, tags)| (*id, tags.as_slice())),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a-mixed.example.com", "z-capped.example.com"]);
+
+        // 9 peers carry `api` -> sorted ascending by NodeId and capped at 8 (0x50 dropped).
+        let mixed: Vec<NodeId> = entries[0].targets.iter().map(NameTarget::node).collect();
+        assert_eq!(mixed.len(), MAX_NAME_TARGETS);
+        assert_eq!(
+            mixed,
+            vec![
+                key(0x02),
+                key(0x05),
+                key(0x10),
+                key(0x12),
+                key(0x18),
+                key(0x25),
+                key(0x30),
+                key(0x40),
+            ]
+        );
+
+        // Receiver (0x20) + 9 peers carry `web` -> receiver merged in order, 0x40 and 0x50 dropped.
+        let capped: Vec<NodeId> = entries[1].targets.iter().map(NameTarget::node).collect();
+        assert_eq!(capped.len(), MAX_NAME_TARGETS);
+        assert_eq!(
+            capped,
+            vec![
+                key(0x02),
+                key(0x05),
+                key(0x10),
+                key(0x12),
+                key(0x18),
+                key(0x20),
+                key(0x25),
+                key(0x30),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_names_omits_unreachable_peers_and_empty_names() {
+        let reachable_tag = Tag::parse("db").unwrap();
+        let unreachable_tag = Tag::parse("secret").unwrap();
+        let receiver_tags = vec![Tag::parse("client").unwrap()];
+        let peer_tags = [(key(0x10), [reachable_tag.clone()])];
+        let defs = vec![
+            NameDef {
+                name: "db.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag { tag: reachable_tag },
+                    NameSource::Node { key: key(0x99) },
+                ],
+            },
+            NameDef {
+                name: "secret.example.com".to_owned(),
+                targets: vec![
+                    NameSource::Tag {
+                        tag: unreachable_tag,
+                    },
+                    NameSource::Node { key: key(0x99) },
+                ],
+            },
+            NameDef {
+                name: "self.example.com".to_owned(),
+                targets: vec![NameSource::Node { key: key(0x01) }],
+            },
+        ];
+
+        let entries = visible_names(
+            &defs,
+            key(0x01),
+            &receiver_tags,
+            peer_tags.iter().map(|(id, tags)| (*id, tags.as_slice())),
+        );
+        let resolved: Vec<(&str, Vec<NodeId>)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.targets.iter().map(NameTarget::node).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                ("db.example.com", vec![key(0x10)]),
+                ("self.example.com", vec![key(0x01)]),
+            ]
+        );
+    }
 }

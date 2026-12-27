@@ -619,7 +619,7 @@ pub enum Command {
         /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
-        /// Print and save a redacted diagnostic report (default: latchet-doctor-report.json).
+        /// Save a redacted diagnostic report to a file (or - for stdout) while displaying the normal summary (default: latchet-doctor-report.json).
         #[arg(
             long = "report",
             value_name = "PATH",
@@ -808,6 +808,27 @@ pub enum CrossOrgCommand {
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
+    /// Build a canonical cross-organization authorization body from a JSON draft.
+    Draft {
+        /// JSON draft file to encode, or `-` to read from standard input.
+        #[arg(long, value_name = "FILE")]
+        draft: PathBuf,
+        /// File to write the canonical `.coa` body bytes to.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Decode a `.coa` body, signed `.coa` authorization, or `.corev` revocation list.
+    Inspect {
+        /// Path to the `.coa` or `.corev` file to inspect.
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Customer public key (64 hex characters in a file) to verify the customer signature.
+        #[arg(long, value_name = "FILE")]
+        customer_key: Option<PathBuf>,
+        /// Vendor public key (64 hex characters in a file) to verify the vendor signature.
+        #[arg(long, value_name = "FILE")]
+        vendor_key: Option<PathBuf>,
+    },
     /// Sign or co-sign a cross-organization authorization.
     ///
     /// The input is the bare body for the first signature, or the object the
@@ -832,6 +853,33 @@ pub enum CrossOrgCommand {
         /// signs, so an edited body cannot be co-signed by mistake.
         #[arg(long, value_name = "FILE")]
         peer_key: Option<PathBuf>,
+    },
+    /// Build and sign a `.corev` cross-organization revocation list.
+    Revoke {
+        /// The publisher's authorization key file, written by keygen.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// Which side is publishing the revocation (`customer` or `vendor`).
+        #[arg(long, value_name = "ROLE")]
+        role: String,
+        /// File to write the signed `.corev` revocation list to.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Cumulative JSON revocation draft file, or `-` to read from standard input.
+        #[arg(long, value_name = "FILE")]
+        draft: Option<PathBuf>,
+        /// Monotonic revocation list version (higher than any version already accepted by the connector) for direct CLI revocations.
+        #[arg(long, value_name = "VERSION")]
+        list_version: Option<u64>,
+        /// Publisher network ID for direct CLI revocations.
+        #[arg(long, value_name = "NETWORK_ID")]
+        network_id: Option<String>,
+        /// Authorization ID (32 hex chars) to revoke (kind 1); repeatable.
+        #[arg(long = "authorization-id", value_name = "HEX")]
+        authorization_ids: Vec<String>,
+        /// Vendor node public key (64 hex chars) to revoke (kind 2, vendor only); repeatable.
+        #[arg(long = "vendor-subject", value_name = "HEX")]
+        vendor_subjects: Vec<String>,
     },
 }
 
@@ -1171,20 +1219,23 @@ pub fn main() -> ExitCode {
 
 /// Read-only inspection commands eligible to re-run through `sudo`.
 fn can_retry_with_sudo(cli: &Cli) -> bool {
-    !cli.json
-        && cli.join.is_none()
-        && matches!(
-            &cli.command,
-            Command::Status { .. }
-                | Command::Peers
-                | Command::Services
-                | Command::Routes
-                | Command::Events { .. }
-                | Command::Admin {
-                    command: AdminCommand::Stats,
-                }
-                | Command::Doctor { report: None, .. }
-        )
+    if cli.json || cli.join.is_some() {
+        return false;
+    }
+    match &cli.command {
+        Command::Status { .. }
+        | Command::Peers
+        | Command::Services
+        | Command::Routes
+        | Command::Events { .. }
+        | Command::Admin {
+            command: AdminCommand::Stats,
+        } => true,
+        Command::Doctor { report, .. } => {
+            report.is_none() || report.as_deref() == Some(Path::new("-"))
+        }
+        _ => false,
+    }
 }
 
 /// Returns the argument list for re-running through `sudo` against the system
@@ -2493,6 +2544,244 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            CrossOrgCommand::Draft { draft, out } => {
+                let report = crate::cross_org::draft(&draft, &out)?;
+                let id = crate::cross_org::hex_encode(&report.authorization_id);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "authorization_id": id,
+                            "version": report.version,
+                            "bytes": report.bytes,
+                            "subjects": report.subjects,
+                            "services": report.services,
+                            "not_before": report.not_before,
+                            "not_after": report.not_after,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!(
+                        "wrote {} canonical body bytes -> {}",
+                        report.bytes,
+                        out.display()
+                    );
+                    println!("authorization id: {}", id);
+                    println!("version: {}", report.version);
+                    println!(
+                        "validity: {} -> {}",
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_before),
+                        latchet_proto::policy::UtcTimestamp::from_unix(report.not_after)
+                    );
+                    println!(
+                        "subjects: {}, services: {}",
+                        report.subjects, report.services
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CrossOrgCommand::Inspect {
+                input,
+                customer_key,
+                vendor_key,
+            } => {
+                let report = crate::cross_org::inspect(
+                    &input,
+                    customer_key.as_deref(),
+                    vendor_key.as_deref(),
+                )?;
+                match &report.object {
+                    crate::cross_org::InspectedObject::Authorization(info) => {
+                        let auth = &info.authorization;
+                        let id = crate::cross_org::hex_encode(&auth.id);
+                        let connector_key =
+                            crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+                        let not_before_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before)
+                                .to_string();
+                        let not_after_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after)
+                                .to_string();
+                        let subjects: Vec<String> = auth
+                            .subjects
+                            .iter()
+                            .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+                            .collect();
+                        let services: Vec<Value> = auth
+                            .services
+                            .iter()
+                            .map(|svc| match &svc.target {
+                                latchet_proto::cross_org::ServiceTarget::Address(ip) => json!({
+                                    "kind": 1,
+                                    "address": ip.to_string(),
+                                    "port": svc.port,
+                                }),
+                                latchet_proto::cross_org::ServiceTarget::HostName(host) => json!({
+                                    "kind": 2,
+                                    "host": host,
+                                    "port": svc.port,
+                                }),
+                            })
+                            .collect();
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": report.verified_ok,
+                                    "object_type": "authorization",
+                                    "state": info.state.as_str(),
+                                    "authorization_id": id,
+                                    "version": auth.version,
+                                    "customer_network_id": auth.customer_network_id.to_text(),
+                                    "vendor_network_id": auth.vendor_network_id.to_text(),
+                                    "connector_vendor_key": connector_key,
+                                    "not_before": auth.not_before,
+                                    "not_before_utc": not_before_utc,
+                                    "not_after": auth.not_after,
+                                    "not_after_utc": not_after_utc,
+                                    "subjects": subjects,
+                                    "services": services,
+                                    "max_streams": auth.max_streams,
+                                    "max_new_streams_per_sec": auth.max_new_streams_per_sec,
+                                    "signatures": {
+                                        "customer": {
+                                            "present": info.customer_present,
+                                            "status": info.customer_status.as_str(),
+                                        },
+                                        "vendor": {
+                                            "present": info.vendor_present,
+                                            "status": info.vendor_status.as_str(),
+                                        },
+                                    },
+                                }))
+                                .unwrap_or_else(|_| "{}".to_owned())
+                            );
+                        } else {
+                            println!("object: authorization ({})", info.state.as_str());
+                            println!("authorization id: {}", id);
+                            println!("version: {}", auth.version);
+                            println!("customer network: {}", auth.customer_network_id.to_text());
+                            println!("vendor network: {}", auth.vendor_network_id.to_text());
+                            println!("connector vendor key: {}", connector_key);
+                            println!("not before: {} ({})", not_before_utc, auth.not_before);
+                            println!("not after: {} ({})", not_after_utc, auth.not_after);
+                            println!(
+                                "limits: max_streams={}, max_new_streams_per_sec={}",
+                                auth.max_streams, auth.max_new_streams_per_sec
+                            );
+                            println!("subjects ({}):", subjects.len());
+                            for subject in &subjects {
+                                println!("  - {}", subject);
+                            }
+                            println!("services ({}):", auth.services.len());
+                            for svc in &auth.services {
+                                match &svc.target {
+                                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                                        println!("  - tcp {}:{} (address)", ip, svc.port);
+                                    }
+                                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                                        println!("  - tcp {}:{} (host)", host, svc.port);
+                                    }
+                                }
+                            }
+                            println!("customer signature: {}", info.customer_status.as_str());
+                            println!("vendor signature: {}", info.vendor_status.as_str());
+                        }
+                    }
+                    crate::cross_org::InspectedObject::Revocation(info) => {
+                        let rev = &info.revocation;
+                        let issued_at_utc =
+                            latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at)
+                                .to_string();
+                        let entries: Vec<Value> = rev
+                            .entries
+                            .iter()
+                            .map(|entry| match entry {
+                                latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
+                                    json!({
+                                        "kind": 1,
+                                        "authorization_id": crate::cross_org::hex_encode(id),
+                                    })
+                                }
+                                latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
+                                    json!({
+                                        "kind": 2,
+                                        "subject": crate::cross_org::hex_encode(node.as_bytes()),
+                                    })
+                                }
+                            })
+                            .collect();
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": report.verified_ok,
+                                    "object_type": "revocation",
+                                    "list_version": rev.list_version,
+                                    "network_id": rev.network_id.to_text(),
+                                    "issued_at": rev.issued_at,
+                                    "issued_at_utc": issued_at_utc,
+                                    "entries": entries,
+                                    "signature": {
+                                        "present": info.signature_present,
+                                        "verified_by": info.verified_by.map(|r| r.as_str()),
+                                        "customer": info.customer_check.as_str(),
+                                        "vendor": info.vendor_check.as_str(),
+                                    },
+                                }))
+                                .unwrap_or_else(|_| "{}".to_owned())
+                            );
+                        } else {
+                            println!("object: revocation");
+                            println!("list version: {}", rev.list_version);
+                            println!("network id: {}", rev.network_id.to_text());
+                            println!("issued at: {} ({})", issued_at_utc, rev.issued_at);
+                            println!("entries ({}):", rev.entries.len());
+                            for entry in &rev.entries {
+                                match entry {
+                                    latchet_proto::cross_org::RevocationEntry::Authorization(
+                                        id,
+                                    ) => {
+                                        println!(
+                                            "  - kind 1 authorization {}",
+                                            crate::cross_org::hex_encode(id)
+                                        );
+                                    }
+                                    latchet_proto::cross_org::RevocationEntry::VendorSubject(
+                                        node,
+                                    ) => {
+                                        println!(
+                                            "  - kind 2 vendor_subject {}",
+                                            crate::cross_org::hex_encode(node.as_bytes())
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(role) = info.verified_by {
+                                println!("signature: valid (verified by {})", role.as_str());
+                            } else if !info.signature_present {
+                                println!("signature: empty");
+                            } else if customer_key.is_some() || vendor_key.is_some() {
+                                println!(
+                                    "signature: invalid (customer={}, vendor={})",
+                                    info.customer_check.as_str(),
+                                    info.vendor_check.as_str()
+                                );
+                            } else {
+                                println!("signature: present (unverified)");
+                            }
+                        }
+                    }
+                }
+                if report.verified_ok {
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::FAILURE)
+                }
+            }
             CrossOrgCommand::Sign {
                 key,
                 input,
@@ -2502,11 +2791,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             } => {
                 let role = parse_role(&role)?;
                 let report = crate::cross_org::sign(&key, &input, &out, role, peer_key.as_deref())?;
-                let id = report
-                    .authorization_id
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
+                let id = crate::cross_org::hex_encode(&report.authorization_id);
                 if json {
                     println!(
                         "{}",
@@ -2536,6 +2821,55 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            CrossOrgCommand::Revoke {
+                key,
+                role,
+                out,
+                draft,
+                list_version,
+                network_id,
+                authorization_ids,
+                vendor_subjects,
+            } => {
+                let role = parse_role(&role)?;
+                let report = crate::cross_org::revoke(crate::cross_org::RevokeRequest {
+                    key: &key,
+                    role,
+                    out: &out,
+                    draft: draft.as_deref(),
+                    list_version,
+                    network_id: network_id.as_deref(),
+                    authorization_ids: &authorization_ids,
+                    vendor_subjects: &vendor_subjects,
+                })?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "list_version": report.list_version,
+                            "network_id": report.network_id.to_text(),
+                            "role": report.role.as_str(),
+                            "entries": report.entries,
+                            "issued_at": report.issued_at,
+                            "bytes": report.bytes,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!(
+                        "wrote {} signed revocation bytes ({}) -> {}",
+                        report.bytes,
+                        report.role.as_str(),
+                        out.display()
+                    );
+                    println!("list version: {}", report.list_version);
+                    println!("network id: {}", report.network_id.to_text());
+                    println!("entries: {}", report.entries);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
         },
     }
 }
@@ -2547,7 +2881,7 @@ fn parse_role(text: &str) -> Result<latchet_proto::cross_org::Role, ErrorObject>
             ErrorCode::InvalidArgument,
             format!("--role must be customer or vendor, not {text}."),
         )
-        .with_hint("The customer signs first; the vendor co-signs the same bytes.")
+        .with_hint("Pass --role customer or --role vendor.")
     })
 }
 
@@ -2850,7 +3184,7 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let outcome = run_with_slow_notice(
+    let outcome = match run_with_slow_notice(
         !json && std::io::stderr().is_terminal(),
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
@@ -2860,9 +3194,43 @@ async fn doctor(
             Ok::<_, ErrorObject>(outcome)
         },
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Err(doctor_permission_hint(
+                error,
+                state_dir,
+                sys::state_dir::system_state_dir().as_deref(),
+                report_path,
+            ));
+        }
+    };
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
+}
+
+/// Replaces the generic system-daemon permission hint with a stdout-redirected
+/// `sudo` command when `doctor --report <path>` needs root, so the caller's own
+/// shell creates the report file with the caller's ownership.
+fn doctor_permission_hint(
+    error: ErrorObject,
+    state_dir: &Path,
+    system_dir: Option<&Path>,
+    report_path: Option<&Path>,
+) -> ErrorObject {
+    let Some(path) = report_path else {
+        return error;
+    };
+    if error.code != ErrorCode::PermissionDenied || path == Path::new("-") {
+        return error;
+    }
+    let is_system_dir =
+        system_dir.is_some_and(|dir| dir == state_dir || sys::uninstall::same_file(state_dir, dir));
+    if !is_system_dir {
+        return error;
+    }
+    error.with_hint(sys::state_dir::system_doctor_report_permission_hint(path))
 }
 
 /// Adds the checks about the local proxy and other programs' proxies.
@@ -3246,8 +3614,18 @@ fn emit_doctor_output(
     report_path: Option<&Path>,
     outcome: &DoctorOutcome,
 ) -> Result<(), ErrorObject> {
+    let mut stdout = std::io::stdout().lock();
+    emit_doctor_output_to(json, report_path, outcome, &mut stdout)
+}
+
+fn emit_doctor_output_to(
+    json: bool,
+    report_path: Option<&Path>,
+    outcome: &DoctorOutcome,
+    out: &mut impl std::io::Write,
+) -> Result<(), ErrorObject> {
     let Some(path) = report_path else {
-        print_report(json, &outcome.report);
+        write_report(json, &outcome.report, out);
         return Ok(());
     };
     let diagnostic =
@@ -3258,15 +3636,15 @@ fn emit_doctor_output(
             format!("The diagnostic report could not be formatted: {error}."),
         )
     })?;
+    if path == Path::new("-") {
+        let _ = write!(out, "{rendered}");
+        return Ok(());
+    }
     if !json {
-        if let Some(notice) = &outcome.report.notice {
-            println!("Note: {notice}");
-        }
-        // Show the exact redacted content before saving so the user can inspect
-        // everything that would be shared.
-        println!("--- Diagnostic report (nothing is sent automatically) ---");
-        print!("{rendered}");
-        println!("--- End of diagnostic report ---");
+        // Print the human summary before touching the filesystem so a failed
+        // report write does not hide the diagnostic checks.
+        write_report(false, &outcome.report, out);
+        let _ = out.flush();
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -3292,18 +3670,17 @@ fn emit_doctor_output(
     })?;
     if json {
         let written: DiagnosticReport = serde_json::from_str(&rendered).unwrap_or(diagnostic);
-        print_json(&json!({
-            "ok": outcome.report.ok,
-            "report_path": path.display().to_string(),
-            "bytes": rendered.len(),
-            "report": written,
-        }));
-    } else {
-        println!(
-            "Saved diagnostic report to {} ({} bytes).",
-            path.display(),
-            rendered.len()
+        write_json(
+            out,
+            &json!({
+                "ok": outcome.report.ok,
+                "report_path": path.display().to_string(),
+                "bytes": rendered.len(),
+                "report": written,
+            }),
         );
+    } else {
+        let _ = writeln!(out, "report   saved to {}", path.display());
     }
     Ok(())
 }
@@ -4141,6 +4518,13 @@ fn print_forward_line(forward: &ForwardView) {
 }
 
 fn status_lines(status: &StatusView) -> Vec<String> {
+    status_lines_with_upgrade_command(status, crate::update::upgrade_command())
+}
+
+fn status_lines_with_upgrade_command(
+    status: &StatusView,
+    upgrade_cmd: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
@@ -4169,10 +4553,8 @@ fn status_lines(status: &StatusView) -> Vec<String> {
         lines.push(format!("notice   {notice}"));
     }
     if let Some(version) = &status.update_available {
-        match crate::update::installed_scope() {
-            Some(_) => lines.push(format!(
-                "update   {version} is available, run: latchet update"
-            )),
+        match upgrade_cmd {
+            Some(cmd) => lines.push(format!("update   {version} is available, run: {cmd}")),
             None => lines.push(format!("update   {version} is available")),
         }
     }
@@ -5118,12 +5500,12 @@ fn short_key(key: &str) -> String {
     key.chars().take(10).collect()
 }
 
-fn print_report(json: bool, report: &doctor::Report) {
+fn write_report(json: bool, report: &doctor::Report, out: &mut impl std::io::Write) {
     if json {
-        print_json(report);
+        write_json(out, report);
         return;
     }
-    print!("{}", format_report(report));
+    let _ = write!(out, "{}", format_report(report));
 }
 
 fn format_report(report: &doctor::Report) -> String {
@@ -5197,8 +5579,15 @@ fn format_report(report: &doctor::Report) -> String {
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
+    let mut stdout = std::io::stdout().lock();
+    write_json(&mut stdout, value);
+}
+
+fn write_json<T: serde::Serialize>(out: &mut impl std::io::Write, value: &T) {
     match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{text}"),
+        Ok(text) => {
+            let _ = writeln!(out, "{text}");
+        }
         Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
     }
 }
@@ -5436,6 +5825,40 @@ mod tests {
             lines.iter().any(|line| line == "relay    ineligible"),
             "expected aligned relay line in {lines:?}"
         );
+    }
+
+    #[test]
+    fn status_update_line_shows_upgrade_command_when_available() {
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        view.update_available = Some(String::from("0.2.8"));
+
+        for (cmd, expected) in [
+            (
+                Some("latchet update"),
+                "update   0.2.8 is available, run: latchet update",
+            ),
+            (
+                Some("brew upgrade latchet-dev/tap/latchet"),
+                "update   0.2.8 is available, run: brew upgrade latchet-dev/tap/latchet",
+            ),
+            (
+                Some("winget upgrade Latchet.Latchet"),
+                "update   0.2.8 is available, run: winget upgrade Latchet.Latchet",
+            ),
+            (None, "update   0.2.8 is available"),
+        ] {
+            let lines = status_lines_with_upgrade_command(&view, cmd);
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "expected {expected:?} in {lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -5982,6 +6405,16 @@ mod tests {
             Command::Doctor { connect, report } => {
                 assert_eq!(connect, vec![String::from("api:8000")]);
                 assert_eq!(report.as_deref(), Some(Path::new("/tmp/diag.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stdout_cli =
+            Cli::try_parse_from(["latchet", "doctor", "--report", "-"]).expect("stdout report");
+        match stdout_cli.command {
+            Command::Doctor { connect, report } => {
+                assert!(connect.is_empty());
+                assert_eq!(report.as_deref(), Some(Path::new("-")));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -6988,8 +7421,11 @@ mod tests {
             ("events --follow", pd, tty, true, sys, true),
             ("admin stats", pd, tty, true, sys, true),
             ("doctor", pd, tty, true, sys, true),
+            ("doctor --report -", pd, tty, true, sys, true),
             (explicit, pd, tty, true, sys, true),
             ("doctor --report", pd, tty, true, sys, false),
+            ("doctor --report /tmp/out.json", pd, tty, true, sys, false),
+            ("--json doctor --report", pd, tty, true, sys, false),
             ("--join KEY doctor", pd, tty, true, sys, false),
             ("--json status", pd, tty, true, sys, false),
             ("down", pd, tty, true, sys, false),
@@ -7025,5 +7461,297 @@ mod tests {
             want.extend(raw);
             assert_eq!(got, retry.then_some(want), "case `{cmd}`");
         }
+    }
+
+    #[test]
+    fn cross_org_draft_inspect_and_revoke_parse_flags() {
+        let draft_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "draft",
+            "--draft",
+            "-",
+            "--out",
+            "body.coa",
+        ])
+        .expect("draft stdin");
+        match draft_cli.command {
+            Command::CrossOrg {
+                command: CrossOrgCommand::Draft { draft, out },
+            } => {
+                assert_eq!(draft, PathBuf::from("-"));
+                assert_eq!(out, PathBuf::from("body.coa"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let inspect_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "inspect",
+            "--input",
+            "auth.coa",
+            "--customer-key",
+            "cak.pub",
+            "--vendor-key",
+            "vak.pub",
+        ])
+        .expect("inspect");
+        match inspect_cli.command {
+            Command::CrossOrg {
+                command:
+                    CrossOrgCommand::Inspect {
+                        input,
+                        customer_key,
+                        vendor_key,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("auth.coa"));
+                assert_eq!(customer_key, Some(PathBuf::from("cak.pub")));
+                assert_eq!(vendor_key, Some(PathBuf::from("vak.pub")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let revoke_cli = Cli::try_parse_from([
+            "latchet",
+            "cross-org",
+            "revoke",
+            "--key",
+            "vak.pem",
+            "--role",
+            "vendor",
+            "--out",
+            "rev.corev",
+            "--list-version",
+            "3",
+            "--network-id",
+            "net1",
+            "--authorization-id",
+            "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "--vendor-subject",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        ])
+        .expect("revoke flags");
+        match revoke_cli.command {
+            Command::CrossOrg {
+                command:
+                    CrossOrgCommand::Revoke {
+                        key,
+                        role,
+                        out,
+                        draft,
+                        list_version,
+                        network_id,
+                        authorization_ids,
+                        vendor_subjects,
+                    },
+            } => {
+                assert_eq!(key, PathBuf::from("vak.pem"));
+                assert_eq!(role, "vendor");
+                assert_eq!(out, PathBuf::from("rev.corev"));
+                assert!(draft.is_none());
+                assert_eq!(list_version, Some(3));
+                assert_eq!(network_id.as_deref(), Some("net1"));
+                assert_eq!(authorization_ids.len(), 1);
+                assert_eq!(vendor_subjects.len(), 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    fn sample_doctor_outcome() -> DoctorOutcome {
+        let report = doctor::Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            access: None,
+            relays: vec![doctor::RelayProbeResult {
+                id: String::from("relay-eu"),
+                reachable: true,
+                rtt_ms: Some(24),
+            }],
+            checks: vec![
+                doctor::Check::ok("daemon", String::from("daemon is running")),
+                doctor::Check::warn(
+                    "udp",
+                    String::from("direct UDP blocked"),
+                    String::from("open UDP 41641 or rely on TCP relay"),
+                ),
+            ],
+        };
+        DoctorOutcome {
+            report,
+            snapshot: failure_snapshot(
+                Path::new("/tmp"),
+                &ErrorObject::new(ErrorCode::Internal, "test"),
+            ),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn emit_doctor_output_human_report_prints_summary_and_saved_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-doctor-human-report-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let report_file = dir.join("out.json");
+        let outcome = sample_doctor_outcome();
+
+        let mut out = Vec::new();
+        emit_doctor_output_to(false, Some(&report_file), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+
+        assert!(
+            stdout.contains("daemon     ok   daemon is running"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("udp        warn direct UDP blocked"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("fix: open UDP 41641 or rely on TCP relay"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("Relays:"), "{stdout}");
+        assert!(stdout.contains("relay-eu reachable    24 ms"), "{stdout}");
+        assert!(
+            stdout.contains("Summary: 1 ok, 1 warn, 0 fail."),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("report   saved to {}", report_file.display())),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("\"format\":"),
+            "human --report must not dump raw JSON to stdout: {stdout}"
+        );
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&report_file).expect("read saved report"),
+        )
+        .expect("valid json");
+        assert_eq!(saved["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn emit_doctor_output_dash_writes_raw_json_to_stdout_without_file() {
+        let outcome = sample_doctor_outcome();
+        let mut out = Vec::new();
+        emit_doctor_output_to(false, Some(Path::new("-")), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&stdout).expect("raw diagnostic JSON on stdout");
+        assert_eq!(parsed["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+        assert_eq!(parsed["mode"], "daemon");
+        assert!(
+            !Path::new("-").exists(),
+            "--report - must not create a file named `-`"
+        );
+    }
+
+    #[test]
+    fn emit_doctor_output_json_report_writes_file_and_envelope() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-doctor-json-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let report_file = dir.join("out.json");
+        let outcome = sample_doctor_outcome();
+
+        let mut out = Vec::new();
+        emit_doctor_output_to(true, Some(&report_file), &outcome, &mut out).expect("emit");
+        let stdout = String::from_utf8(out).expect("utf8");
+        let envelope: serde_json::Value =
+            serde_json::from_str(&stdout).expect("json envelope on stdout");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["report_path"], report_file.display().to_string());
+        assert!(envelope["bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            envelope["report"]["format"],
+            doctor::DIAGNOSTIC_REPORT_FORMAT
+        );
+
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&report_file).expect("read saved report"),
+        )
+        .expect("valid json file");
+        assert_eq!(saved["format"], doctor::DIAGNOSTIC_REPORT_FORMAT);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn emit_doctor_output_human_report_prints_summary_before_write_error() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-doctor-write-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let outcome = sample_doctor_outcome();
+
+        // Passing an existing directory as the report file path forces write_private to fail.
+        let mut out = Vec::new();
+        let err = emit_doctor_output_to(false, Some(&dir), &outcome, &mut out)
+            .expect_err("writing to directory must fail");
+        assert_eq!(err.code, ErrorCode::IoError);
+
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(
+            stdout.contains("Summary: 1 ok, 1 warn, 0 fail."),
+            "human summary must still be printed when file write fails: {stdout}"
+        );
+        assert!(
+            !stdout.contains("report   saved to"),
+            "failed write must not print saved path: {stdout}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn doctor_permission_hint_rewrites_system_file_report_hint() {
+        let sys = Path::new("/var/lib/latchet");
+        let other = Path::new("/tmp/latchet");
+        let base = ErrorObject::new(ErrorCode::PermissionDenied, "denied").with_hint("orig");
+
+        let rewritten = doctor_permission_hint(
+            base.clone(),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(
+            rewritten.hint,
+            sys::state_dir::system_doctor_report_permission_hint(Path::new(
+                "latchet-doctor-report.json"
+            ))
+        );
+
+        let dash = doctor_permission_hint(base.clone(), sys, Some(sys), Some(Path::new("-")));
+        assert_eq!(dash.hint, "orig");
+
+        let no_report = doctor_permission_hint(base.clone(), sys, Some(sys), None);
+        assert_eq!(no_report.hint, "orig");
+
+        let non_sys = doctor_permission_hint(
+            base.clone(),
+            other,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(non_sys.hint, "orig");
+
+        let other_err = doctor_permission_hint(
+            ErrorObject::new(ErrorCode::NotRunning, "stopped").with_hint("orig"),
+            sys,
+            Some(sys),
+            Some(Path::new("latchet-doctor-report.json")),
+        );
+        assert_eq!(other_err.hint, "orig");
     }
 }

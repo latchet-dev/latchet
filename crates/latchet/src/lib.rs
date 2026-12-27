@@ -98,7 +98,7 @@ pub use io::{
     UdpListener, UdpSocket,
 };
 pub use types::{
-    ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
+    ChildKey, ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
     IngressConnection, IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo,
     PathKind, PeerInfo, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
 };
@@ -642,21 +642,54 @@ impl Node {
     /// # use latchet::Node;
     /// # async fn example(node: &Node) -> Result<(), latchet::Error> {
     /// // The orchestrator's key allows the agent and sandbox tags for ten minutes.
-    /// let token = node
-    ///     .mint_join_token(&["agent"], Duration::from_secs(600), 1)
+    /// let key = node
+    ///     .mint_child_key(&["agent"], Duration::from_secs(600), 1)
     ///     .await?;
-    /// println!("hand this to the child: {token}");
+    /// if let Some(key_id) = key.key_id.as_deref() {
+    ///     // If the child fails to boot, revoke the unused key to reclaim the slot.
+    ///     node.revoke_child_key(key_id).await?;
+    /// }
     /// # Ok(())
     /// # }
     /// ```
+    pub async fn mint_child_key(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<ChildKey, Error> {
+        self.inner
+            .mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(ChildKey::from_core)
+            .map_err(Error::from_core)
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// only the token string.
+    ///
+    /// Prefer [`Node::mint_child_key`] when you need `key_id` for revocation or
+    /// `expires_at` for lifecycle tracking.
     pub async fn mint_join_token(
         &self,
         tags: &[&str],
         ttl: Duration,
         max_uses: u32,
     ) -> Result<String, Error> {
+        self.mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(|key| key.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and immediately frees
+    /// its unused delegation slot under `max_children`. Child nodes that
+    /// already joined remain connected. Repeating the call for an already
+    /// revoked key succeeds idempotently.
+    pub async fn revoke_child_key(&self, key_id: &str) -> Result<(), Error> {
         self.inner
-            .mint_join_token(tags, ttl, max_uses)
+            .revoke_child_key(key_id)
             .await
             .map_err(Error::from_core)
     }

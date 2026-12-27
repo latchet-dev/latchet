@@ -37,6 +37,10 @@ ExecStart=/usr/local/bin/latchet-relay run \
     --listen 0.0.0.0:7302 \
     --advertise ${LATCHET_RELAY_ADVERTISE}
 
+# glibc keeps freed memory in up to eight arenas per core. Two are enough for
+# a relay and keep its resident memory low on hosts with many cores.
+Environment=MALLOC_ARENA_MAX=2
+
 # Server signing keys and any overrides:
 #   LATCHET_RELAY_SERVER_KEY=64hex...
 #   LATCHET_RELAY_ADVERTISE=relay.example.net:7302

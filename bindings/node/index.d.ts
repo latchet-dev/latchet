@@ -84,6 +84,16 @@ export interface NodeStatus {
   readonly peers: readonly PeerStatus[]
 }
 
+/** A delegated child join key minted by a parent node. */
+export interface ChildKey {
+  /** The complete join key for the child node. */
+  readonly token: string
+  /** Parent-scoped identifier for this child key (for example "k42"), or null if omitted by an older server. */
+  readonly keyId: string | null
+  /** UNIX timestamp in seconds when the child node expires, or null when it does not expire. */
+  readonly expiresAt: number | null
+}
+
 /** UDP drop counters since the node started. */
 export interface NodeStats {
   readonly udpReassemblyTimeout: number
@@ -459,19 +469,38 @@ export declare class Node {
    */
   proxy(): Promise<string>
   /**
+   * Mints a narrower, shorter lived join key for a child node and returns its
+   * token, optional keyId, and optional expiresAt.
+   *
+   * Store keyId (for example "k42") to revoke an unused child key with
+   * revokeChildKey() if the child fails to boot or is cancelled. The token is
+   * a credential: keep it out of logs and commits.
+   */
+  mintChildKey(
+    tags: string[],
+    ttlSeconds: number,
+    maxUses?: number,
+  ): Promise<ChildKey>
+  /**
    * Mints a narrower, shorter lived join key for a child node.
    *
-   * Only a node whose join key carries a delegation scope can mint, and only
-   * inside that scope: the tags must be a non-empty subset of the allowed tags,
-   * ttlSeconds must not exceed the allowed lifetime and the node must stay
-   * below its child limit. The child token is ephemeral and cannot be delegated
-   * further. The token is a credential: keep it out of logs and commits.
+   * Prefer mintChildKey() when you need keyId for revocation or expiresAt for
+   * lifecycle tracking.
    */
   mintJoinToken(
     tags: string[],
     ttlSeconds: number,
     maxUses?: number,
   ): Promise<string>
+  /**
+   * Revokes an unused child join key previously minted by this node.
+   *
+   * Revoking a key blocks further joins with that key and frees its unused
+   * delegation slot immediately. Child nodes that already joined remain
+   * connected. Calling revokeChildKey() more than once for the same keyId
+   * succeeds idempotently.
+   */
+  revokeChildKey(keyId: string): Promise<void>
   /**
    * Maps the local source address of an exposed connection back to its peer.
    *

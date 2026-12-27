@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -589,40 +590,95 @@ func (n *Node) ProxyURLs() (httpURL, socks5URL string, err error) {
 	return httpURL, socks5URL, nil
 }
 
-// MintJoinToken asks the network for a shorter lived, narrower join key.
+// ChildKey is a delegated join key minted by a parent node.
 //
-// Only a node whose join key carries a delegation scope can mint, and only
-// inside that scope: the tags must be a non-empty subset of the allowed tags,
-// the lifetime must not exceed the allowed maximum and the node must stay below
-// its child limit. The child token is ephemeral and cannot be delegated further.
-// The token is a credential: keep it out of logs and source code, and pass it to
-// the child through an environment variable or a secret store.
-func (n *Node) MintJoinToken(tags []string, ttl time.Duration, maxUses int) (string, error) {
+// Token is a credential: keep it out of logs and source code, and pass it to
+// the child through an environment variable or a secret store. String and
+// GoString redact Token so formatting a ChildKey does not leak it.
+type ChildKey struct {
+	Token     string `json:"token"`
+	KeyID     string `json:"key_id,omitempty"`
+	ExpiresAt *int64 `json:"expires_at,omitempty"`
+}
+
+// String formats the key metadata while redacting the secret token.
+func (k ChildKey) String() string {
+	expires := "nil"
+	if k.ExpiresAt != nil {
+		expires = strconv.FormatInt(*k.ExpiresAt, 10)
+	}
+	return fmt.Sprintf("ChildKey{Token:<redacted>, KeyID:%q, ExpiresAt:%s}", k.KeyID, expires)
+}
+
+// GoString formats the key metadata while redacting the secret token.
+func (k ChildKey) GoString() string {
+	return k.String()
+}
+
+// MintChildKey asks the network for a shorter lived, narrower join key and
+// returns its token, optional KeyID, and optional ExpiresAt.
+//
+// Store KeyID (for example "k42") to revoke an unused child key with
+// RevokeChildKey if the child fails to boot or is cancelled. Token is a
+// credential: keep it out of logs and source code, and pass it to the child
+// through an environment variable or a secret store.
+func (n *Node) MintChildKey(tags []string, ttl time.Duration, maxUses int) (ChildKey, error) {
 	if err := n.checkOpen(); err != nil {
-		return "", err
+		return ChildKey{}, err
 	}
 	if len(tags) == 0 {
-		return "", invalidArgument("At least one tag is required.", "Pass the tags the child node should get.")
+		return ChildKey{}, invalidArgument("At least one tag is required.", "Pass the tags the child node should get.")
 	}
 	if ttl <= 0 {
-		return "", invalidArgument("The lifetime must be positive.", "Pass the lifetime of the child node, for example 10*time.Minute.")
+		return ChildKey{}, invalidArgument("The lifetime must be positive.", "Pass the lifetime of the child node, for example 10*time.Minute.")
 	}
 	if maxUses < 1 {
-		return "", invalidArgument("maxUses must be at least 1.", "Pass 1 unless the token should be shared.")
+		return ChildKey{}, invalidArgument("maxUses must be at least 1.", "Pass 1 unless the token should be shared.")
 	}
 	encoded, err := json.Marshal(tags)
 	if err != nil {
-		return "", invalidArgument("The tags could not be encoded.", "Pass plain tag strings.")
+		return ChildKey{}, invalidArgument("The tags could not be encoded.", "Pass plain tag strings.")
 	}
 	seconds := uint32(ttl / time.Second)
 	if seconds == 0 {
 		seconds = 1
 	}
-	token, failure := ffiMint(n.handle, string(encoded), seconds, uint32(maxUses), int32(defaultTimeout.Milliseconds()))
+	raw, failure := ffiMintChildKey(n.handle, string(encoded), seconds, uint32(maxUses), int32(defaultTimeout.Milliseconds()))
 	if failure != nil {
-		return "", failure
+		return ChildKey{}, failure
 	}
-	return token, nil
+	var key ChildKey
+	if err := json.Unmarshal([]byte(raw), &key); err != nil {
+		return ChildKey{}, &Error{Code: "internal", Message: "The minted child key was not readable.", Hint: "Retry; report the version if it persists."}
+	}
+	return key, nil
+}
+
+// MintJoinToken asks the network for a shorter lived, narrower join key.
+//
+// Prefer MintChildKey when you need KeyID for revocation or ExpiresAt for
+// lifecycle tracking.
+func (n *Node) MintJoinToken(tags []string, ttl time.Duration, maxUses int) (string, error) {
+	key, err := n.MintChildKey(tags, ttl, maxUses)
+	if err != nil {
+		return "", err
+	}
+	return key.Token, nil
+}
+
+// RevokeChildKey revokes an unused child join key previously minted by this node.
+//
+// Revoking a key blocks further joins with that key and immediately frees its
+// unused delegation slot. Child nodes that already joined remain connected.
+// Calling RevokeChildKey more than once for the same keyID succeeds idempotently.
+func (n *Node) RevokeChildKey(keyID string) error {
+	if err := n.checkOpen(); err != nil {
+		return err
+	}
+	if failure := ffiRevokeChildKey(n.handle, keyID, int32(defaultTimeout.Milliseconds())); failure != nil {
+		return failure
+	}
+	return nil
 }
 
 // Whois finds the member behind a local address of an exposed connection.

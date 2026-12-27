@@ -26,6 +26,11 @@ a NAT must first complete a `PING`/`PONG` exchange before its direct packets are
 accepted. Relayed QUIC packets are attributed by the `src` of the relay `RECV`
 instead.
 
+A node MUST NOT send path control or a relay greeting to an address that the
+host's routing sends into the node's own TUN device. The router of a subnet
+often reports an address inside that subnet; a probe to it would be answered
+through the tunnel, and the tunnel cannot carry itself.
+
 QUIC bit greasing MUST be disabled ([Peer sessions (QUIC)](session.md)) so every QUIC
 packet begins with `>= 0x40`. Zero-length datagrams and datagrams whose length
 mismatches their type layout MUST be dropped silently.

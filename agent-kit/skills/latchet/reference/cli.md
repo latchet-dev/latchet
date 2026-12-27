@@ -661,6 +661,7 @@ latchet doctor --json
 latchet doctor --json --connect api:8000
 latchet doctor --report
 latchet doctor --report /tmp/latchet-diag.json
+latchet doctor --report -
 ```
 
 `ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
@@ -700,8 +701,9 @@ and `inbound` when the peer did.
 ```
 
 Additional commands: `latchet admin stats --json` reads local daemon UDP drop
-counters; `latchet cross-org keygen` and `latchet cross-org sign` manage offline
-cross-organization authorization signatures. `keygen` never replaces an existing
+counters; `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
+manage offline cross-organization authorization keys, bodies, signatures, and
+revocation lists. `keygen` never replaces an existing
 file (see
 [Recipe: cross-organization access through a connector](recipe-cross-org.md));
 `latchet audit verify` verifies an exported self-hosted approval log offline
@@ -736,8 +738,11 @@ reachable; omitted when no relays were probed):
 
 `--connect <node>:<port>` tests reaching another peer across the network (not this node itself; run `latchet services` to verify a local port). It automatically probes UDP when the peer publishes only UDP on that port; pass `udp:<node>:<port>` or `tcp:<node>:<port>` to force a transport protocol.
 
-Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
-`latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
+Pass `--report [<path>]` to print the normal human summary and write a redacted
+diagnostic JSON file (default `latchet-doctor-report.json`, mode `0600`
+owner-only, capped at 256 KiB; never sent over the network). Pass `--report -`
+to write the diagnostic JSON directly to stdout without creating a file (for a
+system install, `sudo latchet doctor --report - > latchet-doctor-report.json`).
 
 ## Policy diagnostics
 
