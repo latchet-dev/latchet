@@ -33,16 +33,14 @@
 //! macOS has neither socket marks nor policy rules. There the device gets
 //! `0.0.0.0/1` and `128.0.0.0/1`: together they cover everything, each is more
 //! specific than the default route, and every route more specific than them
-//! (the LAN, other VPNs) still wins. The sockets of the paths and relays are
-//! bound to the interface of the default route. A bound socket does not find
+//! (the LAN, other VPNs) still wins. The daemon's own sockets to control
+//! servers, relays and peers are bound to the interface of the default route. A bound socket does not find
 //! the default route behind the two halves, so the same halves are added once
 //! more through the original gateway for that interface alone (`-ifscope`);
-//! only bound sockets use those. The control servers would still
-//! be routed into the device, so each address the default route carried gets a
-//! host route through the original gateway first. Relays and peers get none:
+//! only bound sockets use those. No address gets a route around the device:
 //! every program would use such a route, and the networks name the addresses,
-//! so they could choose what leaves outside the exit node. These routes outlive a
-//! crash of the daemon (the `/1` routes go with the device), so they are
+//! so they could choose what leaves outside the exit node. The scoped halves
+//! outlive a crash of the daemon (the others go with the device), so they are
 //! recorded in a file and the next start removes what the record lists.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -67,11 +65,12 @@ pub const PREF_SOURCE: u32 = 32705;
 pub const MAX_SOURCES: usize = 64;
 /// Preference of the rule that sends unmarked traffic to [EXIT_TABLE].
 pub const PREF_TUNNEL: u32 = 32710;
-/// Where macOS records the host routes that keep the transport out of the
-/// device. `/var/run` is emptied at boot, exactly when the routes are gone too.
+/// Where macOS records the routes of the transport. `/var/run` is emptied at
+/// boot, exactly when the routes are gone too.
 pub const BYPASS_RECORD: &str = "/var/run/latchet-exit-routes";
-/// Most control server addresses kept out of the device.
-pub const MAX_BYPASS: usize = 64;
+/// Most lines read of that file. Release 0.2.7 recorded two lines and up to 64
+/// host routes.
+const MAX_RECORD: usize = 66;
 /// The two halves of the address space that together replace the default route.
 const HALVES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 /// How often a bridge looks at the exit routing between network maps.
@@ -208,61 +207,57 @@ impl ExitNode {
     }
 
     /// Acts between network maps: on a moved switch, on routing that could not
-    /// be installed before or that another program removed, on a new default
-    /// gateway and on a new address of the control server.
+    /// be installed before or that another program removed, and on a new
+    /// default gateway. `reachable` is that of [ExitNode::apply].
     pub fn check(
         &mut self,
         view: &View,
-        transport: impl Fn() -> Vec<Ipv4Addr>,
+        reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
         let settled = wanted == self.switch.outcome().wanted;
         let due = wanted
             && if self.rules.installed() {
-                self.rules.moved(runner) || self.rules.stale(&transport(), runner)
+                self.rules.moved(runner).is_some() || self.rules.stale(runner)
             } else {
-                view.exit_offered()
+                view.exit_offered() || held(view, &reachable)
             };
         if !settled || due {
-            self.apply(view, transport, runner);
+            self.apply(view, reachable, runner);
         } else {
             self.rules.follow_addresses(runner);
         }
     }
 
     /// Brings the routing in line with the switch and the network map.
-    /// `transport` finds the addresses the daemon itself talks to.
+    ///
+    /// While the network of the exit node is away, the traffic is kept on this
+    /// machine, but only once `reachable` says that an address of its control
+    /// server is known: a name server may be behind the exit node.
     pub fn apply(
         &mut self,
         view: &View,
-        transport: impl Fn() -> Vec<Ipv4Addr>,
+        reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
         let wanted = self.switch.wanted();
-        let active = wanted && view.exit_offered();
+        let held = held(view, &reachable);
+        let active = wanted && (view.exit_offered() || held);
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
             self.report(wanted, Some(String::from(MARK_REFUSED)));
             return;
         }
-        let mut outside = Vec::new();
-        if active {
-            // The routing goes first: a name lookup through a tunnel that lost
-            // its own path would not come back.
-            if self.rules.moved(runner) {
-                outside = self.rules.withdraw(runner);
-            }
-            outside.extend(transport());
-        }
-        self.rules.set(active, &outside, runner);
-        self.report(wanted, self.rules.problem.clone());
+        self.rules.set(active, runner);
+        let away = (held && self.rules.installed()).then(|| String::from(AWAY));
+        self.report(wanted, self.rules.problem.clone().or(away));
     }
 
     /// Restores the machine's own routing when the bridge stops.
     pub fn stop(&mut self, runner: &dyn CommandRunner) {
-        self.rules.set(false, &[], runner);
+        self.rules.set(false, runner);
         self.report(self.switch.wanted(), None);
     }
 
@@ -274,6 +269,14 @@ impl ExitNode {
         });
     }
 }
+
+/// Whether the network of the exit node is away and keeps the traffic here.
+fn held(view: &View, reachable: impl Fn(&str) -> bool) -> bool {
+    view.exit_held().is_some_and(reachable)
+}
+
+/// Why nothing leaves while the network of the exit node is away.
+const AWAY: &str = "its network is not connected, and public addresses stay unreachable until it is. Latchet keeps trying. To go without the exit node, run latchet set exit-node off";
 
 /// Why a Linux daemon without the capability does not use an exit node.
 pub const MARK_REFUSED: &str = "the daemon may not mark its own connections, which keeps them out of the tunnel. It needs the CAP_NET_ADMIN capability; run the installer again with --tun to give it to the service";
@@ -334,10 +337,6 @@ struct Split {
     next_hop: Option<NextHop>,
     /// The interface of the default route, which the transport is bound to.
     interface: String,
-    /// Host routes through the original next hop, in the order they were added.
-    bypass: Vec<Ipv4Addr>,
-    /// The transport addresses the host routes were last made for.
-    transport: Vec<Ipv4Addr>,
 }
 
 type Bind = fn(Option<&str>) -> std::io::Result<()>;
@@ -361,17 +360,6 @@ pub struct ExitRules {
     bind: Bind,
     /// Why the routing that was asked for is not in place.
     problem: Option<String>,
-}
-
-/// The route the system would use for an address now.
-fn looked_up(address: Ipv4Addr, runner: &dyn CommandRunner) -> Option<BsdRoute> {
-    let output = runner
-        .run(
-            "route",
-            &strings(&["-n", "get", "-inet", &address.to_string()]),
-        )
-        .ok()?;
-    BsdRoute::parse(&output.stdout).filter(|_| output.success)
 }
 
 impl ExitRules {
@@ -470,10 +458,7 @@ impl ExitRules {
     }
 
     /// Installs the routing when `wanted` and removes it otherwise.
-    ///
-    /// `transport` lists the addresses of the control servers; on macOS each
-    /// one the default route carries keeps a path outside the device.
-    pub fn set(&mut self, wanted: bool, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
+    pub fn set(&mut self, wanted: bool, runner: &dyn CommandRunner) {
         if !wanted {
             self.problem = None;
             if self.installed {
@@ -497,7 +482,7 @@ impl ExitRules {
         }
         match self.tool {
             RouteTool::Ip => {
-                if self.installed && self.stale(&[], runner) {
+                if self.installed && self.stale(runner) {
                     warn!(
                         "another program removed the exit node's routing rules; adding them again"
                     );
@@ -511,10 +496,10 @@ impl ExitRules {
                 }
             }
             RouteTool::Bsd => {
-                if self.installed {
-                    self.update_bypass(transport, runner);
-                } else {
-                    self.install_split(transport, runner);
+                if !self.installed {
+                    self.install_split(runner);
+                } else if let Some((next_hop, interface)) = self.moved(runner) {
+                    self.follow_route(next_hop, interface, runner);
                 }
             }
             RouteTool::Netsh => {}
@@ -534,47 +519,39 @@ impl ExitRules {
         }
     }
 
-    /// True when the host routes no longer lead out of this machine because it
-    /// joined another network: they name the old gateway, or went away with
-    /// the old interface address. Linux needs none.
-    fn moved(&self, runner: &dyn CommandRunner) -> bool {
+    /// macOS: the default route when it is no longer the one the transport was
+    /// given, because this machine joined another network, or when the halves
+    /// for the transport went away with the old interface address.
+    fn moved(&self, runner: &dyn CommandRunner) -> Option<(NextHop, String)> {
         if self.tool != RouteTool::Bsd || !self.installed {
-            return false;
+            return None;
         }
-        self.original_route(runner)
-            .is_some_and(|(next_hop, interface)| {
-                Some(next_hop) != self.split.next_hop
-                    || interface != self.split.interface
-                    || !self.has_scoped(runner)
-                    || self
-                        .split
-                        .bypass
-                        .first()
-                        .and_then(|address| looked_up(*address, runner))
-                        .is_some_and(|route| self.in_tunnel_path(&route))
-            })
+        let (next_hop, interface) = self.original_route(runner)?;
+        let moved = Some(&next_hop) != self.split.next_hop.as_ref()
+            || interface != self.split.interface
+            || self.has_scoped(runner) == Some(false);
+        moved.then_some((next_hop, interface))
     }
 
-    /// True when the installed routing no longer does its job: on Linux
-    /// because another program removed the rules, which systemd-networkd does
-    /// when it restarts, and on macOS because the daemon talks to other
-    /// addresses now.
-    fn stale(&self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) -> bool {
-        match self.tool {
-            RouteTool::Ip => {
-                family_stale(Family::V4, &self.device, runner)
-                    || (self.ipv6_installed && family_stale(Family::V6, &self.device, runner))
-            }
-            RouteTool::Bsd => transport != self.split.transport,
-            RouteTool::Netsh => false,
+    /// macOS: gives the transport its way through another default route. The
+    /// halves into the device stay, so nothing else leaves outside meanwhile.
+    fn follow_route(&mut self, next_hop: NextHop, interface: String, runner: &dyn CommandRunner) {
+        self.change_scoped(false, runner);
+        self.split.interface = interface;
+        self.split.next_hop = Some(next_hop);
+        self.change_scoped(true, runner);
+        self.write_record();
+        if let Err(error) = (self.bind)(Some(&self.split.interface)) {
+            warn!(%error, "the daemon's own traffic could not follow the default route; trying again");
         }
     }
 
-    /// Removes the routing and returns the addresses that had a host route.
-    fn withdraw(&mut self, runner: &dyn CommandRunner) -> Vec<Ipv4Addr> {
-        let bypass = self.split.bypass.clone();
-        self.set(false, &[], runner);
-        bypass
+    /// Linux: whether another program removed the rules, which systemd-networkd
+    /// does when it restarts.
+    fn stale(&self, runner: &dyn CommandRunner) -> bool {
+        self.tool == RouteTool::Ip
+            && (family_stale(Family::V4, &self.device, runner)
+                || (self.ipv6_installed && family_stale(Family::V6, &self.device, runner)))
     }
 
     /// Linux: gives a new address of this machine its rule and takes back the
@@ -823,7 +800,7 @@ impl ExitRules {
         commands
     }
 
-    fn install_split(&mut self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
+    fn install_split(&mut self, runner: &dyn CommandRunner) {
         let Some((next_hop, interface)) = self.original_route(runner) else {
             self.fail(String::from(
                 "this machine has no default route to keep the daemon's own traffic on",
@@ -849,15 +826,15 @@ impl ExitRules {
         }
         self.split.interface = interface;
         self.split.next_hop = Some(next_hop);
+        self.write_record();
         self.change_scoped(true, runner);
-        if !self.has_scoped(runner) {
+        if self.has_scoped(runner) != Some(true) {
             self.fail(String::from(
                 "the routes of the daemon's own traffic could not be installed",
             ));
             self.remove_split(runner);
             return;
         }
-        self.update_bypass(transport, runner);
         for half in HALVES {
             // macOS's route can fail and still exit with success, so what
             // counts is the route itself.
@@ -870,9 +847,6 @@ impl ExitRules {
         }
         self.installed = true;
         self.problem = None;
-        if let Some(next_hop) = self.split.next_hop.clone() {
-            self.write_record(&next_hop);
-        }
         info!(
             device = %self.device,
             "traffic that no more specific route claims now goes through the exit node"
@@ -890,12 +864,13 @@ impl ExitRules {
         }
     }
 
-    /// Whether they are in place. The system removes them when the interface
-    /// loses its address.
-    fn has_scoped(&self, runner: &dyn CommandRunner) -> bool {
-        let Ok(table) = runner.run("netstat", &strings(&["-rn", "-f", "inet"])) else {
-            return false;
-        };
+    /// Whether they are in place, or none when the routes cannot be read. The
+    /// system removes them when the interface loses its address.
+    fn has_scoped(&self, runner: &dyn CommandRunner) -> Option<bool> {
+        let table = runner
+            .run("netstat", &strings(&["-rn", "-f", "inet"]))
+            .ok()
+            .filter(|table| table.success)?;
         let there = |half: &str| {
             // `0.0.0.0/1` is printed as `0/1`, and `128.0.0.0/1` as `128.0/1`.
             let short = if half == HALVES[0] { "0/1" } else { "128.0/1" };
@@ -905,7 +880,7 @@ impl ExitRules {
                     if to == short && flags.contains('I') && interface == self.split.interface)
             })
         };
-        HALVES.into_iter().all(there)
+        Some(HALVES.into_iter().all(there))
     }
 
     /// The next hop and interface of the default route, unless it already is
@@ -926,80 +901,6 @@ impl ExitRules {
         Some((next_hop, interface))
     }
 
-    /// Adds a host route for every transport address the default route (or,
-    /// once installed, this device) would carry, and removes the ones for
-    /// addresses that are no longer used.
-    fn update_bypass(&mut self, transport: &[Ipv4Addr], runner: &dyn CommandRunner) {
-        let Some(next_hop) = self.split.next_hop.clone() else {
-            return;
-        };
-        self.split.transport = transport.to_vec();
-        // The first ones matter most and must survive the limit.
-        let mut wanted: Vec<Ipv4Addr> = Vec::new();
-        for address in transport {
-            if wanted.len() < MAX_BYPASS && !wanted.contains(address) {
-                wanted.push(*address);
-            }
-        }
-        let mut changed = false;
-        let mut kept = Vec::with_capacity(self.split.bypass.len());
-        for address in std::mem::take(&mut self.split.bypass) {
-            if wanted.contains(&address) {
-                kept.push(address);
-            } else {
-                let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
-                changed = true;
-            }
-        }
-        self.split.bypass = kept;
-        for address in wanted {
-            if self.split.bypass.contains(&address) || !self.needs_bypass(address, runner) {
-                continue;
-            }
-            match run(runner, "route", &bypass_command(address, &next_hop, true)) {
-                Ok(()) => {
-                    self.split.bypass.push(address);
-                    changed = true;
-                }
-                Err(error) => {
-                    warn!(%address, %error, "a transport address could not be kept out of the exit node")
-                }
-            }
-        }
-        if changed {
-            self.write_record(&next_hop);
-        }
-    }
-
-    /// True when the address would leave through the default route or this
-    /// device; anything more specific already keeps it out of the tunnel.
-    fn needs_bypass(&self, address: Ipv4Addr, runner: &dyn CommandRunner) -> bool {
-        let Some(route) = looked_up(address, runner) else {
-            return false;
-        };
-        // The clone of the default route for an address in use looks like a
-        // route of its own, and can vanish at any time. It may also stay in
-        // front of the lasting route after that one is added.
-        let clone_of_default = route.cloned
-            && match &self.split.next_hop {
-                Some(NextHop::Gateway(gateway)) => {
-                    route.gateway.as_deref() == Some(gateway.to_string().as_str())
-                }
-                Some(NextHop::Interface(name)) => route.interface.as_ref() == Some(name),
-                None => false,
-            };
-        clone_of_default || self.in_tunnel_path(&route)
-    }
-
-    /// True for the default route, the two halves and this device.
-    fn in_tunnel_path(&self, route: &BsdRoute) -> bool {
-        route.destination == "default"
-            || HALVES
-                .iter()
-                .any(|half| half.split('/').next() == Some(route.destination.as_str()))
-            || route.interface.as_deref() == Some(self.device.as_str())
-    }
-
     fn remove_split(&mut self, runner: &dyn CommandRunner) {
         for half in HALVES {
             // The system removes a route by its destination alone, so one that
@@ -1009,11 +910,7 @@ impl ExitRules {
             }
         }
         self.change_scoped(false, runner);
-        if let Some(next_hop) = self.split.next_hop.take() {
-            for address in std::mem::take(&mut self.split.bypass) {
-                let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
-            }
-        }
+        self.split.next_hop = None;
         // Last, or the transport would enter the device that still has the
         // half routes.
         if let Err(error) = (self.bind)(None) {
@@ -1022,12 +919,13 @@ impl ExitRules {
         let _ = std::fs::remove_file(&self.split.record);
     }
 
-    /// Removes the host routes a previous run recorded.
+    /// Removes the routes a previous run recorded, also those of release 0.2.7,
+    /// which made one for each address of the transport.
     fn remove_recorded(&mut self, runner: &dyn CommandRunner) {
         let Ok(text) = std::fs::read_to_string(&self.split.record) else {
             return;
         };
-        for line in text.lines().take(MAX_BYPASS) {
+        for line in text.lines().take(MAX_RECORD) {
             let mut words = line.split_whitespace();
             if let Some(scope) = line.strip_prefix("scope ") {
                 words = scope.split_whitespace();
@@ -1049,32 +947,27 @@ impl ExitRules {
             let Ok(address) = address.parse::<Ipv4Addr>() else {
                 continue;
             };
-            let _ = run(runner, "route", &bypass_command(address, &next_hop, false));
+            let mut args = strings(&["-n", "delete", "-inet", "-host", &address.to_string()]);
+            args.extend(next_hop.args());
+            let _ = run(runner, "route", &args);
         }
         let _ = std::fs::remove_file(&self.split.record);
     }
 
-    /// Records the device and the host routes. The device line tells another
-    /// daemon on this host that this one's exit routing is in place.
-    fn write_record(&self, next_hop: &NextHop) {
-        if self.split.bypass.is_empty() && !self.installed {
-            let _ = std::fs::remove_file(&self.split.record);
+    /// Records the device and the routes of the transport. The device line tells
+    /// another daemon on this host that this one's exit routing is in place.
+    fn write_record(&self) {
+        let Some(next_hop) = &self.split.next_hop else {
             return;
-        }
-        let mut text = format!(
+        };
+        let text = format!(
             "device {}\nscope {} {}\n",
             self.device,
             self.split.interface,
             next_hop.record()
         );
-        text.extend(
-            self.split
-                .bypass
-                .iter()
-                .map(|address| format!("{address} {}\n", next_hop.record())),
-        );
         if let Err(error) = std::fs::write(&self.split.record, text) {
-            warn!(%error, "the exit node host routes could not be recorded; a crash would leave them behind");
+            warn!(%error, "the routes of the exit node could not be recorded; a crash would leave them behind");
         }
     }
 
@@ -1113,18 +1006,6 @@ fn scoped_command(half: &str, interface: &str, next_hop: &NextHop, add: bool) ->
         interface,
         "-net",
         half,
-    ]);
-    args.extend(next_hop.args());
-    args
-}
-
-fn bypass_command(address: Ipv4Addr, next_hop: &NextHop, add: bool) -> Vec<String> {
-    let mut args = strings(&[
-        "-n",
-        if add { "add" } else { "delete" },
-        "-inet",
-        "-host",
-        &address.to_string(),
     ]);
     args.extend(next_hop.args());
     args
@@ -1371,6 +1252,8 @@ mod tests {
         halves: Mutex<BTreeMap<String, String>>,
         /// The halves for one interface alone, and that interface.
         scoped: Mutex<BTreeMap<String, String>>,
+        /// The table of macOS cannot be read.
+        unreadable: bool,
     }
 
     impl Recorder {
@@ -1432,7 +1315,7 @@ mod tests {
             let line = format!("{program} {}", args.join(" "));
             if program == "netstat" {
                 return Ok(CommandOutput {
-                    success: true,
+                    success: !self.unreadable,
                     stdout: self.netstat(),
                     stderr: String::new(),
                 });
@@ -1556,9 +1439,9 @@ mod tests {
         let mut rules = linux(&recorder, 0x4c54);
         // Leftovers of an earlier run are cleared first (3 IPv6 + 3 IPv4).
         assert_eq!(take(&recorder).len(), 6);
-        rules.set(false, &[], &recorder);
+        rules.set(false, &recorder);
         assert!(take(&recorder).is_empty());
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert_eq!(
             take(&recorder),
             [
@@ -1572,9 +1455,9 @@ mod tests {
         );
         assert!(rules.installed());
         assert!(rules.ipv6_installed);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(take(&recorder).is_empty());
-        rules.set(false, &[], &recorder);
+        rules.set(false, &recorder);
         assert_eq!(
             take(&recorder),
             [
@@ -1612,7 +1495,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 7);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         let calls = take(&recorder);
         assert_eq!(
             calls[2..4],
@@ -1623,7 +1506,7 @@ mod tests {
         );
         assert!(calls[4].starts_with("ip rule add pref 32710"));
         assert_eq!(calls.len(), 8, "{calls:?}");
-        rules.set(false, &[], &recorder);
+        rules.set(false, &recorder);
         let calls = take(&recorder);
         assert!(calls[0].starts_with("ip -6 rule del pref 32710"));
         assert!(calls[3].starts_with("ip rule del pref 32710"));
@@ -1647,7 +1530,7 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 7);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         take(&recorder);
         rules.follow_addresses(&recorder);
         assert!(take(&recorder).is_empty());
@@ -1697,7 +1580,7 @@ mod tests {
         let recorder = Recorder::default();
         let mut rules = linux(&recorder, 7);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed() && rules.problem.is_some());
         assert!(take(&recorder).is_empty());
 
@@ -1723,7 +1606,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 7);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         let calls = take(&recorder);
         assert!(!rules.installed());
         assert_eq!(calls.len(), 6, "{calls:?}");
@@ -1751,7 +1634,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 0x4c54);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         let calls = take(&recorder);
         assert!(rules.installed() && rules.ipv6_installed);
         assert_eq!(
@@ -1777,7 +1660,7 @@ mod tests {
             ]
         );
 
-        rules.set(false, &[], &recorder);
+        rules.set(false, &recorder);
         let calls = take(&recorder);
         assert_eq!(
             calls[..5],
@@ -1832,7 +1715,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 0x4c54);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(!rules.ipv6_installed);
         assert!(rules.problem.is_none());
@@ -1844,7 +1727,7 @@ mod tests {
                 "ip rule add pref 32710 not fwmark 0x4c54 table 19540",
             ]
         );
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
 
         // Case 2: `ip -6 route show default` succeeds empty, then `ip -6 rule add`
         // fails with "Rule family not supported" (e.g. CONFIG_IPV6_MULTIPLE_TABLES=n).
@@ -1862,11 +1745,11 @@ mod tests {
         };
         let mut rules2 = linux(&recorder2, 0x4c54);
         take(&recorder2);
-        rules2.set(true, &[], &recorder2);
+        rules2.set(true, &recorder2);
         assert!(rules2.installed());
         assert!(!rules2.ipv6_installed);
         assert!(rules2.problem.is_none());
-        assert!(!rules2.stale(&[], &recorder2));
+        assert!(!rules2.stale(&recorder2));
     }
 
     /// Removing the IPv6 rules externally marks the exit routing stale so it is
@@ -1891,12 +1774,12 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed() && rules.ipv6_installed);
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
 
         recorder.v6_lookups[1].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
-        assert!(rules.stale(&[], &recorder));
+        assert!(rules.stale(&recorder));
     }
 
     /// With `net.ipv6.conf.all.disable_ipv6=1` and `default.disable_ipv6=1`,
@@ -1921,7 +1804,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 0x4c54);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(!rules.ipv6_installed);
         assert!(rules.problem.is_none());
@@ -1932,7 +1815,7 @@ mod tests {
             .any(|c| c == "ip rule add pref 32710 not fwmark 0x4c54 table 19540"));
         assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
         assert!(!calls.iter().any(|c| c.starts_with("ip route del")));
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
             true,
@@ -1992,7 +1875,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 0x4c54);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(!rules.ipv6_installed);
         assert!(rules.problem.is_none());
@@ -2003,7 +1886,7 @@ mod tests {
             .any(|c| c == "ip rule add pref 32710 not fwmark 0x4c54 table 19540"));
         assert!(!calls.iter().any(|c| c.starts_with("ip rule del")));
         assert!(!calls.iter().any(|c| c.starts_with("ip route del")));
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
             true,
@@ -2066,7 +1949,7 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(!rules.ipv6_installed);
         take(&recorder);
@@ -2107,7 +1990,7 @@ mod tests {
         };
         let mut rules = linux(&recorder, 0x4c54);
         take(&recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(!rules.ipv6_installed);
         assert!(rules.problem.is_none());
@@ -2139,25 +2022,25 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         take(&recorder);
         assert!(rules.installed() && rules.ipv6_installed);
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
 
         // IPv6 table 19540 flushed (empty output).
         recorder.v6_lookups[2].1 = "";
-        assert!(rules.stale(&[], &recorder));
-        rules.set(true, &[], &recorder);
+        assert!(rules.stale(&recorder));
+        rules.set(true, &recorder);
         assert!(take(&recorder).contains(&String::from(
             "ip -6 route replace default dev latchet0 table 19540"
         )));
 
         // Restore IPv6 table, then flush IPv4 table 19540 (empty output).
         recorder.v6_lookups[2].1 = "default dev latchet0 metric 1024 pref medium\n";
-        assert!(!rules.stale(&[], &recorder));
+        assert!(!rules.stale(&recorder));
         recorder.lookups[2].1 = "";
-        assert!(rules.stale(&[], &recorder));
-        rules.set(true, &[], &recorder);
+        assert!(rules.stale(&recorder));
+        rules.set(true, &recorder);
         assert!(take(&recorder).contains(&String::from(
             "ip route replace default dev latchet0 table 19540"
         )));
@@ -2165,104 +2048,48 @@ mod tests {
         // IPv4 table absent (iproute2 exits non-zero with "FIB table does not exist").
         recorder.lookups.pop();
         recorder.v4_show_stderr = Some("Error: ipv4: FIB table does not exist.\nDump terminated");
-        assert!(rules.stale(&[], &recorder));
+        assert!(rules.stale(&recorder));
     }
 
     const DEFAULT_ROUTE: &str = "   route to: default\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n";
-    const VIA_DEFAULT: &str = "   route to: 10.9.120.103\ndestination: default\n       mask: default\n    gateway: 172.20.10.1\n  interface: en0\n";
-    const CLONED: &str = "   route to: 198.18.64.202\ndestination: 198.18.64.202\n    gateway: 172.20.10.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,WASCLONED,IFSCOPE,IFREF,GLOBAL>\n";
-    const LAN_CLONE: &str = "   route to: 172.20.10.21\ndestination: 172.20.10.21\n  interface: en0\n      flags: <UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF>\n";
-    const ON_LAN: &str = "   route to: 172.20.10.20\ndestination: 172.20.10.0\n       mask: 255.255.255.0\n  interface: en0\n";
 
-    /// macOS: the transport addresses the default route carries get a host
-    /// route through the original gateway before the two halves go into the
-    /// device; an address on the LAN keeps its path without one. Turning the
-    /// exit off removes all of it and the record.
+    /// macOS has no policy routing: the two halves go into the device and no
+    /// address gets a route around it. Turning the exit off removes them and
+    /// the record.
     #[test]
-    fn macos_splits_the_default_route_and_keeps_the_transport_outside() {
+    fn macos_splits_the_default_route() {
         let record = record_path("split");
         let recorder = Recorder {
-            lookups: vec![
-                ("default", DEFAULT_ROUTE),
-                ("10.9.120.103", VIA_DEFAULT),
-                ("203.0.113.7", VIA_DEFAULT),
-                ("172.20.10.20", ON_LAN),
-            ],
+            lookups: vec![("default", DEFAULT_ROUTE)],
             ..Recorder::default()
         };
         let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
         assert!(take(&recorder).is_empty());
-        let transport = [
-            Ipv4Addr::new(10, 9, 120, 103),
-            Ipv4Addr::new(172, 20, 10, 20),
-            Ipv4Addr::new(203, 0, 113, 7),
-        ];
-        rules.set(true, &transport, &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert_eq!(
             take(&recorder),
             [
-                "route -n add -inet -host 10.9.120.103 172.20.10.1",
-                "route -n add -inet -host 203.0.113.7 172.20.10.1",
                 "route -n add -inet -net 0.0.0.0/1 -interface utun5",
                 "route -n add -inet -net 128.0.0.0/1 -interface utun5",
             ]
         );
         assert_eq!(
             std::fs::read_to_string(&record).expect("record"),
-            "device utun5\nscope en0 gateway 172.20.10.1\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
+            "device utun5\nscope en0 gateway 172.20.10.1\n"
         );
-        // A relay that left the map loses its host route.
-        rules.set(true, &transport[..2], &recorder);
-        assert_eq!(
-            take(&recorder),
-            ["route -n delete -inet -host 203.0.113.7 172.20.10.1"]
-        );
-        rules.set(false, &[], &recorder);
+        rules.set(true, &recorder);
+        assert!(take(&recorder).is_empty());
+        rules.set(false, &recorder);
         assert!(!rules.installed());
         assert_eq!(
             take(&recorder),
             [
                 "route -n delete -inet -net 0.0.0.0/1 -interface utun5",
                 "route -n delete -inet -net 128.0.0.0/1 -interface utun5",
-                "route -n delete -inet -host 10.9.120.103 172.20.10.1",
             ]
         );
         assert!(!record.exists());
-    }
-
-    /// macOS keeps a host route of its own for every address in use, cloned
-    /// from the default route. It vanishes with the halves, so the connection
-    /// to the control server that is open while the switch moves needs a
-    /// lasting one. A neighbour on the LAN has such a clone too and needs none.
-    #[test]
-    fn macos_does_not_rely_on_the_cloned_route_of_an_open_connection() {
-        let recorder = Recorder {
-            lookups: vec![
-                ("default", DEFAULT_ROUTE),
-                ("198.18.64.202", CLONED),
-                ("172.20.10.21", LAN_CLONE),
-            ],
-            ..Recorder::default()
-        };
-        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record_path("cloned"), &recorder);
-        let transport = [
-            Ipv4Addr::new(198, 18, 64, 202),
-            Ipv4Addr::new(172, 20, 10, 21),
-        ];
-        rules.set(true, &transport, &recorder);
-        assert_eq!(
-            take(&recorder)[..2],
-            [
-                "route -n add -inet -host 198.18.64.202 172.20.10.1",
-                "route -n add -inet -net 0.0.0.0/1 -interface utun5",
-            ]
-        );
-        // Some versions keep answering with the clone afterwards. That is not
-        // a move to another network, so nothing is installed again.
-        assert!(!rules.moved(&recorder));
-        rules.set(true, &transport, &recorder);
-        assert!(take(&recorder).is_empty());
     }
 
     /// A second daemon on the host leaves the first one's exit routing alone:
@@ -2278,7 +2105,7 @@ mod tests {
         };
         let mut rules = with_tool(RouteTool::Ip, "latchet1", 7, record_path("held"), &recorder);
         assert!(take(&recorder).is_empty());
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         assert!(take(&recorder).is_empty());
     }
@@ -2301,7 +2128,7 @@ mod tests {
             &recorder,
         );
         assert_eq!(take(&recorder).len(), 6);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
     }
 
@@ -2319,15 +2146,16 @@ mod tests {
         recorder.route_half("0.0.0.0/1", "utun3");
         let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
         assert!(take(&recorder).is_empty());
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         assert!(take(&recorder).is_empty());
         assert!(record.exists());
         let _ = std::fs::remove_file(&record);
     }
 
-    /// The host routes outlive a crash; the next start removes what the record
-    /// of the previous run lists, and nothing else.
+    /// Release 0.2.7 recorded a host route for each address of the transport.
+    /// They outlive a crash; the next start removes what the record lists, and
+    /// nothing else.
     #[test]
     fn macos_removes_the_recorded_routes_of_a_crashed_run() {
         let record = record_path("crash");
@@ -2361,31 +2189,27 @@ mod tests {
             record_path("nodefault"),
             &recorder,
         );
-        rules.set(true, &[Ipv4Addr::new(10, 9, 120, 103)], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         assert!(take(&recorder).is_empty());
     }
 
-    /// A half that fails to install takes the installed half and the host
-    /// routes with it.
+    /// A half that fails to install takes the installed half with it.
     #[test]
     fn macos_a_failed_half_leaves_nothing_behind() {
         let record = record_path("halffail");
         let recorder = Recorder {
             fail_on: Some("add -inet -net 128.0.0.0/1"),
-            lookups: vec![("default", DEFAULT_ROUTE), ("10.9.120.103", VIA_DEFAULT)],
+            lookups: vec![("default", DEFAULT_ROUTE)],
             ..Recorder::default()
         };
         let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
-        rules.set(true, &[Ipv4Addr::new(10, 9, 120, 103)], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         let calls = take(&recorder);
         assert_eq!(
-            &calls[3..],
-            [
-                "route -n delete -inet -net 0.0.0.0/1 -interface utun5",
-                "route -n delete -inet -host 10.9.120.103 172.20.10.1",
-            ]
+            &calls[2..],
+            ["route -n delete -inet -net 0.0.0.0/1 -interface utun5"]
         );
         assert!(!record.exists());
         assert!(rules.problem.expect("a reason").contains("128.0.0.0/1"));
@@ -2397,7 +2221,7 @@ mod tests {
     #[test]
     fn macos_leaves_the_half_route_of_another_program_alone() {
         let recorder = Recorder {
-            lookups: vec![("default", DEFAULT_ROUTE), ("10.9.120.103", VIA_DEFAULT)],
+            lookups: vec![("default", DEFAULT_ROUTE)],
             ..Recorder::default()
         };
         recorder.route_half("128.0.0.0/1", "utun7");
@@ -2408,21 +2232,20 @@ mod tests {
             record_path("otherhalf"),
             &recorder,
         );
-        let transport = [Ipv4Addr::new(10, 9, 120, 103)];
-        rules.set(true, &transport, &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         assert!(take(&recorder).is_empty());
         let problem = rules.problem.clone().expect("a reason");
         assert!(problem.contains("utun7"), "{problem}");
 
         recorder.halves.lock().expect("lock").clear();
-        rules.set(true, &transport, &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert_eq!(rules.problem, None);
         // The app came back and put its own route in place of ours.
         recorder.route_half("128.0.0.0/1", "utun7");
         take(&recorder);
-        rules.set(false, &[], &recorder);
+        rules.set(false, &recorder);
         assert!(!take(&recorder)
             .iter()
             .any(|call| call.contains("128.0.0.0/1")));
@@ -2458,25 +2281,25 @@ mod tests {
         let mut exit = mac_exit("switch", false, &recorder);
         let switch = Arc::clone(&exit.switch);
         let map = exit_map();
-        exit.apply(&View::of(&map), Vec::new, &recorder);
-        exit.check(&View::of(&map), Vec::new, &recorder);
+        exit.apply(&View::of(&map), |_| true, &recorder);
+        exit.check(&View::of(&map), |_| true, &recorder);
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
         switch.wanted.send_replace(true);
-        exit.check(&View::of(&map), Vec::new, &recorder);
+        exit.check(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
         assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
 
         let without = latchet_tun::dns::block_fixture().2;
-        exit.apply(&View::of(&without), Vec::new, &recorder);
+        exit.apply(&View::of(&without), |_| true, &recorder);
         assert!(!switch.outcome().installed);
         assert!(recorder.halves.lock().expect("lock").is_empty());
-        exit.apply(&View::of(&map), Vec::new, &recorder);
+        exit.apply(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed);
 
         switch.wanted.send_replace(false);
-        exit.check(&View::of(&map), Vec::new, &recorder);
+        exit.check(&View::of(&map), |_| true, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
     }
@@ -2491,38 +2314,90 @@ mod tests {
             rules: linux(&recorder, 0x4c54),
         };
         take(&recorder);
-        exit.apply(&View::of(&exit_map()), Vec::new, &recorder);
+        exit.apply(&View::of(&exit_map()), |_| true, &recorder);
         assert!(take(&recorder).is_empty());
         assert_eq!(exit.switch.outcome().problem.as_deref(), Some(MARK_REFUSED));
     }
 
-    /// Host routes that went away with the old network are put back, through
-    /// the gateway of the new one, also when the lookup of an address fails
-    /// at that moment.
+    /// In another network the transport gets its way through the new gateway,
+    /// and nothing else leaves outside the device meanwhile. A failed look at
+    /// the routes is no reason to touch them.
     #[test]
     fn macos_follows_the_machine_to_another_network() {
         let mut recorder = Recorder {
-            lookups: vec![("default", DEFAULT_ROUTE), ("10.9.120.103", VIA_DEFAULT)],
+            lookups: vec![("default", DEFAULT_ROUTE)],
             ..Recorder::default()
         };
         let mut exit = mac_exit("moved", true, &recorder);
         let map = exit_map();
-        let relay = || vec![Ipv4Addr::new(10, 9, 120, 103)];
-        exit.apply(&View::of(&map), relay, &recorder);
-        recorder.lookups[1].1 =
-            "destination: 10.9.120.103\n    gateway: 172.20.10.1\n  interface: en0\n";
-        take(&recorder);
-        exit.check(&View::of(&map), relay, &recorder);
-        assert!(take(&recorder).is_empty(), "nothing moved");
+        let calls =
+            |recorder: &Recorder| std::mem::take(&mut *recorder.calls.lock().expect("lock"));
+        exit.apply(&View::of(&map), |_| true, &recorder);
+        calls(&recorder);
+        exit.check(&View::of(&map), |_| true, &recorder);
+        recorder.unreadable = true;
+        exit.check(&View::of(&map), |_| true, &recorder);
+        recorder.unreadable = false;
+        assert!(calls(&recorder).is_empty(), "nothing moved");
 
         recorder.lookups[0].1 =
-            "destination: default\n    gateway: 198.51.100.1\n  interface: en0\n";
-        recorder.lookups[1].1 = VIA_DEFAULT;
-        exit.check(&View::of(&map), Vec::new, &recorder);
+            "destination: default\n    gateway: 198.51.100.1\n  interface: en5\n";
+        exit.check(&View::of(&map), |_| true, &recorder);
         assert!(exit.rules.installed());
-        assert!(take(&recorder).contains(&String::from(
-            "route -n add -inet -host 10.9.120.103 198.51.100.1"
-        )));
+        let halves = |verb: &str, interface: &str, gateway: &str| {
+            HALVES.map(|half| {
+                format!("route -n {verb} -inet -ifscope {interface} -net {half} {gateway}")
+            })
+        };
+        let (old, new) = (
+            halves("delete", "en0", "172.20.10.1"),
+            halves("add", "en5", "198.51.100.1"),
+        );
+        assert_eq!(calls(&recorder), [old, new].concat());
+        assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&exit.rules.split.record).expect("record"),
+            "device utun5\nscope en5 gateway 198.51.100.1\n"
+        );
+        exit.stop(&recorder);
+    }
+
+    /// While the network of the exit node is away its traffic is kept here
+    /// instead of leaving in the clear, as long as the network can come back.
+    #[test]
+    fn the_exit_of_a_network_that_is_away_holds_the_traffic() {
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let mut exit = mac_exit("away", true, &recorder);
+        let (map, other) = (exit_map(), latchet_tun::dns::block_fixture().2);
+        let away = |claims: latchet_tun::ownership::Claims| {
+            let other_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+            View::of_parts(&[
+                (map.network.id, "a.example", None, Some(claims)),
+                (other_id, "b.example", Some(&other), None),
+            ])
+        };
+        let offered = latchet_tun::ownership::Claims::from_map(&map, "a.example", true);
+        exit.apply(&away(offered.clone()), |_| false, &recorder);
+        assert!(!exit.switch.outcome().installed);
+        exit.check(
+            &away(offered.clone()),
+            |host| host == "a.example",
+            &recorder,
+        );
+        let outcome = exit.switch.outcome();
+        assert!(outcome.installed && outcome.problem.as_deref() == Some(AWAY));
+        exit.apply(&View::of(&map), |_| true, &recorder);
+        assert_eq!(exit.switch.outcome().problem, None);
+
+        let none = latchet_tun::ownership::Claims {
+            exit: false,
+            ..offered
+        };
+        exit.apply(&away(none), |_| true, &recorder);
+        assert!(!exit.switch.outcome().installed);
     }
 
     /// The transport is on the interface of the default route before the
@@ -2535,20 +2410,19 @@ mod tests {
         };
         let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record_path("bound"), &recorder);
         let bound = || BOUND.with_borrow_mut(std::mem::take);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert_eq!(bound(), [Some(String::from("en0"))]);
-        assert!(!rules.moved(&recorder));
+        assert!(rules.moved(&recorder).is_none());
         recorder.lookups[0].1 =
             "destination: default\n    gateway: 172.20.10.1\n  interface: en5\n";
         assert!(
-            rules.moved(&recorder),
+            rules.moved(&recorder).is_some(),
             "the same gateway, another interface"
         );
-        rules.withdraw(&recorder);
-        rules.set(true, &[], &recorder);
-        assert_eq!(bound(), [None, Some(String::from("en5"))]);
-        rules.set(false, &[], &recorder);
+        rules.set(true, &recorder);
+        assert_eq!(bound(), [Some(String::from("en5"))]);
+        rules.set(false, &recorder);
         assert_eq!(bound(), [None]);
     }
 
@@ -2570,20 +2444,20 @@ mod tests {
             HALVES.map(|half| format!("route -n {verb} -inet -net {half} -interface utun5"))
         };
         let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert_eq!(calls(), [scoped("add"), device("add")].concat());
-        assert!(!rules.moved(&recorder));
+        assert!(rules.moved(&recorder).is_none());
         recorder.scoped.lock().expect("lock").clear();
-        assert!(rules.moved(&recorder));
+        assert!(rules.moved(&recorder).is_some());
 
         // Killed here: the routes of the device go with it.
         recorder.halves.lock().expect("lock").clear();
         let mut next = with_tool(RouteTool::Bsd, "utun6", 0, record.clone(), &recorder);
         assert_eq!(calls(), scoped("delete"));
         assert!(!record.exists());
-        next.set(true, &[], &recorder);
+        next.set(true, &recorder);
         calls();
-        next.set(false, &[], &recorder);
+        next.set(false, &recorder);
         assert_eq!(calls()[2..], scoped("delete"));
     }
 
@@ -2603,7 +2477,7 @@ mod tests {
             refuse,
             &recorder,
         );
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         assert!(!rules.installed());
         assert!(rules.problem.is_some());
         assert!(take(&recorder).is_empty());
@@ -2618,49 +2492,19 @@ mod tests {
             ..Recorder::default()
         };
         let mut rules = linux(&recorder, 0x4c54);
-        rules.set(true, &[], &recorder);
+        rules.set(true, &recorder);
         take(&recorder);
-        assert!(!rules.stale(&[], &recorder));
-        rules.set(true, &[], &recorder);
+        assert!(!rules.stale(&recorder));
+        rules.set(true, &recorder);
         assert!(take(&recorder).is_empty());
 
         recorder.lookups[1].1 = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
-        assert!(rules.stale(&[], &recorder));
-        rules.set(true, &[], &recorder);
+        assert!(rules.stale(&recorder));
+        rules.set(true, &recorder);
         assert!(rules.installed());
         assert!(take(&recorder).contains(&String::from(
             "ip rule add pref 32710 not fwmark 0x4c54 table 19540"
         )));
-    }
-
-    /// The control server comes first and keeps its host route in a network
-    /// with more addresses than there may be routes.
-    #[test]
-    fn macos_keeps_the_first_transport_addresses_and_follows_new_ones() {
-        let mut recorder = Recorder {
-            lookups: vec![
-                ("default", DEFAULT_ROUTE),
-                ("203.0.113.250", VIA_DEFAULT),
-                ("203.0.113.251", VIA_DEFAULT),
-            ],
-            ..Recorder::default()
-        };
-        let mut exit = mac_exit("order", true, &recorder);
-        let map = exit_map();
-        let crowd = |control: u8| {
-            let mut addresses = vec![Ipv4Addr::new(203, 0, 113, control)];
-            addresses.extend((0..100).map(|last| Ipv4Addr::new(192, 0, 2, last)));
-            addresses
-        };
-        exit.apply(&View::of(&map), || crowd(250), &recorder);
-        let added = |address: &str| format!("route -n add -inet -host {address} 172.20.10.1");
-        assert!(take(&recorder).contains(&added("203.0.113.250")));
-        recorder.lookups[1].1 =
-            "destination: 203.0.113.250\n    gateway: 172.20.10.1\n  interface: en0\n";
-        exit.check(&View::of(&map), || crowd(250), &recorder);
-        assert!(take(&recorder).is_empty(), "nothing changed");
-        exit.check(&View::of(&map), || crowd(251), &recorder);
-        assert!(take(&recorder).contains(&added("203.0.113.251")));
     }
 
     #[test]

@@ -160,11 +160,8 @@ impl RouteState {
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
-        self.exit.apply(
-            view,
-            || guard.transport_addresses(view),
-            self.runner.as_ref(),
-        );
+        self.exit
+            .apply(view, |host| guard.knows_control(host), self.runner.as_ref());
         latchet_core::routes::own_routes_changed();
         self.guard.set_active(self.names.active());
         self.guard.recheck();
@@ -172,11 +169,8 @@ impl RouteState {
 
     fn check_exit(&mut self, view: &View) {
         let guard = &self.guard;
-        self.exit.check(
-            view,
-            || guard.transport_addresses(view),
-            self.runner.as_ref(),
-        );
+        self.exit
+            .check(view, |host| guard.knows_control(host), self.runner.as_ref());
         latchet_core::routes::own_routes_changed();
     }
 

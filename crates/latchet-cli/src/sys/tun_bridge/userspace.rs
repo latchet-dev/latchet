@@ -289,7 +289,7 @@ impl Attached {
         let view = self.networks.view();
         let guard = &self.guard;
         self.exit
-            .apply(&view, || guard.transport_addresses(&view), &SystemRunner);
+            .apply(&view, |host| guard.knows_control(host), &SystemRunner);
         latchet_core::routes::own_routes_changed();
     }
 }
@@ -312,7 +312,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                 let guard = &attached.guard;
                 attached
                     .exit
-                    .check(&view, || guard.transport_addresses(&view), &SystemRunner);
+                    .check(&view, |host| guard.knows_control(host), &SystemRunner);
                 latchet_core::routes::own_routes_changed();
             }
             changed = lost6.changed() => {

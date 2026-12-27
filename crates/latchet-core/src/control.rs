@@ -2323,14 +2323,7 @@ async fn connect_transport_with(
     params: TransportParams,
     endpoint: ControlEndpoint,
 ) -> TransportResult {
-    // An IPv6 control endpoint is an address literal, which a socket address
-    // string has to write in brackets.
     let host = endpoint.host();
-    let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{}", endpoint.port())
-    } else {
-        format!("{host}:{}", endpoint.port())
-    };
     let stream = match &params.proxy {
         Some(proxy) => {
             let target = TargetAddr::new(host, endpoint.port())
@@ -2340,18 +2333,21 @@ async fn connect_transport_with(
                 .await
                 .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
         }
-        None => tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_tcp(&address))
-            .await
-            .map_err(|_| {
-                ConnectionError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "the control endpoint {endpoint} did not accept a connection within {} seconds",
-                        CONNECT_TIMEOUT.as_secs()
-                    ),
-                ))
-            })?
-            .map_err(ConnectionError::Io)?,
+        None => tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            crate::egress::connect_control(host, endpoint.port()),
+        )
+        .await
+        .map_err(|_| {
+            ConnectionError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the control endpoint {endpoint} did not accept a connection within {} seconds",
+                    CONNECT_TIMEOUT.as_secs()
+                ),
+            ))
+        })?
+        .map_err(ConnectionError::Io)?,
     };
     stream.set_nodelay(true).ok();
 

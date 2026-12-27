@@ -698,7 +698,7 @@ impl ProxySettings {
 
     async fn connect_inner(&self, target: &TargetAddr) -> Result<TcpStream, ProxyError> {
         if !self.uses_proxy_for(target) {
-            let stream = crate::egress::connect_tcp(target.authority())
+            let stream = crate::egress::connect_control(&target.host, target.port)
                 .await
                 .map_err(|source| ProxyError::Direct {
                     target: target.authority(),
@@ -707,7 +707,7 @@ impl ProxySettings {
             stream.set_nodelay(true).ok();
             return Ok(stream);
         }
-        let mut stream = crate::egress::connect_tcp((self.proxy.host.as_str(), self.proxy.port))
+        let mut stream = crate::egress::connect_control(&self.proxy.host, self.proxy.port)
             .await
             .map_err(|source| ProxyError::Connect {
                 proxy: self.proxy.to_string(),

@@ -6,8 +6,8 @@
 //! daemon reach the control server, relays and peers on the real network, or the
 //! tunnel would carry itself. The operator routes by a socket mark, so every
 //! socket the node opens for the outside world is marked here, in one place.
-//! macOS has no marks: there the sockets of the paths and relays are bound to
-//! the interface of the default route instead, see [set_transport_interface].
+//! macOS has no marks: there the sockets of the control connection, the paths
+//! and the relays are bound to the interface of the default route instead, see [set_transport_interface].
 //! Even without a mark, TCP connections use Happy Eyeballs v2 so a blackholed
 //! address family does not starve the other.
 
@@ -97,7 +97,7 @@ pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
     Ok(())
 }
 
-/// The interface the sockets of the paths and relays are bound to, zero for
+/// The interface the sockets of the transport are bound to, zero for
 /// none. Process wide for the same reason as [MARK].
 #[cfg(feature = "daemon")]
 static INTERFACE: AtomicU32 = AtomicU32::new(0);
@@ -111,7 +111,7 @@ static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 /// table says, or lets it follow the table again with `None`.
 ///
 /// A host without socket marks calls this before it sends its traffic into the
-/// tunnel. A route around the tunnel for each relay and peer would do the same
+/// tunnel. A route around the tunnel for each server and peer would do the same
 /// for the transport, but every program on the host would use those routes, and
 /// the networks choose the addresses. Sockets that carry the traffic of others
 /// (published services, routes, the proxy) are not bound.
@@ -172,7 +172,7 @@ fn bind_transport<S: Markable>(socket: &S) -> io::Result<()> {
     }
 }
 
-/// Binds the socket of a relay connection to the interface that leads there
+/// Binds the socket of a relay or control connection to the interface that leads there
 /// now, so that the connection outlives the exit node being switched on.
 ///
 /// The interface of the transport is only taken for a relay the tunnel would
@@ -253,6 +253,55 @@ where
     connect_tcp_addrs_vec(addresses.into_iter().collect())
         .await
         .map(|(stream, _)| stream)
+}
+
+/// The addresses of control servers found while names could be looked up, by
+/// host name.
+#[cfg(feature = "daemon")]
+static CONTROL: Mutex<Vec<(String, Vec<Ipv4Addr>)>> = Mutex::new(Vec::new());
+
+/// How long the lookup of a control server may take once an earlier answer is
+/// known. The connection attempt has a deadline of its own to keep.
+#[cfg(feature = "daemon")]
+const CONTROL_LOOKUP_WAIT: Duration = Duration::from_secs(2);
+
+/// Keeps the addresses of a control server for when its name cannot be looked
+/// up. With an exit node on, a public name server is behind the tunnel, and
+/// the tunnel may need this very control server to work again.
+#[cfg(feature = "daemon")]
+pub fn remember_control(host: &str, addresses: Vec<Ipv4Addr>) {
+    let mut known = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
+    known.retain(|(name, _)| name != host);
+    known.push((host.to_owned(), addresses));
+}
+
+async fn find_control(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let lookup = async { Ok(lookup_host((host, port)).await?.collect::<Vec<_>>()) };
+    #[cfg(feature = "daemon")]
+    {
+        let known: Vec<SocketAddr> = CONTROL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|(name, _)| name == host)
+            .flat_map(|(_, addresses)| addresses)
+            .map(|address| SocketAddr::from((*address, port)))
+            .collect();
+        if !known.is_empty() {
+            return match tokio::time::timeout(CONTROL_LOOKUP_WAIT, lookup).await {
+                Ok(Ok(found)) if !found.is_empty() => Ok(found),
+                Ok(Ok(_) | Err::<_, io::Error>(_)) | Err(_) => Ok(known),
+            };
+        }
+    }
+    lookup.await
+}
+
+/// Opens a TCP connection to a control server, or to the proxy that leads to
+/// one, on the interface of the transport.
+pub(crate) async fn connect_control(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addresses = find_control(host, port).await?;
+    connect_relay(addresses).await.map(|(stream, _)| stream)
 }
 
 /// Opens a TCP connection to one of the addresses of a relay, on the interface
@@ -559,6 +608,18 @@ mod tests {
         let task =
             tokio::spawn(async move { while let Ok((_stream, _)) = listener.accept().await {} });
         (addr, task)
+    }
+
+    /// An exit node may lie between this machine and its name server.
+    #[cfg(feature = "daemon")]
+    #[tokio::test]
+    async fn a_control_server_is_reached_while_its_name_cannot_be_looked_up() {
+        let (address, server) = spawn_listener_v4().await;
+        let host = "control.latchet-test.invalid";
+        assert!(connect_control(host, address.port()).await.is_err());
+        remember_control(host, vec![Ipv4Addr::LOCALHOST]);
+        assert!(connect_control(host, address.port()).await.is_ok());
+        server.abort();
     }
 
     #[tokio::test]

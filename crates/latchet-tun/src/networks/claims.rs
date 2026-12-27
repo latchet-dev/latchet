@@ -27,6 +27,9 @@ struct Saved {
     held: bool,
     names: Vec<String>,
     routes: Vec<Ipv4Cidr>,
+    /// Whether it offered an exit node.
+    #[serde(default)]
+    exit: bool,
 }
 
 /// Writes what the network has.
@@ -38,11 +41,17 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
         held: claims.held_suffix,
         names: claims.names.clone(),
         routes: claims.routes.clone(),
+        exit: claims.exit,
     })?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("it is too large"));
     }
     latchet_core::sys::write_atomic_private(&dir.join(CLAIMS_FILE), &bytes)
+}
+
+/// Removes the file.
+pub fn remove(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(CLAIMS_FILE));
 }
 
 /// Reads what the network last had. A file that cannot be used counts as none:
@@ -62,6 +71,7 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         held_suffix: saved.held,
         names: saved.names,
         routes: saved.routes,
+        exit: saved.exit,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
     })
 }

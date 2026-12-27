@@ -39,6 +39,8 @@ pub struct Claims {
     pub names: Vec<String>,
     /// The address targets of its routes, without a catch-all.
     pub routes: Vec<Ipv4Cidr>,
+    /// Whether it offers an exit node.
+    pub exit: bool,
     /// The first 48 bits of its IPv6 addresses.
     pub overlay_v6: Option<[u8; 6]>,
 }
@@ -74,6 +76,7 @@ impl Claims {
                 .filter(|(_, prefix)| *prefix != 0)
                 .map(|(address, prefix)| Ipv4Cidr::new(address, prefix))
                 .collect(),
+            exit: crate::facts::offers_exit(map),
             overlay_v6: Some(latchet_proto::names::network_prefix(&map.network.id)),
         }
     }
@@ -255,6 +258,15 @@ impl Ownership {
                     self.refuse(index, Claim::Name(text.clone()), None);
                     continue;
                 }
+                // The system sends the lookup of every name below a claimed
+                // one here, and the host of an earlier network's control plane
+                // is not answered: that network could not connect any more.
+                let blocks =
+                    |host: &Option<String>| host.as_deref().is_some_and(|host| covers(&name, host));
+                if let Some(owner) = self.control_hosts[..index].iter().position(blocks) {
+                    self.refuse(index, Claim::Name(text.clone()), Some(owner));
+                    continue;
+                }
                 let owner = self
                     .suffix_owner(&name)
                     .or_else(|| wildcard.then(|| self.suffix_below(&name)).flatten())
@@ -369,7 +381,11 @@ impl Ownership {
     /// that host itself. The exception is a control plane that is a node of a
     /// network the device is in, which may be its own.
     pub fn network_of_name(&self, name: &str) -> Option<usize> {
-        let name = normalize(name)?;
+        let Some(name) = normalize(name) else {
+            // Not the name of a node, `_dns.db.corp` for one, but still below
+            // a suffix, so nobody else is asked for it.
+            return self.suffix_owner(&name.trim_end_matches('.').to_ascii_lowercase());
+        };
         if let Some(owner) = self.suffix_owner(&name) {
             return Some(owner);
         }
@@ -469,6 +485,7 @@ mod tests {
                 .iter()
                 .map(|text| Ipv4Cidr::parse(text).unwrap())
                 .collect(),
+            exit: false,
             overlay_v6: None,
         }
     }
@@ -607,7 +624,11 @@ mod tests {
 
     #[test]
     fn a_control_plane_host_belongs_to_nobody() {
-        let mut second = network("beta-owl", &["control.alpha-fox.example", "*.example"], &[]);
+        let mut second = network(
+            "beta-owl",
+            &["control.alpha-fox.example", "*.beta.example"],
+            &[],
+        );
         second.control_host = String::from("Control.Beta.example.");
         let table = Ownership::resolve(&[network("alpha-fox", &[], &[]), second]);
         assert_eq!(
@@ -616,7 +637,7 @@ mod tests {
                 &[
                     "control.alpha-fox.example",
                     "control.beta.example",
-                    "x.example"
+                    "x.beta.example"
                 ]
             ),
             [None, None, Some(1)]
@@ -624,6 +645,34 @@ mod tests {
         assert_eq!(
             refusals(&table),
             [(1, String::from("control.alpha-fox.example"), None)]
+        );
+    }
+
+    /// The system would send the lookup of the control server here too, and
+    /// the network could not connect any more.
+    #[test]
+    fn a_later_network_gets_no_name_above_an_earlier_control_plane() {
+        let above = ["*.example", "alpha-fox.example", "*.alpha-fox.example"];
+        let (first, wide) = (
+            network("alpha-fox", &[], &[]),
+            network("beta-owl", &above, &[]),
+        );
+        let table = Ownership::resolve(&[first.clone(), wide.clone()]);
+        assert_eq!(
+            refusals(&table),
+            above.map(|name| (1, String::from(name), Some(0)))
+        );
+        // The network joined first keeps its names.
+        assert_eq!(Ownership::resolve(&[wide, first]).refused(), []);
+    }
+
+    /// `_dns.db.corp` is not the name of a node, but it is private.
+    #[test]
+    fn every_name_below_a_suffix_belongs_to_its_network() {
+        let table = Ownership::resolve(&[network("alpha-fox", &[], &[])]);
+        assert_eq!(
+            owners(&table, &["_x.alpha-fox", "_x.db.Alpha-Fox.", "_x.example"]),
+            [Some(0), Some(0), None]
         );
     }
 
@@ -752,6 +801,7 @@ mod tests {
                     held_suffix: false,
                     names,
                     routes,
+                    exit: false,
                     overlay_v6: Some([0xfd, 0, 0, 0, 0, pick(3) as u8]),
                 });
             }

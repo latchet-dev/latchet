@@ -282,7 +282,19 @@ impl Networks {
         // Not put in force from here: the addresses that changed hands have to
         // be taken back first.
         let view = self.read().decide();
-        if view.entries.len() < 2 {
+        if let [entry] = view.entries.as_slice() {
+            // A device in one network keeps nothing for others. What is saved
+            // counts until the network is reached again.
+            if let (Some(dir), true, Some(_)) =
+                (&entry.member.dir, entry.member.saved.is_some(), &entry.map)
+            {
+                claims::remove(dir);
+                for member in &mut self.write().members {
+                    if member.id == entry.member.id {
+                        member.saved = None;
+                    }
+                }
+            }
             return;
         }
         for (index, entry) in view.entries.iter().enumerate() {
@@ -653,6 +665,14 @@ impl View {
                     })
             })
             .collect()
+    }
+
+    /// The control server of the exit network when that network is away and
+    /// offered an exit node before.
+    pub fn exit_held(&self) -> Option<&str> {
+        let entry = self.entries.get(self.exit)?;
+        let had = entry.member.saved.as_deref().is_some_and(|had| had.exit);
+        (entry.map.is_none() && had).then_some(entry.member.control_host.as_str())
     }
 
     /// True when a route of the exit network offers to carry everything.

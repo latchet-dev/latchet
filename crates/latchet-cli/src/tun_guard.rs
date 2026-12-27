@@ -274,7 +274,12 @@ impl TunGuard {
         given_up: &[Blocked],
     ) -> Result<Arc<Self>, StartError> {
         let fake_ip = Arc::new(host_net::FakeIpProbe::default());
-        let facts = read_facts(&spec, view.control_hosts(), Arc::clone(&fake_ip)).await;
+        let mut facts = read_facts(&spec, view.control_hosts(), Arc::clone(&fake_ip)).await;
+        // The operator of each network says where its control server is, and
+        // could so take every block from the others.
+        if let Some(facts) = facts.as_mut().filter(|_| view.is_shared()) {
+            facts.control.clear();
+        }
         let location = spec
             .state_dir
             .as_ref()
@@ -293,21 +298,22 @@ impl TunGuard {
             moved,
             keepable,
         } = choose_block(location.as_ref(), &host, given_up)?;
+        let facts_available = facts.is_some();
         let checks = TunChecks {
-            checked: facts.is_some(),
+            checked: facts_available,
             ipv6_disabled: host_net::ipv6_disabled(None),
             fake_ip: facts.as_ref().is_some_and(|facts| facts.fake_ip.is_some()),
             ..TunChecks::default()
         };
         let device = spec.device.clone();
-        let control = facts.as_ref().map(|facts| facts.control_of.clone());
+        let control = facts.map(|facts| facts.control_of).unwrap_or_default();
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
-        Ok(Arc::new(Self {
+        let guard = Self {
             spec,
             checks: Arc::new(Mutex::new(checks)),
             device: Mutex::new(device),
-            facts_available: facts.is_some(),
+            facts_available,
             wake: Notify::new(),
             targets: Mutex::new(None),
             block,
@@ -320,8 +326,10 @@ impl TunGuard {
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
             fake_ip,
-            control: Mutex::new(control.unwrap_or_default()),
-        }))
+            control: Mutex::default(),
+        };
+        guard.learn_control(control);
+        Ok(Arc::new(guard))
     }
 
     /// Records whether the device carries the IPv6 overlay; the leak check
@@ -531,10 +539,10 @@ impl TunGuard {
         self.wake.notify_one();
     }
 
-    /// The addresses of the control servers, which an exit node must not carry
-    /// or it would cut itself off. It does not wait for a name lookup.
-    pub fn transport_addresses(&self, view: &View) -> Vec<Ipv4Addr> {
-        self.control_of(&view.control_hosts())
+    /// Whether an address of this control server is known, so that it can be
+    /// reached while its name cannot be looked up.
+    pub fn knows_control(&self, host: &str) -> bool {
+        !self.control_of(&[host.to_owned()]).is_empty()
     }
 
     #[cfg(test)]
@@ -570,8 +578,7 @@ impl TunGuard {
             return;
         };
         for (host, found) in found {
-            let known = control.entry(host).or_default();
-            let most = found.len().max(MAX_CONTROL);
+            let known = control.entry(host.clone()).or_default();
             let mut next = found;
             next.extend(known.iter());
             let mut seen = Vec::new();
@@ -580,8 +587,9 @@ impl TunGuard {
                 seen.push(*address);
                 new
             });
-            next.truncate(most);
+            next.truncate(MAX_CONTROL);
             *known = next;
+            latchet_core::egress::remember_control(&host, known.clone());
         }
     }
 
@@ -718,8 +726,8 @@ fn block_claims(view: &View) -> (Vec<Ipv4Addr>, Vec<(Ipv4Addr, u8)>) {
 /// The addresses of each control server, by host name.
 type ControlAddresses = std::collections::HashMap<String, Vec<Ipv4Addr>>;
 
-/// Most addresses of a control server kept in mind, unless one lookup found
-/// more.
+/// Most addresses of a control server kept in mind. Each may split the routes
+/// of the other networks.
 const MAX_CONTROL: usize = 8;
 
 /// How long a conflict or leak must persist before it counts: a route that is

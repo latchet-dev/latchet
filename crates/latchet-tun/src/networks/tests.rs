@@ -61,6 +61,19 @@ fn a_network_that_is_away_keeps_its_names() {
     assert_eq!(away.ownership().network_of_name(name), Some(0));
     assert_eq!(away.held_suffix(first.member.id), Some("home.example"));
 
+    // The exit node it offered is remembered too.
+    assert!(away.exit_held().is_none() && !both.exit_offered());
+    let offered = Claims { exit: true, ..had };
+    claims::save(&dir, first.member.id, &offered).unwrap();
+    let mut first = fixture(1, "home.example", Some(&dir));
+    first.member.control_host = String::from("control.example");
+    let networks = [(&first, false), (&second, true)];
+    assert_eq!(view(&networks, None).exit_held(), Some("control.example"));
+    assert!(view(&networks, Some(second.member.id))
+        .exit_held()
+        .is_none());
+    assert!(view(&[(&first, true)], None).exit_held().is_none());
+
     // The file of another network says nothing about this one.
     assert_eq!(claims::load(&dir, second.member.id, ""), None);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -109,6 +122,7 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
             "*.wide.example".to_owned(),
         ],
         routes: vec![cidr("10.9.0.0/16")],
+        exit: false,
         overlay_v6: None,
     }));
     let second = fixture(2, "office.example", None);

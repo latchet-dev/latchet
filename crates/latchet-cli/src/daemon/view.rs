@@ -385,6 +385,10 @@ pub fn exit_node_view(
             Some(String::from("the TUN device does not run")),
         );
     }
+    // Before the routes are looked at: a network that is away has none.
+    if let (true, Some(reason)) = (outcome.installed, &outcome.problem) {
+        return view("not_working", Some(reason.clone()));
+    }
     let Some(route) = route else {
         return view(
             "no_route",
