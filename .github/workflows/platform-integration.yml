@@ -357,6 +357,59 @@ jobs:
           [ "$reply" = "hello from db" ] || { echo "::error::unexpected reply: $reply"; exit 1; }
           echo "reply through the bare name: $reply"
 
+          # The device joins a second network, which has a db of its own.
+          SECOND=second.example
+          FILE2="/etc/resolver/$SECOND"
+          "$BIN/latchet-server" --json --data "$D/server2" init \
+              --listen 127.0.0.1:17400 --relay 127.0.0.1:17401 --advertise 127.0.0.1 \
+              > "$D/network2.json"
+          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_key"])' "$D/network2.json")"
+          "$BIN/latchet-server" --data "$D/server2" run > "$D/server2.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            "$BIN/latchet-server" --data "$D/server2" admin suffix set "$SECOND" >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          mkdir -p "$D/web2"
+          echo 'hello from the second db' > "$D/web2/index.html"
+          (cd "$D/web2" && python3 -m http.server 18081 --bind 127.0.0.1 > "$D/web2.log" 2>&1 &)
+          "$BIN/latchet" up --state-dir "$D/db2" --name db --expose "18080 --target 127.0.0.1:18081" > "$D/db2.log" 2>&1 &
+          sudo -E "$BIN/latchet" login --state-dir "$D/client"
+          sudo "$BIN/latchet" status --state-dir "$D/client"
+
+          # Prints the reply of URL, retrying while names and routes settle.
+          reply_of() {
+            local got=""
+            for _ in $(seq 1 30); do
+              got="$(curl -fsS --max-time 5 "$@" 2>/dev/null || true)"
+              [ -n "$got" ] && break
+              sleep 1
+            done
+            echo "$got"
+          }
+          expect() { # WANTED CURL_ARGUMENT...
+            local wanted="$1" got
+            shift
+            got="$(reply_of "$@")"
+            [ "$got" = "$wanted" ] || { echo "::error::$* gave '$got', not '$wanted'"; exit 1; }
+          }
+          expect 'hello from the second db' "http://db.$SECOND:18080/"
+          expect 'hello from the second db' -6 "http://db.$SECOND:18080/"
+          expect 'hello from db' "http://db.$SUFFIX:18080/"
+          expect 'hello from db' -6 "http://db.$SUFFIX:18080/"
+          expect 'hello from db' http://db:18080/
+          [ -f "$FILE2" ] || { echo "::error::no resolver file for the second network"; exit 1; }
+          netstat -rn -f inet6 | grep utun || true
+
+          # Leaving it takes its names away and nothing else.
+          sudo "$BIN/latchet" logout --network "$SECOND" --state-dir "$D/client"
+          for _ in $(seq 1 30); do [ -e "$FILE2" ] || break; sleep 0.5; done
+          [ ! -e "$FILE2" ] || { echo "::error::the resolver file of the second network is left"; exit 1; }
+          if curl -fsS --max-time 5 "http://db.$SECOND:18080/" 2>/dev/null; then
+            echo "::error::the second network still answers"; exit 1
+          fi
+          expect 'hello from db' http://db:18080/
+          "$BIN/latchet" down --state-dir "$D/db2"
+
           # Stopping removes everything.
           sudo "$BIN/latchet" down --state-dir "$D/client"
           "$BIN/latchet" down --state-dir "$D/db"
