@@ -92,7 +92,10 @@ mod unix;
 #[cfg(all(unix, feature = "daemon"))]
 pub(crate) use unix::set_socket_mark;
 #[cfg(unix)]
-pub use unix::{create_private_dir, file_mode, write_atomic_private, write_new_private};
+pub use unix::{
+    create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
+    write_new_private,
+};
 #[cfg(unix)]
 pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, set_reuse_port, NetworkMonitor};
 #[cfg(all(unix, feature = "daemon"))]
@@ -129,7 +132,10 @@ pub(crate) use unix::secure_existing_node_key;
 #[cfg(feature = "daemon")]
 pub use forward::connect_local_forward;
 #[cfg(windows)]
-pub use windows::{create_private_dir, file_mode, write_atomic_private, write_new_private};
+pub use windows::{
+    create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
+    write_new_private,
+};
 #[cfg(all(windows, feature = "daemon"))]
 pub use windows::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 

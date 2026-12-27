@@ -724,10 +724,20 @@ pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Replaces a file atomically: temporary file, flush, rename.
-///
-/// A directory handle cannot be opened for flushing on Windows, so the rename is
-/// as durable as the file system makes it; the data itself is flushed first.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Does nothing: a directory handle cannot be opened for flushing on Windows,
+/// so a rename is as durable as the file system makes it.
+pub fn sync_parent(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The first half of [`write_atomic_private`]: an error means that `path` still
+/// has its old contents. The data itself is flushed before the rename.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path);
     // The temporary file gets the private access list from its first open, the
     // same as a new key, instead of whatever the folder passes on. A leftover
