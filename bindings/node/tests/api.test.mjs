@@ -448,6 +448,46 @@ test('mintJoinToken validates its arguments before minting', async () => {
   assert.equal(calls.length, 1)
 })
 
+test('mintChildKey redacts token and revokeChildKey validates keyId locally', async () => {
+  const mintedCalls = []
+  const revokedCalls = []
+  const node = new Node({
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
+      mintedCalls.push({ tags, ttlSeconds, maxUses })
+      return { token: 'latchet1.super-secret', keyId: 'k42', expiresAt: 1700000000 }
+    },
+    revokeChildKey: async (keyId) => {
+      revokedCalls.push(keyId)
+    },
+  })
+
+  const key = await node.mintChildKey(['agent'], 300)
+  assert.equal(key.token, 'latchet1.super-secret')
+  assert.equal(key.keyId, 'k42')
+  assert.equal(key.expiresAt, 1700000000)
+  assert.ok(!String(key).includes('super-secret'))
+  assert.ok(String(key).includes('<redacted>'))
+  assert.ok(String(key).includes('k42'))
+
+  // mintJoinToken delegates to mintChildKey when available.
+  const token = await node.mintJoinToken(['agent'], 300, 1)
+  assert.equal(token, 'latchet1.super-secret')
+  assert.equal(mintedCalls.length, 2)
+
+  // Valid keyId reaches native revokeChildKey.
+  await node.revokeChildKey('k42')
+  assert.deepEqual(revokedCalls, ['k42'])
+
+  // Invalid keyIds fail locally with invalid_argument before native call.
+  for (const bad of ['', 'k', '42', 'x42', 'k-1', 'k42 ', 'k18446744073709551616', 'k0000000000000000000000001']) {
+    await assert.rejects(
+      node.revokeChildKey(bad),
+      (error) => error.code === 'invalid_argument',
+    )
+  }
+  assert.deepEqual(revokedCalls, ['k42'])
+})
+
 test('withDeadline rejects when a phase stalls and passes a live one', async () => {
   const started = Date.now()
   await assert.rejects(

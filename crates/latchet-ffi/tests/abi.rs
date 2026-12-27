@@ -12,13 +12,14 @@ use latchet_ffi::{
     latchet_abi_version, latchet_accept, latchet_bind_udp, latchet_commit, latchet_dial,
     latchet_dial_udp, latchet_dial_udp_via, latchet_dial_via, latchet_events_close,
     latchet_events_free, latchet_events_next, latchet_events_subscribe, latchet_expose,
-    latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_join_token,
-    latchet_node_free, latchet_routes_json, latchet_service_free, latchet_set_power_mode,
-    latchet_shutdown, latchet_status_json, latchet_stream_free, latchet_stream_wait_closed,
-    latchet_string_free, latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from,
-    latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version,
-    latchet_whois, LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions,
-    LatchetService, LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
+    latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_child_key,
+    latchet_mint_join_token, latchet_node_free, latchet_revoke_child_key, latchet_routes_json,
+    latchet_service_free, latchet_set_power_mode, latchet_shutdown, latchet_status_json,
+    latchet_stream_free, latchet_stream_wait_closed, latchet_string_free,
+    latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from, latchet_udp_send,
+    latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version, latchet_whois,
+    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetService,
+    LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
     LATCHET_POWER_BACKGROUND, LATCHET_POWER_FOREGROUND, LATCHET_POWER_SILENT,
     LATCHET_UDP_MAX_PAYLOAD,
 };
@@ -533,6 +534,81 @@ fn minting_validates_its_arguments_before_anything_else() {
         status, INVALID_ARGUMENT,
         "an unknown node is still rejected"
     );
+    assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+}
+
+#[test]
+fn mint_child_key_and_revoke_child_key_validate_arguments() {
+    let mut json = std::ptr::null_mut();
+    let mut error = std::ptr::null_mut();
+    let tags = c("[\"agent\"]");
+
+    // Null out_json is rejected.
+    // SAFETY: valid C string and out pointers.
+    let status = unsafe {
+        latchet_mint_child_key(
+            unknown_node(),
+            tags.as_ptr(),
+            60,
+            1,
+            100,
+            std::ptr::null_mut(),
+            &mut error,
+        )
+    };
+    assert_eq!(status, INVALID_ARGUMENT);
+    assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+    for bad_tags in ["", "[]", "not json", "[1]"] {
+        let bad = c(bad_tags);
+        // SAFETY: valid C string and out pointers.
+        let status = unsafe {
+            latchet_mint_child_key(
+                unknown_node(),
+                bad.as_ptr(),
+                60,
+                1,
+                100,
+                &mut json,
+                &mut error,
+            )
+        };
+        assert_eq!(status, INVALID_ARGUMENT, "tags {bad_tags:?}");
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+    }
+
+    // Invalid key_id formats are rejected locally before looking up the node.
+    for bad_id in [
+        "",
+        "k",
+        "42",
+        "x42",
+        "k-1",
+        "k42 ",
+        "k18446744073709551616",
+        "k0000000000000000000000001",
+    ] {
+        let id = c(bad_id);
+        // SAFETY: valid C string and out pointer.
+        let status =
+            unsafe { latchet_revoke_child_key(unknown_node(), id.as_ptr(), 100, &mut error) };
+        assert_eq!(status, INVALID_ARGUMENT, "key_id {bad_id:?}");
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+    }
+
+    // Null key_id is rejected.
+    // SAFETY: null pointer tested deliberately.
+    let status =
+        unsafe { latchet_revoke_child_key(unknown_node(), std::ptr::null(), 100, &mut error) };
+    assert_eq!(status, INVALID_ARGUMENT);
+    assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+    // Valid key_id reaches node lookup and rejects unknown handle.
+    let valid = c("k42");
+    // SAFETY: valid C string and out pointer.
+    let status =
+        unsafe { latchet_revoke_child_key(unknown_node(), valid.as_ptr(), 100, &mut error) };
+    assert_eq!(status, INVALID_ARGUMENT);
     assert_eq!(error_of(&mut error)["code"], "invalid_argument");
 }
 

@@ -100,10 +100,17 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```kotlin
+val key = node.mintChildKey(listOf("agent"), ttl = 5.minutes)
+key.keyId?.let { node.revokeChildKey(it) }
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 val token = node.mintJoinToken(listOf("agent"), ttl = 5.minutes)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.toString()` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 

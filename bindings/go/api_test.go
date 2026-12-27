@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -178,6 +179,33 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 			_, err := node.MintJoinToken([]string{"agent"}, time.Minute, 0)
 			return err
 		}},
+		{"mint child key empty tags", func() error {
+			_, err := node.MintChildKey(nil, time.Minute, 1)
+			return err
+		}},
+		{"mint child key zero lifetime", func() error {
+			_, err := node.MintChildKey([]string{"agent"}, 0, 1)
+			return err
+		}},
+		{"mint child key zero uses", func() error {
+			_, err := node.MintChildKey([]string{"agent"}, time.Minute, 0)
+			return err
+		}},
+		{"revoke empty key id", func() error {
+			return node.RevokeChildKey("")
+		}},
+		{"revoke missing prefix", func() error {
+			return node.RevokeChildKey("42")
+		}},
+		{"revoke non-digit", func() error {
+			return node.RevokeChildKey("k42x")
+		}},
+		{"revoke overflow", func() error {
+			return node.RevokeChildKey("k18446744073709551616")
+		}},
+		{"revoke too long", func() error {
+			return node.RevokeChildKey("k0000000000000000000000001")
+		}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -193,6 +221,23 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 				t.Fatal("the failure carries no hint")
 			}
 		})
+	}
+}
+
+func TestChildKeyRedactsToken(t *testing.T) {
+	exp := int64(1700000000)
+	key := ChildKey{
+		Token:     "latchet1.secret-child-token",
+		KeyID:     "k42",
+		ExpiresAt: &exp,
+	}
+	for _, rendered := range []string{fmt.Sprint(key), fmt.Sprintf("%#v", key)} {
+		if strings.Contains(rendered, "secret-child-token") {
+			t.Fatalf("formatted ChildKey leaked token: %s", rendered)
+		}
+		if !strings.Contains(rendered, "<redacted>") || !strings.Contains(rendered, "k42") {
+			t.Fatalf("formatted ChildKey missing redacted marker or key id: %s", rendered)
+		}
 	}
 }
 

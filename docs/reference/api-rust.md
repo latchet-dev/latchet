@@ -140,11 +140,19 @@ Build a router node with `.router(true)`. See [Recipe: deploy a router node](rec
 ```rust
 use std::time::Duration;
 
+let key = node.mint_child_key(&["agent"], Duration::from_secs(300), 1).await?;
+// Store key.key_id (non-secret) to revoke the unused key if the child fails to boot.
+if let Some(key_id) = key.key_id.as_deref() {
+    node.revoke_child_key(key_id).await?;
+}
+// Token-only convenience wrapper (delegates to mint_child_key):
 let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
 ```
 
 Pass the minted token in the child's environment or secret store; never log or
-commit it.
+commit it. `Debug` on `ChildKey` redacts `token`. Revoking a key blocks further
+joins and immediately frees its unused `max_children` slot without disconnecting
+child nodes that already joined.
 
 ## Errors
 

@@ -16,10 +16,10 @@ use latchet_control::{Config as ControlConfig, ControlServer, Handler, NetmapPus
 use latchet_core::tls::{Identity, NodeKey};
 use latchet_ffi::{
     latchet_dial_udp_via, latchet_events_free, latchet_events_next, latchet_events_subscribe,
-    latchet_listen, latchet_listener_free, latchet_node_free, latchet_routes_json,
-    latchet_shutdown, latchet_string_free, latchet_udp_recv, latchet_udp_send,
-    latchet_udp_socket_free, latchet_up, LatchetEventStream, LatchetListener, LatchetNode,
-    LatchetOptions, LatchetUdpSocket,
+    latchet_listen, latchet_listener_free, latchet_mint_child_key, latchet_mint_join_token,
+    latchet_node_free, latchet_revoke_child_key, latchet_routes_json, latchet_shutdown,
+    latchet_string_free, latchet_udp_recv, latchet_udp_send, latchet_udp_socket_free, latchet_up,
+    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetUdpSocket,
 };
 #[cfg(feature = "packet")]
 use latchet_ffi::{
@@ -28,7 +28,7 @@ use latchet_ffi::{
 };
 use latchet_proto::control::{
     MintChildKeyParams, MintChildKeyResult, RegisterParams, RegisterResult, ReportEventsParams,
-    SetEndpointsParams, SetServicesParams,
+    RevokeChildKeyParams, SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{
@@ -56,8 +56,15 @@ struct RegisteredNode {
     is_router: bool,
 }
 
+struct MiniChildKey {
+    parent: NodeId,
+    revoked: bool,
+}
+
 struct MiniState {
     nodes: HashMap<NodeId, RegisteredNode>,
+    child_keys: HashMap<u64, MiniChildKey>,
+    next_child_key: u64,
     version: u64,
 }
 
@@ -84,6 +91,8 @@ impl MiniControlHandler {
             signer: Arc::new(signer),
             state: Arc::new(Mutex::new(MiniState {
                 nodes: HashMap::new(),
+                child_keys: HashMap::new(),
+                next_child_key: 1,
                 version: 1,
             })),
             notify,
@@ -196,10 +205,55 @@ impl Handler for MiniControlHandler {
 
     async fn mint_child_key(
         &self,
-        _key: NodeKey,
-        _params: MintChildKeyParams,
+        key: NodeKey,
+        params: MintChildKeyParams,
     ) -> Result<MintChildKeyResult, ErrorObject> {
-        Err(ErrorObject::from_code(ErrorCode::UnknownMethod))
+        let parent = NodeId::from_bytes(key);
+        let mut st = self.state.lock().unwrap();
+        let active = st
+            .child_keys
+            .values()
+            .filter(|entry| entry.parent == parent && !entry.revoked)
+            .count();
+        if active >= 1 {
+            return Err(ErrorObject::from_code(ErrorCode::DelegationLimit));
+        }
+        let id = st.next_child_key;
+        st.next_child_key += 1;
+        st.child_keys.insert(
+            id,
+            MiniChildKey {
+                parent,
+                revoked: false,
+            },
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Ok(MintChildKeyResult {
+            token: format!("latchet1.live-child-{id}"),
+            expires_at: Some(now + params.ttl),
+            key_id: Some(format!("k{id}")),
+        })
+    }
+
+    async fn revoke_child_key(
+        &self,
+        key: NodeKey,
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        let id = params.parse_id()?;
+        let parent = NodeId::from_bytes(key);
+        let mut st = self.state.lock().unwrap();
+        let Some(entry) = st.child_keys.get_mut(&id) else {
+            return Err(ErrorObject::from_code(ErrorCode::NotFound));
+        };
+        if entry.parent != parent {
+            return Err(ErrorObject::from_code(ErrorCode::NotFound));
+        }
+        entry.revoked = true;
+        Ok(())
     }
 
     fn subscribe(&self, _network: &NetworkId) -> watch::Receiver<u64> {
@@ -659,6 +713,102 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
     unsafe {
         latchet_events_free(events2);
         latchet_listener_free(listener);
+    }
+
+    // 8. Verify live latchet_mint_child_key, latchet_revoke_child_key (idempotent +
+    //    parent-scoped + slot reclamation), and latchet_mint_join_token.
+    let parent_a = ffi_up(&join_token, "parenta");
+    let parent_b = ffi_up(&join_token, "parentb");
+    let tags = CString::new("[\"agent\"]").unwrap();
+
+    let mut json_ptr: *mut std::ffi::c_char = ptr::null_mut();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            latchet_mint_child_key(
+                parent_a,
+                tags.as_ptr(),
+                300,
+                1,
+                5_000,
+                &mut json_ptr,
+                &mut err,
+            )
+        },
+        STATUS_OK,
+        "latchet_mint_child_key failed: {:?}",
+        take_opt_error(err)
+    );
+    let minted: serde_json::Value =
+        serde_json::from_str(&take_c_string(json_ptr)).expect("child key JSON");
+    assert_eq!(minted["token"], "latchet1.live-child-1");
+    let key_id = minted["key_id"].as_str().expect("key_id").to_owned();
+    assert_eq!(key_id, "k1");
+    assert!(minted["expires_at"].as_u64().is_some());
+
+    // Slot is full until revoked.
+    let mut second_ptr: *mut std::ffi::c_char = ptr::null_mut();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let status = unsafe {
+        latchet_mint_child_key(
+            parent_a,
+            tags.as_ptr(),
+            300,
+            1,
+            5_000,
+            &mut second_ptr,
+            &mut err,
+        )
+    };
+    assert_ne!(status, STATUS_OK);
+    let err_json: serde_json::Value =
+        serde_json::from_str(&take_opt_error(err).expect("error")).unwrap();
+    assert_eq!(err_json["code"], "delegation_limit");
+
+    // Another parent cannot revoke parent_a's key.
+    let key_id_c = CString::new(key_id.as_str()).unwrap();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let status = unsafe { latchet_revoke_child_key(parent_b, key_id_c.as_ptr(), 5_000, &mut err) };
+    assert_ne!(status, STATUS_OK);
+    let err_json: serde_json::Value =
+        serde_json::from_str(&take_opt_error(err).expect("error")).unwrap();
+    assert_eq!(err_json["code"], "not_found");
+
+    // Parent revokes idempotently (twice) and frees its slot.
+    for _ in 0..2 {
+        let mut err: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { latchet_revoke_child_key(parent_a, key_id_c.as_ptr(), 5_000, &mut err) },
+            STATUS_OK,
+            "latchet_revoke_child_key failed: {:?}",
+            take_opt_error(err)
+        );
+    }
+
+    // Legacy latchet_mint_join_token succeeds now that the slot is free.
+    let mut tok_ptr: *mut std::ffi::c_char = ptr::null_mut();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            latchet_mint_join_token(
+                parent_a,
+                tags.as_ptr(),
+                300,
+                1,
+                5_000,
+                &mut tok_ptr,
+                &mut err,
+            )
+        },
+        STATUS_OK,
+        "latchet_mint_join_token failed: {:?}",
+        take_opt_error(err)
+    );
+    assert_eq!(take_c_string(tok_ptr), "latchet1.live-child-2");
+
+    unsafe {
+        latchet_node_free(parent_a);
+        latchet_node_free(parent_b);
     }
 
     // 8. Clean up router, control server, and UDP echo task.

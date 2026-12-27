@@ -698,12 +698,33 @@ void latchet_events_free(latchet_event_stream stream);
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
 
 /*
- * Mints a shorter lived, narrower join key for a child node.
+ * Mints a narrower, shorter lived join key for a child node and writes a
+ * caller-owned JSON object ({"token":...,"key_id":...,"expires_at":...}) to
+ * out_json.
  *
- * tags_json is a JSON array of tag strings, ttl_secs the lifetime of the
- * token and max_uses how often it may be redeemed. The tags must be a
- * subset of the tags the network lets this node delegate, and the lifetime
- * must not exceed what the network allows.
+ * The caller must release out_json with [latchet_string_free].
+ *
+ * Safety:
+ *
+ * tags_json must be NUL terminated UTF-8 and out_json writable for one
+ * string pointer.
+ */
+int32_t latchet_mint_child_key(latchet_node node, const char * tags_json, uint32_t ttl_secs, uint32_t max_uses, int32_t timeout_ms, char ** out_json, char ** out_error);
+
+/*
+ * Revokes an unused child join key previously minted by this node.
+ *
+ * Revoking a key blocks further joins and immediately frees its unused
+ * delegation slot; child nodes that already joined remain connected.
+ *
+ * Safety:
+ *
+ * key_id must be NUL terminated UTF-8.
+ */
+int32_t latchet_revoke_child_key(latchet_node node, const char * key_id, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Mints a narrower, shorter lived join key for a child node.
  *
  * The call reaches the control plane, which checks the request against the
  * delegation scope a human set on this node's join key.

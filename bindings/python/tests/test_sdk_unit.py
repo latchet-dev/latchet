@@ -18,6 +18,7 @@ import latchet
 PACKAGE = pathlib.Path(latchet.__file__).parent
 
 PUBLIC_NAMES = [
+    "ChildKey",
     "Conn",
     "ConnReader",
     "ConnWriter",
@@ -74,6 +75,7 @@ def test_type_stubs_are_valid_python_syntax():
 def test_stub_declares_the_public_classes():
     stub = (PACKAGE / "_latchet.pyi").read_text(encoding="utf-8")
     for name in (
+        "class ChildKey",
         "class Node",
         "class Listener",
         "class Conn",
@@ -91,6 +93,8 @@ def test_stub_declares_the_public_classes():
         "async def dial_via(",
         "async def dial_udp_via(",
         "def routes(",
+        "async def mint_child_key(",
+        "async def revoke_child_key(",
         "UDP_MAX_PAYLOAD: int",
     ):
         assert name in stub, f"{name} is missing from the stubs"

@@ -21,8 +21,9 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::{
-    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult, RegisterResult,
-    RequestAccessParams, RequestAccessResult,
+    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult,
+    MintChildKeyResult, RegisterResult, RequestAccessParams, RequestAccessResult,
+    RevokeChildKeyParams,
 };
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -2964,17 +2965,18 @@ impl Node {
         session.ping(peer).await.map_err(session_error)
     }
 
-    /// Mints a narrower, shorter lived join key for a child node.
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// its token, optional parent-scoped `key_id`, and optional `expires_at`.
     ///
     /// A node can mint only when it joined with a delegable key, and only inside
     /// the scope a human set on that key. The server enforces the scope and
     /// refuses the call in a locked network.
-    pub async fn mint_join_token(
+    pub async fn mint_child_key(
         &self,
         tags: &[&str],
         ttl: Duration,
         max_uses: u32,
-    ) -> Result<String, ErrorObject> {
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         if self.netmap().is_none() {
             return Err(ErrorObject::new(
                 ErrorCode::PeerUnreachable,
@@ -3021,8 +3023,54 @@ impl Node {
                 "The control client is not running.",
             )
         })?;
-        let result = handle.mint_child_key(parsed, ttl_secs, max_uses).await?;
-        Ok(result.token)
+        handle.mint_child_key(parsed, ttl_secs, max_uses).await
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node.
+    ///
+    /// A node can mint only when it joined with a delegable key, and only inside
+    /// the scope a human set on that key. The server enforces the scope and
+    /// refuses the call in a locked network.
+    pub async fn mint_join_token(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<String, ErrorObject> {
+        self.mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(|result| result.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and frees its unused
+    /// delegation slot immediately; child nodes that already joined remain
+    /// connected.
+    pub async fn revoke_child_key(&self, key_id: &str) -> Result<(), ErrorObject> {
+        let params = RevokeChildKeyParams {
+            key_id: key_id.to_owned(),
+        };
+        if params.validate().is_err() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Invalid child key identifier.",
+            )
+            .with_hint("Pass the key_id returned by mint_child_key, for example \"k42\"."));
+        }
+        if self.netmap().is_none() {
+            return Err(ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "This node has no network map yet.",
+            ));
+        }
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.revoke_child_key(params.key_id).await
     }
 
     /// Submits an access request to the control plane for administrator review.

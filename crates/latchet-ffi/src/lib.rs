@@ -2005,12 +2005,143 @@ pub unsafe extern "C" fn latchet_set_power_mode(
     })
 }
 
-/// Mints a shorter lived, narrower join key for a child node.
+fn valid_child_key_id(key_id: &str) -> bool {
+    if key_id.len() > 24 {
+        return false;
+    }
+    let Some(digits) = key_id.strip_prefix('k') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u64>().is_ok()
+}
+
+fn mint_child_key_inner(
+    node: LatchetNode,
+    tags_json: *const c_char,
+    ttl_secs: u32,
+    max_uses: u32,
+    timeout_ms: i32,
+) -> Result<latchet::ChildKey, FfiError> {
+    timeout_of(timeout_ms, DEFAULT_TIMEOUT_MS)?;
+    // SAFETY: the pointer contract is documented on the exported callers.
+    let text = unsafe { string_in(tags_json, "tags_json")? };
+    let tags: Vec<String> = serde_json::from_str(&text).map_err(|_| {
+        FfiError::argument(
+            "tags_json is not a JSON array of strings.",
+            "Pass tags as \"[\\\"agent\\\",\\\"sandbox\\\"]\".",
+        )
+    })?;
+    if tags.is_empty() {
+        return Err(FfiError::argument(
+            "tags_json must be a non-empty array of strings.",
+            "Pass at least one tag the network lets this node delegate.",
+        ));
+    }
+    if ttl_secs == 0 {
+        return Err(FfiError::argument(
+            "ttl_secs must be greater than zero.",
+            "Pass the lifetime of the child node, in seconds.",
+        ));
+    }
+    if max_uses == 0 {
+        return Err(FfiError::argument(
+            "max_uses must be greater than zero.",
+            "Pass 1 unless the token should be shared.",
+        ));
+    }
+    let node = node_of(node)?;
+    block_on(
+        timeout_ms,
+        DEFAULT_TIMEOUT_MS,
+        "minting a join key",
+        async move {
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+            node.mint_child_key(&tags, Duration::from_secs(u64::from(ttl_secs)), max_uses)
+                .await
+        },
+    )
+}
+
+#[derive(serde::Serialize)]
+struct ChildKeyJson<'a> {
+    token: &'a str,
+    key_id: Option<&'a str>,
+    expires_at: Option<u64>,
+}
+
+/// Mints a narrower, shorter lived join key for a child node and writes a
+/// caller-owned JSON object (`{"token":...,"key_id":...,"expires_at":...}`) to
+/// `out_json`.
 ///
-/// `tags_json` is a JSON array of tag strings, `ttl_secs` the lifetime of the
-/// token and `max_uses` how often it may be redeemed. The tags must be a
-/// subset of the tags the network lets this node delegate, and the lifetime
-/// must not exceed what the network allows.
+/// The caller must release `out_json` with [`latchet_string_free`].
+///
+/// # Safety
+///
+/// `tags_json` must be NUL terminated UTF-8 and `out_json` writable for one
+/// string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_mint_child_key(
+    node: LatchetNode,
+    tags_json: *const c_char,
+    ttl_secs: u32,
+    max_uses: u32,
+    timeout_ms: i32,
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(out_json, "out_json")?;
+        let key = mint_child_key_inner(node, tags_json, ttl_secs, max_uses, timeout_ms)?;
+        let payload = serde_json::to_string(&ChildKeyJson {
+            token: &key.token,
+            key_id: key.key_id.as_deref(),
+            expires_at: key.expires_at,
+        })
+        .map_err(|_| FfiError::internal("could not encode minted child key"))?;
+        // SAFETY: the out parameter is checked against null by the helper.
+        unsafe { write_string_out(out_json, &payload, "out_json")? };
+        Ok(())
+    })
+}
+
+/// Revokes an unused child join key previously minted by this node.
+///
+/// Revoking a key blocks further joins and immediately frees its unused
+/// delegation slot; child nodes that already joined remain connected.
+///
+/// # Safety
+///
+/// `key_id` must be NUL terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_revoke_child_key(
+    node: LatchetNode,
+    key_id: *const c_char,
+    timeout_ms: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        timeout_of(timeout_ms, DEFAULT_TIMEOUT_MS)?;
+        // SAFETY: the pointer contract is documented above.
+        let key_id = unsafe { string_in(key_id, "key_id")? };
+        if !valid_child_key_id(&key_id) {
+            return Err(FfiError::argument(
+                "Invalid child key identifier.",
+                "Pass the key_id returned by latchet_mint_child_key, for example \"k42\".",
+            ));
+        }
+        let node = node_of(node)?;
+        block_on(
+            timeout_ms,
+            DEFAULT_TIMEOUT_MS,
+            "revoking a child join key",
+            async move { node.revoke_child_key(&key_id).await },
+        )
+    })
+}
+
+/// Mints a narrower, shorter lived join key for a child node.
 ///
 /// The call reaches the control plane, which checks the request against the
 /// delegation scope a human set on this node's join key.
@@ -2031,46 +2162,9 @@ pub unsafe extern "C" fn latchet_mint_join_token(
 ) -> i32 {
     call(out_error, || {
         require_out(out_token, "out_token")?;
-        timeout_of(timeout_ms, DEFAULT_TIMEOUT_MS)?;
-        // SAFETY: the pointer contract is documented above.
-        let text = unsafe { string_in(tags_json, "tags_json")? };
-        let tags: Vec<String> = serde_json::from_str(&text).map_err(|_| {
-            FfiError::argument(
-                "tags_json is not a JSON array of strings.",
-                "Pass tags as \"[\\\"agent\\\",\\\"sandbox\\\"]\".",
-            )
-        })?;
-        if tags.is_empty() {
-            return Err(FfiError::argument(
-                "tags_json must be a non-empty array of strings.",
-                "Pass at least one tag the network lets this node delegate.",
-            ));
-        }
-        if ttl_secs == 0 {
-            return Err(FfiError::argument(
-                "ttl_secs must be greater than zero.",
-                "Pass the lifetime of the child node, in seconds.",
-            ));
-        }
-        if max_uses == 0 {
-            return Err(FfiError::argument(
-                "max_uses must be greater than zero.",
-                "Pass 1 unless the token should be shared.",
-            ));
-        }
-        let node = node_of(node)?;
-        let token = block_on(
-            timeout_ms,
-            DEFAULT_TIMEOUT_MS,
-            "minting a join key",
-            async move {
-                let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-                node.mint_join_token(&tags, Duration::from_secs(u64::from(ttl_secs)), max_uses)
-                    .await
-            },
-        )?;
+        let key = mint_child_key_inner(node, tags_json, ttl_secs, max_uses, timeout_ms)?;
         // SAFETY: the out parameter is checked against null by the helper.
-        unsafe { write_string_out(out_token, &token, "out_token")? };
+        unsafe { write_string_out(out_token, &key.token, "out_token")? };
         Ok(())
     })
 }
