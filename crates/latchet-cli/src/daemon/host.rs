@@ -494,13 +494,23 @@ impl Host {
             return Err(ErrorObject::from_code(ErrorCode::Internal));
         };
         if self.places().iter().any(|place| place.id == network.id) {
+            // The key tells its network only once it is used, and a node cannot
+            // delete its own entry on the server.
+            let name = node.name();
             let _ = node.logout().await;
             joined::remove_dir(&path)?;
+            let hint = match name {
+                Some(name) => format!(
+                    "Use a join key of another network. This key added a second entry, {name}, to {}: remove it there if it is still listed.",
+                    network.suffix
+                ),
+                None => "Use a join key of another network.".to_owned(),
+            };
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 format!("This device is already in the network {}.", network.suffix),
             )
-            .with_hint("Use a join key of another network."));
+            .with_hint(hint));
         }
         // An entry that could not be taken off when the device left.
         list.networks.retain(|further| further.id != network.id);

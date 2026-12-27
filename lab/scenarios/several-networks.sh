@@ -262,6 +262,9 @@ problems=""
 printf '%s' "$twice" | grep -q "already in the network $SUFFIX2" || problems="$twice"
 left="$(run_on node_a ls "$STATE/networks" | tr '\n' ' ')"
 [ "$left" = "2 " ] || problems+=" directories: $left"
+# The key was used, so the answer names the entry it left on the server.
+printf '%s' "$twice" | grep -q "second entry, both1-2, to $SUFFIX2" || problems+=" no second entry: $twice"
+admin2 node remove both1-2 >/dev/null 2>&1 || problems+=" the second entry could not be removed"
 check join-twice "$problems"
 
 problems=""
@@ -393,7 +396,10 @@ check restart-alone "$problems"
 answer="$(join_with sev-one-again)"
 problems="$(wait_for "two registered one registered " 20 states)"
 [ -z "$problems" ] || problems+=" $answer"
-answer="$(admin1 node remove both1 2>&1)" || problems+=" remove: $answer"
+# The entry from before it left is still on the server, so the name differs.
+name="$(both --json status --network "$SUFFIX1" | json_field name)"
+[ "$name" = both1-2 ] || problems+=" name: $name"
+answer="$(admin1 node remove "$name" 2>&1)" || problems+=" remove: $answer"
 problems+="$(wait_for "two registered " 20 states
     wait_for second 10 ask node_a "db.$SUFFIX2")"
 both --json events 2>/dev/null | grep -q '"result": "removed"' || problems+=" no event"
