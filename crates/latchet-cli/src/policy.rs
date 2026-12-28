@@ -618,12 +618,7 @@ fn draft_check_offline_at(
     if let Some(nodes) = fixture_nodes {
         let node_infos = offline_node_infos(nodes);
         match latchet_policy::validate_apply(&document, &node_infos, &limits, now_unix) {
-            Ok(validation) => {
-                warnings = validation.warnings;
-                if let Err(error) = latchet_policy::compile(&document, &node_infos, now_unix) {
-                    errors.push(error.to_string());
-                }
-            }
+            Ok(validation) => warnings = validation.warnings,
             Err(error) => errors.push(error.to_string()),
         }
     } else if let Err(error) =
