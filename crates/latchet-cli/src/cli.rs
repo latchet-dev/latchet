@@ -4852,6 +4852,9 @@ fn set_saved(
         }
     }
     state::save_preferences(&location, &saved)?;
+    if !state_dir.join(naming::STATE_FILE).exists() {
+        crate::daemon::keep_for_next_network(state_dir, name)?;
+    }
     let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {
         if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =

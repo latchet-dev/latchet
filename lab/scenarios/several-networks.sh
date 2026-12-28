@@ -61,7 +61,8 @@
 #   leave-all          logout --all leaves no key behind
 #   back-again         a device that its only network removed and that joins the
 #                      same one again has its ports and settings as before
-#   other-network      one that joins another network has none of them
+#   other-network      one that joins another network has none of them, except
+#                      for the role that was chosen after the removal
 #   login-while-starting  a device whose only server is down is told to wait, not
 #                      to leave its network
 #
@@ -821,6 +822,8 @@ remove_only() {
     admin1 node remove "$name" >/dev/null 2>&1 || echo " remove $name"
     wait_for "" 20 states
 }
+# A device of a locked network joins again only from a new state directory.
+if [ "${#lock_args[@]}" = 0 ]; then
 problems="$(only_in sev-one-only one)"
 for change in "expose add 9000" "set exit-node on" "set router on"; do
     both $change >/dev/null 2>&1 || problems+=" $change failed"
@@ -831,13 +834,16 @@ problems+="$(wait_for "True True True" 10 settings_left
     only_in sev-one-back one
     wait_for "True True True" 10 settings_left)"
 check back-again "$problems"
-problems="$(remove_only
-    only_in sev-two-next two
-    wait_for "False False False" 10 settings_left)"
+# What is chosen after the removal is for the next network.
+problems="$(remove_only)"
+both set router on >/dev/null 2>&1 || problems+=" the router role could not be chosen"
+problems+="$(only_in sev-two-next two
+    wait_for "False False True" 10 settings_left)"
 [ "$(both --json expose list 2>/dev/null | tr -d ' \n')" = "[]" ] || problems+=" published: $(both --json expose list 2>&1)"
 [ "$(both --json status | python3 -c 'import json, sys; print(json.load(sys.stdin).get("exit_node") or "")' | grep -c '"on"\|using')" = 0 ] || problems+=" the exit node is on"
 check other-network "$problems"
 both logout --all >/dev/null 2>&1
+fi
 
 # A node that starts lists no network yet, and must not be taken for one in none.
 problems=""

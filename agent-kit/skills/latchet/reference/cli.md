@@ -400,7 +400,9 @@ daemon that is already stopped it succeeds too, and prints
 administrator removed the node, `status` and the other commands say how to join
 again. A removed node that joins the same network again keeps its saved ports,
 forwards and settings. If it joins another network, the saved ports and forwards
-are gone and the router, gateway and exit node settings are off.
+are gone and the router, gateway and exit node settings are off, unless you
+switched them on after the removal. A node that was in a network with a network
+lock joins again only from a new state directory.
 
 `services` shows the local proxy by its address only. `latchet proxy` prints the
 URLs that hold its token.

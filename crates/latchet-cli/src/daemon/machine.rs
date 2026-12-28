@@ -98,7 +98,7 @@ impl Machine {
         let location = StateLocation::directory(self.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
         *self.restart.lock().expect("restart") = Some(Restart {
-            previous: before,
+            previous: Some(before),
             require_tun,
         });
         *self.setting_error.lock().expect("setting error") = None;

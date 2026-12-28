@@ -814,15 +814,26 @@ pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject>
 }
 
 /// Clears what the network this device was in before left in the directory:
-/// its published ports and forwards, and what the settings let it do.
+/// its published ports and forwards, and what the settings let it do, except
+/// for the settings in `chosen`, which are for the next network.
 #[cfg(feature = "daemon")]
-pub fn forget_former_network(location: &StateLocation) -> Result<(), ErrorObject> {
+pub fn forget_former_network(
+    location: &StateLocation,
+    chosen: &[String],
+) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    forget_network_roles(location)?;
-    let mut kept = load_preferences(location)?;
-    if std::mem::take(&mut kept.exit_node) {
+    let saved = load_preferences(location)?;
+    let is_chosen = |name: &str| chosen.iter().any(|one| one == name);
+    let kept = NodePreferences {
+        router: saved.router && is_chosen("router"),
+        gateway: saved.gateway && is_chosen("gateway"),
+        exit_node: saved.exit_node && is_chosen("exit-node"),
+        relay: saved.relay.filter(|on| !on || is_chosen("relay")),
+        ..saved
+    };
+    if kept != saved {
         save_preferences(location, &kept)?;
     }
     // The claims last: they say whose the rest is.
@@ -1671,7 +1682,13 @@ mod tests {
             ..machine
         };
         save_preferences(&location, &saved).unwrap();
-        forget_former_network(&location).unwrap();
+        forget_former_network(&location, &["router".to_owned()]).unwrap();
+        let chosen = NodePreferences {
+            router: true,
+            ..machine
+        };
+        assert_eq!(load_preferences(&location).unwrap(), chosen);
+        forget_former_network(&location, &[]).unwrap();
         assert_eq!(load_preferences(&location).unwrap(), machine);
         for (name, left) in [
             (latchet_proto::naming::PUBLISHED_FILE, false),

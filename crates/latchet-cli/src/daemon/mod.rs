@@ -257,8 +257,8 @@ enum SessionEnd {
 /// What a restart for a changed setting must remember.
 struct Restart {
     /// The preferences from before the change, to go back to if the new start
-    /// fails.
-    previous: latchet_core::state::NodePreferences,
+    /// fails. None when nobody changed one.
+    previous: Option<latchet_core::state::NodePreferences>,
     /// The change asked for TUN mode, so a start without the device fails.
     require_tun: bool,
 }
@@ -282,7 +282,7 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
             Ok(SessionEnd::Stopped) => return Ok(()),
             Ok(SessionEnd::Restart(restart)) => {
                 require_tun = restart.require_tun;
-                fallback = Some(restart.previous);
+                fallback = restart.previous;
             }
             Err(error) => {
                 let Some(previous) = fallback.take() else {
@@ -683,10 +683,13 @@ async fn run_session(
                     stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                     shut_down(Some(&node)).await;
                     former?;
+                    // The join key can be used up.
+                    if let Some((store, digest)) = secret_sync {
+                        let mut guard = digest.lock().await;
+                        store.push_if_changed(&state_dir, &mut guard).await?;
+                    }
                     return Ok(SessionEnd::Restart(Restart {
-                        previous: latchet_core::state::load_preferences(
-                            &StateLocation::directory(state_dir),
-                        )?,
+                        previous: None,
                         require_tun: false,
                     }));
                 }
@@ -970,19 +973,30 @@ async fn shut_down(node: Option<&Node>) {
 /// Clears what another network left in the directory: the server removed this
 /// device from that one, and it has joined this one since. One that comes back
 /// to the same network goes on with it. True when there was something.
-pub(crate) fn forget_former_network(state_dir: &Path) -> Result<bool, ErrorObject> {
-    let Some(before) = latchet_tun::networks::claims::network_of(state_dir) else {
+fn forget_former_network(state_dir: &Path) -> Result<bool, ErrorObject> {
+    let Some(before) = latchet_tun::networks::claims::former(state_dir) else {
         return Ok(false);
     };
     let location = StateLocation::directory(state_dir);
     // A state that cannot be read ends the start of the node.
     match latchet_core::state::load(&location) {
-        Ok(Some(state)) if state.network.id != before => {}
+        Ok(Some(state)) if state.network.id != before.network => {}
         _ => return Ok(false),
     }
-    latchet_core::state::forget_former_network(&location)?;
+    latchet_core::state::forget_former_network(&location, &before.chosen)?;
     tracing::warn!("this device is in another network now: the published ports, the forwards, and the router, gateway and exit node settings of the one before are cleared");
     Ok(true)
+}
+
+/// Says that a setting which is saved while the device is in no network is for
+/// the one it joins next, see [forget_former_network].
+pub(crate) fn keep_for_next_network(state_dir: &Path, name: &str) -> Result<(), ErrorObject> {
+    latchet_tun::networks::claims::note_chosen(state_dir, name).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The setting could not be saved: {error}."),
+        )
+    })
 }
 
 /// How the node of the first network is started, without a join key.

@@ -639,7 +639,10 @@ impl Host {
         let name = node.name().map(|name| name.as_str().to_owned());
         let key = node.node_id().to_hex();
         self.open(&place, node.clone());
-        settled(&node).await;
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => {}
+            () = settled(&node) => {}
+        }
         value(JoinedView {
             network: NetworkView {
                 id: network.id.to_string(),
@@ -709,6 +712,9 @@ impl Host {
         // pick that one.
         if self.inner.networks.current().exit_network() == Some(place.id) && machine.exit.wanted() {
             machine.switch_exit_off().await;
+            // The routes can take longer than that waits. Whoever moves up in
+            // the order is not the exit network until then either.
+            self.inner.networks.set_exit(Some(NO_EXIT));
             self.follow_exit();
         }
         let entry = {
@@ -1386,6 +1392,12 @@ impl Host {
             .current()
             .exit_network()
             .and_then(|id| self.unit_of(id));
+        // Off, it says what switching it on would use.
+        let next = || {
+            self.first_unit()
+                .filter(|_| !self.inner.machine.exit.wanted())
+        };
+        let through = through.or_else(next);
         self.inner.machine.exit_node_view(through.as_ref()).await
     }
 
@@ -1616,19 +1628,18 @@ async fn settled(node: &Node) {
         let mut servers = servers.into_iter();
         servers.any(|at| latchet_core::egress::is_carried((at, 443).into()))
     };
-    if !carried() {
-        return;
-    }
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if carried() {
-            continue;
+    let steady = async {
+        while carried() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The node looks at its connection four times a second.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if node.status().state == ConnectionState::Registered {
-            return;
+        while node.status().state != ConnectionState::Registered {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    };
+    if carried() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), steady).await;
     }
 }
 

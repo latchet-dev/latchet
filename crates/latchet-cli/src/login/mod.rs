@@ -992,33 +992,6 @@ async fn register_for_installed_service(
         }
     })?;
     let location = StateLocation::directory(state_dir.clone());
-
-    let config = NodeConfig::new(location.clone())
-        .with_daemon(true)
-        .with_join(credential)
-        .with_name(parsed_name)
-        .with_router(args.router);
-
-    let node = Node::start(config).await?;
-    let assigned_name = node
-        .name()
-        .map(|value| value.as_str().to_owned())
-        .unwrap_or(name);
-    let _ = node.shutdown().await;
-
-    if !sys::state_dir::has_registration(&state_dir) {
-        return Err(ErrorObject::new(
-            ErrorCode::IoError,
-            format!(
-                "Node registration succeeded, but state.json was not written to {}.",
-                state_dir.display()
-            ),
-        )
-        .with_hint("Check permissions and free disk space, then run latchet login again."));
-    }
-
-    // The options are for this network, so they come after what is cleared.
-    crate::daemon::forget_former_network(&state_dir)?;
     if args.router
         || args.tun
         || args.exit_node
@@ -1046,6 +1019,39 @@ async fn register_for_installed_service(
             preferences.relay = Some(matches!(relay, crate::cli::RelayMode::On));
         }
         state::save_preferences(&location, &preferences)?;
+        let given = [
+            ("router", args.router),
+            ("exit-node", args.exit_node),
+            ("gateway", args.gateway),
+            ("relay", args.relay.is_some()),
+        ];
+        for (name, _) in given.iter().filter(|(_, given)| *given) {
+            crate::daemon::keep_for_next_network(&state_dir, name)?;
+        }
+    }
+
+    let config = NodeConfig::new(location)
+        .with_daemon(true)
+        .with_join(credential)
+        .with_name(parsed_name)
+        .with_router(args.router);
+
+    let node = Node::start(config).await?;
+    let assigned_name = node
+        .name()
+        .map(|value| value.as_str().to_owned())
+        .unwrap_or(name);
+    let _ = node.shutdown().await;
+
+    if !sys::state_dir::has_registration(&state_dir) {
+        return Err(ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "Node registration succeeded, but state.json was not written to {}.",
+                state_dir.display()
+            ),
+        )
+        .with_hint("Check permissions and free disk space, then run latchet login again."));
     }
 
     let service_started = tokio::task::spawn_blocking(move || {
