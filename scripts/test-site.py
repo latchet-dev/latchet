@@ -358,6 +358,7 @@ class BuiltSiteTests(unittest.TestCase):
         for locale, tag in (("zh", "zh-CN"),):
             for rel, en_url, own in (
                 ("index.html", base + "/", base + "/" + locale),
+                ("changelog", base + "/changelog", base + "/" + locale + "/changelog"),
                 ("quickstart", base + "/quickstart", base + "/" + locale + "/quickstart"),
                 ("operator/install", base + "/operator/install", base + "/" + locale + "/operator/install"),
             ):
