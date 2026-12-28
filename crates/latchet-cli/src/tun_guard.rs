@@ -763,6 +763,8 @@ impl TunGuard {
                     guard.lost.send_replace(Some(reason));
                     return;
                 }
+                // A network that was left meanwhile leaks nothing any more.
+                let leak6 = leak6.filter(|(network, _)| view.ipv6().any(|(id, ..)| id == *network));
                 if let Some((network, reason)) = leak6 {
                     if view.is_shared() {
                         warn!(%network, %reason, "IPv6 traffic of a network does not enter the TUN device; IPv6 of this network is switched off for this run");

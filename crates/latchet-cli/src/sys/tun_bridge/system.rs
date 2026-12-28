@@ -672,6 +672,13 @@ async fn run(
                 route_work = route_work.maybe_start(&mut pending, || networks.view());
             }
             () = exit_clock.due() => {
+                // The user can have chosen another network, and that must not wait
+                // behind the maps: the exit node of the former one would be used.
+                if networks.current().exit_network() != networks.view().exit_network() {
+                    let view = networks.refresh();
+                    apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
+                    pending.view = Some(view);
+                }
                 pending.exit_check = true;
                 route_work = route_work.maybe_start(&mut pending, || networks.view());
             }

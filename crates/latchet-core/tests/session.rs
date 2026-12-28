@@ -483,7 +483,8 @@ async fn acceptor_and_many_raw(plan: NodePlan, count: usize) -> (Node, Vec<RawPe
 async fn fill(send: &mut SendStream) -> usize {
     let block = vec![0u8; 16 * 1024];
     let mut total = 0;
-    while let Ok(Ok(written)) = timeout(Duration::from_secs(1), send.write(&block)).await {
+    // Long enough for a busy machine, or a pause would count as the end.
+    while let Ok(Ok(written)) = timeout(Duration::from_secs(3), send.write(&block)).await {
         total += written;
     }
     total
@@ -627,7 +628,9 @@ async fn an_unread_stream_does_not_block_the_others() {
             stream.read_exact(&mut buffer).await.expect("read");
         }
         let unread = fill(&mut paused).await;
-        assert!(unread >= 1024 * 1024, "peer {place}: {unread}");
+        // A stream is told of new room once an eighth of its window was read, so
+        // up to that much of the 1 MiB is missing.
+        assert!(unread >= 896 * 1024, "peer {place}: {unread}");
         let (mut send, other_recv, mut other) = accepted().await;
         timeout(STEP, async {
             send.write_all(&block).await.expect("write");

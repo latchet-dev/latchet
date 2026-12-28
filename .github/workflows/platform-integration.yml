@@ -392,6 +392,43 @@ jobs:
           expect 'hello from db' http://db:18080/
           "$BIN/latchet" down --state-dir "$D/db2"
 
+          # What a program sends to a node on an open connection does not leave
+          # in clear while the daemon stops and starts. The machine has no IPv6,
+          # so it gets a default route whose gateway needs no answer.
+          IF="$(route -n get default | awk '/interface:/ {print $2}')"
+          sudo ifconfig "$IF" inet6 fd4c:7461:7465::2/64 alias
+          sudo ndp -s fd4c:7461:7465::1 02:00:00:00:00:01
+          sudo route -n add -inet6 default fd4c:7461:7465::1
+          ADDR="$(dscacheutil -q host -a name "db.$SUFFIX" | awk '/^ip_address:/ {print $2; exit}')"
+          ADDR6="$(dscacheutil -q host -a name "db.$SUFFIX" | awk '/^ipv6_address:/ {print $2; exit}')"
+          python3 lab/helpers/open_connections.py "$ADDR" "$ADDR6" 18080 "$D/open" &
+          for _ in $(seq 1 60); do grep -q 'open=46' "$D/open" 2>/dev/null && break; sleep 0.5; done
+          grep -q 'open=46' "$D/open" || { echo "::error::no connections to $ADDR and $ADDR6"; exit 1; }
+          sudo tcpdump -i "$IF" -n -A -l -s 0 tcp port 18080 > "$D/clear.txt" 2> "$D/tcpdump.log" &
+          sleep 3
+          for _ in 1 2 3; do
+            sudo "$BIN/latchet" down --state-dir "$D/client"
+            sleep 3
+            sudo env -u LATCHET_JOIN "$BIN/latchet" up --tun --dns --state-dir "$D/client" >> "$D/client.log" 2>&1 &
+            for _ in $(seq 1 120); do
+              sudo "$BIN/latchet" status --json --state-dir "$D/client" 2>/dev/null | grep -q '"registered"' && break
+              sleep 0.5
+            done
+            sleep 3
+          done
+          pkill -f open_connections.py || true
+          sudo pkill tcpdump || true
+          sleep 1
+          cat "$D/tcpdump.log"
+          sudo route -n delete -inet6 default fd4c:7461:7465::1
+          sudo ifconfig "$IF" inet6 fd4c:7461:7465::2 -alias
+          if grep -q 'plain-' "$D/clear.txt"; then
+            echo "::error::an open connection sent in clear: IPv4 $(grep -c plain-4 "$D/clear.txt" || true), IPv6 $(grep -c plain-6 "$D/clear.txt" || true)"
+            head -c 3000 "$D/clear.txt"
+            exit 1
+          fi
+          expect 'hello from db' http://db:18080/
+
           # With an exit node on, the transport still reaches a relay outside,
           # and no other program gets a way around the exit node: the address
           # of the relay leaves through it like any other. No relay answers at

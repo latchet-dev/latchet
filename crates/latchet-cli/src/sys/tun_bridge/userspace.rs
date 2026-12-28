@@ -320,6 +320,11 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
             _ = attached.bridge.closed() => break,
             () = &mut removed => break,
             () = exit_clock.due() => {
+                // The choice of another network does not wait behind the maps.
+                let chosen = attached.networks.current().exit_network();
+                if chosen != attached.networks.view().exit_network() {
+                    attached.apply_map();
+                }
                 let view = attached.networks.view();
                 let guard = &attached.guard;
                 attached

@@ -922,6 +922,61 @@ pub fn device_address(
 /// The prefix length the IPv6 overlay address is added with.
 pub const OVERLAY_V6_PREFIX: u8 = 48;
 
+/// The metric of the routes of [keep_ipv6_here]: any route into a device wins.
+const UNREACHABLE_METRIC: &str = "4278198272";
+/// The `ip route` protocol number that marks them.
+const UNREACHABLE_PROTOCOL: &str = "76";
+
+/// Makes the /48 around `address` unreachable whenever no device carries it.
+///
+/// Linux goes on sending on an open IPv6 connection when its source address is
+/// gone. So while the daemon is stopped or starts again, what a program sends to
+/// a node would leave in clear through the ordinary default route. The route
+/// therefore stays when the daemon ends; `latchet uninstall` or a restart of the
+/// machine removes it.
+fn keep_ipv6_here(runner: &dyn CommandRunner, address: Ipv6Addr) {
+    if crate::sys::tun::ROUTE_TOOL != RouteTool::Ip {
+        return;
+    }
+    let mut prefix = [0; 6];
+    prefix.copy_from_slice(&address.octets()[..6]);
+    let network = format!("{}/48", overlay_v6_network(prefix));
+    let args = [
+        "-6",
+        "route",
+        "replace",
+        "unreachable",
+        &network,
+        "metric",
+        UNREACHABLE_METRIC,
+        "proto",
+        UNREACHABLE_PROTOCOL,
+    ];
+    if let Err(error) = run_checked(runner, "ip", &args.map(String::from)) {
+        warn!(
+            %network,
+            %error,
+            "open IPv6 connections to nodes are not held back while the daemon is stopped"
+        );
+    }
+}
+
+/// Removes the routes of [keep_ipv6_here].
+pub fn forget_ipv6(runner: &dyn CommandRunner) {
+    if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+        let args = [
+            "-6",
+            "route",
+            "flush",
+            "type",
+            "unreachable",
+            "proto",
+            UNREACHABLE_PROTOCOL,
+        ];
+        let _ = run_checked(runner, "ip", &args.map(String::from));
+    }
+}
+
 /// The prefix length [LOCAL_DEVICE_IPV6] is added with: it routes nothing.
 pub const DEVICE_V6_PREFIX: u8 = 128;
 
@@ -946,6 +1001,7 @@ impl OverlayAddresses {
             if self.on_device.contains(address) {
                 continue;
             }
+            keep_ipv6_here(runner, *address);
             match configure_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX) {
                 Ok(()) => self.on_device.push(*address),
                 Err(error) => warn!(
@@ -2374,6 +2430,7 @@ pub fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, owner: Option<
         );
         return false;
     }
+    keep_ipv6_here(runner, LOCAL_DEVICE_IPV6);
     if let Err(error) = configure_ipv6_address(runner, device, LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX)
     {
         warn!(
@@ -4794,18 +4851,33 @@ mod tests {
     fn the_device_carries_one_ipv6_address_for_each_network() {
         let runner = FakeRunner::default();
         let [a, b] = ["fd88:833a:6602::1", "fd99:1:2::1"].map(|text| text.parse().expect("ip"));
+        let touched = || {
+            let calls = runner.calls().into_iter();
+            calls
+                .filter(|(_, args)| !args.iter().any(|word| word == "unreachable"))
+                .count()
+        };
         let mut addresses = OverlayAddresses::default();
         addresses.sync(&runner, "test0", &[a]);
         addresses.sync(&runner, "test0", &[a, b]);
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(touched(), 2);
         addresses.sync(&runner, "test0", &[b]);
-        assert_eq!(runner.calls().len(), 3);
+        assert_eq!(touched(), 3);
         // One the device refused is tried again.
         *runner.failing.lock().expect("runner lock") = true;
         addresses.sync(&runner, "test0", &[a, b]);
         *runner.failing.lock().expect("runner lock") = false;
         addresses.sync(&runner, "test0", &[a, b]);
-        assert_eq!(runner.calls().len(), 5);
+        assert_eq!(touched(), 5);
+        // What a program still sends to a node without the device stays here.
+        if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+            let lines: Vec<_> = runner.calls().iter().map(|call| call.1.join(" ")).collect();
+            let held = lines.iter().position(|line| {
+                line.starts_with("-6 route replace unreachable fd88:833a:6602::/48 metric")
+            });
+            let given = lines.iter().position(|line| line.contains(" addr "));
+            assert!(held.expect("route") < given.expect("address"));
+        }
     }
 
     struct TestBridge {

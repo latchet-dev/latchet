@@ -2665,6 +2665,7 @@ pub fn cleanup_tun_leftovers(
         }
     }
 
+    crate::tun::forget_ipv6(&crate::tun::SystemRunner);
     let rules_file = state_dir.join(crate::tun::RULE_RECORD_FILE);
     match verify_state_file(state_dir, crate::tun::RULE_RECORD_FILE, expected_uid) {
         VerifyStatus::Ours => {

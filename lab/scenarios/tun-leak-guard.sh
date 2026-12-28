@@ -9,9 +9,9 @@
 # Nothing else changes: no network map update, no restart.
 #
 # Steps:
-#   restart         the device has its address only while the block is routed
-#                   into it, or connections that are open while the daemon
-#                   restarts send in clear through another interface
+#   restart         while the daemon stops and starts three times, nothing that
+#                   programs send on open connections to node_b, over IPv4 and
+#                   IPv6, leaves in clear through another interface
 #   before          traffic by name works and the egress check is ok
 #   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
 #                   tun-block check says the addresses moved and names the
@@ -33,7 +33,7 @@ STATE_B=/tmp/tlg-b
 cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
-    lab_compose exec -T node_a sh -c "ip link del leak0 2>/dev/null; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c "ip link del leak0 2>/dev/null; ip link del leak6 2>/dev/null; true" >/dev/null 2>&1 || true
     lab_stop_helpers node_b
 }
 trap 'cleanup; tl_finish' EXIT
@@ -66,28 +66,31 @@ print(egress.get("state", ""), " ".join(l.get("address", "") + "@" + l.get("devi
 
 tl_setup
 tl_peer node_b b "$STATE_B" || { fail_step "peer-b" "node_b did not start"; exit 1; }
-lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; true" >/dev/null 2>&1
+lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; ip link del leak6 2>/dev/null; true" >/dev/null 2>&1
 tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start"; exit 1; }
 
-lab_exec_detached node_a sh -c 'ip -4 -o monitor address route >/tmp/tlg-monitor 2>/dev/null'
-sleep 1
-tl_down node_a "$STATE_A"
-tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start again"; exit 1; }
-sleep 1
-lab_compose exec -T node_a pkill -f '[i]p -4 -o monitor' >/dev/null 2>&1 || true
-seen="$(lab_compose exec -T node_a cat /tmp/tlg-monitor | python3 -c '
-import re, sys
-steps = []
-for line in sys.stdin:
-    if "latchet0" not in line or line.startswith("local") or "table local" in line:
-        continue
-    kind = "address" if " inet " in line else "route" if re.search(r"100\.\S+/16 dev", line) else ""
-    if kind:
-        steps.append(("-" if line.startswith("Deleted") else "+") + kind)
-print(" ".join(dict.fromkeys(steps)))')"
-# The kernel removes the route with the address and does not report that.
-if [ "$seen" = "-address +route +address" ]; then pass_step "restart"; else
-    fail_step "restart" "order: $seen"
+# open_connections.py sends to node_b over each family and looks for that on
+# every interface but the TUN device.
+lab_compose exec -T node_a sh -c "ip link add leak6 type dummy && ip link set leak6 up && ip -6 route add default dev leak6" >/dev/null 2>&1
+b_ip6="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir "$STATE_B" status 2>/dev/null | tr -d '\r' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ip6", ""))' 2>/dev/null)"
+lab_exec_detached node_a python3 /lab/open_connections.py "$(tl_wait_addr node_a "b.$SUFFIX")" "$b_ip6" 8000 /tmp/tlg-seen
+for _ in $(seq 1 30); do
+    lab_compose exec -T node_a grep -q "open=46" /tmp/tlg-seen 2>/dev/null && break
+    sleep 1
+done
+seen=""
+for _ in 1 2 3; do
+    tl_down node_a "$STATE_A"
+    sleep 2
+    tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start again"; exit 1; }
+    sleep 1
+done
+seen="$(lab_compose exec -T node_a cat /tmp/tlg-seen | tr -d '\r')"
+lab_compose exec -T node_a pkill -f '[o]pen_connections' >/dev/null 2>&1 || true
+lab_compose exec -T node_a ip link del leak6 >/dev/null 2>&1 || true
+if [ "$seen" = "open=46 4=0 6=0" ]; then pass_step "restart"; else
+    fail_step "restart" "packets in clear: $seen"
 fi
 
 address="$(tl_wait_addr node_a "b.$SUFFIX")"

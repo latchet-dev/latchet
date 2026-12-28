@@ -10,6 +10,8 @@
 #
 # Steps:
 #   join        the device gets into the second network
+#   taken-in    the device goes on using what the second server sends: its
+#               routes are there and change
 #   ordinary    for a minute, new connections in the first network all work and
 #               none takes longer than two seconds, and one that was open before
 #               goes on
@@ -143,6 +145,7 @@ problems=""
 [ "$(printf '%s' "$joined" | json_field login)" = joined ] || problems="$joined"
 check join "$problems"
 
+routes_now() { run_on node_a sh -c "ip route show dev latchet0 | grep '^10\.' | sort"; }
 before="$(usage_of)"
 most_memory=0 most_files=0
 deadline=$((SECONDS + SECONDS_OF_STORM))
@@ -153,6 +156,13 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 2
 done
 after="$(usage_of)"
+one="$(routes_now)"
+sleep 8
+two="$(routes_now)"
+problems=""
+[ -n "$one" ] && [ -n "$two" ] || problems="the routes of the second network are missing"
+[ "$one" != "$two" ] || problems+=" they do not change"
+check taken-in "$problems"
 run_on node_a touch /tmp/hos-stop
 sleep 12
 result="$(run_on node_a cat /tmp/hos-result 2>/dev/null)"
