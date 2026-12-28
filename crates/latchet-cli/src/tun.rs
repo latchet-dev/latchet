@@ -620,11 +620,6 @@ impl RoutePlan {
         self.network.is_ipv6()
     }
 
-    /// The command that installs the route with this host's route tool.
-    pub fn add_command(&self) -> (String, Vec<String>) {
-        self.command_for(crate::sys::tun::ROUTE_TOOL, true)
-    }
-
     /// The command that removes the route again with this host's route tool.
     pub fn remove_command(&self) -> (String, Vec<String>) {
         self.command_for(crate::sys::tun::ROUTE_TOOL, false)

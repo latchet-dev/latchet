@@ -646,8 +646,9 @@ administrator for one), or create the child join key directly in the panel.
 
 ### `delegation_tag_denied`
 
-**When it appears.** A minted token asks for tags outside the delegation scope,
-or for no tags.
+**When it appears.** A minted token asks for tags outside the delegation scope.
+An empty tag list fails earlier with `invalid_argument` in SDK clients or
+`invalid_params` on direct control requests.
 
 **How to confirm.** Check the parent join key's allowed tags on the **Join keys**
 tab of the panel (or, on a self-hosted server, run
