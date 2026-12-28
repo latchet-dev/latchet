@@ -10,7 +10,7 @@
 //! next to the server key. Admissions and policy activations publish their
 //! state and network maps after the atomic state-file replacement succeeds.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1158,6 +1158,36 @@ struct RegistrationQueue {
     pending: Vec<(Registration, RegistrationReply)>,
 }
 
+/// Runtime `NodeId` membership index synchronized with `ServerState::nodes`.
+///
+/// Kept on `Server` rather than `ServerState` so durable commit clones do not
+/// copy the hash set; only used while `Server::state` is locked.
+#[derive(Debug, Default)]
+struct NodeIdIndex {
+    selector_generation: Option<u64>,
+    ids: HashSet<NodeId>,
+}
+
+impl NodeIdIndex {
+    fn sync(&mut self, state: &ServerState) {
+        if self.selector_generation == Some(state.selector_generation)
+            && self.ids.len() == state.nodes.len()
+        {
+            return;
+        }
+        self.ids.clear();
+        self.ids.reserve(state.nodes.len());
+        for node in &state.nodes {
+            self.ids.insert(node.id);
+        }
+        self.selector_generation = Some(state.selector_generation);
+    }
+
+    fn contains(&self, id: &NodeId) -> bool {
+        self.ids.contains(id)
+    }
+}
+
 /// The running control plane.
 pub struct Server {
     data_dir: PathBuf,
@@ -1194,6 +1224,8 @@ pub struct Server {
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
+    /// Registered node IDs for O(1) membership checks; only used with the state locked.
+    node_ids: Mutex<NodeIdIndex>,
     /// Who holds which event summary; only used with the state locked.
     event_index: Mutex<events::EventIndex>,
     /// Incremented on every state mutation; snapshots carry the value they
@@ -1421,6 +1453,7 @@ impl Server {
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
+            node_ids: Mutex::default(),
             event_index: Mutex::default(),
             write_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -4306,9 +4339,21 @@ impl Server {
         let source = NodeId::from_bytes(key);
         let now = unix_now();
         self.update(false, false, |state| {
-            if !state.nodes.iter().any(|node| node.id == source) {
+            let mut node_ids = self
+                .node_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            node_ids.sync(state);
+            if !node_ids.contains(&source) {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             }
+            if params.events.is_empty() {
+                return Ok(());
+            }
+            let mut event_index = self
+                .event_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in &params.events {
                 if event.ts.saturating_add(EVENT_RETENTION_SECS) < now
                     || event.ts > now.saturating_add(60)
@@ -4318,15 +4363,11 @@ impl Server {
                     continue;
                 }
                 if event.dir == EventDirection::Inbound
-                    && (event.peer == source
-                        || !state.nodes.iter().any(|node| node.id == event.peer))
+                    && (event.peer == source || !node_ids.contains(&event.peer))
                 {
                     continue;
                 }
-                self.event_index
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .note(&mut state.events, source, event, now);
+                event_index.note(&mut state.events, source, event, now);
             }
             Ok(())
         })
@@ -7990,6 +8031,226 @@ mod tests {
             assert!(value.get(field).is_some(), "missing field {field}");
         }
         assert_eq!(value["count"].as_u64(), Some(3));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn report_events_index_tracks_membership_and_validation() {
+        let (directory, report) = initialized("events-index");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let make_inbound = |peer: [u8; 32], port: u16, ts: u64| ConnectionEvent {
+            peer: NodeId::from_bytes(peer),
+            dir: EventDirection::Inbound,
+            proto: latchet_proto::policy::Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+            ts,
+        };
+
+        // Unknown reporter is rejected with Unauthorized.
+        let err = server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect_err("unknown reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+
+        // Register nodes a and b.
+        server
+            .register(
+                key(30),
+                registration(Some("a"), Some(secret.as_str()), "host-a"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join a");
+        server
+            .register(
+                key(31),
+                registration(Some("b"), Some(secret.as_str()), "host-b"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join b");
+
+        // Empty batch from an authorized node succeeds.
+        server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect("empty batch");
+        assert!(server.event_summaries().is_empty());
+
+        // Valid inbound event is recorded; self, unknown peer, stale, and
+        // far-future events are silently dropped.
+        let now = unix_now();
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(30), 8080, now),
+                        make_inbound(key(31), 8081, now),
+                        make_inbound(key(99), 8082, now),
+                        make_inbound(key(30), 8083, now.saturating_sub(EVENT_RETENTION_SECS + 60)),
+                        make_inbound(key(30), 8084, now.saturating_add(120)),
+                    ],
+                },
+            )
+            .expect("mixed batch");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].source, NodeId::from_bytes(key(30)));
+        assert_eq!(summaries[0].destination, NodeId::from_bytes(key(31)));
+        assert_eq!(summaries[0].port, 8080);
+
+        // Newly registered node is immediately recognized as reporter and peer.
+        let (_, ephemeral_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: Vec::new(),
+                ephemeral: true,
+                reusable: true,
+                max_uses: None,
+                ttl_secs: Some(3600),
+                delegable: None,
+            })
+            .expect("ephemeral join key");
+        server
+            .register(
+                key(32),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join c");
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(32), 8085, now)],
+                },
+            )
+            .expect("inbound from c");
+        assert_eq!(server.event_summaries().len(), 2);
+
+        // Replacing node c with a new key (same node count, new selector_generation)
+        // immediately rejects the replaced key and accepts the new key.
+        server
+            .register(
+                key(33),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("replace c");
+        let err = server
+            .report_events(
+                key(32),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8086, now)],
+                },
+            )
+            .expect_err("replaced reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(32), 8087, now),
+                        make_inbound(key(33), 8088, now),
+                    ],
+                },
+            )
+            .expect("post-replace inbound");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.port != 8087));
+        assert!(summaries.iter().any(|s| s.port == 8088));
+
+        // Removing node a immediately rejects a as both reporter and inbound peer.
+        let name_a = NodeName::parse("a").expect("name a");
+        server.remove_node(&name_a).expect("remove a");
+        let err = server
+            .report_events(
+                key(30),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8089, now)],
+                },
+            )
+            .expect_err("removed reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(30), 8090, now)],
+                },
+            )
+            .expect("inbound from removed a");
+        assert_eq!(server.event_summaries().len(), 3);
+
+        // Direct test mutation of state.nodes without bumping selector_generation
+        // still refreshes the index via the length mismatch check.
+        {
+            let mut guard = server.lock();
+            guard.nodes.push(test_node_record(key(34), "d"));
+        }
+        server
+            .report_events(
+                key(34),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8091, now)],
+                },
+            )
+            .expect("direct state mutation reporter");
+        assert_eq!(server.event_summaries().len(), 4);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn report_events_two_thousand_node_inbound_batch_scale() {
+        let (directory, server) = loaded_server("report-events-scale", 2000);
+        let reporter = node_key(2000);
+        let now = unix_now();
+        let events: Vec<ConnectionEvent> = (1500..2000u32)
+            .map(|peer_idx| ConnectionEvent {
+                peer: NodeId::from_bytes(node_key(peer_idx)),
+                dir: EventDirection::Inbound,
+                proto: latchet_proto::policy::Proto::Tcp,
+                port: 443,
+                result: EventResult::Allowed,
+                ts: now,
+            })
+            .collect();
+        assert_eq!(events.len(), 500);
+
+        // Warm up once (populates the runtime index and initial summaries).
+        server
+            .report_events(
+                reporter,
+                ReportEventsParams {
+                    events: events.clone(),
+                },
+            )
+            .expect("warmup batch");
+
+        let batches = 50u32;
+        let started = Instant::now();
+        for _ in 0..batches {
+            server
+                .report_events(
+                    reporter,
+                    ReportEventsParams {
+                        events: events.clone(),
+                    },
+                )
+                .expect("measured batch");
+        }
+        let elapsed = started.elapsed();
+        let per_batch_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(batches);
+        eprintln!(
+            "report_events 2000-node 500-event inbound batch: total={elapsed:?}, per_batch={per_batch_us:.1}us"
+        );
+
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 500);
+        assert!(summaries.iter().all(|s| s.count == u64::from(batches + 1)));
+
         let _ = fs::remove_dir_all(&directory);
     }
 
