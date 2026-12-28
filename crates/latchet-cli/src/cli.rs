@@ -2475,14 +2475,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 offline,
                 nodes,
             } => {
-                let policy = read_policy_draft_input(file.as_deref())?;
                 let view: crate::policy::DraftCheckView = if offline {
+                    let bytes = read_policy_draft_bytes(file.as_deref())?;
                     let fixture_nodes = match nodes.as_deref() {
                         Some(path) => Some(read_offline_nodes_input(path)?),
                         None => None,
                     };
-                    crate::policy::draft_check_offline(&policy, fixture_nodes.as_deref())?
+                    crate::policy::draft_check_offline(&bytes, fixture_nodes.as_deref())?
                 } else {
+                    let policy = read_policy_draft_input(file.as_deref())?;
                     protocol::call_typed_once(
                         &state_dir,
                         Method::PolicyDraftCheck,
@@ -5038,7 +5039,7 @@ fn print_routes(json: bool, routes: &[RouteView]) {
 /// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
 const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
 
-fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+fn read_policy_draft_bytes(file: Option<&Path>) -> Result<Vec<u8>, ErrorObject> {
     use std::io::Read as _;
 
     let from_stdin = file.is_none() || file == Some(Path::new("-"));
@@ -5075,10 +5076,11 @@ fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
                 .with_hint("Check that the path is a readable file.")
             })?;
     }
-    parse_policy_draft_bytes(&bytes)
+    validate_policy_draft_raw_bytes(&bytes)?;
+    Ok(bytes)
 }
 
-fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+fn validate_policy_draft_raw_bytes(bytes: &[u8]) -> Result<(), ErrorObject> {
     if bytes.len() > MAX_POLICY_DRAFT_BYTES {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -5096,6 +5098,16 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
         )
         .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
     }
+    Ok(())
+}
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    let bytes = read_policy_draft_bytes(file)?;
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    validate_policy_draft_raw_bytes(bytes)?;
     serde_json::from_slice::<Value>(bytes).map_err(|error| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,

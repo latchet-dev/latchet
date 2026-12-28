@@ -432,6 +432,7 @@ dependencies = [
  "latchet",
  "latchet-audit",
  "latchet-core",
+ "latchet-policy",
  "latchet-proto",
  "latchet-relay-core",
  "latchet-tun",

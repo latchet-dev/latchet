@@ -117,14 +117,14 @@ Run a read-only local check against the running daemon's network map before subm
 latchet policy draft-check latchet-policy.json --json
 ```
 
-In CI jobs or environments without a running daemon, pass `--offline` to validate syntax, schema, and declared routes or endpoints locally, and add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` fixtures) to evaluate embedded self tests:
+In CI jobs or environments without a running daemon, pass `--offline` to validate raw policy bytes locally with `latchet-policy` (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), and add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` fixtures) to also check `node:` selector existence, gateway `gateway` tags, and embedded self tests:
 
 ```sh
 latchet policy draft-check --offline latchet-policy.json --json
 latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json
 ```
 
-Offline mode skips live network-map diffing and reports `widening: unknown`.
+Offline mode skips live network-map diffing and reports `widening: unknown` (and without `--nodes`, skips node-dependent checks and self tests).
 
 Pass `-` (or omit the file path) to read the draft from standard input. The check parses the document, runs its embedded self tests against visible peers (or fixture nodes in `--offline` mode), and reports the local reachability diff, declared routes and endpoints, and whether widening was observed locally (`unknown` when nothing widening is visible from this node or when running offline). You can also explain why a specific pair and port is allowed or denied with:
 
