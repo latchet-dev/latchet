@@ -19,16 +19,61 @@
 //! schema checks on whatever this module produces, exactly as it did when every
 //! push was a whole map.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use latchet_proto::control::PushEvent;
-use latchet_proto::errors::ErrorObject;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::{
-    MAX_NETMAP_PART_PAYLOAD, MAX_NETMAP_REASSEMBLY, NETMAP_PART_TIMEOUT_SECS,
+    MAX_CONTROL_FRAME, MAX_NETMAP_PART_PAYLOAD, MAX_NETMAP_REASSEMBLY, NETMAP_PART_TIMEOUT_SECS,
 };
 use latchet_proto::netmap::{Netmap, NetmapDelta, NetmapError, NetmapPart, Peer};
+
+/// Largest map a node keeps, as encoded bytes, whichever way it arrived.
+///
+/// iOS ends a packet tunnel extension that uses more than about 50 MB, and with
+/// it every network of the device. A map costs many times its size in peers,
+/// names and addresses: 1 MiB is about 2,000 peers with three addresses and
+/// three ports each, or 4,300 bare ones, and takes up to 27 MB when a new map
+/// replaces the last one.
+const MAX_MAP: usize = if cfg!(feature = "packet-extension") {
+    MAX_CONTROL_FRAME
+} else {
+    MAX_NETMAP_REASSEMBLY
+};
+
+/// The nodes of this process that can hold a map.
+static HOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a node as one that holds a map, until it is dropped.
+#[derive(Debug)]
+pub struct MapHolder(());
+
+impl Default for MapHolder {
+    fn default() -> Self {
+        HOLDERS.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for MapHolder {
+    fn drop(&mut self) {
+        HOLDERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The part of a large limit that a node keeps however many others run.
+const LEAST_MAP: usize = 8 * 1024 * 1024;
+
+/// What one node may hold while `holders` nodes run. Equal parts keep a network
+/// with a large map from taking the room of the others. The limit of a packet
+/// tunnel extension is less than [LEAST_MAP], and divided without a floor.
+fn share(limit: usize, holders: usize) -> usize {
+    let least = if limit > LEAST_MAP { LEAST_MAP } else { 0 };
+    (limit / holders.max(1)).max(least)
+}
 
 /// Why a node asks the server for a whole map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +231,11 @@ pub struct MapView {
     applied: Option<Arc<Netmap>>,
     parts: Option<PartBuffer>,
     resync_pending: bool,
+    /// The encoded size of the applied map at most: what the deltas since the
+    /// last exact count add is counted, what they replace is not taken off.
+    size: usize,
+    /// [MAX_MAP], or less in a test, for all nodes together.
+    limit: usize,
 }
 
 impl MapView {
@@ -196,7 +246,13 @@ impl MapView {
             applied: None,
             parts: None,
             resync_pending: false,
+            size: 0,
+            limit: MAX_MAP,
         }
+    }
+
+    fn limit(&self) -> usize {
+        share(self.limit, HOLDERS.load(Ordering::Relaxed))
     }
 
     /// The map this node currently holds, if any.
@@ -240,6 +296,11 @@ impl MapView {
         if map.version <= applied && !self.resync_pending {
             return ViewOutcome::Ignore;
         }
+        let size = encoded_len(&map);
+        if size > self.limit() {
+            return ViewOutcome::Reject(ErrorObject::from_code(ErrorCode::NetmapTooLarge));
+        }
+        self.size = size;
         let map = Arc::new(map);
         self.applied = Some(Arc::clone(&map));
         self.parts = None;
@@ -265,6 +326,15 @@ impl MapView {
         }
         match merge_delta(base, delta) {
             Ok(merged) => {
+                // Deltas that each fit can still add up to a map that does not.
+                let mut size = self.size + encoded_len(delta);
+                if size > self.limit() {
+                    size = encoded_len(&merged);
+                }
+                if size > self.limit() {
+                    return ViewOutcome::Reject(ErrorObject::from_code(ErrorCode::NetmapTooLarge));
+                }
+                self.size = size;
                 let merged = Arc::new(merged);
                 self.applied = Some(Arc::clone(&merged));
                 self.parts = None;
@@ -334,14 +404,15 @@ impl MapView {
                 });
             }
         }
+        let limit = self.limit();
         let buffer = self
             .parts
             .as_mut()
             .expect("a part sequence was just started or checked");
-        if buffer.bytes.len() + bytes.len() > MAX_NETMAP_REASSEMBLY {
+        if buffer.bytes.len() + bytes.len() > limit {
             self.parts = None;
             self.resync_pending = true;
-            return ViewOutcome::Resync(ResyncReason::PartRejected);
+            return ViewOutcome::Reject(ErrorObject::from_code(ErrorCode::NetmapTooLarge));
         }
         buffer.bytes.extend_from_slice(&bytes);
         buffer.next += 1;
@@ -404,10 +475,27 @@ impl MapView {
     }
 }
 
+/// The size of a map or a delta as the server would send it.
+fn encoded_len(map: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, map).expect("netmap values always serialise");
+    count.0
+}
+
 /// The error a map for another node is rejected with.
 fn map_for_another_node() -> ErrorObject {
     ErrorObject::new(
-        latchet_proto::errors::ErrorCode::NetmapInvalid,
+        ErrorCode::NetmapInvalid,
         "The network map belongs to another node.",
     )
 }
@@ -415,7 +503,7 @@ fn map_for_another_node() -> ErrorObject {
 /// The error a delta that cannot be merged is rejected with.
 fn delta_error(error: NetmapError) -> ErrorObject {
     ErrorObject::new(
-        latchet_proto::errors::ErrorCode::NetmapInvalid,
+        ErrorCode::NetmapInvalid,
         format!("The network map delta is not valid: {error}."),
     )
 }
@@ -695,6 +783,47 @@ mod tests {
         let applied = applied.expect("the sequence applies");
         assert_eq!(applied.version, 20);
         assert_eq!(view.applied_version(), 20);
+        assert_eq!(view.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn the_nodes_of_an_extension_share_one_limit() {
+        assert_eq!(share(MAX_CONTROL_FRAME, 0), MAX_CONTROL_FRAME);
+        assert_eq!(share(MAX_CONTROL_FRAME, 1), MAX_CONTROL_FRAME);
+        assert_eq!(share(MAX_CONTROL_FRAME, 4), MAX_CONTROL_FRAME / 4);
+        assert_eq!(share(MAX_NETMAP_REASSEMBLY, 2), MAX_NETMAP_REASSEMBLY / 2);
+        assert_eq!(share(MAX_NETMAP_REASSEMBLY, 8), LEAST_MAP);
+
+        // A whole map in one frame is measured too.
+        let mut view = MapView::new(key(1));
+        view.limit = 100;
+        assert_eq!(
+            view.on_full(map(10, vec![peer(2, "db", 5432)])),
+            ViewOutcome::Reject(ErrorObject::from_code(ErrorCode::NetmapTooLarge))
+        );
+        assert_eq!(view.applied_version(), 0);
+    }
+
+    #[test]
+    fn a_map_above_the_limit_of_the_build_is_refused() {
+        let too_large = ViewOutcome::Reject(ErrorObject::from_code(ErrorCode::NetmapTooLarge));
+        let mut view = view_with(10, vec![]);
+        view.limit = encoded_len(&map(10, vec![peer(2, "db", 5432)])) + 100;
+        assert!(matches!(
+            view.on_delta(&delta(10, 11, vec![peer(2, "db", 5432)], vec![])),
+            ViewOutcome::Apply(_)
+        ));
+        assert_eq!(
+            view.on_delta(&delta(11, 12, vec![peer(3, "web", 443)], vec![])),
+            too_large
+        );
+        assert_eq!(view.applied_version(), 11);
+
+        let now = Instant::now();
+        let parts = split(&event_payload(20, vec![peer(2, "db", 5432)]), 2);
+        view.limit = parts[0].bytes().unwrap().len();
+        assert_eq!(view.on_part(&parts[0], now), ViewOutcome::Ignore);
+        assert_eq!(view.on_part(&parts[1], now), too_large);
         assert_eq!(view.buffered_bytes(), 0);
     }
 

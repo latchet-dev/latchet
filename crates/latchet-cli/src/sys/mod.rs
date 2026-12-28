@@ -12,12 +12,15 @@ pub mod private_file;
 pub mod proxy_detect;
 pub mod resolver;
 // Unsafe code of the crate: the glibc allocator ceiling and trim calls here,
+// the limit of open files in `open_files`,
 // the wintun.dll calls of the Windows TUN device in `tun`, and the Windows
 // WinINet settings notification in `system_proxy`.
 #[allow(unsafe_code)]
 pub mod malloc;
 pub mod node_kind;
 pub mod nrpt;
+#[allow(unsafe_code)]
+pub mod open_files;
 pub mod signal;
 pub mod socket;
 pub mod state_dir;

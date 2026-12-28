@@ -137,15 +137,11 @@ async fn handle_connection(
     if body.len() > MAX_FRAME {
         return Ok(());
     }
-    let request = match decode_request(&body) {
-        Ok(request) => request,
+    let (request, method) = match decode_and_authorize(&body, || stream.may_add_networks()) {
+        Ok(parsed) => parsed,
         Err(response) => return write_response(&mut stream, &response).await,
     };
     let id = request.id;
-    let Some(method) = Method::parse(&request.method) else {
-        let response = unknown_method_response(id, &request.method);
-        return write_response(&mut stream, &response).await;
-    };
     if method == Method::Dial {
         let Ok(stream_permit) = stream_slots.try_acquire_owned() else {
             let response = error_response(
@@ -222,7 +218,16 @@ fn unknown_method_response(id: u64, method: &str) -> Response {
     }
 }
 
-fn decode_request(body: &[u8]) -> Result<Request, Response> {
+/// Validates version, decodes one request frame, and checks method authorization.
+///
+/// The version is checked before the request is decoded: a command from
+/// another release may send a shape this daemon cannot read, and "you are
+/// talking to a daemon of another release" is the useful answer to that, not
+/// "invalid request". No method runs for such a frame.
+fn decode_and_authorize(
+    body: &[u8],
+    may_add_networks: impl FnOnce() -> bool,
+) -> Result<(Request, Method), Response> {
     let refuse = |error| Response {
         v: LOCAL_PROTOCOL_VERSION,
         id: 0,
@@ -235,8 +240,22 @@ fn decode_request(body: &[u8]) -> Result<Request, Response> {
         // Not a JSON object at all: no release of the command sends that.
         Err(_) => return Err(refuse(ErrorObject::from_code(ErrorCode::InvalidRequest))),
     }
-    serde_json::from_slice::<Request>(body)
-        .map_err(|_| refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)))
+    let request = serde_json::from_slice::<Request>(body)
+        .map_err(|_| refuse(ErrorObject::from_code(ErrorCode::InvalidRequest)))?;
+    let Some(method) = Method::parse(&request.method) else {
+        return Err(unknown_method_response(request.id, &request.method));
+    };
+    if method == Method::Join && !may_add_networks() {
+        return Err(error_response(
+            request.id,
+            ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                "Only an administrator can add a network to this computer.",
+            )
+            .with_hint("Run latchet login in a PowerShell opened as an administrator."),
+        ));
+    }
+    Ok((request, method))
 }
 
 async fn execute_rpc(
@@ -431,6 +450,28 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account the Windows installer recorded has the control pipe, but the
+    /// networks of the computer are for an administrator to choose.
+    #[tokio::test]
+    async fn only_an_administrator_adds_a_network() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let ask = |method: &str| {
+            format!(r#"{{"v":{LOCAL_PROTOCOL_VERSION},"id":1,"method":"{method}","params":{{}}}}"#)
+        };
+        let refused = decode_and_authorize(ask("join").as_bytes(), || false)
+            .expect_err("non-admin join must be refused");
+        let error = refused.error.expect("refused");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0, "no method ran");
+        for (method, administrator) in [("join", true), ("expose", false), ("leave", false)] {
+            let (request, parsed) =
+                decode_and_authorize(ask(method).as_bytes(), || administrator).expect(method);
+            let served = execute_rpc(handler.clone(), request.id, parsed, request.params).await;
+            assert!(served.error.is_none(), "{method}");
+        }
+        assert_eq!(handler.0.load(Ordering::SeqCst), 3);
     }
 
     /// The same version is served as before.

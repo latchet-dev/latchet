@@ -66,6 +66,9 @@ impl MockNcDaemon {
 
 impl Handler for MockNcDaemon {
     fn handle(&self, method: Method, _params: Value) -> HandlerFuture {
+        if method == Method::Networks {
+            return Box::pin(async { Ok(json!([])) });
+        }
         if method == Method::Status {
             self.status_calls.fetch_add(1, Ordering::SeqCst);
             return Box::pin(async {
@@ -426,13 +429,18 @@ async fn nc_refuses_older_v2_daemon_while_status_still_works() {
     let mut listener = Listener::bind(dir.path()).expect("bind");
 
     let old_daemon = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut stream = listener.accept().await.expect("accept");
             let body = read_frame(&mut stream).await.expect("read request");
             let req: Value = serde_json::from_slice(&body).expect("parse request");
             assert_eq!(req["v"], LOCAL_PROTOCOL_VERSION);
             let id = req["id"].as_u64().expect("id");
             let reply = match req["method"].as_str() {
+                Some("networks") => json!({
+                    "v": LOCAL_PROTOCOL_VERSION,
+                    "id": id,
+                    "result": []
+                }),
                 Some("status") => json!({
                     "v": LOCAL_PROTOCOL_VERSION,
                     "id": id,

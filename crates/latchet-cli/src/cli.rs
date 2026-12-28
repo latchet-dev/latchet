@@ -23,13 +23,20 @@ use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
-    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, NetworkView,
+    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
+use crate::network_report::{self, for_network, Asked};
 use crate::sys;
 
+/// Most local sockets that the peers of one network can hold open.
+const MAX_LOCAL_SOCKETS: usize = 16_384;
+/// Most connections with nodes of one network that are open at a time, on a
+/// machine with little memory and on any other.
+const MIN_CONNECTIONS: usize = 512;
+const MAX_CONNECTIONS: usize = 4096;
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
 const DEFAULT_WORKER_THREADS: usize = 2;
 /// Default number of events the events command shows.
@@ -426,6 +433,8 @@ pub enum Command {
         /// Exit 0 if the daemon is registered and holds a network map (for readiness probes).
         #[arg(long, conflicts_with = "live")]
         ready: bool,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Print the Latchet version and build commit.
     Version,
@@ -436,29 +445,48 @@ pub enum Command {
         shell: CompletionShell,
     },
     /// List the peers this node can see.
-    Peers,
+    Peers {
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Show published ports of this node and of its peers.
-    Services,
+    Services {
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Publish ports of this node to the network: add, del, or list them.
     ///
     /// What add publishes is saved in the state directory and comes back at the
     /// next start; del stops it and removes it from the saved set. Without add
     /// or del, lists the ports this node publishes.
+    ///
+    /// When the device is in several networks, add and del are about the one
+    /// joined first unless --network names another.
     Expose {
         #[command(subcommand)]
         action: Option<ExposeAction>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Forward local sockets into the network: add, del, or list them.
     ///
     /// What add starts is saved in the state directory and comes back at the
     /// next start; del stops it and removes it from the saved set. Without add
     /// or del, lists the forwards of this node.
+    ///
+    /// When the device is in several networks, the full name of a node says
+    /// which one it is in. A short name is a node of the network joined first.
     Forward {
         #[command(subcommand)]
         action: Option<ForwardAction>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Show the routes this node may use, and the router of each.
-    Routes,
+    Routes {
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Read-only policy diagnostics from this node's network map.
     Policy {
         #[command(subcommand)]
@@ -486,6 +514,11 @@ pub enum Command {
         /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
         #[arg(value_name = "on|off")]
         value: String,
+        /// For exit-node: the network whose exit node is used, by id or
+        /// suffix, when the device is in several. Without it, the one joined
+        /// first.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
     },
     /// Print the app proxy URL: a password in the URL, reaches all this node can.
     ///
@@ -575,7 +608,21 @@ pub enum Command {
     ///
     /// Ephemeral nodes are removed from the server immediately; permanent nodes
     /// stay listed as offline in the network until an admin removes them.
-    Logout,
+    ///
+    /// When the device is in several networks, --network leaves one and the
+    /// daemon keeps running for the others.
+    Logout {
+        /// Leave only this network, given by id or suffix.
+        #[arg(long, value_name = "NETWORK", conflicts_with = "all")]
+        network: Option<String>,
+        /// Leave every network.
+        #[arg(long)]
+        all: bool,
+        /// Leave the network even when its server cannot be told. The node
+        /// stays listed there until an admin removes it.
+        #[arg(long, requires = "network")]
+        force: bool,
+    },
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
     /// Update Latchet to the latest release.
@@ -720,6 +767,14 @@ pub enum ExposeAction {
         #[arg(hide = true)]
         extra: Vec<String>,
     },
+}
+
+/// The network a command is about.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct NetworkArg {
+    /// The network, by id or suffix, when the device is in several.
+    #[arg(long, value_name = "NETWORK", global = true)]
+    network: Option<String>,
 }
 
 /// What `latchet forward` does.
@@ -1166,6 +1221,14 @@ pub fn main() -> ExitCode {
         // Keep the daemon in a single glibc arena so `malloc_trim` can return
         // freed transfer slabs instead of leaving them stranded across arenas.
         sys::malloc::limit_arenas(1);
+        // The networks share the room for open files, so the peers of one get a
+        // quarter of it at most.
+        let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
+        latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
+        // They share the memory too, and a connection can take half a megabyte.
+        let room = sys::malloc::machine_memory().map_or(u64::MAX, |bytes| bytes / (512 * 1024));
+        let room = usize::try_from(room).unwrap_or(usize::MAX);
+        latchet_core::session::limit_connections(room.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
     }
     let json = cli.json;
     let stderr_only = matches!(cli.command, Command::Nc { .. });
@@ -1239,9 +1302,9 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
     }
     match &cli.command {
         Command::Status { .. }
-        | Command::Peers
-        | Command::Services
-        | Command::Routes
+        | Command::Peers { .. }
+        | Command::Services { .. }
+        | Command::Routes { .. }
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
@@ -1338,6 +1401,7 @@ fn init_logging() {
                 .with_target(false),
         )
         .with(targets)
+        .with(crate::log_limit::LogLimit::default())
         .try_init();
 }
 
@@ -1725,6 +1789,42 @@ pub(crate) async fn start_up(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Longest line read for `--join -`; far more than any join key.
+const MAX_JOIN_LINE_BYTES: u64 = 4096;
+
+/// The join key for `--join -`: one line of standard input, so that the key is
+/// not on a command line, where other users and the sudo log can read it.
+fn read_join_key() -> Result<String, ErrorObject> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("Paste the join key and press Enter:");
+    }
+    join_key_line(stdin.lock())
+}
+
+fn join_key_line(input: impl std::io::Read) -> Result<String, ErrorObject> {
+    let refused = |what: &str| {
+        ErrorObject::new(ErrorCode::InvalidJoinToken, what.to_owned())
+            .with_hint("Pass --join - and give the join key on one line of standard input.")
+    };
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(input.take(MAX_JOIN_LINE_BYTES + 1)),
+        &mut line,
+    )
+    .map_err(|_| refused("The join key could not be read from standard input."))?;
+    if line.len() as u64 > MAX_JOIN_LINE_BYTES {
+        return Err(refused(
+            "The line on standard input is too long for a join key.",
+        ));
+    }
+    let key = line.trim();
+    if key.is_empty() {
+        return Err(refused("No join key arrived on standard input."));
+    }
+    Ok(key.to_owned())
+}
+
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
     if let Command::Update { version } = cli.command {
         return crate::update::run(version, cli.json);
@@ -1753,13 +1853,28 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         .await;
     }
     let explicit_state_dir = cli.state_dir.is_some();
-    let join = cli.join.clone();
+    let join = match cli.join.as_deref() {
+        Some("-") => Some(read_join_key()?),
+        _ => cli.join.clone(),
+    };
     let json = cli.json;
     if let Command::Up { args } = cli.command {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
-                return Err(installed_daemon_error(&installed));
+                let error = installed_daemon_error(&installed);
+                let joined = installed.state == sys::state_dir::InstalledState::Running
+                    && installed.registered != Some(false);
+                return Err(if joined && join.is_some() {
+                    let command = if crate::sys::proxy_detect::powershell_default() {
+                        "latchet login --join -"
+                    } else {
+                        "sudo latchet login --join -"
+                    };
+                    error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
+                } else {
+                    error
+                });
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
@@ -1819,9 +1934,33 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             };
             login_command(&server, options, args, state_dir, join, json).await
         }
-        Command::Status { live, ready } => {
-            let status: StatusView =
-                protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+        Command::Status {
+            live,
+            ready,
+            network: NetworkArg { network },
+        } => {
+            let mut all = vec![];
+            match network_report::ask::<StatusView>(&state_dir, Method::Status, network.as_deref())
+                .await?
+            {
+                Asked::One(status) => all.push(status),
+                Asked::Several(answers) => {
+                    for one in answers {
+                        match one.answer {
+                            // Left since the networks were listed.
+                            Err(error) if error.code == ErrorCode::NotFound => {}
+                            answer => all.push(answer?),
+                        }
+                    }
+                    if all.is_empty() {
+                        return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+                    }
+                }
+            }
+            if all.len() > 1 {
+                return print_statuses(json, live, ready, &all);
+            }
+            let status = all.remove(0);
             if live {
                 let ok = status.control.state != "failed" && status.control.state != "stopped";
                 if json {
@@ -1861,33 +2000,46 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Peers => {
-            let peers: Vec<PeerView> =
-                protocol::call_typed_once(&state_dir, Method::Peers, json!({})).await?;
-            print_peers(json, &peers);
+        Command::Peers { network } => {
+            let peers: Asked<Vec<PeerView>> =
+                network_report::ask(&state_dir, Method::Peers, network.network.as_deref()).await?;
+            network_report::print(
+                peers,
+                json,
+                |peers| json!({ "peers": peers }),
+                |peers| print_peers(peers),
+            );
             Ok(ExitCode::SUCCESS)
         }
-        Command::Services => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
-            print_services(json, &services);
+        Command::Services { network } => {
+            let services: Asked<ServicesView> =
+                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
+                    .await?;
+            network_report::print(services, json, |services| json!(services), print_services);
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
             action: None | Some(ExposeAction::List),
+            network,
         } => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
-            print_expose_list(json, &services);
-            Ok(ExitCode::SUCCESS)
+            let services: Asked<ServicesView> =
+                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
+                    .await?;
+            print_service_lists(json, services, expose_list, print_expose_list)
         }
         Command::Forward {
             action: None | Some(ForwardAction::List),
+            network,
         } => {
-            let services: ServicesView =
-                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
-            print_forward_list(json, &services);
-            Ok(ExitCode::SUCCESS)
+            let services: Asked<ServicesView> =
+                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
+                    .await?;
+            print_service_lists(
+                json,
+                services,
+                |services| services.forward.iter().map(|view| json!(view)).collect(),
+                print_forward_list,
+            )
         }
         Command::Expose {
             action:
@@ -1900,7 +2052,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     proxy_protocol,
                     extra,
                 }),
+            network: NetworkArg { network },
         } => {
+            let network = network.as_deref();
             // More than PORTS and TARGET, or a first word that is neither a port
             // nor a list, is a * the shell expanded.
             refuse_file_names(&ports, &extra)?;
@@ -1909,9 +2063,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     udp,
                     as_port.is_some() || target.is_some() || target_arg.is_some() || proxy_protocol,
                 )?;
-                let answer: Value =
-                    protocol::call_typed_once(&state_dir, Method::ExposeAll, json!({ "on": true }))
-                        .await?;
+                let answer: Value = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExposeAll,
+                    for_network(json!({ "on": true }), network),
+                )
+                .await?;
                 print_expose_all(json, &answer);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1927,8 +2084,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let ports = parse_port_list(&ports)?;
                 let params =
                     expose_many_params(&ports, as_port, target.as_deref(), udp, proxy_protocol)?;
-                let views: Vec<Added<ExposeView>> =
-                    protocol::call_typed_once(&state_dir, Method::ExposePorts, params).await?;
+                let views: Vec<Added<ExposeView>> = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExposePorts,
+                    for_network(params, network),
+                )
+                .await?;
                 print_expose_many(json, &views);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1945,7 +2106,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 params["proxy_protocol"] = json!(true);
             }
             let view: Added<ExposeView> =
-                protocol::call_typed_once(&state_dir, Method::Expose, params).await?;
+                protocol::call_typed_once(&state_dir, Method::Expose, for_network(params, network))
+                    .await?;
             print_expose(json, &view);
             Ok(ExitCode::SUCCESS)
         }
@@ -1958,7 +2120,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     via,
                     udp,
                 }),
+            network: NetworkArg { network },
         } => {
+            let network = network.as_deref();
             let plan = forward_plan(
                 &local_port,
                 target.as_deref(),
@@ -1974,7 +2138,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
                     &state_dir,
                     Method::ForwardPorts,
-                    json!({ "node": node, "ports": ports, "udp": udp }),
+                    for_network(json!({ "node": node, "ports": ports, "udp": udp }), network),
                 )
                 .await?;
                 print_forward_many(json, &views);
@@ -1990,7 +2154,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        json!({ "local_port": local_port, "node": node, "port": port }),
+                        for_network(json!({ "local_port": local_port, "node": node, "port": port }), network),
                     )
                     .await?
                 }
@@ -2001,7 +2165,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 } => protocol::call_typed_once(
                     &state_dir,
                     Method::Forward,
-                    json!({ "local_port": local_port, "node": node, "port": port, "udp": true }),
+                    for_network(json!({ "local_port": local_port, "node": node, "port": port, "udp": true }), network),
                 )
                 .await?,
                 ForwardPlan::Via {
@@ -2013,12 +2177,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::ForwardVia,
-                        json!({
+                        for_network(json!({
                             "local_port": local_port,
                             "node": node,
                             "host": host,
                             "port": port,
-                        }),
+                        }), network),
                     )
                     .await?
                 }
@@ -2027,7 +2191,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        json!({ "unix": path, "node": node, "port": port }),
+                        for_network(json!({ "unix": path, "node": node, "port": port }), network),
                     )
                     .await?
                 }
@@ -2037,14 +2201,16 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Expose {
             action: Some(ExposeAction::Del { ports, udp, extra }),
+            network: NetworkArg { network },
         } => {
+            let network = network.as_deref();
             refuse_file_names(&ports, &extra)?;
             if is_all(&ports) {
                 all_takes_no_options(udp, false)?;
                 let answer: Value = protocol::call_typed_once(
                     &state_dir,
                     Method::ExposeAll,
-                    json!({ "on": false }),
+                    for_network(json!({ "on": false }), network),
                 )
                 .await?;
                 if json {
@@ -2059,10 +2225,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 return Ok(ExitCode::SUCCESS);
             }
             let ports = parse_port_list(&ports)?;
-            let views: Vec<ExposeView> = protocol::call_typed_once(
+            let views: Vec<Added<ExposeView>> = protocol::call_typed_once(
                 &state_dir,
                 Method::Unexpose,
-                json!({ "ports": ports, "udp": udp }),
+                for_network(json!({ "ports": ports, "udp": udp }), network),
             )
             .await?;
             if json {
@@ -2070,10 +2236,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             } else if views.is_empty() {
                 println!("removed    the saved entry; nothing was running for it");
             } else {
-                for view in &views {
+                for stopped in &views {
+                    let view = &stopped.view;
                     println!(
-                        "stopped    {}:{} -> {}",
-                        view.proto, view.overlay_port, view.local
+                        "stopped    {}:{} -> {}{}",
+                        view.proto,
+                        view.overlay_port,
+                        view.local,
+                        stopped.where_text()
                     );
                 }
             }
@@ -2086,6 +2256,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     unix,
                     udp,
                 }),
+            network: NetworkArg { network },
         } => {
             let params = match (&local_port, &unix) {
                 (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
@@ -2094,23 +2265,40 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 (None, None) => unreachable!("clap requires a port or --unix"),
             };
-            let views: Vec<ForwardView> =
-                protocol::call_typed_once(&state_dir, Method::Unforward, params).await?;
+            let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
+                &state_dir,
+                Method::Unforward,
+                for_network(params, network.as_deref()),
+            )
+            .await?;
             if json {
                 print_json(&views);
             } else if views.is_empty() {
                 println!("removed    the saved entry; nothing was running for it");
             } else {
-                for view in &views {
-                    println!("stopped    {} -> {}:{}", view.local, view.node, view.port);
+                for stopped in &views {
+                    let view = &stopped.view;
+                    println!(
+                        "stopped    {} -> {}:{}{}",
+                        view.local,
+                        view.node,
+                        view.port,
+                        stopped.where_text()
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Routes => {
-            let routes: Vec<RouteView> =
-                protocol::call_typed_once(&state_dir, Method::Routes, json!({})).await?;
-            print_routes(json, &routes);
+        Command::Routes { network } => {
+            let network = network.network;
+            let routes: Asked<Vec<RouteView>> =
+                network_report::ask(&state_dir, Method::Routes, network.as_deref()).await?;
+            network_report::print(
+                routes,
+                json,
+                |routes| json!({ "routes": routes }),
+                |routes| print_routes(routes),
+            );
             if !json {
                 let status: StatusView =
                     protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
@@ -2122,7 +2310,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
+        Command::Set {
+            name,
+            value,
+            network,
+        } => set_command(&state_dir, &name, &value, network.as_deref(), json).await,
         Command::LocalProxy {
             restore_system_proxy: true,
             ..
@@ -2201,7 +2393,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         Command::LocalProxy {
             action: Some(value),
             ..
-        } => set_command(&state_dir, "local-proxy", &value, json).await,
+        } => set_command(&state_dir, "local-proxy", &value, None, json).await,
         Command::LocalProxy { env: true, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
@@ -2298,7 +2490,34 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let view = list_access_requests(&state_dir).await?;
+                    let networks = network_report::list(&state_dir).await?;
+                    let view = if networks.len() < 2 {
+                        list_access_requests(&state_dir, None).await?
+                    } else {
+                        // A network that is not connected has nothing to add.
+                        let mut all = AccessRequestsView {
+                            requests: Vec::new(),
+                        };
+                        let (mut answered, mut failed) = (false, None);
+                        for network in networks.iter().filter(|network| network.running) {
+                            let id = &network.network.id;
+                            match list_access_requests(&state_dir, Some(id)).await {
+                                Ok(view) => {
+                                    answered = true;
+                                    all.requests.extend(view.requests);
+                                }
+                                // One network does not hide those of the others.
+                                Err(error) => {
+                                    eprintln!("{}: {}", network.network.suffix, error.message);
+                                    failed = Some(error);
+                                }
+                            }
+                        }
+                        if let Some(error) = failed.filter(|_| !answered) {
+                            return Err(error);
+                        }
+                        all
+                    };
                     if let Some(wanted_id) = id {
                         let item = view
                             .requests
@@ -2319,10 +2538,19 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        command @ (Command::Down | Command::Logout) => {
-            let logout = matches!(command, Command::Logout);
+        Command::Logout {
+            network: Some(network),
+            force,
+            ..
+        } => leave_network(&state_dir, &network, force, json).await,
+        command @ (Command::Down | Command::Logout { .. }) => {
+            let logout = matches!(command, Command::Logout { .. });
+            let all = matches!(command, Command::Logout { all: true, .. });
+            if logout && !all {
+                refuse_unnamed_logout(&state_dir).await?;
+            }
             let params = if logout {
-                json!({ "logout": true })
+                json!({ "logout": true, "all": all })
             } else {
                 json!({})
             };
@@ -2345,6 +2573,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                         ));
                     }
                     require_stopped_system_write(&state_dir)?;
+                    wait_until_stopped(&state_dir).await?;
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -2352,10 +2581,21 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     })
                     .await;
                     // The daemon is gone; the saved identity can still log out.
-                    let outcome = latchet_core::control::logout_saved(&StateLocation::directory(
-                        state_dir.clone(),
-                    ))
-                    .await?;
+                    let outcome = if state_dir.join(naming::STATE_FILE).exists()
+                        || state_dir.join(naming::NETWORKS_FILE).exists()
+                        || !latchet_tun::joined::further_dirs(&state_dir).is_empty()
+                    {
+                        if daemon::log_out_offline(&state_dir).await? {
+                            latchet_core::control::SavedLogout::Removed
+                        } else {
+                            latchet_core::control::SavedLogout::LoggedOut
+                        }
+                    } else {
+                        latchet_core::control::logout_saved(&StateLocation::directory(
+                            state_dir.clone(),
+                        ))
+                        .await?
+                    };
                     match outcome {
                         latchet_core::control::SavedLogout::Nothing => {
                             sys::state_dir::clear_removal(&state_dir);
@@ -3070,14 +3310,127 @@ fn resolve_client_state_dir(
     )
 }
 
+/// Leaves one network while the daemon does not run.
+async fn leave_offline(
+    state_dir: &Path,
+    network: &str,
+) -> Result<Result<serde_json::Value, ErrorObject>, ErrorObject> {
+    if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+        return Err(protocol::sdk_process_running_error(
+            state_dir,
+            &sdk,
+            protocol::SdkCliAction::Logout,
+        ));
+    }
+    require_stopped_system_write(state_dir)?;
+    wait_until_stopped(state_dir).await?;
+    let last = daemon::forget_offline(state_dir, network)?;
+    if last {
+        let dir = state_dir.to_path_buf();
+        let restore = move || crate::sys::system_proxy::restore(Some(&dir));
+        let _ = tokio::task::spawn_blocking(restore).await;
+    }
+    Ok(Ok(
+        json!({ "network": network, "left": true, "stopped": last, "running": false }),
+    ))
+}
+
+/// Leaves one network; the daemon keeps running for the others.
+async fn leave_network(
+    state_dir: &Path,
+    network: &str,
+    force: bool,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let answer = protocol::call_once(
+        state_dir,
+        Method::Leave,
+        json!({ "network": network, "forget": force }),
+    )
+    .await;
+    let answer = match answer {
+        Err(error) if force && error.code == ErrorCode::NotRunning => {
+            leave_offline(state_dir, network).await?
+        }
+        answer => answer,
+    }
+    .map_err(|error| match error.code {
+        ErrorCode::NotRunning => error.with_hint(
+            "Start it to leave one network, or add --force to leave without telling the server.",
+        ),
+        ErrorCode::NotFound | ErrorCode::InvalidArgument => error,
+        ErrorCode::Timeout if !force => error.with_hint(
+            "Try again. If the server keeps not answering, add --force to leave without telling it.",
+        ),
+        // Only what telling the server ran into.
+        ErrorCode::ControlUnavailable | ErrorCode::ServerKeyChanged | ErrorCode::TlsInvalid
+            if !force && !error.hint.contains("--force") =>
+        {
+            let hint = format!(
+                "{} To leave without telling the server, add --force.",
+                error.hint
+            );
+            error.with_hint(hint)
+        }
+        _ => error,
+    })?;
+    let running = answer.get("running") != Some(&json!(false));
+    // The last network took the daemon with it.
+    let stopped = answer["stopped"] == json!(true);
+    if stopped {
+        wait_for_daemon_exit(state_dir).await;
+        sys::state_dir::clear_removal(state_dir);
+    }
+    if json {
+        print_json(&answer);
+    } else if stopped {
+        println!("logged out; local identity removed and daemon stopped");
+    } else {
+        let others = if running {
+            "keep running"
+        } else {
+            "stay joined"
+        };
+        println!("left {network}; the other networks {others}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A device in several networks leaves none of them by accident.
+async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
+    // When the daemon does not answer, the logout itself reports why.
+    if let Ok(networks) = network_report::list(state_dir).await {
+        if networks.len() >= 2 {
+            return Err(network_report::which_network(&networks, "latchet logout"));
+        }
+    }
+    if !state_dir.join(naming::NETWORKS_FILE).exists() {
+        return Ok(());
+    }
+    // The files count too: a daemon that is starting lists no network yet. One
+    // further network after the first was left is the only one there is.
+    let further = latchet_tun::joined::Joined::load(state_dir)?.networks.len();
+    if further == 1 && !state_dir.join(naming::STATE_FILE).exists() {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "This device is in several networks.",
+    )
+    .with_hint("Run latchet logout --all to leave every one."))
+}
+
 /// The control server takes one listing a second from a node, so a command
 /// run right after another waits that long and asks once more.
-async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, ErrorObject> {
+async fn list_access_requests(
+    state_dir: &Path,
+    network: Option<&str>,
+) -> Result<AccessRequestsView, ErrorObject> {
     let ask = || {
         protocol::call_typed_once::<AccessRequestsView>(
             state_dir,
             Method::ListAccessRequests,
-            json!({}),
+            network_report::for_network(json!({}), network),
         )
     };
     match ask().await {
@@ -3376,6 +3729,7 @@ async fn doctor(
         || eprintln!("Still checking. This can take up to a minute."),
         async {
             let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            append_network_checks(state_dir, &mut outcome).await;
             append_proxy_checks(state_dir, &mut outcome).await;
             Ok::<_, ErrorObject>(outcome)
         },
@@ -3394,6 +3748,30 @@ async fn doctor(
     };
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
+}
+
+/// Adds a check per network of a device that is in several. The checks before
+/// it are about the network joined first.
+async fn append_network_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
+    if outcome.report.mode != "daemon" {
+        return;
+    }
+    let Ok(Asked::Several(answers)) =
+        network_report::ask::<StatusView>(state_dir, Method::Status, None).await
+    else {
+        return;
+    };
+    for one in answers {
+        outcome
+            .report
+            .checks
+            .push(network_report::check(&one.network.suffix, &one.answer));
+    }
+    outcome.report.ok = outcome
+        .report
+        .checks
+        .iter()
+        .all(|check| check.verdict != Verdict::Fail);
 }
 
 /// Replaces the generic system-daemon permission hint with a stdout-redirected
@@ -3485,7 +3863,7 @@ async fn collect_doctor(
                     "connecting" | "reconnecting"
                 )
             {
-                if state_dir.join("state.json").exists() {
+                if sys::state_dir::has_registration(state_dir) {
                     TokenState::NotNeeded
                 } else {
                     TokenState::Unverified
@@ -3527,7 +3905,10 @@ async fn collect_doctor(
                 && (sys::state_dir::removal_reason(state_dir).is_some()
                     || (system_dir.as_deref() == Some(state_dir)
                         && (sys::state_dir::has_saved_state(state_dir)
-                            || sys::state_dir::system_service_installed())))
+                            || sys::state_dir::system_service_installed()))
+                    // Without the first network there is no node to try with.
+                    || (!state_dir.join(naming::STATE_FILE).exists()
+                        && state_dir.join(naming::NETWORKS_FILE).exists()))
             {
                 return Err(protocol::not_running_error(
                     state_dir,
@@ -3972,6 +4353,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         },
         self_node: None,
         relays: Vec::new(),
@@ -3986,6 +4368,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
         tun_check: None,
         names: Vec::new(),
         bypass_mark: None,
+        bypass_interface: None,
         outbound_proxy: None,
         outbound_proxy_has_auth: false,
         outbound_no_proxy: None,
@@ -4457,22 +4840,33 @@ async fn set_command(
     state_dir: &Path,
     name: &str,
     value: &str,
+    network: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, ErrorObject> {
-    let reply: Value = match protocol::call_typed_once(
-        state_dir,
-        Method::Set,
-        json!({ "name": name, "value": value }),
-    )
-    .await
-    {
-        Ok(reply) => reply,
-        // Like a service that is enabled without being started: the setting is
-        // saved and the node uses it when it starts.
-        Err(error) if error.code == ErrorCode::NotRunning => {
-            return set_saved(state_dir, name, value, json)
+    let started = Instant::now();
+    let reply: Value = loop {
+        let params = for_network(json!({ "name": name, "value": value }), network);
+        match protocol::call_typed_once(state_dir, Method::Set, params).await {
+            Ok(reply) => break reply,
+            Err(error) if error.code == ErrorCode::NotRunning && network.is_none() => {
+                if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+                    let action = protocol::SdkCliAction::Inspect;
+                    return Err(protocol::sdk_process_running_error(state_dir, &sdk, action));
+                }
+                require_stopped_system_write(state_dir)?;
+                // Like a service that is enabled without being started: the
+                // setting is saved and the node uses it when it starts.
+                if !daemon_holds(state_dir) {
+                    return set_saved(state_dir, name, value, json);
+                }
+                // One that starts answers in a moment, one that stops goes.
+                if started.elapsed() > DAEMON_EXIT_WAIT {
+                    return Err(starting_or_stopping());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     if reply["restart"] == json!(true) {
         // The daemon answers, then stops this run of the node and starts the
@@ -4563,6 +4957,14 @@ async fn set_command(
     Ok(ExitCode::SUCCESS)
 }
 
+const DAEMON_EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a daemon has the state directory now, see [wait_for_daemon_exit].
+fn daemon_holds(state_dir: &Path) -> bool {
+    let lock = std::fs::File::open(state_dir.join(latchet_core::state::SDK_LOCK_FILE));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// Waits until the daemon's process has released the state directory: it
 /// answers before it has removed its device, routes and names. A daemon holds a
 /// shared lock on the directory for its whole life; where this account cannot
@@ -4573,12 +4975,29 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
     };
     let started = Instant::now();
     while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        if started.elapsed() > Duration::from_secs(30) {
+        if started.elapsed() > DAEMON_EXIT_WAIT {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     true
+}
+
+/// Waits before the files of a daemon that does not answer are changed: one
+/// that starts has the networks in memory already.
+async fn wait_until_stopped(state_dir: &Path) -> Result<(), ErrorObject> {
+    if wait_for_daemon_exit(state_dir).await {
+        return Ok(());
+    }
+    Err(starting_or_stopping())
+}
+
+fn starting_or_stopping() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        "Latchet is starting or stopping on this device.",
+    )
+    .with_hint("Run the command again in a moment.")
 }
 
 /// Refuses early when a command must write the state of the stopped system
@@ -4616,8 +5035,28 @@ fn set_saved(
         crate::daemon::settings::exit_node_supported()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
-    let saved = change.applied_to(state::load_preferences(&location)?);
+    crate::daemon::settle_former_network(state_dir)?;
+    let mut saved = change.applied_to(state::load_preferences(&location)?);
+    if let crate::daemon::settings::Change::ExitNode(on) = change {
+        let mut list = latchet_tun::joined::Joined::load(state_dir)?;
+        // The first network the device is in. When the one it joined first was
+        // left, that is one of the list, which says so itself.
+        let left = !state_dir.join(naming::STATE_FILE).exists();
+        let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
+        saved.exit_node &= through.is_none();
+        // In the order in which a crash in between never leaves none on.
+        if through.is_none() {
+            state::save_preferences(&location, &saved)?;
+        }
+        if list.exit != through {
+            list.exit = through;
+            list.save(state_dir)?;
+        }
+    }
     state::save_preferences(&location, &saved)?;
+    if !state_dir.join(naming::STATE_FILE).exists() {
+        state::note_chosen(&location, change.name())?;
+    }
     let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {
         if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =
@@ -4629,7 +5068,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node,
+        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit_on(),
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -4649,15 +5088,52 @@ fn set_saved(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_expose_list(json: bool, services: &ServicesView) {
-    if json {
-        let mut entries: Vec<Value> = services.expose.iter().map(|view| json!(view)).collect();
-        if services.all_tcp {
-            entries.push(json!({ "proto": "tcp", "all": true, "local": "127.0.0.1" }));
-        }
-        print_json(&entries);
-        return;
+/// Prints a list from the services of every network. For a program it is one
+/// list, whose entries say their network when the device is in several.
+fn print_service_lists(
+    json: bool,
+    services: Asked<ServicesView>,
+    entries: impl Fn(&ServicesView) -> Vec<Value>,
+    print: impl Fn(&ServicesView),
+) -> Result<ExitCode, ErrorObject> {
+    match services {
+        Asked::One(services) if json => print_json(&entries(&services)),
+        Asked::Several(answers) if json => print_json(&merged_entries(answers, entries)),
+        services => network_report::print(services, false, |_| Value::Null, print),
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One list made of the lists of several networks.
+fn merged_entries(
+    answers: Vec<network_report::Answer<ServicesView>>,
+    entries: impl Fn(&ServicesView) -> Vec<Value>,
+) -> Vec<Value> {
+    let mut all = Vec::new();
+    for one in answers {
+        // A network that is away has an entry with its error: without one the
+        // list would look complete.
+        let listed = match one.answer {
+            Ok(services) => entries(&services),
+            Err(error) => vec![json!({ "error": error })],
+        };
+        for mut entry in listed {
+            entry["network"] = json!(one.network);
+            all.push(entry);
+        }
+    }
+    all
+}
+
+fn expose_list(services: &ServicesView) -> Vec<Value> {
+    let mut entries: Vec<Value> = services.expose.iter().map(|view| json!(view)).collect();
+    if services.all_tcp {
+        entries.push(json!({ "proto": "tcp", "all": true, "local": "127.0.0.1" }));
+    }
+    entries
+}
+
+fn print_expose_list(services: &ServicesView) {
     if services.all_tcp {
         println!("{ALL_TCP_LINE}");
     } else if services.published.is_empty() {
@@ -4674,11 +5150,7 @@ fn print_expose_list(json: bool, services: &ServicesView) {
     }
 }
 
-fn print_forward_list(json: bool, services: &ServicesView) {
-    if json {
-        print_json(&services.forward);
-        return;
-    }
+fn print_forward_list(services: &ServicesView) {
     if services.forward.is_empty() {
         println!("no forwards");
     }
@@ -4788,6 +5260,15 @@ fn status_lines_with_upgrade_command(
             )),
         }
     }
+    for inactive in &status.inactive {
+        lines.push(format!(
+            "inactive {}",
+            network_report::inactive_text(inactive)
+        ));
+    }
+    if let (Some(error), "connecting") = (&status.control.error, status.control.state.as_str()) {
+        lines.push(format!("control  {}", error.message));
+    }
     for name in &status.routes_waiting {
         lines.push(format!("route    {name}: router not enabled on the node"));
     }
@@ -4839,6 +5320,73 @@ fn status_lines_with_upgrade_command(
         }
     }
     lines
+}
+
+/// Shows every network of a device that is in several. It is live or ready
+/// when all of them are.
+fn print_statuses(
+    json: bool,
+    live: bool,
+    ready: bool,
+    all: &[StatusView],
+) -> Result<ExitCode, ErrorObject> {
+    let good = |status: &StatusView| {
+        if live {
+            status.control.state != "failed" && status.control.state != "stopped"
+        } else {
+            !ready || status.ready
+        }
+    };
+    let ok = all.iter().all(good);
+    if json {
+        let mut value = json!(all[0]);
+        if ready {
+            value["ready"] = json!(ok);
+        }
+        value["networks"] = json!(all);
+        print_json(&value);
+    } else if live || ready {
+        let word = if live { "live" } else { "ready" };
+        if ok {
+            println!("{word} ({} networks)", all.len());
+        }
+        for status in all.iter().filter(|status| !good(status)) {
+            let network = status.network.as_ref();
+            eprintln!(
+                "not {word} ({}: {})",
+                network.map_or("-", |network| network.suffix.as_str()),
+                control_text(&status.control)
+            );
+        }
+    } else {
+        for (index, status) in all.iter().enumerate() {
+            if index == 0 {
+                print_status(false, status);
+                continue;
+            }
+            // What belongs to the device was shown with the first one.
+            let own = StatusView {
+                settings: None,
+                tun: None,
+                access: Default::default(),
+                exit_node: None,
+                update_available: None,
+                socket: String::new(),
+                ..status.clone()
+            };
+            println!();
+            for line in status_lines(&own) {
+                if !line.starts_with("router ") {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn print_status(json: bool, status: &StatusView) {
@@ -4926,6 +5474,9 @@ fn control_text(control: &ControlView) -> String {
     match control.state.as_str() {
         "registered" => String::from("registered"),
         "connecting" => String::from("connecting"),
+        "reconnecting" if control.has_other_key() => {
+            String::from("reconnecting: the server has another key now")
+        }
         "reconnecting" => match control.attempt {
             Some(attempt) => format!("reconnecting (attempt {attempt})"),
             None => String::from("reconnecting"),
@@ -4939,11 +5490,7 @@ fn control_text(control: &ControlView) -> String {
     }
 }
 
-fn print_peers(json: bool, peers: &[PeerView]) {
-    if json {
-        print_json(&json!({ "peers": peers }));
-        return;
-    }
+fn print_peers(peers: &[PeerView]) {
     if peers.is_empty() {
         println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
         return;
@@ -4992,11 +5539,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
     }
 }
 
-fn print_services(json: bool, services: &ServicesView) {
-    if json {
-        print_json(services);
-        return;
-    }
+fn print_services(services: &ServicesView) {
     if services.all_tcp {
         println!("published  {ALL_TCP_LINE}");
     }
@@ -5058,6 +5601,17 @@ struct Added<T> {
     view: T,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     already_exists: bool,
+    /// The network, when the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<NetworkView>,
+}
+
+impl<T> Added<T> {
+    /// What a line about it ends with.
+    fn where_text(&self) -> String {
+        let network = self.network.as_ref();
+        network.map_or(String::new(), |network| format!(" ({})", network.suffix))
+    }
 }
 
 fn print_expose(json: bool, added: &Added<ExposeView>) {
@@ -5077,8 +5631,11 @@ fn print_expose(json: bool, added: &Added<ExposeView>) {
         ""
     };
     println!(
-        "published  {}:{} -> {}{header}{already}",
-        view.proto, view.overlay_port, view.local
+        "published  {}:{} -> {}{header}{already}{}",
+        view.proto,
+        view.overlay_port,
+        view.local,
+        added.where_text()
     );
 }
 
@@ -5144,22 +5701,23 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
     match (&view.via, &view.target) {
         (Some(via), Some(target)) => {
             println!(
-                "forwarding {listener} -> {} -> {}:{}{already}",
-                via, target, view.port
+                "forwarding {listener} -> {} -> {}:{}{already}{}",
+                via,
+                target,
+                view.port,
+                added.where_text()
             )
         }
         _ => println!(
-            "forwarding {listener} -> {}:{}{already}",
-            view.node, view.port
+            "forwarding {listener} -> {}:{}{already}{}",
+            view.node,
+            view.port,
+            added.where_text()
         ),
     }
 }
 
-fn print_routes(json: bool, routes: &[RouteView]) {
-    if json {
-        print_json(&json!({ "routes": routes }));
-        return;
-    }
+fn print_routes(routes: &[RouteView]) {
     if routes.is_empty() {
         println!("no routes available to this node");
         return;
@@ -5616,7 +6174,7 @@ fn print_events(json: bool, view: &EventsView) {
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), short_key);
         match event.kind.as_str() {
-            "tun" => println!(
+            "tun" | "network" => println!(
                 "{:<6} {}",
                 age_text(age),
                 event.message.as_deref().unwrap_or(&event.result)
@@ -5764,7 +6322,7 @@ fn format_report(report: &doctor::Report) -> String {
     out
 }
 
-fn print_json<T: serde::Serialize>(value: &T) {
+pub(crate) fn print_json<T: serde::Serialize>(value: &T) {
     let mut stdout = std::io::stdout().lock();
     write_json(&mut stdout, value);
 }
@@ -6095,6 +6653,7 @@ mod tests {
             match Cli::try_parse_from(all).expect("parses").command {
                 Command::Expose {
                     action: Some(ExposeAction::Add { ports, extra, .. }),
+                    ..
                 } => refuse_file_names(&ports, &extra),
                 other => panic!("unexpected command {other:?}"),
             }
@@ -6251,6 +6810,7 @@ mod tests {
             let Command::Set {
                 name: parsed,
                 value,
+                ..
             } = command
             else {
                 panic!("expected set command");
@@ -6266,6 +6826,34 @@ mod tests {
         assert!(Cli::try_parse_from(["latchet", "set", "--relay", "off"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "up", "--relay=off"]).is_ok());
         assert!(Cli::try_parse_from(["latchet", "up", "--relay=on"]).is_ok());
+    }
+
+    #[test]
+    fn a_command_names_one_network_and_logout_one_or_all() {
+        for line in [
+            "status --network beta-owl",
+            "status --ready --network beta-owl",
+            "peers --network beta-owl",
+            "services --network beta-owl",
+            "routes --network beta-owl",
+            "expose add 5432 --network beta-owl",
+            "expose list --network beta-owl",
+            "forward add 5432 db:5432 --network beta-owl",
+            "set exit-node on --network beta-owl",
+            "logout --network beta-owl",
+            "logout --all",
+        ] {
+            let args = std::iter::once("latchet").chain(line.split(' '));
+            assert!(Cli::try_parse_from(args).is_ok(), "{line}");
+        }
+        for line in [
+            "logout --network beta-owl --all",
+            "ping db --network beta-owl",
+            "down --network beta-owl",
+        ] {
+            let args = std::iter::once("latchet").chain(line.split(' '));
+            assert!(Cli::try_parse_from(args).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -6295,6 +6883,7 @@ mod tests {
             .expect("expose command");
         let Command::Expose {
             action: Some(ExposeAction::Add { ports, as_port, .. }),
+            ..
         } = command.command
         else {
             panic!("expected expose command");
@@ -6312,6 +6901,7 @@ mod tests {
             action: Some(ExposeAction::Add {
                 target_arg, target, ..
             }),
+            ..
         } = command.command
         else {
             panic!("expected expose add");
@@ -6343,7 +6933,7 @@ mod tests {
             Cli::try_parse_from(argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
         }
         let command = Cli::try_parse_from(["latchet", "logout"]).expect("logout");
-        assert!(matches!(command.command, Command::Logout));
+        assert!(matches!(command.command, Command::Logout { .. }));
         // `down` only stops the daemon; logging out has the one command above.
         assert!(Cli::try_parse_from(["latchet", "down", "--logout"]).is_err());
         let command = Cli::try_parse_from(["latchet", "down"]).expect("down");
@@ -6428,6 +7018,7 @@ mod tests {
                     via,
                     udp,
                 }),
+            ..
         } = command
         else {
             panic!("expected forward command");
@@ -7939,5 +8530,102 @@ mod tests {
             Some(Path::new("latchet-doctor-report.json")),
         );
         assert_eq!(other_err.hint, "orig");
+    }
+
+    #[test]
+    fn a_join_key_is_read_as_one_line() {
+        let cli = Cli::try_parse_from(["latchet", "login", "--join", "-"]).expect("parse");
+        assert_eq!(cli.join.as_deref(), Some("-"));
+        let read = |text: &str| join_key_line(text.as_bytes());
+        assert_eq!(read("  KEY \r\nnot this\n").expect("key"), "KEY");
+        assert_eq!(read("KEY").expect("key"), "KEY");
+        assert!(read("").is_err());
+        assert!(read("\nKEY\n").is_err());
+        assert!(read(&"a".repeat(MAX_JOIN_LINE_BYTES as usize + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_plain_logout_goes_by_the_files_when_no_daemon_lists_networks() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_tun::joined::{Further, Joined};
+
+        let dir = std::env::temp_dir().join(format!("latchet-logout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = Joined::default();
+        list.networks.push(Further {
+            id: NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        });
+        list.save(&dir).unwrap();
+        // The first network was left: there is only one to leave.
+        refuse_unnamed_logout(&dir).await.expect("one network");
+        std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
+        assert!(refuse_unnamed_logout(&dir).await.is_err());
+        std::fs::remove_file(dir.join(naming::STATE_FILE)).unwrap();
+        list.networks.push(Further {
+            id: NetworkId::from_bytes([3; 16]),
+            dir: String::from("3"),
+        });
+        list.save(&dir).unwrap();
+        assert!(refuse_unnamed_logout(&dir).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the first network left, the exit node is that of the next one, as
+    /// it is while the daemon runs, and the setting alone would not say so.
+    #[test]
+    fn an_exit_node_set_while_stopped_is_that_of_the_network_left() {
+        use latchet_tun::joined::{Further, Joined};
+        if crate::daemon::settings::exit_node_supported().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("latchet-set-exit-{}", std::process::id()));
+        let further = Further {
+            id: latchet_proto::identity::NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        };
+        std::fs::create_dir_all(further.path(&dir)).unwrap();
+        let mut list = Joined::default();
+        list.networks.push(further.clone());
+        list.save(&dir).unwrap();
+        let set = |value| {
+            set_saved(&dir, "exit-node", value, true).unwrap();
+            let location = StateLocation::directory(dir.clone());
+            let exit = Joined::load(&dir).unwrap().exit;
+            (exit, state::load_preferences(&location).unwrap().exit_node)
+        };
+        assert_eq!(set("on"), (Some(further.id), false));
+        assert_eq!(set("off"), (None, false));
+        // The network joined first counts while the device is in it.
+        std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
+        assert_eq!(set("on"), (None, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_of_several_networks_names_the_one_that_is_away() {
+        let network = |suffix: &str| crate::daemon::view::NetworkView {
+            id: suffix.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+        let answers = vec![
+            network_report::Answer {
+                network: network("away-owl"),
+                answer: Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            },
+            network_report::Answer {
+                network: network("home-cat"),
+                answer: Ok(ServicesView {
+                    all_tcp: true,
+                    ..ServicesView::default()
+                }),
+            },
+        ];
+        let all = merged_entries(answers, expose_list);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["error"]["code"], "control_unavailable");
+        assert_eq!(all[0]["network"]["suffix"], "away-owl");
+        assert_eq!(all[1]["all"], true);
+        assert_eq!(all[1]["network"]["suffix"], "home-cat");
     }
 }

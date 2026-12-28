@@ -103,6 +103,12 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Whether the client may choose the networks of this machine: only the
+    /// owner of the state directory can open the socket at all.
+    pub fn may_add_networks(&self) -> bool {
+        true
+    }
+
     /// Splits the stream into owned read and write halves.
     pub fn into_split(self) -> (ReadHalf, WriteHalf) {
         let (read, write) = self.inner.into_split();

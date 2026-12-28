@@ -44,7 +44,7 @@ pub const X: usize = 0;
 pub const Y: usize = 1;
 pub const SUFFIXES: [&str; 2] = ["acme.latchet.test", "lab.latchet.test"];
 
-fn network_id(net: usize) -> NetworkId {
+pub fn network_id(net: usize) -> NetworkId {
     NetworkId::from_bytes([0x40 + net as u8; 16])
 }
 

@@ -706,7 +706,8 @@ else
     fail_step "go-regressions" "$(tail -8 "$GO_LOG" | tr '\n' ' ')"
 fi
 
-if docker run --rm --name "${CONTAINER_PREFIX}-go" --network none \
+# Docker would create a directory in place of a program that was not built.
+if [ -f "$LAB_WORK_DIR/sdkreggo" ] && docker run --rm --name "${CONTAINER_PREFIX}-go" --network none \
     -e LATCHET_JOIN="$JOIN_KEY" -e OFFLINE=1 -e TMP=/tmp/state \
     -v "$LAB_WORK_DIR/sdkreggo":/sdkreggo:ro "$GO_IMAGE" /sdkreggo; then
     pass_step "offline-join"
