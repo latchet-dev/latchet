@@ -49,6 +49,18 @@ fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
 
+/// True for an address that means something only behind this host's own TUN
+/// device: a peer or a name that a network answers for.
+pub fn is_own_address(ip: IpAddr) -> bool {
+    let Some(block) = own_block() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(ip) => block.contains(ip),
+        IpAddr::V6(ip) => crate::path::in_reserved_ipv6(ip),
+    }
+}
+
 /// Counts the changes to the system routes into this host's TUN device, and to
 /// the ports this process listens on for its own user.
 static OWN_ROUTES: AtomicU32 = AtomicU32::new(0);
@@ -60,7 +72,7 @@ pub fn own_routes_changed() {
 }
 
 /// The current count of [own_routes_changed].
-pub(crate) fn own_routes_version() -> u32 {
+pub fn own_routes_version() -> u32 {
     OWN_ROUTES.load(Ordering::Acquire)
 }
 
@@ -70,11 +82,20 @@ pub(crate) fn own_routes_version() -> u32 {
 /// itself. The system's routing table is asked instead of a copy of the
 /// installed routes, so the answer also holds for routes changed by others.
 pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
+    enters_device(ip, crate::egress::route_source)
+}
+
+fn enters_device(ip: Ipv4Addr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     own_block().is_some_and(|block| {
         block.contains(ip)
-            || crate::egress::route_source(SocketAddr::from((ip, 9)))
-                .is_some_and(|source| in_block(block, source))
+            || source(SocketAddr::from((ip, 9))).is_some_and(|source| in_block(block, source))
     })
+}
+
+/// True when what this host sends to an address goes into its own TUN device.
+#[cfg(feature = "daemon")]
+pub fn enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, crate::egress::route_source)
 }
 
 /// True when a datagram of the transport itself would go into this host's own
@@ -85,8 +106,35 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
 /// carried through the tunnel and answered, but the tunnel cannot run over
 /// itself.
 #[cfg(feature = "daemon")]
-pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
-    matches!(to.ip().to_canonical(), IpAddr::V4(ip) if enters_own_device(ip))
+pub(crate) fn transport_enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, crate::egress::transport_source)
+}
+
+#[cfg(feature = "daemon")]
+fn enters_tunnel(to: SocketAddr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
+    match to.ip().to_canonical() {
+        IpAddr::V4(ip) => !ip.is_loopback() && enters_device(ip, source),
+        IpAddr::V6(ip) => {
+            crate::path::in_reserved_ipv6(ip)
+                || OWN_IPV6
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .iter()
+                    .any(|own| own.octets()[..6] == ip.octets()[..6])
+        }
+    }
+}
+
+/// The addresses of this host's own TUN device in its networks, each of which
+/// has the /48 around one. The prefix of the mapped names is the same on every
+/// device and not listed.
+#[cfg(feature = "daemon")]
+static OWN_IPV6: RwLock<Vec<std::net::Ipv6Addr>> = RwLock::new(Vec::new());
+
+/// Names the IPv6 addresses this host's own TUN device has.
+#[cfg(feature = "daemon")]
+pub fn set_own_ipv6(addresses: Vec<std::net::Ipv6Addr>) {
+    *OWN_IPV6.write().unwrap_or_else(|error| error.into_inner()) = addresses;
 }
 
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
@@ -355,14 +403,11 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
     } else {
         VIA_TOTAL_CONNECT_TIMEOUT
     };
-    tokio::time::timeout(
-        limit,
-        crate::egress::connect_tcp_addrs(addresses.iter().copied()),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
+    tokio::time::timeout(limit, crate::egress::connect_routed(addresses))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
 }
 
 /// One per-source admission of VIA requests on a router.
@@ -691,8 +736,45 @@ mod tests {
         assert_eq!(allowed(), ([true, true], 2));
         set_own_block(Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16)));
         let with_block = allowed();
+        // A lookup of a control server that this device answered itself.
+        #[cfg(feature = "daemon")]
+        let found = {
+            let host = own.to_string();
+            crate::egress::remember_control(&host, &[other]);
+            let looked_up = crate::egress::control_addresses(None, &host, 443);
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_all().build().unwrap();
+            let found = runtime.block_on(looked_up).unwrap();
+            let node = NodeId::from_bytes([77; 32]);
+            crate::egress::prove_control(node, &host, own.into());
+            // The server can be a node of another network of this device.
+            assert_eq!(crate::egress::proven_control(node, &host), Some(own.into()));
+            found
+        };
         set_own_block(None);
         assert_eq!(with_block, ([false, true], 1));
+        #[cfg(feature = "daemon")]
+        {
+            assert!(!found.answered);
+            // Through the network itself only when nothing else works.
+            let parts = [other, own].map(|ip| [SocketAddr::from((ip, 443))]);
+            assert_eq!(found.parts, parts);
+        }
+
+        #[cfg(feature = "daemon")]
+        {
+            let to = |text: &str| enters_own_tunnel(text.parse().unwrap());
+            set_own_ipv6(vec!["fd12:3456:789a::1".parse().unwrap()]);
+            let inside = (
+                to("[fd12:3456:789a:5::9]:443"),
+                to("[fd12:3456:789b::9]:443"),
+            );
+            set_own_ipv6(Vec::new());
+            assert_eq!(inside, (true, false));
+            assert!(!to("[fd12:3456:789a:5::9]:443"));
+            // Mapped names of any network have addresses in the fixed prefix.
+            assert!(to("[fd81:a0f3:8d5a:1::5]:443"));
+        }
     }
 
     #[cfg(feature = "daemon")]

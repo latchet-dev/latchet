@@ -325,9 +325,7 @@ impl Registry {
     #[cfg(feature = "packet")]
     pub(crate) fn packet_for(&self, node_handle: u64) -> Option<Arc<PacketState>> {
         self.entries.values().find_map(|entry| match entry {
-            Entry::Packet(packet) if packet.node_handle() == node_handle => {
-                Some(Arc::clone(packet))
-            }
+            Entry::Packet(packet) if packet.carries(node_handle) => Some(Arc::clone(packet)),
             _ => None,
         })
     }

@@ -291,7 +291,9 @@ if (-not $User) {
 }
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
-$registered = Test-Path -LiteralPath $stateFile -PathType Leaf
+# networks.json: the node left its first network and is in others.
+$registered = (Test-Path -LiteralPath $stateFile -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf)
 $hadInitialJoinKey = [bool]$Key
 $networkName = ''
 $oldVersion = ''
@@ -299,14 +301,22 @@ $newVersion = ''
 if ($registered) {
     if ($Key) {
         $logout = '& "{0}" logout --state-dir "{1}"' -f $exe, $state
+        $login = '& "{0}" login --join -' -f $exe
+        $rejoin = 'To rejoin with a new key, run this first:'
+        # In several networks a plain logout is refused.
+        if (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf) {
+            $logout += ' --all'
+            $rejoin = 'To leave every network and rejoin with a new key, run this first:'
+        }
+        $next = "$rejoin`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
         try { $identity = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
         if ($identity) {
-            throw "This machine is already the node $($identity.name).`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+            throw "This machine is already the node $($identity.name).`n`n$next"
         }
-        throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+        throw "This machine is already a node.`n`n$next"
     }
 }
 # Whether the node serves the local proxy and runs TUN after this run, for the
@@ -879,6 +889,12 @@ function Write-LatchetPathNote {
 # node and the installer is signing in again to rejoin.
 function Clear-LatchetStaleIdentity {
     param([string]$StateDir)
+    # Without the note the daemon leaves, the settings would be taken for those
+    # of whatever network comes next.
+    $former = Join-Path $StateDir 'former-network.json'
+    if (-not (Test-Path -LiteralPath $former)) {
+        Set-Content -LiteralPath $former -Value '{}' -Encoding ascii -ErrorAction SilentlyContinue
+    }
     foreach ($name in 'state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json') {
         Remove-Item -LiteralPath (Join-Path $StateDir $name) -Force -ErrorAction SilentlyContinue
     }
@@ -892,6 +908,9 @@ function Test-LatchetRemovedOnServer {
         [string]$StateDir,
         [string]$FailedCode = ''
     )
+    # In several networks the daemon handles a removal itself: what says
+    # node_removed may be another network than the first.
+    if ($StateDir -and (Test-Path -LiteralPath (Join-Path $StateDir 'networks.json') -PathType Leaf)) { return $false }
     if ($FailedCode -in @('node_removed', 'node_expired')) { return $true }
     if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
         foreach ($line in (Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue)) {
@@ -1061,7 +1080,9 @@ switch ($Operation) {
             # --json puts errors on stdout. Both streams are appended to
             # daemon.log, which the installer reads when the node exits at once.
             $arguments = @('--json', 'up', '--state-dir', $state)
-            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
+            # networks.json: the node left its first network and is in others.
+            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+                -not (Test-Path -LiteralPath (Join-Path $state 'networks.json'))) {
                 if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
                 $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
                 $env:LATCHET_JOIN = $join.key
@@ -1104,6 +1125,7 @@ switch ($Operation) {
     }
     'Status' {
         if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+            -not (Test-Path -LiteralPath (Join-Path $state 'networks.json')) -and
             -not (Test-Path -LiteralPath $joinFile)) {
             $result = '{"configured":false}'
             break
@@ -1115,7 +1137,9 @@ switch ($Operation) {
             $json = & $exe status --state-dir $state --json 2>$null
             if ($LASTEXITCODE -eq 0) {
                 $status = $json | ConvertFrom-Json
-                if ($status.control.state -eq 'registered') {
+                # networks: only there when the device is in several.
+                $states = @($status) + @($status.networks | Where-Object { $_ }) | ForEach-Object { $_.control.state }
+                if ($states -contains 'registered') {
                     $result = @{ configured = $true; connected = $true; name = $status.name; access = $status.access } | ConvertTo-Json -Compress
                     break
                 }
@@ -1305,6 +1329,8 @@ try {
                 if ($attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)) {
                     Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
                     Clear-LatchetStaleIdentity -StateDir $state
+                    # Once more: what was set before is for the network that removed the node.
+                    Set-LatchetSettings
                     $registered = $false
                     $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                     $Key = $login.Key
@@ -1418,6 +1444,7 @@ try {
                     Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
                 }
                 Clear-LatchetStaleIdentity -StateDir $state
+                Set-LatchetSettings -DeferProxy:$deferProxy
                 $registered = $false
                 $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                 $Key = $login.Key

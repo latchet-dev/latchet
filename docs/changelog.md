@@ -8,8 +8,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 - `latchet policy draft-check --offline` validates policy drafts without a
   running daemon, with optional `--nodes <file>` fixtures for self tests.
+- One device can be in several networks at once: run `latchet login` again to
+  add one. See [Several networks](reference/cli.md#several-networks).
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for
   your shell.
+- `--join -` reads a join key from standard input, so it is not on the command
+  line.
+- `latchet cross-org draft`, `inspect` and `revoke` write, show and withdraw
+  authorizations for cross-organization access.
 - `latchet ping <node> -c N` repeats the ping `N` times.
 - `latchet doctor` lists every relay with its reachability and round trip.
 - The installer shows download progress and says when the node starts.
@@ -18,7 +24,29 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).
-- Packet mode: IPv6 between nodes, and a choice of exit node.
+- SDKs: a node can revoke a join key it made for a child node. This needs a
+  server of the same version.
+- Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
+  one interface.
+- `latchet update` on an installation made by Homebrew or WinGet shows the command
+  of that package manager.
+
+### Changed
+
+- On macOS with an exit node on, traffic of other programs to the addresses of
+  the server, the relays and other nodes goes through the exit node too.
+- A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
+  ports did not count the UDP ports from start options or a config file.
+- The daemon asks the system for room for more open files. The nodes of one
+  network can hold at most a quarter of it, and 16,384 connections, to the ports a
+  device publishes and through its routes together.
+- Networks share the memory and the processor time of the daemon more evenly:
+  connections that are in use divide a fixed amount of buffer memory, a daemon
+  keeps at most 4,096 connections with nodes of one network, fewer on a machine
+  with less than 2 GB of memory, and updates of a very large network are taken in
+  with pauses.
+- A node whose server has another key than before keeps trying and says so in
+  `latchet status`.
 
 ### Fixed
 
@@ -27,14 +55,45 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - A connection through a subnet route no longer stalls for a few seconds right
   after it starts, or again later. This happened when the router's own address
   was inside the subnet it routes.
+- A device that its network removed and that joins another network no longer
+  brings its saved ports, forwards, router role and exit node setting along.
 
 ### Before you upgrade
 
+- A custom name or a route for exactly the host of the control server is no longer
+  used: a node has to find its server without the network. A wildcard around that
+  host still covers it.
+- On Windows, commands only talk to a node that runs as the system service, as
+  an administrator or as the same user.
+- `latchet login` on a device that is already joined now adds a network. With
+  `LATCHET_JOIN` still set from an earlier setup, it uses that key.
+- An older version runs only the first network, and starts as not joined if you
+  left that one. Before uninstalling with an older version, leave the further
+  networks, or their keys stay in the `networks` folder of the state directory.
+  It also leaves `claims.json` behind, which lists names and routes but no keys.
+- A node that was joined to one network stops with `netmap_invalid` when its
+  server says it is in another one.
+- An older version does not use an exit node of a further network. That choice
+  comes back with the next upgrade; switch it off first if you do not want it.
 - Building the Rust crates from source needs Rust 1.91.
 - A router no longer passes on what it reaches through Latchet itself: other
   subnet routes, an exit node, or a port it forwards for its own user. If nodes
   reached a network through two routers in a row, give them the second route
   directly.
+- A published port no longer leads to a target that this device itself reaches
+  through Latchet. Publish the port on the node that has the service.
+- `latchet set exit-node on` now also works on a node started with
+  `--exit-node`, and saves the setting: the exit node stays on when you remove
+  the flag.
+- After replacing only the program file, restart the daemon: until then,
+  commands other than `latchet down` report that its version differs.
+- On macOS, while an exit node is on, nodes behind another interface or another
+  VPN are reached through a relay instead of directly.
+- `latchet doctor --report` no longer prints the report as well as writing the
+  file. Use `latchet doctor --report -` to print it.
+- The `packet-extension` build takes a network map of up to 1 MiB, about 2,000
+  devices. Several networks share that room equally. A node with a larger map
+  fails with `netmap_too_large`.
 
 ## 0.2.7 (2026-12-26)
 

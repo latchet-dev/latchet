@@ -13,8 +13,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::joined::MAX_NETWORKS;
+use crate::names::Owners;
+
+use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, RouteTarget};
@@ -91,6 +95,12 @@ pub const RELAY_ROUTE_IPV6_NET: Ipv6Addr =
 
 /// Prefix length of [RELAY_ROUTE_IPV6_NET].
 pub const RELAY_ROUTE_IPV6_PREFIX: u8 = 64;
+
+/// The IPv6 address the TUN device always has, where the local kernel listens.
+///
+/// The address of a network comes and goes with the network; connections of
+/// the others must not depend on it.
+pub const LOCAL_DEVICE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd81, 0xa0f3, 0x8d5a, 4, 0, 0, 0, 1);
 
 /// True when `address` lies inside [HOST_MAPPING_IPV6_NET]/[HOST_MAPPING_IPV6_PREFIX].
 pub const fn is_host_mapping_v6(address: Ipv6Addr) -> bool {
@@ -185,13 +195,74 @@ struct Inner {
     entries: HashMap<Ipv4Addr, Entry>,
     /// The same entries keyed by name, so a repeated query reuses the address.
     by_name: HashMap<String, Ipv4Addr>,
-    /// Next address to try; the allocator walks the range from here.
-    cursor: u32,
+    /// Which network a name belongs to.
+    owners: Arc<Owners>,
+    given: Given,
+}
+
+/// Which network each address of the range was given to first. It stays with
+/// that network: an application may keep an address for as long as it runs, and
+/// must not meet a host of another network there.
+#[derive(Debug, Default)]
+struct Given {
+    /// The networks seen so far.
+    networks: Vec<GivenTo>,
+    /// The place of the network in that list plus one, by address. Zero is an
+    /// address nobody had.
+    by_offset: Vec<u8>,
+    /// Where a network starts, see [MappingTable::begin_anywhere].
+    begin: u32,
+}
+
+#[derive(Debug)]
+struct GivenTo {
+    network: Option<NetworkId>,
+    /// How many addresses it has.
+    count: usize,
+    /// The last one it was given, by its place in the range.
+    last: u32,
+}
+
+impl Given {
+    fn tag(&mut self, network: Option<NetworkId>) -> u8 {
+        let known = self
+            .networks
+            .iter()
+            .position(|known| known.network == network);
+        let place = known.unwrap_or_else(|| {
+            // So many networks in one run share the last place.
+            if self.networks.len() < usize::from(u8::MAX) {
+                self.networks.push(GivenTo {
+                    network,
+                    count: 0,
+                    last: self.begin,
+                });
+            }
+            self.networks.len() - 1
+        });
+        place as u8 + 1
+    }
+
+    fn count(&self, tag: u8) -> usize {
+        self.networks[usize::from(tag) - 1].count
+    }
+
+    fn give(&mut self, offset: u32, tag: u8) {
+        let before = std::mem::replace(&mut self.by_offset[offset as usize], tag);
+        if before != 0 {
+            self.networks[usize::from(before) - 1].count -= 1;
+        }
+        let to = &mut self.networks[usize::from(tag) - 1];
+        to.count += 1;
+        to.last = offset;
+    }
 }
 
 #[derive(Debug)]
 struct Entry {
     name: String,
+    /// The network it was made for, see [Given].
+    tag: u8,
     expires_ms: u64,
 }
 
@@ -212,9 +283,28 @@ impl MappingTable {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 by_name: HashMap::new(),
-                cursor: u32::from(range.network()).saturating_add(1),
+                owners: Arc::default(),
+                given: Given::default(),
             }),
         }
+    }
+
+    /// Has the table begin somewhere in its range, not at the first address.
+    ///
+    /// Nothing is kept of it across a restart. An application that kept an
+    /// address would otherwise likely meet the name of another network there.
+    pub fn begin_anywhere(&self) {
+        use ring::rand::SecureRandom;
+        let mut random = [0; 4];
+        if ring::rand::SystemRandom::new().fill(&mut random).is_ok() {
+            let offset = u32::from_ne_bytes(random) % (usable_addresses(self.range) as u32).max(1);
+            self.lock().given.begin = offset;
+        }
+    }
+
+    /// Says which network each name belongs to from now on.
+    pub(crate) fn set_owners(&self, owners: Arc<Owners>) {
+        self.lock().owners = owners;
     }
 
     /// The address range mapped names come from.
@@ -247,7 +337,8 @@ impl MappingTable {
     /// Returns `None` when the name is outside the range of what the table
     /// accepts, or when every address of the range is taken. When the table is
     /// full the entry closest to expiry is dropped first, so a new name is served
-    /// instead of failing while old entries sit at their last seconds.
+    /// instead of failing while old entries sit at their last seconds. It is one
+    /// of the network with the most names, so none pushes out the others.
     pub fn bind(&self, name: &str, now_ms: u64) -> Option<Ipv4Addr> {
         let name = normalize(name)?;
         let mut inner = self.lock();
@@ -255,12 +346,15 @@ impl MappingTable {
         if let Some(address) = inner.by_name.get(&name) {
             return Some(*address);
         }
+        let owner = inner.owners.of_name(&name);
+        let tag = inner.given.tag(owner);
         if inner.entries.len() >= self.capacity {
-            inner.evict_earliest();
+            inner.evict_earliest(tag);
         }
-        let address = inner.allocate(self.range, u32::from(self.range.network()))?;
+        let address = inner.allocate(self.range, tag)?;
         let entry = Entry {
             name: name.clone(),
+            tag,
             expires_ms: now_ms.saturating_add(self.ttl_ms),
         };
         inner.by_name.insert(name, address);
@@ -313,6 +407,24 @@ impl MappingTable {
         }
     }
 
+    /// Drops the mappings of the names `keep` refuses.
+    ///
+    /// The allocator goes on from where it was, so a dropped address is given
+    /// to another name of its network only once the whole range has been used.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let Inner {
+            entries, by_name, ..
+        } = &mut *inner;
+        entries.retain(|_, entry| {
+            let kept = keep(&entry.name);
+            if !kept {
+                by_name.remove(&entry.name);
+            }
+            kept
+        });
+    }
+
     /// Drops every mapping that has expired.
     pub fn sweep(&self, now_ms: u64) {
         self.lock().expire(now_ms);
@@ -342,10 +454,17 @@ impl Inner {
         }
     }
 
-    fn evict_earliest(&mut self) {
+    /// Makes room for a name of the network `tag`.
+    fn evict_earliest(&mut self, tag: u8) {
+        let mut counts = [0usize; 256];
+        for entry in self.entries.values() {
+            counts[usize::from(entry.tag)] += 1;
+        }
+        let most = (0..=u8::MAX).max_by_key(|other| (counts[usize::from(*other)], *other == tag));
         let victim = self
             .entries
             .iter()
+            .filter(|(_, entry)| Some(entry.tag) == most)
             .min_by_key(|(_, entry)| entry.expires_ms)
             .map(|(address, _)| *address);
         if let Some(address) = victim {
@@ -355,29 +474,41 @@ impl Inner {
         }
     }
 
-    /// Finds the next free address, walking the range from the cursor.
-    fn allocate(&mut self, range: Ipv4Cidr, network: u32) -> Option<Ipv4Addr> {
-        let last = u32::from(range.network()) | (u32::MAX >> range.prefix());
+    /// Finds the next free address for a name of the network `tag`, walking the
+    /// range from the last one it was given.
+    ///
+    /// It is one nobody had, of which each of several networks takes only its
+    /// share, or else the one the network gave up longest ago. When there is
+    /// none, it is one of the network that was given the most.
+    fn allocate(&mut self, range: Ipv4Cidr, tag: u8) -> Option<Ipv4Addr> {
+        let network = u32::from(range.network());
+        let last = network | (u32::MAX >> range.prefix());
         // The first and last addresses of the range are the network and the
         // broadcast address; they never name a host.
         if last <= network + 1 {
             return None;
         }
         let span = last - network - 1;
-        let mut cursor = self.cursor.clamp(network + 1, last - 1);
-        for _ in 0..=span {
-            let address = Ipv4Addr::from(cursor);
-            cursor = if cursor >= last - 1 {
-                network + 1
-            } else {
-                cursor + 1
-            };
-            if !self.entries.contains_key(&address) {
-                self.cursor = cursor;
-                return Some(address);
-            }
-        }
-        None
+        self.given.by_offset.resize(span as usize + 1, 0);
+        let share = (span as usize / MAX_NETWORKS).max(1);
+        let takes_new = self.given.networks.len() < 2 || self.given.count(tag) < share;
+        let most = (1..=self.given.networks.len() as u8).max_by_key(|tag| self.given.count(*tag));
+        let start = self.given.networks[usize::from(tag) - 1].last;
+        let walk = (0..span).map(|step| (start + step) % span + 1);
+        let had = |offset: u32| self.given.by_offset[offset as usize];
+        let at = |offset: u32| Ipv4Addr::from(network + offset);
+        let is_free = |offset: &u32| !self.entries.contains_key(&at(*offset));
+        let new = || walk.clone().find(|offset| had(*offset) == 0);
+        let of = |tag| move |offset: &u32| had(*offset) == tag;
+        let offset = takes_new
+            .then(new)
+            .flatten()
+            .or_else(|| walk.clone().filter(of(tag)).find(is_free))
+            .or_else(|| walk.clone().filter(of(most?)).find(is_free))
+            .or_else(|| walk.clone().find(is_free))?;
+        let address = at(offset);
+        self.given.give(offset, tag);
+        Some(address)
     }
 }
 
@@ -456,6 +587,21 @@ fn usable_addresses(range: Ipv4Cidr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An application may keep an address longer than this table lives.
+    #[test]
+    fn a_new_table_does_not_give_out_the_addresses_of_the_last_one_again() {
+        let first = || {
+            let table = MappingTable::new(HOST_MAPPING_CIDR, 8, 60_000);
+            table.begin_anywhere();
+            table.bind("db.example", 0).unwrap()
+        };
+        let found: std::collections::HashSet<_> = (0..20).map(|_| first()).collect();
+        assert!(found.len() > 10);
+        assert!(found
+            .iter()
+            .all(|address| HOST_MAPPING_CIDR.contains(*address)));
+    }
 
     const NAME: &str = "db.corp.internal";
 
