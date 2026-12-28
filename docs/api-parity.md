@@ -13,8 +13,8 @@ says which of these interfaces are stable.
 | UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
-| Serve as a router | Yes | Yes | Yes | Yes (with cgo) | No | No | Yes |
-| Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | Yes, `SetRouter` (with cgo) / `latchet_set_router` | No | No | Yes, `latchet set router` |
+| Serve as a router | Yes | Yes | Yes | Yes (cgo, `--router`) | No | No | Yes |
+| Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | Yes, `SetRouter` (cgo, `--router`) / `latchet_set_router` | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
 | Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |

@@ -48,6 +48,9 @@ strip = true
 [profile.release.package.latchet-core]
 opt-level = "z"
 
+[profile.release.package.latchet-proto]
+opt-level = "z"
+
 [profile.release.package.ring]
 opt-level = 3
 

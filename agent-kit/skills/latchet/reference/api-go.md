@@ -30,7 +30,7 @@ defer node.Close()
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
 | `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
-| `Router` | serve as a subnet router for policy-approved routes (default `false`; requires cgo) |
+| `Router` | serve as a subnet router for policy-approved routes (default `false`; requires cgo built with `bindings/go/build.sh --router`) |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 
@@ -135,7 +135,7 @@ db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
 dns, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 routes, err := node.Routes()   // []RouteInfo { Name, Via, Targets, Ports, Standby }
 
-err = node.SetRouter(true)     // turn the router role on while running (requires cgo)
+err = node.SetRouter(true)     // turn the router role on while running (requires cgo built with --router)
 active := node.IsRouter()
 ```
 

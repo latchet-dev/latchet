@@ -52,7 +52,7 @@ build() { # TRIPLE
     cur_flags="${!var_name:-}"
     remap_flags="--remap-path-prefix=${ROOT}=latchet --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=/usr/local/cargo=cargo --remap-path-prefix=/work=latchet"
     ( cd "$ROOT" && export "$var_name=${cur_flags:+$cur_flags }${remap_flags}" && CARGO_PROFILE_RELEASE_LTO=fat \
-        cargo rustc --no-default-features --release --target "$1" -p latchet-ffi --lib --crate-type staticlib )
+        cargo rustc --release --target "$1" -p latchet-ffi --lib --crate-type staticlib )
     # No object in the archive, Rust or C, may need a newer system than that
     # (Rust itself stamps the arm64 simulator with an older minimum, which is fine).
     local want=$IPHONEOS_DEPLOYMENT_TARGET highest
