@@ -197,10 +197,11 @@ import json, sys
 doc = json.load(sys.stdin)
 names = {e["name"]: e for e in doc.get("exit_nodes", [])}
 ok = (
-    "exit-a" in names
+    doc.get("mode") == "pinned"
+    and "exit-a" in names
     and "exit-b" in names
-    and names["exit-b"].get("selected") is True
-    and names["exit-a"].get("selected") is False
+    and names["exit-b"].get("pinned") is True
+    and names["exit-a"].get("pinned") is False
 )
 print("yes" if ok else "no")
 ' 2>/dev/null || echo no)"
@@ -229,9 +230,9 @@ for _ in $(seq 1 20); do
     [ "$source_after" = "$EXIT_B_WAN" ] && break
     sleep 1
 done
-selected_after="$(client_status_expr 'd.get("exit_node", {}).get("selected", "")')"
+selected_after="$(client_status_expr 'f"{d.get(\"exit_node\", {}).get(\"mode\", \"\")}:{d.get(\"exit_node\", {}).get(\"router\", \"\")}"')"
 
-if [ "$source_after" = "$EXIT_B_WAN" ] && [ "$selected_after" = "exit-b" ]; then
+if [ "$source_after" = "$EXIT_B_WAN" ] && [ "$selected_after" = "pinned:exit-b" ]; then
     pass_step "restart-keeps-choice"
 else
     fail_step "restart-keeps-choice" "source=[$source_after] want=$EXIT_B_WAN selected=[$selected_after]"

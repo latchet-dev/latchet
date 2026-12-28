@@ -1677,6 +1677,10 @@ sudo latchet set exit-node gateway1   # pin to a specific exit node by name or n
 sudo latchet set exit-node auto       # return to automatic selection
 ```
 
+When the device is in several networks, pass `--network <suffix>` (or network
+ID) to `latchet exit-node list` or `latchet set exit-node` to inspect or select
+an exit node from that network; the machine uses at most one exit at a time.
+
 It takes effect at once, without closing the daemon's connections, and is saved
 for the next start. Turn it off with `sudo latchet set exit-node off`; the
 machine then uses its own connection again. If the node is started with

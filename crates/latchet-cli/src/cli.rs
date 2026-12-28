@@ -4922,11 +4922,13 @@ fn set_saved(
         .applied_to(state::load_preferences(&location)?);
     if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
         let on = arg.is_enabled();
+        let arg_pref = arg.to_preference_offline()?;
         let mut list = latchet_tun::joined::Joined::load(state_dir)?;
         // The first network the device is in. When the one it joined first was
         // left, that is one of the list, which says so itself.
         let left = !state_dir.join(naming::STATE_FILE).exists();
         let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
+        let through_peer = through.and_then(|_| arg_pref.pinned());
         if through.is_some() {
             saved.exit_node = false;
             saved.exit_node_peer = None;
@@ -4935,8 +4937,9 @@ fn set_saved(
         if through.is_none() {
             state::save_preferences(&location, &saved)?;
         }
-        if list.exit != through {
+        if list.exit != through || list.exit_peer != through_peer {
             list.exit = through;
+            list.exit_peer = through_peer;
             list.save(state_dir)?;
         }
     }
@@ -4952,7 +4955,16 @@ fn set_saved(
             pending_restore = Some(manual_command);
         }
     }
-    let pref = saved.exit_node_preference();
+    let joined = latchet_tun::joined::Joined::load(state_dir)?;
+    let further_exit = joined.exit_on();
+    let pref = if further_exit && !saved.exit_node {
+        match joined.exit_peer {
+            Some(key) => state::ExitNodePreference::Pinned(key),
+            None => state::ExitNodePreference::Auto,
+        }
+    } else {
+        saved.exit_node_preference()
+    };
     let (exit_node_mode, exit_node_peer) = match pref {
         state::ExitNodePreference::Off => (Some(String::from("off")), None),
         state::ExitNodePreference::Auto => (Some(String::from("auto")), None),
@@ -4960,13 +4972,7 @@ fn set_saved(
             (Some(String::from("pinned")), Some(key.to_hex()))
         }
     };
-    let further_exit = latchet_tun::joined::Joined::load(state_dir)?.exit_on();
-    let exit_node = pref.is_enabled() || further_exit;
-    let exit_node_mode = if further_exit && !pref.is_enabled() {
-        Some(String::from("auto"))
-    } else {
-        exit_node_mode
-    };
+    let exit_node = pref.is_enabled();
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
@@ -8547,24 +8553,39 @@ mod tests {
             assert_eq!(args.exit_node.as_deref(), Some("us-gw"));
         }
 
-        // `latchet exit-node list`, `ls`, bare `exit-node`, and `--json`.
+        // `latchet exit-node list`, `ls`, bare `exit-node`, `--json`, and `--network`.
         for argv in [
             &["latchet", "exit-node", "list"][..],
             &["latchet", "exit-node", "ls"][..],
             &["latchet", "exit-node"][..],
             &["latchet", "exit-node", "list", "--json"][..],
+            &["latchet", "exit-node", "list", "--network", "beta-owl"][..],
+            &["latchet", "exit-node", "--network", "beta-owl", "list"][..],
         ] {
             let cli = parse(argv);
             assert!(matches!(cli.command, Command::ExitNode { .. }));
         }
 
-        // `latchet set exit-node` accepts off/on/auto/peer.
+        // `latchet set exit-node` accepts off/on/auto/peer, optionally with `--network`.
         for val in ["off", "on", "auto", "eu-gw"] {
             let cli = parse(&["latchet", "set", "exit-node", val]);
             match cli.command {
                 Command::Set { name, value, .. } => {
                     assert_eq!(name, "exit-node");
                     assert_eq!(value, val);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            let cli = parse(&["latchet", "set", "exit-node", val, "--network", "beta-owl"]);
+            match cli.command {
+                Command::Set {
+                    name,
+                    value,
+                    network,
+                } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                    assert_eq!(network.as_deref(), Some("beta-owl"));
                 }
                 other => panic!("unexpected command: {other:?}"),
             }

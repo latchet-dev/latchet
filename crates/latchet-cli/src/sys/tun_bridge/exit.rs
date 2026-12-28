@@ -302,16 +302,50 @@ impl ExitSwitch {
     /// Resolves a startup `PinnedName(name)` against the exit network in `view`
     /// once its netmap arrives.
     pub fn resolve_pinned_name_in_view(&self, view: &View) {
-        if !matches!(self.mode(), ExitMode::PinnedName(_)) {
-            return;
-        }
+        let name = match self.mode() {
+            ExitMode::PinnedName(name) => name,
+            _ => return,
+        };
         let exit_net = view.exit_network();
-        for (_idx, map) in view.maps() {
+        for (idx, map) in view.maps() {
             if exit_net.is_none() || exit_net == Some(map.network.id) {
-                self.resolve_pinned_name(map);
-                if !matches!(self.mode(), ExitMode::PinnedName(_)) {
-                    return;
+                let Ok((key, _)) = resolve_exit_router(map, &name) else {
+                    continue;
+                };
+                if let Some(dir) = &self.persist_dir {
+                    let saved = latchet_tun::joined::Joined::load(dir).and_then(|mut list| {
+                        if list.exit == Some(map.network.id) {
+                            list.exit_peer = Some(key);
+                            list.save(dir)
+                        } else {
+                            let location = StateLocation::directory(dir.clone());
+                            let mut prefs = load_preferences(&location)?;
+                            prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
+                            save_preferences(&location, &prefs)
+                        }
+                    });
+                    if let Err(error) = saved {
+                        warn!(
+                            error = %error.message,
+                            peer = %name,
+                            "could not save resolved exit node choice; keeping fail-closed state"
+                        );
+                        return;
+                    }
                 }
+                if let Some(node) = view.node(idx).or_else(|| self.node.clone()) {
+                    node.set_pinned_exit(Some(key));
+                }
+                self.mode.send_replace(ExitMode::Pinned(key));
+                self.pinned.send_if_modified(|current| {
+                    if *current != Some(key) {
+                        *current = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
             }
         }
     }

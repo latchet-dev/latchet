@@ -508,7 +508,10 @@ async fn run_session(
     let mut merged = settings::with_saved(options, &saved);
     let further_exit = found.as_ref().is_some_and(|found| found.exit_on);
     if further_exit && merged.exit_node.is_none() {
-        merged.exit_node = Some(settings::ExitNodeArg::Auto);
+        merged.exit_node = Some(match found.as_ref().and_then(|found| found.exit_peer) {
+            Some(key) => settings::ExitNodeArg::Peer(key.to_hex()),
+            None => settings::ExitNodeArg::Auto,
+        });
     }
     let options = &merged;
     if let Some(ref flagged) = flagged_exit {
