@@ -56,8 +56,9 @@ latchet-tun = { version = "0.2.7", path = "../latchet-tun" }
 tokio-tun = { workspace = true }
 
 # The Wintun binding loads wintun.dll and waits on its events, and reads the
-# interface index and alias of the adapter. windows-sys is already in the tree
-# through latchet-core and tokio.
+# interface index and alias of the adapter; `sys::terminal` enables virtual
+# terminal processing on stdout/stderr consoles. windows-sys is already in the
+# tree through latchet-core and tokio.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -65,6 +66,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

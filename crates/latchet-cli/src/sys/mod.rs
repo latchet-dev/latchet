@@ -13,8 +13,9 @@ pub mod proxy_detect;
 pub mod resolver;
 // Unsafe code of the crate: the glibc allocator ceiling and trim calls here,
 // the limit of open files in `open_files`,
-// the wintun.dll calls of the Windows TUN device in `tun`, and the Windows
-// WinINet settings notification in `system_proxy`.
+// the wintun.dll calls of the Windows TUN device in `tun`, the Windows
+// WinINet settings notification in `system_proxy`, and Windows console
+// virtual terminal processing in `terminal`.
 #[allow(unsafe_code)]
 pub mod malloc;
 pub mod node_kind;
@@ -26,6 +27,8 @@ pub mod socket;
 pub mod state_dir;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod system_proxy;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod terminal;
 pub mod tool;
 pub mod tun;
 pub mod tun_bridge;

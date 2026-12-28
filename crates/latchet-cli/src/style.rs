@@ -30,14 +30,20 @@ impl Style {
     /// Returns a `Style` configured for `stdout`.
     pub(crate) fn stdout() -> Self {
         Self {
-            enabled: stream_color_enabled(std::io::stdout().is_terminal()),
+            enabled: stream_color_enabled(
+                std::io::stdout().is_terminal(),
+                crate::sys::terminal::enable_stdout_ansi,
+            ),
         }
     }
 
     /// Returns a `Style` configured for `stderr`.
     pub(crate) fn stderr() -> Self {
         Self {
-            enabled: stream_color_enabled(std::io::stderr().is_terminal()),
+            enabled: stream_color_enabled(
+                std::io::stderr().is_terminal(),
+                crate::sys::terminal::enable_stderr_ansi,
+            ),
         }
     }
 
@@ -142,18 +148,36 @@ impl Style {
     }
 }
 
-fn stream_color_enabled(is_tty: bool) -> bool {
+fn stream_color_enabled(is_tty: bool, enable_ansi: impl FnOnce() -> bool) -> bool {
     let no_color = std::env::var_os("NO_COLOR");
     let clicolor_force = std::env::var_os("CLICOLOR_FORCE");
     let clicolor = std::env::var_os("CLICOLOR");
     let term = std::env::var_os("TERM");
-    color_enabled_with(
+    stream_color_enabled_with(
         is_tty,
         no_color.as_deref(),
         clicolor_force.as_deref(),
         clicolor.as_deref(),
         term.as_deref(),
+        enable_ansi,
     )
+}
+
+fn stream_color_enabled_with(
+    is_tty: bool,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+    clicolor: Option<&OsStr>,
+    term: Option<&OsStr>,
+    enable_ansi: impl FnOnce() -> bool,
+) -> bool {
+    if !color_enabled_with(is_tty, no_color, clicolor_force, clicolor, term) {
+        return false;
+    }
+    if is_tty {
+        return enable_ansi();
+    }
+    true
 }
 
 /// Evaluates color support from TTY state and standard environment variables.
@@ -237,6 +261,63 @@ mod tests {
             None,
             None,
             os("xterm-256color")
+        ));
+    }
+
+    #[test]
+    fn failing_ansi_enable_disables_color_on_tty_without_affecting_pipes() {
+        // When virtual terminal processing cannot be enabled on a TTY, fall back to no color.
+        assert!(!stream_color_enabled_with(
+            true,
+            None,
+            None,
+            None,
+            None,
+            || false
+        ));
+        assert!(!stream_color_enabled_with(
+            true,
+            None,
+            os("1"),
+            None,
+            None,
+            || false
+        ));
+        assert!(stream_color_enabled_with(
+            true,
+            None,
+            None,
+            None,
+            None,
+            || true
+        ));
+
+        // When color is already disabled by env or non-TTY, enable_ansi is not called.
+        assert!(!stream_color_enabled_with(
+            true,
+            os("1"),
+            None,
+            None,
+            None,
+            || panic!("enable_ansi should not be called when NO_COLOR is set")
+        ));
+        assert!(!stream_color_enabled_with(
+            false,
+            None,
+            None,
+            None,
+            None,
+            || panic!("enable_ansi should not be called for pipes")
+        ));
+
+        // Forced color on a pipe does not require enabling a console mode.
+        assert!(stream_color_enabled_with(
+            false,
+            None,
+            os("1"),
+            None,
+            None,
+            || panic!("enable_ansi should not be called for piped CLICOLOR_FORCE")
         ));
     }
 
