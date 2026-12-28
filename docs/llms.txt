@@ -49,6 +49,7 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [SDK size and memory](resource-usage.md): Measured binary size increment and memory use of each SDK across desktop and mobile platforms, plus per-peer and per-stream cost.
 - [C ABI](c-abi.md): The C library other languages build on: its two builds and the symbols each one exports.
 - [Troubleshooting](troubleshooting.md): What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.
+- [Firewall ports and NAT traversal](reference/firewall-ports.md): Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.
 
 ## Operate
 
@@ -100,14 +101,14 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 Each file below holds several pages with their sources marked, for a reader that cannot follow links. Every file fits in one model context.
 
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
-- [llms-full-sdk-cli-1.txt](llms-full-sdk-cli-1.txt): SDK, CLI and C library reference (part 1): reference/api-rust.md to reference/error-codes.md
-- [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): api-parity.md to c-abi.md
+- [llms-full-sdk-cli-1.txt](llms-full-sdk-cli-1.txt): SDK, CLI and C library reference (part 1): reference/api-rust.md to reference/cli.md
+- [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): reference/error-codes.md to c-abi.md
 - [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-delegation.md
 - [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-sub-agents.md to reference/recipe-public-tcp-udp.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to changelog.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to reference/cold-standby.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/node-networking.md to resource-usage.md
-- [llms-full-operations-4.txt](llms-full-operations-4.txt): Operations, policy and security (part 4): troubleshooting.md
+- [llms-full-operations-4.txt](llms-full-operations-4.txt): Operations, policy and security (part 4): troubleshooting.md to reference/firewall-ports.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
 - [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/peer-relay.md
 - [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/compat.md to spec/errors.md

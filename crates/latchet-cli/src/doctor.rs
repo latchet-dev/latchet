@@ -130,7 +130,7 @@ impl Check {
         }
     }
 
-    fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
+    pub(crate) fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
         Self {
             name: name.to_owned(),
             verdict: Verdict::Fail,
@@ -186,11 +186,6 @@ pub struct Report {
 }
 
 impl Report {
-    /// The exit code the command returns.
-    pub fn exit_ok(&self) -> bool {
-        self.ok
-    }
-
     /// Marks whether a standalone report ran on a temporary throwaway node.
     pub fn with_standalone_context(mut self, temporary_node: bool) -> Self {
         if self.mode == "standalone" {
@@ -936,6 +931,15 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
             ));
         }
     }
+    if let Some(name) = inputs.snapshot.bypass_interface.as_deref() {
+        if let Err(error) = latchet_core::egress::set_transport_interface(Some(name)) {
+            checks.push(Check::warn(
+                "relay-route",
+                format!("The relay probe below goes through the tunnel, because its sockets cannot be kept on {name}: {error}."),
+                String::from("Run latchet doctor again. If the network of this device just changed, wait a moment first."),
+            ));
+        }
+    }
     checks.push(token_check(&inputs));
     let registered = inputs.snapshot.status.control.is_registered();
     // A running daemon keeps using its last network map while the control
@@ -1416,7 +1420,7 @@ async fn probe_relay_tcp(
                 .connect(&target, remaining)
                 .await
                 .map_err(|error| error.to_string())?,
-            None => latchet_core::egress::connect_tcp(address.as_str())
+            None => latchet_core::egress::connect_past_tunnel(address.as_str())
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -1441,11 +1445,11 @@ async fn probe_relay(
         .parse()
         .map_err(|_| format!("{address} is not an address"))?;
     let bind_addr = if address.is_ipv6() {
-        "[::]:0"
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
     } else {
-        "0.0.0.0:0"
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
     };
-    let socket = latchet_core::egress::bind_udp(bind_addr)
+    let socket = latchet_core::egress::bind_past_tunnel(bind_addr)
         .await
         .map_err(|error| error.to_string())?;
     socket
@@ -2653,36 +2657,6 @@ impl Prober for DaemonProber {
     }
 }
 
-/// Runs every check against the daemon of one state directory.
-pub async fn daemon_report(state_dir: &Path, mode: &str) -> Result<Report, ErrorObject> {
-    let snapshot: DoctorSnapshot =
-        protocol::call_typed_once(state_dir, Method::Doctor, serde_json::json!({})).await?;
-    let prober = DaemonProber::new(state_dir);
-    Ok(report(
-        Inputs {
-            mode: mode.to_owned(),
-            snapshot,
-            token: TokenState::Unverified,
-            targets: Vec::new(),
-        },
-        &prober,
-    )
-    .await)
-}
-
-/// Runs every check against a node the caller started itself.
-pub async fn node_report(
-    node: &Node,
-    mode: &str,
-    state_dir: &Path,
-    token: TokenState,
-    targets: Vec<ConnectTarget>,
-) -> Report {
-    node_report_with_snapshot(node, mode, state_dir, token, targets)
-        .await
-        .0
-}
-
 /// Runs every check against a node the caller started itself, returning both the
 /// report and the snapshot used to build it.
 pub async fn node_report_with_snapshot(
@@ -2840,6 +2814,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         }
     }
 
@@ -2905,6 +2880,7 @@ mod tests {
             tun_check: None,
             names: Vec::new(),
             bypass_mark: None,
+            bypass_interface: None,
             outbound_proxy: None,
             outbound_proxy_has_auth: false,
             outbound_no_proxy: None,
@@ -3819,6 +3795,7 @@ mod tests {
                 ingress: None,
                 source: None,
                 message: None,
+                network: None,
             },
             EventView {
                 seq: 2,
@@ -3833,6 +3810,7 @@ mod tests {
                 ingress: None,
                 source: Some(String::from("198.51.100.77:54321")),
                 message: None,
+                network: None,
             },
         ];
 

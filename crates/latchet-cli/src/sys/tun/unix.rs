@@ -332,6 +332,10 @@ pub struct TunDevice {
     tun: Tun,
 }
 
+/// Whether the device gets its address only when the routes into it exist, see
+/// [crate::tun::device_address].
+pub const ADDRESS_AFTER_ROUTES: bool = cfg!(target_os = "linux");
+
 impl TunDevice {
     /// Creates and configures the TUN device.
     ///
@@ -341,12 +345,11 @@ impl TunDevice {
     pub fn open(config: &TunConfig) -> io::Result<Self> {
         let mtu = i32::try_from(config.mtu)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "MTU does not fit in i32"))?;
-        let tun = Tun::builder()
-            .name(&device_name(&config.name))
-            .address(IpAddr::V4(config.address), 32)
-            .mtu(mtu)
-            .up()
-            .build_one()?;
+        let mut builder = Tun::builder().name(&device_name(&config.name)).mtu(mtu);
+        if !ADDRESS_AFTER_ROUTES {
+            builder = builder.address(IpAddr::V4(config.address), 32);
+        }
+        let tun = builder.up().build_one()?;
         Ok(Self { tun })
     }
 

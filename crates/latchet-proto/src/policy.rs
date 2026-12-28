@@ -1035,7 +1035,9 @@ impl Serialize for AllowList {
 
 impl<'de> Deserialize<'de> for AllowList {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let specs = Vec::<PortSpec>::deserialize(deserializer)?;
+        let specs = crate::bounded::list::<_, PortSpec, { crate::limits::MAX_ALLOW_ENTRIES }>(
+            deserializer,
+        )?;
         if specs.len() > crate::limits::MAX_ALLOW_ENTRIES {
             return Err(de::Error::custom("allow list is too long"));
         }

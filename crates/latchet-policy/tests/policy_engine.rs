@@ -965,6 +965,63 @@ fn ingress_must_name_registered_gateway_and_target() {
 }
 
 #[test]
+fn compile_skips_missing_nodes_and_expired_invalid_ingress() {
+    let nodes = vec![node(1, "gw", &["gateway"]), node(2, "web", &[])];
+
+    let unknown_gateway = document(
+        vec![],
+        vec![],
+        vec![ingress(
+            "demo",
+            "ghost",
+            8443,
+            "web",
+            8000,
+            &["0.0.0.0/0"],
+            None,
+        )],
+    );
+    assert!(compile(&unknown_gateway, &nodes, NOW)
+        .unwrap()
+        .ingress_map()
+        .is_empty());
+
+    let unknown_target = document(
+        vec![],
+        vec![],
+        vec![ingress(
+            "demo",
+            "gw",
+            8443,
+            "ghost",
+            8000,
+            &["0.0.0.0/0"],
+            None,
+        )],
+    );
+    assert!(compile(&unknown_target, &nodes, NOW)
+        .unwrap()
+        .ingress_map()
+        .is_empty());
+
+    let mut expired_invalid = ingress(
+        "demo",
+        "web",
+        8443,
+        "web",
+        8000,
+        &["0.0.0.0/0"],
+        Some(NOW - 1),
+    );
+    expired_invalid.gateway = Selector::Any;
+    let expired_policy = document(vec![], vec![], vec![expired_invalid]);
+    assert!(compile(&expired_policy, &nodes, NOW)
+        .unwrap()
+        .ingress_map()
+        .is_empty());
+}
+
+#[test]
 fn ingress_must_not_target_its_own_gateway() {
     let nodes = vec![node(1, "gw", &["gateway"])];
     let policy = document(

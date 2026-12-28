@@ -1817,11 +1817,11 @@ socket marks or policy rules, so the daemon works with routes alone:
   cover everything, and each is more specific than the default route, so the
   default route stays in place and every more specific route (the LAN, another
   VPN) still wins.
-- Before that, every address its own connections use (the control server, the
-  relays, the public addresses of peers) that the default route would carry
-  gets a host route through your original gateway, so the tunnel never carries
-  itself. Addresses on your LAN or behind another VPN keep their path and get
-  no host route.
+- Its own connections to control servers, relays and peers are bound to the network interface of
+  the default route, so the tunnel never carries itself. For them it adds
+  `0.0.0.0/1` and `128.0.0.0/1` through your original gateway as well, with the
+  `I` flag in `netstat`: other programs do not use those. A peer behind another
+  interface or another VPN is reached through a relay while the exit node is on.
 
 Replies to connections that someone on the internet opened to this machine's
 public address go through the exit node too, so those connections do not work
@@ -1836,15 +1836,14 @@ Check it:
 ```sh
 netstat -rn -f inet | grep utun   # 0/1, 128.0/1 and one entry per peer
 route -n get 203.0.113.9          # interface: utunN
-route -n get <relay address>      # your original gateway
 curl https://example.com/         # the router's address, not yours
 ```
 
 When you turn the exit node off, the route goes away or the daemon stops, it
-removes the two halves and the host routes. If the daemon is killed, the halves go with the device, and the
-next start removes the host routes it recorded in `/var/run/latchet-exit-routes`.
-When you move to another network, the daemon sets the host routes again through the
-new gateway within a few seconds.
+removes these routes. If the daemon is killed, the ones into the device go with it, and the
+next start removes the others, which it recorded in `/var/run/latchet-exit-routes`.
+When you move to another network, the daemon follows to the new
+interface and gateway within a few seconds.
 
 IPv6 is not covered on macOS either; turn it off for the network service while
 the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.
@@ -2383,8 +2382,9 @@ mint further tokens, never outlives the orchestrator, and is automatically
 revoked along with any unused child join keys when the orchestrator is removed,
 logs out, or expires. To stop an orchestrator from minting further keys and
 drop its children, remove the orchestrator itself: a single-use join key that
-has already been used cannot be revoked, and revoking a reusable key does not
-remove an already-joined orchestrator. See
+has already been used cannot be revoked, and revoking the orchestrator's key
+stops further minting and ends its unused child keys, but does not remove an
+already-joined orchestrator or its live children. See
 [Guardrails](reference/guardrails.md).
 ## Hand the key to the child without leaking it
 
@@ -2469,7 +2469,8 @@ attempting second-hop delegation fails with `delegation_denied`.
 | `invalid_delegation_scope` | `allow_delegation: true` without valid bounds | pass non-empty `delegable_tags` and positive `delegable_max_ttl_seconds` and `delegable_max_children` |
 | `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
 | `delegation_denied` | the orchestrator's key has no delegation scope, a reusable admitting key was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
-| `delegation_tag_denied` | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
+| `delegation_tag_denied` | a tag outside the scope | have the orchestrator request a subset of the scope tags |
+| `invalid_argument`, `invalid_params` | an empty tag list fails validation before delegation checks (`invalid_argument` in SDK clients; `invalid_params` on direct control requests) | pass at least one tag within the delegation scope |
 | `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
 | `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
 | the child disappears while the task is still running | the child TTL expired, or the orchestrator was removed or logged out | set the child TTL long enough for the task and avoid removing or logging out the orchestrator while children are running |

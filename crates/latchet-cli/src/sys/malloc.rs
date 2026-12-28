@@ -13,6 +13,16 @@ pub fn limit_arenas(count: i32) {
     imp::limit_arenas(count);
 }
 
+/// The memory of this machine in bytes, where the system says so in a file.
+pub fn machine_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let total = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = total.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// Gives free heap memory back to the system for a few seconds after each
 /// stretch of traffic. Runs until the runtime ends.
 pub async fn release_when_idle() {

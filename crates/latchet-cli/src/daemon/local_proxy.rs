@@ -11,11 +11,13 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use latchet_core::local_proxy::{Endpoint, LocalProxyHost};
-use latchet_core::node::Node;
+use latchet_core::local_proxy::{Destination, Endpoint, LocalProxyHost};
+use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::names::{lookup_name, NameEntry};
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteTarget;
+
+use latchet_tun::networks::{Networks, View};
 
 /// The documents of the local port: key in the JSON view, path, content type.
 ///
@@ -127,16 +129,78 @@ impl PrivateNames {
             }
         }
         names.exact.retain(|name| name != LOCALHOST);
+        names.sort();
+        names
+    }
+
+    /// The names of every network, each only where it is in force on this
+    /// device.
+    pub fn from_view(view: &View) -> Self {
+        let mut all = Self::default();
+        for (network, map) in view.maps() {
+            let names = Self::from_netmap(map);
+            let ownership = view.ownership();
+            // By the tables and not by looking each name up in the map, which
+            // takes too long with thousands of them.
+            let owned = |name: &String| {
+                ownership.network_of_name(name) == Some(network)
+                    || (network == 0 && !name.contains('.'))
+            };
+            all.suffixes.extend(
+                names
+                    .suffixes
+                    .into_iter()
+                    .filter(|_| ownership.holds_suffix(network)),
+            );
+            all.exact.extend(names.exact.into_iter().filter(owned));
+            all.wildcards.extend(
+                names
+                    .wildcards
+                    .into_iter()
+                    .filter(|name| view.ownership().has_name(network, &format!("*.{name}"))),
+            );
+            all.cidrs.extend(names.cidrs.into_iter().filter(|cidr| {
+                Ipv4Cidr::parse(cidr).is_ok_and(|cidr| view.ownership().holds_route(network, cidr))
+            }));
+        }
+        for (network, claims) in view.away() {
+            let ownership = view.ownership();
+            if ownership.holds_suffix(network) {
+                all.suffixes.push(claims.suffix.clone());
+            }
+            for name in &claims.names {
+                if !ownership.has_name(network, name) {
+                    continue;
+                }
+                match name.strip_prefix("*.") {
+                    Some(base) => all.wildcards.push(base.to_owned()),
+                    None => all.exact.push(name.clone()),
+                }
+            }
+            all.cidrs.extend(
+                claims
+                    .routes
+                    .iter()
+                    .filter(|cidr| ownership.holds_route(network, **cidr))
+                    .map(ToString::to_string),
+            );
+        }
+        let short = view.away_short_names().into_iter();
+        all.exact.extend(short.map(str::to_ascii_lowercase));
+        all.sort();
+        all
+    }
+
+    fn sort(&mut self) {
         for list in [
-            &mut names.suffixes,
-            &mut names.exact,
-            &mut names.wildcards,
-            &mut names.cidrs,
+            &mut self.suffixes,
+            &mut self.exact,
+            &mut self.wildcards,
+            &mut self.cidrs,
         ] {
             list.sort_unstable();
             list.dedup();
         }
-        names
     }
 
     fn add_pattern(&mut self, pattern: &str) {
@@ -213,6 +277,56 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
         .any(|target| matches!(target, RouteTarget::Host(pattern) if pattern.matches(&host)))
 }
 
+/// The network `host` belongs to and is reached through, if any.
+///
+/// Short names are those of the first network only, as everywhere else.
+///
+/// An address of this machine or its local network never leads into a network
+/// joined later, as it does not for other programs here. With several networks
+/// the local block stays where it is whatever routes they have, so an address
+/// in it is left to the TUN device, which knows whose it is.
+pub fn private_network(view: &View, host: &str) -> Option<usize> {
+    let owner = match host.trim_end_matches('.').parse::<Ipv4Addr>() {
+        Ok(ip) => {
+            if view.is_shared() && latchet_core::routes::is_own_address(ip.into()) {
+                return None;
+            }
+            let owner = view.ownership().network_of_ipv4(ip);
+            if owner.is_some_and(|owner| owner > 0) && latchet_core::egress::is_local(ip) {
+                return None;
+            }
+            owner
+        }
+        Err(_) => {
+            // A node of the first network, whatever a later one calls itself.
+            let mut maps = view.maps();
+            let first = maps.find(|(network, _)| *network == 0);
+            let short = !host.trim_end_matches('.').contains('.');
+            if short && first.is_some_and(|(_, map)| is_private(map, host)) {
+                return Some(0);
+            }
+            view.ownership().network_of_name(host)
+        }
+    };
+    // Not public while its network is away: the name would leak.
+    // Only the host of its own control server goes out, or it could not return.
+    let bare = host.trim_end_matches('.');
+    if let Some(away) = owner.filter(|owner| view.maps().all(|(index, _)| index != *owner)) {
+        let servers = view.control_servers();
+        let own = servers.get(away).map(|(host, _)| host.as_str());
+        return (!own.is_some_and(|host| host.eq_ignore_ascii_case(bare))).then_some(away);
+    }
+    let short = !bare.contains('.');
+    let is_it = |name: &&str| name.eq_ignore_ascii_case(bare);
+    if short && view.away_short_names().iter().any(is_it) {
+        return Some(0);
+    }
+    view.maps()
+        .filter(|(network, _)| owner == Some(*network) || (short && *network == 0))
+        .find(|(_, map)| is_private(map, host))
+        .map(|(network, _)| network)
+}
+
 fn ip_allowed(map: &Netmap, ip: Ipv4Addr) -> bool {
     map.self_node
         .routes_out
@@ -228,30 +342,32 @@ fn ip_allowed(map: &Netmap, ip: Ipv4Addr) -> bool {
 }
 
 /// The host of the daemon's local proxy: the rule and the documents, both read
-/// from the node's current map.
+/// from the current maps.
 pub struct DaemonLocalHost {
-    node: Node,
+    networks: Arc<Networks>,
 }
 
 impl DaemonLocalHost {
-    /// Builds the host for a node.
-    pub fn new(node: Node) -> Arc<Self> {
-        Arc::new(Self { node })
+    /// Builds the host for the networks this device is in.
+    pub fn new(networks: Arc<Networks>) -> Arc<Self> {
+        Arc::new(Self { networks })
     }
 }
 
 impl LocalProxyHost for DaemonLocalHost {
-    fn is_private(&self, host: &str) -> bool {
-        self.node.netmap().is_some_and(|map| is_private(&map, host))
+    fn destination(&self, host: &str) -> Destination {
+        let view = self.networks.current();
+        match private_network(&view, host) {
+            None => Destination::Public,
+            Some(network) => view
+                .node(network)
+                .map_or(Destination::Private, Destination::Through),
+        }
     }
 
     fn endpoint(&self, path: &str, local: SocketAddr) -> Option<Endpoint> {
         let (_, _, content_type) = ENDPOINTS.iter().find(|(_, known, _)| *known == path)?;
-        let names = self
-            .node
-            .netmap()
-            .map(|map| PrivateNames::from_netmap(&map))
-            .unwrap_or_default();
+        let names = PrivateNames::from_view(&self.networks.current());
         let body = render(path, &names, local)?;
         Some(Endpoint {
             content_type,

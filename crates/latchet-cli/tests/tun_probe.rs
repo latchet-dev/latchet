@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use latchet_cli::sys::tun::{TunConfig, TunDevice};
-use latchet_cli::tun::{RoutePlan, SystemRunner};
+use latchet_cli::tun::{device_address, RoutePlan, SystemRunner};
 use latchet_tun::{Config, Event, Stack};
 
 const NODE_ADDR: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 3);
@@ -41,6 +41,7 @@ async fn tcp_roundtrip_through_tun_device() {
     // the bridge gives every peer.
     let route = RoutePlan::new(PEER_ADDR, 32, device.name()).expect("route plan");
     route.add(&SystemRunner).expect("peer route");
+    device_address(&SystemRunner, device.name(), NODE_ADDR, true).expect("address");
 
     let stack = Stack::new(Config::new(OVERLAY, PREFIX_LEN)).expect("stack");
     let (events_tx, mut events_rx) = mpsc::channel(8);
