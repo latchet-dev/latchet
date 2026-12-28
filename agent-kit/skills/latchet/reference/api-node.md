@@ -135,7 +135,12 @@ console.log(node.isRouter())
 
 A routed target is an IPv4 address or a host name, never a member name. A name is
 resolved by the router once and the connection uses that address. A target no
-route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up({ ..., router: true })`, at runtime with `node.setRouter(true)`, or on a CLI daemon with `latchet set router on` (see [Settings](cli.md#settings)).
+route covers fails locally with `policy_denied`; a node whose router role is off
+refuses the stream. Turn the role on at startup with `up({ ..., router: true })`,
+at runtime with `node.setRouter(true)`, or on a CLI daemon with
+`latchet set router on` (see [Settings](cli.md#settings)). With `stateDir`,
+`router: true` is saved across restarts: a later start without `router` or with
+`router: false` keeps the role on; call `node.setRouter(false)` to turn it off.
 
 ## Delegation
 

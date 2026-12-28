@@ -62,7 +62,9 @@ async def up(
     acknowledge data that was already written (default 2 seconds).
 
     `router=True` opts this node into serving administrator-approved subnet
-    routes (default False).
+    routes (default False). With `state_dir`, turning it on persists across
+    restarts even if a later start omits `router` or passes `router=False`;
+    call `node.set_router(False)` to turn it off.
 
     This is a plain Python coroutine so the call can be made before the event
     loop exists, which asyncio.run(latchet.up(...)) depends on.

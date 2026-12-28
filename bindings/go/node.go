@@ -47,8 +47,10 @@ type Options struct {
 	// process serves the entries.
 	Gateway bool
 	// Router opts this node into serving administrator-approved subnet routes.
-	// Defaults to false. Only supported in the cgo build; the pure-Go build
-	// returns an unsupported error when Router is true.
+	// Defaults to false. With StateDir, turning it on persists across restarts
+	// even if a later start passes Router: false; call node.SetRouter(false) to
+	// turn it off. Only supported in cgo builds built with --router; other
+	// builds return an unsupported error when Router is true.
 	Router bool
 	// Timeout is the default deadline for control calls on this node.
 	Timeout time.Duration

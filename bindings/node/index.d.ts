@@ -247,7 +247,9 @@ export interface UpOptions {
   readonly shutdownTimeoutMs?: number
   /**
    * Opt this node into serving administrator-approved subnet routes.
-   * Defaults to false.
+   * Defaults to false. With stateDir, turning it on persists across restarts
+   * even if a later start omits router or passes false; call
+   * node.setRouter(false) to turn it off.
    */
   readonly router?: boolean
 }

@@ -498,6 +498,9 @@ def up(
     `shutdown_timeout` bounds how long shutdown() waits for the peer to
     acknowledge in-flight data (default 2 seconds). `router=True` opts this
     node into serving administrator-approved subnet routes (default False).
+    With `state_dir`, turning it on persists across restarts even if a later
+    start omits `router` or passes `router=False`; call `node.set_router(False)`
+    to turn it off.
     """
     from . import up as _up
 

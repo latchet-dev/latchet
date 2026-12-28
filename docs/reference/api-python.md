@@ -158,7 +158,12 @@ print(node.is_router())
 
 A routed target is an IPv4 address or a host name; a name is resolved by the
 router once and the connection uses that address. A target no route covers fails
-locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up(..., router=True)`, at runtime with `node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see [Settings](cli.md#settings)).
+locally with `policy_denied`; a node whose router role is off refuses the stream.
+Turn the role on at startup with `up(..., router=True)`, at runtime with
+`node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see
+[Settings](cli.md#settings)). With `state_dir`, `router=True` is saved across
+restarts: a later start without `router` or with `router=False` keeps the role
+on; call `node.set_router(False)` to turn it off.
 
 ## Delegation
 

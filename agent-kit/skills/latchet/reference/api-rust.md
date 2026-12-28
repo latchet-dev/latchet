@@ -132,7 +132,10 @@ node.set_router(true)?;   // switch the role on or off while the node runs
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-Build a router node with `.router(true)`. See [Recipe: deploy a router node](recipe-router.md).
+Build a router node with `.router(true)`. With a state directory, `.router(true)`
+is saved across restarts: a later start without `.router(true)` or with
+`.router(false)` keeps the role on; call `node.set_router(false)` to turn it off.
+See [Recipe: deploy a router node](recipe-router.md).
 
 ## Delegation
 

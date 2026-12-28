@@ -141,7 +141,9 @@ active := node.IsRouter()
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
 The router role is off by default; turn it on with `Options{Router: true}` or
-`node.SetRouter(true)`. See [Recipe: deploy a router node](recipe-router.md).
+`node.SetRouter(true)`. With `StateDir`, `Router: true` is saved across
+restarts: a later start with `Router: false` keeps the role on; call
+`node.SetRouter(false)` to turn it off. See [Recipe: deploy a router node](recipe-router.md).
 
 ## Delegation
 
