@@ -518,21 +518,84 @@ pub fn control_proxies() -> Vec<IpAddr> {
     all.filter(|address| !address.is_loopback()).collect()
 }
 
-/// Whether the way to this control server is known as far as a proxy is part
-/// of it.
+/// Whether this control server is reached through an outbound proxy.
 #[cfg(feature = "daemon")]
-pub fn is_proxy_known(control: &str) -> bool {
+pub fn is_proxied(control: &str) -> bool {
+    let servers = control_servers();
+    servers.proxied.iter().any(|host| host == control)
+}
+
+/// Whether an address of every outbound proxy is known.
+#[cfg(feature = "daemon")]
+pub fn is_proxy_known() -> bool {
     let proxies = proxy_hosts();
     let mut proxies = proxies.iter();
     let servers = control_servers();
-    !servers.proxied.iter().any(|host| host == control)
-        || proxies.all(|proxy| !servers.proxy_addresses(proxy).is_empty())
+    proxies.all(|proxy| !servers.proxy_addresses(proxy).is_empty())
+}
+
+/// Whether a proxy that leads to a control server runs on this machine. What
+/// it sends follows the routes of the machine, unlike what this process sends,
+/// so with everything routed into the tunnel it reaches no server.
+#[cfg(feature = "daemon")]
+pub fn is_proxy_local() -> bool {
+    let proxies = proxy_hosts();
+    let addresses: Vec<IpAddr> = {
+        let servers = control_servers();
+        if servers.proxied.is_empty() {
+            return false;
+        }
+        let all = proxies.iter();
+        all.flat_map(|proxy| servers.proxy_addresses(proxy))
+            .collect()
+    };
+    let is_name = |proxy: &String| proxy.eq_ignore_ascii_case("localhost");
+    if proxies.iter().any(is_name) || addresses.iter().any(IpAddr::is_loopback) {
+        return true;
+    }
+    let own = if_addrs::get_if_addrs().unwrap_or_default();
+    own.iter().any(|own| addresses.contains(&own.ip()))
+}
+
+/// Whether an address is this machine or on a network it is attached to.
+#[cfg(feature = "daemon")]
+pub fn is_local(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() {
+        return true;
+    }
+    let own = if_addrs::get_if_addrs().unwrap_or_default();
+    own.iter().any(|interface| match &interface.addr {
+        if_addrs::IfAddr::V4(own) => {
+            let mask = u32::from(own.netmask);
+            mask != 0 && u32::from(own.ip) & mask == u32::from(ip) & mask
+        }
+        if_addrs::IfAddr::V6(_) => false,
+    })
 }
 
 /// Opens a TCP connection to the outbound proxy that leads to a control
 /// server.
+///
+/// The exit node of one of several networks may answer the lookup, and whoever
+/// is taken for the proxy is sent its password. Only addresses known from
+/// before are used then.
 pub(crate) async fn connect_proxy(host: &str, port: u16) -> io::Result<TcpStream> {
+    #[cfg(feature = "daemon")]
+    let known = || {
+        let known = control_servers().proxy_addresses(host).into_iter();
+        let known: Vec<_> = known.map(|at| SocketAddr::new(at, port)).collect();
+        (exit_in_use() && several_networks() && !known.is_empty()).then_some(known)
+    };
+    #[cfg(feature = "daemon")]
+    if let Some(known) = known() {
+        return connect_parts(vec![known]).await;
+    }
     let found = control_addresses(None, host, port).await?.parts;
+    // Switched on during the lookup.
+    #[cfg(feature = "daemon")]
+    if let Some(known) = known() {
+        return connect_parts(vec![known]).await;
+    }
     #[cfg(feature = "daemon")]
     if proxy_hosts().iter().any(|proxy| proxy == host) {
         let mut servers = control_servers();
@@ -1572,19 +1635,22 @@ mod tests {
     fn a_proxy_is_known_by_all_its_addresses() {
         let (named, literal) = ("proxy.latchet-test.invalid", "[2001:db8::8]");
         let host = "behind-proxy.latchet-test.invalid";
-        assert!(is_proxy_known(host));
+        assert!(!is_proxied(host));
         use_proxy(named, [host]);
         assert!(proxy_hosts().contains(&named.to_owned()));
-        assert!(!is_proxy_known(host));
-        assert!(is_proxy_known("exempt.latchet-test.invalid"));
+        assert!(is_proxied(host) && !is_proxy_known());
+        assert!(!is_proxied("exempt.latchet-test.invalid"));
         let found = [Ipv4Addr::new(192, 0, 2, 31), Ipv4Addr::new(192, 0, 2, 32)];
         remember_control(named, &found);
-        assert!(is_proxy_known(host));
+        assert!(is_proxy_known());
         use_proxy(literal, []);
-        assert!(is_proxy_known(host));
+        assert!(is_proxy_known() && !is_proxy_local());
         let all = control_proxies();
         assert!(found.iter().all(|at| all.contains(&IpAddr::V4(*at))));
         assert!(all.contains(&"2001:db8::8".parse().unwrap()));
+        use_proxy("127.0.0.1", []);
+        assert!(is_proxy_local());
+        assert_eq!(control_proxies(), all, "no route takes this one");
     }
 
     /// A lost connection does not take away where it led.

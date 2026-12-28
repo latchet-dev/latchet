@@ -280,10 +280,28 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
 /// The network `host` belongs to and is reached through, if any.
 ///
 /// Short names are those of the first network only, as everywhere else.
+///
+/// An address of this machine or its local network never leads into a network
+/// joined later, as it does not for other programs here.
 pub fn private_network(view: &View, host: &str) -> Option<usize> {
     let owner = match host.trim_end_matches('.').parse::<Ipv4Addr>() {
-        Ok(ip) => view.ownership().network_of_ipv4(ip),
-        Err(_) => view.ownership().network_of_name(host),
+        Ok(ip) => {
+            let owner = view.ownership().network_of_ipv4(ip);
+            if owner.is_some_and(|owner| owner > 0) && latchet_core::egress::is_local(ip) {
+                return None;
+            }
+            owner
+        }
+        Err(_) => {
+            // A node of the first network, whatever a later one calls itself.
+            let mut maps = view.maps();
+            let first = maps.find(|(network, _)| *network == 0);
+            let short = !host.trim_end_matches('.').contains('.');
+            if short && first.is_some_and(|(_, map)| is_private(map, host)) {
+                return Some(0);
+            }
+            view.ownership().network_of_name(host)
+        }
     };
     // Not public while its network is away: the name would leak.
     if let Some(away) = owner.filter(|owner| view.maps().all(|(index, _)| index != *owner)) {

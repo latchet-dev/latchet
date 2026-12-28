@@ -255,8 +255,15 @@ impl ExitNode {
         }
         self.rules.set(active, runner);
         latchet_core::egress::set_exit_in_use(self.rules.installed());
-        let away = (held && self.rules.installed()).then(|| String::from(AWAY));
-        self.report(wanted, self.rules.problem.clone().or(away));
+        let away = if held && self.rules.installed() {
+            Some(AWAY)
+        } else if wanted && !active && view.exit_held().is_some() {
+            latchet_core::egress::is_proxy_local().then_some(LOCAL_PROXY)
+        } else {
+            None
+        };
+        let problem = self.rules.problem.clone();
+        self.report(wanted, problem.or(away.map(String::from)));
     }
 
     /// Tells the networks whether the exit node really carries the traffic.
@@ -285,9 +292,16 @@ impl ExitNode {
 }
 
 /// Whether the network of the exit node is away and keeps the traffic here.
+///
+/// Not with an outbound proxy on this machine: its connections would be kept
+/// here as well, and no network could ever connect through it.
 fn held(view: &View, reachable: impl Fn(&str) -> bool) -> bool {
-    view.exit_held().is_some_and(reachable)
+    view.exit_held()
+        .is_some_and(|host| reachable(host) && !latchet_core::egress::is_proxy_local())
 }
+
+/// Why the traffic is not kept here meanwhile.
+const LOCAL_PROXY: &str = "its network is not connected. The outbound proxy runs on this machine and needs the ordinary way out to connect it, so public addresses go that way until then";
 
 /// Why nothing leaves while the network of the exit node is away.
 const AWAY: &str = "its network is not connected, and public addresses stay unreachable until it is. Latchet keeps trying. To go without the exit node, run latchet set exit-node off";

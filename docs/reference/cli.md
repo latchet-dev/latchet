@@ -182,12 +182,14 @@ the one joined first has it:
 
 When a server has another key than before, `latchet status` says so and the node
 keeps trying. If its administrator set up a new server, run
-`latchet logout --network NAME --force`, then join again with a new key.
+`latchet logout --network NAME --force`, then join again with a new key. This
+also works while the node is stopped.
 
 `latchet status` and `latchet doctor` list what does not work and which network
 has it. A network whose server is away keeps what it has. If its exit node was in
 use, public addresses stay unreachable until the network is back or you run
-`latchet set exit-node off`. When you leave the network of the exit node, no
+`latchet set exit-node off`. After a restart with the outbound proxy on this
+machine, they go the ordinary way until then: the proxy needs it to connect. When you leave the network of the exit node, no
 other exit node takes over until you choose one. To change the order,
 leave a network and join it again.
 

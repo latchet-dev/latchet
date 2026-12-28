@@ -1525,6 +1525,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Before you upgrade
 
+- A custom name or a route for the host of the control server itself is no longer
+  used: a node has to find its server without the network.
+- On Windows, commands only talk to a node that runs as the system service, as
+  an administrator or as the same user.
 - `latchet login` on a device that is already joined now adds a network. With
   `LATCHET_JOIN` still set from an earlier setup, it uses that key.
 - An older version runs only the first network, and starts as not joined if you

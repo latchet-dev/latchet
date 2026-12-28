@@ -2368,8 +2368,10 @@ async fn connect_transport_with(
     }
     let node = NodeId::from_bytes(params.identity.node_key());
     let before = crate::egress::exit_in_use();
-    let addresses = crate::egress::control_addresses(Some(node), host, endpoint.port())
+    let lookup = crate::egress::control_addresses(Some(node), host, endpoint.port());
+    let addresses = tokio::time::timeout(CONNECT_TIMEOUT, lookup)
         .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .map_err(ConnectionError::Io)?;
     let lookup = if before || crate::egress::exit_in_use() {
         Lookup::Doubtful

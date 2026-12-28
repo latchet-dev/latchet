@@ -521,7 +521,11 @@ impl TunGuard {
             let Some((host, node)) = hosts.get(index) else {
                 return Vec::new();
             };
-            match node.and_then(latchet_core::egress::last_control) {
+            let last = node.and_then(|node| {
+                let recalled = || latchet_core::egress::proven_control(node, host);
+                latchet_core::egress::last_control(node).or_else(recalled)
+            });
+            match last {
                 Some(IpAddr::V4(at)) => vec![at],
                 Some(IpAddr::V6(_)) => Vec::new(),
                 None => self.control_of(&[(host.clone(), None)]),
@@ -579,13 +583,18 @@ impl TunGuard {
         self.wake.notify_one();
     }
 
-    /// Whether an address of this control server is known, and one of the
-    /// proxy that leads there, so that it can be reached while no name can be
-    /// looked up.
+    /// Whether this control server can be reached while no name can be looked
+    /// up: an address of it is known, or of the proxy that leads there. A proxy
+    /// on this machine needs both, since the routes here carry what it sends.
     pub fn knows_control(&self, host: &str) -> bool {
-        latchet_core::egress::is_proxy_known(host)
-            && (latchet_core::egress::is_control_proven(host)
-                || !self.control_of(&[(host.to_owned(), None)]).is_empty())
+        use latchet_core::egress;
+        let known = egress::is_control_proven(host)
+            || !self.control_of(&[(host.to_owned(), None)]).is_empty();
+        if egress::is_proxied(host) {
+            egress::is_proxy_known() && (known || !egress::is_proxy_local())
+        } else {
+            known
+        }
     }
 
     #[cfg(test)]

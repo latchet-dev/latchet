@@ -565,7 +565,10 @@ impl Records {
                         .into_iter()
                         .filter(|(name, _)| index == 0 || name.contains('.')),
                 );
-                joined.reverse.extend(part.reverse);
+                // The address of this device itself is in every part.
+                for (address, name) in part.reverse {
+                    joined.reverse.entry(address).or_insert(name);
+                }
                 if ownership.holds_ipv6(index) {
                     joined.names_v6.extend(part.names_v6);
                     joined.reverse_v6.extend(part.reverse_v6);

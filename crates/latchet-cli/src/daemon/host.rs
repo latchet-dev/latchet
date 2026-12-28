@@ -832,19 +832,7 @@ impl Host {
                 "Run latchet logout --network NAME to leave one, or latchet logout --all to leave every one.",
             ));
         }
-        let stopped = self.stop(true, false, Some(changing)).await;
-        stopped.map_err(|error| match places.as_slice() {
-            // The device is still in the network, whose server is away.
-            [place] if self.unit_of(place.id).is_none() && error.code != ErrorCode::NotFound => {
-                let hint = format!(
-                    "{} To leave without telling the server, run latchet logout --network {} --force.",
-                    error.hint,
-                    self.label(place)
-                );
-                error.with_hint(hint)
-            }
-            _ => error,
-        })
+        self.stop(true, false, Some(changing)).await
     }
 
     /// Stops the daemon. `forget` drops what is saved here even when a server
@@ -861,6 +849,11 @@ impl Host {
             None if logout => Some(self.inner.changing.lock().await),
             changing => changing,
         };
+        // Its turn came after the networks were given up: nothing here says
+        // any more which servers to tell.
+        if logout && *self.inner.shutdown.borrow() {
+            return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+        }
         let mut result = if logout {
             self.log_out_of_all().await
         } else {
@@ -923,7 +916,8 @@ impl Host {
         let places = self.places();
         if let ([place], Some(unit)) = (places.as_slice(), self.first_unit()) {
             if place.root {
-                return unit.inner.node.logout().await;
+                let told = unit.inner.node.logout().await;
+                return told.map_err(|error| still_in(error, &self.label(place)));
             }
         }
         let mut leaving = JoinSet::new();
@@ -945,7 +939,7 @@ impl Host {
                 Ok(()) => {}
                 Err(error) if error.code == ErrorCode::NotFound => gone = Some(error),
                 Err(error) => {
-                    failed = Some(error);
+                    failed = Some(still_in(error, &self.label(&place)));
                     continue;
                 }
             }
@@ -1003,8 +997,7 @@ impl Host {
         {
             return Some(network.suffix);
         }
-        let saved = latchet_core::state::load(&StateLocation::directory(place.path.clone()));
-        saved.ok().flatten().map(|saved| saved.network.suffix)
+        saved_suffix(&place.path)
     }
 
     /// What people know the network by.
@@ -1014,28 +1007,7 @@ impl Host {
 
     /// The network an id or a suffix names.
     fn find(&self, text: &str) -> Result<NetworkId, ErrorObject> {
-        let places = self.places();
-        // An id is exact to the letter case, a suffix is not.
-        let by_id = NetworkId::parse(text.trim()).ok();
-        if let Some(place) = places.iter().find(|place| by_id == Some(place.id)) {
-            return Ok(place.id);
-        }
-        let wanted = text.trim().trim_matches('.').to_ascii_lowercase();
-        let mut named = places.iter().filter(|place| {
-            self.suffix(place)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(&wanted))
-        });
-        match (named.next(), named.next()) {
-            (Some(place), None) => Ok(place.id),
-            // One of them may have taken the name of the other just now, so none
-            // is guessed.
-            (Some(_), Some(_)) => Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                format!("Several networks of this device have the name {wanted}."),
-            )
-            .with_hint("Give the network id, which latchet status shows.")),
-            (None, _) => Err(unknown_network(text)),
-        }
+        find_place(&self.places(), text, |place| self.suffix(place))
     }
 
     /// The network a target node is in: the owner of a full name, or the one
@@ -1551,7 +1523,11 @@ async fn log_out_of_listed_offline(state_dir: &Path) -> Result<bool, ErrorObject
     let Some(found) = Found::load(state_dir)? else {
         return match log_out_saved(state_dir).await {
             Err(error) if error.code == ErrorCode::NotFound => Ok(true),
-            told => told.map(|()| false),
+            Err(error) => Err(match saved_suffix(state_dir) {
+                Some(suffix) => still_in(error, &suffix),
+                None => error,
+            }),
+            Ok(()) => Ok(false),
         };
     };
     let (mut removed, mut failed) = (false, None);
@@ -1560,7 +1536,8 @@ async fn log_out_of_listed_offline(state_dir: &Path) -> Result<bool, ErrorObject
             Ok(()) => {}
             Err(error) if error.code == ErrorCode::NotFound => removed = true,
             Err(error) => {
-                failed = Some(error);
+                let label = saved_suffix(&place.path).unwrap_or_else(|| place.id.to_string());
+                failed = Some(still_in(error, &label));
                 continue;
             }
         }
@@ -1575,6 +1552,63 @@ async fn log_out_of_listed_offline(state_dir: &Path) -> Result<bool, ErrorObject
             Ok(removed)
         }
     }
+}
+
+fn saved_suffix(dir: &Path) -> Option<String> {
+    let saved = latchet_core::state::load(&StateLocation::directory(dir.to_path_buf()));
+    saved.ok().flatten().map(|saved| saved.network.suffix)
+}
+
+/// Says how to leave a network whose server cannot be told.
+fn still_in(error: ErrorObject, network: &str) -> ErrorObject {
+    if error.code == ErrorCode::NotFound {
+        return error;
+    }
+    let hint = format!(
+        "{} To leave without telling the server, run latchet logout --network {network} --force.",
+        error.hint
+    );
+    error.with_hint(hint)
+}
+
+/// Leaves one network while no daemon runs, without telling its server. True
+/// when the device is in no other.
+pub(crate) fn forget_offline(state_dir: &Path, network: &str) -> Result<bool, ErrorObject> {
+    let places = match Found::load(state_dir)? {
+        Some(found) => found.places,
+        None => {
+            let root = StateLocation::directory(state_dir.to_path_buf());
+            let saved = latchet_core::state::load(&root)?;
+            let only = saved.map(|saved| Place {
+                id: saved.network.id,
+                path: state_dir.to_path_buf(),
+                root: true,
+            });
+            only.into_iter().collect()
+        }
+    };
+    let id = find_place(&places, network, |place| saved_suffix(&place.path))?;
+    let Some(place) = places.iter().find(|place| place.id == id) else {
+        return Err(unknown_network(network));
+    };
+    let last = places.len() == 1;
+    if place.root && !last {
+        let mut list = Joined::load(state_dir)?;
+        // Without an entry the exit node is that of the first network, and the
+        // next one in its place was not chosen.
+        if list.exit.is_none() {
+            save_exit_off(state_dir)?;
+            list.exit = Some(NO_EXIT);
+            list.save(state_dir)?;
+        }
+    }
+    if !place.root {
+        unlist(state_dir, place)?;
+    }
+    if place.root || last {
+        clear_device(state_dir)?;
+    }
+    Ok(last)
 }
 
 /// Takes a further network off the list, then removes its files. The exit
@@ -1651,6 +1685,33 @@ async fn undo_join(path: &Path) {
     }
 }
 
+fn find_place(
+    places: &[Place],
+    text: &str,
+    suffix_of: impl Fn(&Place) -> Option<String>,
+) -> Result<NetworkId, ErrorObject> {
+    // An id is exact to the letter case, a suffix is not.
+    let by_id = NetworkId::parse(text.trim()).ok();
+    if let Some(place) = places.iter().find(|place| by_id == Some(place.id)) {
+        return Ok(place.id);
+    }
+    let wanted = text.trim().trim_matches('.').to_ascii_lowercase();
+    let mut named = places.iter().filter(|place| {
+        suffix_of(place).is_some_and(|suffix| suffix.eq_ignore_ascii_case(&wanted))
+    });
+    match (named.next(), named.next()) {
+        (Some(place), None) => Ok(place.id),
+        // One of them may have taken the name of the other just now, so none
+        // is guessed.
+        (Some(_), Some(_)) => Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Several networks of this device have the name {wanted}."),
+        )
+        .with_hint("Give the network id, which latchet status shows.")),
+        (None, _) => Err(unknown_network(text)),
+    }
+}
+
 fn unknown_network(text: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::NotFound,
@@ -1684,6 +1745,30 @@ mod tests {
         assert_eq!(cut_short(&root).unwrap(), std::slice::from_ref(&left));
         assert!(!log_out_offline(&root).await.unwrap());
         assert!(!left.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The way out of a network whose server is gone, with no daemon running.
+    #[tokio::test]
+    async fn a_network_without_a_server_can_be_left_while_nothing_runs() {
+        let root = std::env::temp_dir().join(format!("latchet-forget-{}", std::process::id()));
+        let further = Further {
+            id: NetworkId::from_bytes([2; 16]),
+            dir: String::from("2"),
+        };
+        let dir = further.path(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(naming::STATE_FILE), "{").unwrap();
+        let id = further.id.to_string();
+        let mut list = Joined::default();
+        list.networks.push(further);
+        list.save(&root).unwrap();
+        // Its server cannot be told, and the answer says what to do.
+        let error = log_out_offline(&root).await.unwrap_err();
+        assert!(error.hint.contains(&format!("--network {id} --force")));
+        assert!(forget_offline(&root, "other").is_err() && dir.exists());
+        assert!(forget_offline(&root, &id).unwrap());
+        assert!(!dir.exists() && !root.join(naming::NETWORKS_FILE).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -413,6 +413,13 @@ fn a_second_network_is_reached_by_its_full_names() {
     assert_eq!(of("www.example.net"), None);
     assert_eq!(of("localhost"), None);
 
+    // What is this machine stays here, whatever the second network routes.
+    let mut greedy = second.clone();
+    greedy.self_node.routes_out = Some(vec![route("lab", &["127.0.0.0/8", "10.99.0.0/16"])]);
+    let view_greedy = View::of_all(&[&first, &greedy]);
+    assert_eq!(private_network(&view_greedy, "127.0.0.1"), None);
+    assert_eq!(private_network(&view_greedy, "10.99.1.2"), Some(1));
+
     let one = PrivateNames::from_view(&View::of(&first));
     assert_eq!(
         one,

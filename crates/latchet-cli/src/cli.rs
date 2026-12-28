@@ -3266,6 +3266,30 @@ fn resolve_client_state_dir(
     )
 }
 
+/// Leaves one network while the daemon does not run.
+async fn leave_offline(
+    state_dir: &Path,
+    network: &str,
+) -> Result<Result<serde_json::Value, ErrorObject>, ErrorObject> {
+    if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+        return Err(protocol::sdk_process_running_error(
+            state_dir,
+            &sdk,
+            protocol::SdkCliAction::Logout,
+        ));
+    }
+    require_stopped_system_write(state_dir)?;
+    let last = daemon::forget_offline(state_dir, network)?;
+    if last {
+        let dir = state_dir.to_path_buf();
+        let restore = move || crate::sys::system_proxy::restore(Some(&dir));
+        let _ = tokio::task::spawn_blocking(restore).await;
+    }
+    Ok(Ok(
+        json!({ "network": network, "left": true, "stopped": last, "running": false }),
+    ))
+}
+
 /// Leaves one network; the daemon keeps running for the others.
 async fn leave_network(
     state_dir: &Path,
@@ -3278,12 +3302,19 @@ async fn leave_network(
         Method::Leave,
         json!({ "network": network, "forget": force }),
     )
-    .await
+    .await;
+    let answer = match answer {
+        Err(error) if force && error.code == ErrorCode::NotRunning => {
+            leave_offline(state_dir, network).await?
+        }
+        answer => answer,
+    }
     .map_err(|error| match error.code {
         ErrorCode::NotRunning => error.with_hint(
-            "Start it to leave one network, or run latchet logout --all to leave every one.",
+            "Start it to leave one network, or add --force to leave without telling the server.",
         ),
-        ErrorCode::ControlUnavailable | ErrorCode::ServerKeyChanged if !force => {
+        ErrorCode::NotFound | ErrorCode::InvalidArgument => error,
+        _ if !force => {
             let hint = format!(
                 "{} To leave without telling the server, add --force.",
                 error.hint
@@ -3292,6 +3323,7 @@ async fn leave_network(
         }
         _ => error,
     })?;
+    let running = answer.get("running") != Some(&json!(false));
     // The last network took the daemon with it.
     let stopped = answer["stopped"] == json!(true);
     if stopped {
@@ -3303,7 +3335,12 @@ async fn leave_network(
     } else if stopped {
         println!("logged out; local identity removed and daemon stopped");
     } else {
-        println!("left {network}; the other networks keep running");
+        let others = if running {
+            "keep running"
+        } else {
+            "stay joined"
+        };
+        println!("left {network}; the other networks {others}");
     }
     Ok(ExitCode::SUCCESS)
 }

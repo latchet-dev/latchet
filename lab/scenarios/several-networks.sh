@@ -36,6 +36,8 @@
 #                      one gives no route to public addresses
 #   exit-away          with the first server down, a restarted device keeps what
 #                      the exit node carried, and the second network works
+#   exit-proxy         with the exit node on and the outbound proxy on the device
+#                      itself, a restarted device connects again
 #   exit-second        the exit node of the second network is not in the
 #                      settings, where an older release would look for it
 #   leave-first        leaving the first network gives its subnet to the second
@@ -567,6 +569,22 @@ both set exit-node off >/dev/null 2>&1
 problems+="$(wait_for "[]" 20 given_up
     wait_for "" 5 public_way)"
 check exit-away "$problems"
+
+# The connections of the proxy take the ordinary way of the machine, so nothing
+# may hold them back before a network is connected.
+problems=""
+routes_policy admin1 "$SHARED, ${EVERYTHING/tcp:9/*}" || problems+=" policy of the first"
+lab_exec_detached node_a sh -c "exec env PROXY_BASIC_AUTH=latchet:s3cret PROXY_SOCKS_AUTH=latchet:s3cret python3 /lab/proxy.py >/tmp/sev-proxy.log 2>&1"
+both set exit-node on >/dev/null 2>&1 || problems+=" the exit node could not be set"
+PROXY_NAME=127.0.0.1
+restart_behind_proxy
+problems+="$(wait_for "one registered two registered " 60 states
+    wait_for "dev latchet" 20 public_way)"
+both set exit-node off >/dev/null 2>&1
+run_on node_a sh -c 'pkill -f "[/]lab/proxy.py"; true' >/dev/null 2>&1
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+check exit-proxy "$problems"
 
 problems=""
 both set exit-node on --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" it could not be set"

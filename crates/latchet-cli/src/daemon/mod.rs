@@ -47,7 +47,7 @@ use latchet_proto::policy::Proto;
 use crate::config::{
     self, DeclarativeConfig, DeclarativeExpose, DeclarativeForward, ForwardKey, ForwardTarget,
 };
-pub(crate) use crate::daemon::host::log_out_offline;
+pub(crate) use crate::daemon::host::{forget_offline, log_out_offline};
 use crate::daemon::host::{has_ended, Ended, Host};
 use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
