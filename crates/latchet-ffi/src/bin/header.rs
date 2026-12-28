@@ -382,6 +382,7 @@ fn c_type(rust: &str) -> Option<&'static str> {
         "*mut i32" => "int32_t *",
         "*mut u16" => "uint16_t *",
         "*mut u8" => "uint8_t *",
+        "*mut u64" => "uint64_t *",
         "*mut usize" => "size_t *",
         "*mut LatchetUdpListener" => "latchet_udp_listener *",
         "*mut LatchetUdpSocket" => "latchet_udp_socket *",
@@ -590,7 +591,8 @@ const PACKET_PREAMBLE: &str = r#"/*
  *
  * The write callback runs on a library thread, one packet at a time; it must not
  * block and must not call latchet_packet_detach(). One node has at most one
- * packet interface attached.
+ * packet interface attached. One interface can carry several networks: open it
+ * with latchet_packet_open() and add the node of each.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the

@@ -859,6 +859,14 @@ if ((Test-LatchetRemovedOnServer -LogPath $staleLog -StateDir $staleDir -FailedC
 } else {
     Write-Output 'FAIL ps1 reinstall: Test-LatchetRemovedOnServer mismatch'; $failures++
 }
+Set-Content -LiteralPath (Join-Path $staleDir 'networks.json') -Value '{}'
+if ((-not (Test-LatchetRemovedOnServer -LogPath $staleLog -StateDir $staleDir -FailedCode '')) -and
+    (-not (Test-LatchetRemovedOnServer -LogPath '' -StateDir $staleDir -FailedCode 'node_removed'))) {
+    Write-Output 'PASS ps1 reinstall: a device in several networks is not signed in again'
+} else {
+    Write-Output 'FAIL ps1 reinstall: networks.json did not keep the identity'; $failures++
+}
+Remove-Item -LiteralPath (Join-Path $staleDir 'networks.json')
 Clear-LatchetStaleIdentity -StateDir $staleDir
 $leftStale = @('state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json' | Where-Object { Test-Path -LiteralPath (Join-Path $staleDir $_) })
 if ($leftStale.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $staleDir 'node-config.json')) -and

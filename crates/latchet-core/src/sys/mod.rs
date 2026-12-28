@@ -90,7 +90,9 @@ pub struct IcmpSupport {
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]
-pub(crate) use unix::set_socket_mark;
+pub(crate) use unix::leads_to_guests;
+#[cfg(all(unix, feature = "daemon"))]
+pub(crate) use unix::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
 #[cfg(unix)]
 pub use unix::{
     create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
@@ -115,9 +117,17 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(all(windows, feature = "daemon"))]
-pub(crate) use windows::set_socket_mark;
+pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
+/// Whether an interface leads only to containers and virtual machines of this
+/// host. The exit node, which this is for, is not available on Windows.
 #[cfg(all(windows, feature = "daemon"))]
-pub use windows::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe};
+pub(crate) fn leads_to_guests(_name: &str) -> bool {
+    false
+}
+#[cfg(all(windows, feature = "daemon"))]
+pub use windows::{
+    create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,

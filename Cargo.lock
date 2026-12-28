@@ -625,8 +625,11 @@ dependencies = [
 name = "latchet-tun"
 version = "0.2.7"
 dependencies = [
+ "latchet-core",
  "latchet-proto",
  "ring",
+ "serde",
+ "serde_json",
  "smoltcp",
  "thiserror",
  "tokio",
