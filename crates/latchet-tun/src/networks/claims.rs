@@ -69,7 +69,11 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
 /// Reads what the network last had. A file that cannot be used counts as none:
 /// it only protects the names until the network is reached.
 pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims> {
-    let saved: Saved = serde_json::from_slice(&read(dir)?).ok()?;
+    let path = dir.join(CLAIMS_FILE);
+    if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    let saved: Saved = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     if saved.version != VERSION || saved.network != network {
         return None;
     }
@@ -85,47 +89,6 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         servers: saved.servers,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
     })
-}
-
-/// What is known of the network the file is about. The file outlives the
-/// membership when the server removes the device.
-#[derive(Deserialize)]
-pub struct Former {
-    /// The network.
-    pub network: NetworkId,
-    /// The settings that were chosen after the membership was over, for the
-    /// network that comes next.
-    #[serde(default)]
-    pub chosen: Vec<String>,
-}
-
-/// Reads whose the file is.
-pub fn former(dir: &Path) -> Option<Former> {
-    serde_json::from_slice(&read(dir)?).ok()
-}
-
-/// Notes in the file of a network that is over that a setting is for the next
-/// one.
-pub fn note_chosen(dir: &Path, setting: &str) -> io::Result<()> {
-    let Some(mut chosen) = former(dir).map(|former| former.chosen) else {
-        return Ok(());
-    };
-    if chosen.iter().any(|one| one == setting) {
-        return Ok(());
-    }
-    chosen.push(setting.to_owned());
-    let file = read(dir).ok_or(io::ErrorKind::NotFound)?;
-    let mut file: serde_json::Value = serde_json::from_slice(&file)?;
-    file["chosen"] = chosen.into();
-    latchet_core::sys::write_atomic_private(&dir.join(CLAIMS_FILE), &serde_json::to_vec(&file)?)
-}
-
-fn read(dir: &Path) -> Option<Vec<u8>> {
-    let path = dir.join(CLAIMS_FILE);
-    if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
-        return None;
-    }
-    std::fs::read(&path).ok()
 }
 
 /// The suffix a node saved with its identity, as all that is known of a

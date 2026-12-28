@@ -125,6 +125,7 @@ const KNOWN_STATE_FILES: &[&str] = &[
     "cross-org-state.json",
     naming::NETWORKS_FILE,
     naming::CLAIMS_FILE,
+    naming::FORMER_FILE,
     naming::DAEMON_SOCKET_FILE,
     "system-proxy.json",
     crate::tun::RULE_RECORD_FILE,

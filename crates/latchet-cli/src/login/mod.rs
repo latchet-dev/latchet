@@ -1026,11 +1026,11 @@ async fn register_for_installed_service(
             ("relay", args.relay.is_some()),
         ];
         for (name, _) in given.iter().filter(|(_, given)| *given) {
-            crate::daemon::keep_for_next_network(&state_dir, name)?;
+            state::note_chosen(&location, name)?;
         }
     }
 
-    let config = NodeConfig::new(location)
+    let config = NodeConfig::new(location.clone())
         .with_daemon(true)
         .with_join(credential)
         .with_name(parsed_name)
@@ -1053,6 +1053,7 @@ async fn register_for_installed_service(
         )
         .with_hint("Check permissions and free disk space, then run latchet login again."));
     }
+    crate::daemon::settle_former_network(&state_dir)?;
 
     let service_started = tokio::task::spawn_blocking(move || {
         sys::state_dir::try_start_installed_service(scope).is_ok()

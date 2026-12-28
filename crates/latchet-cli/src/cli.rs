@@ -31,6 +31,8 @@ use crate::login::{login_command, LoginOptions};
 use crate::network_report::{self, for_network, Asked};
 use crate::sys;
 
+/// Most local sockets that the peers of one network can hold open.
+const MAX_LOCAL_SOCKETS: usize = 4096;
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
 const DEFAULT_WORKER_THREADS: usize = 2;
 /// Default number of events the events command shows.
@@ -1201,6 +1203,10 @@ pub fn main() -> ExitCode {
         // Keep the daemon in a single glibc arena so `malloc_trim` can return
         // freed transfer slabs instead of leaving them stranded across arenas.
         sys::malloc::limit_arenas(1);
+        // The networks share the room for open files, so the peers of one get a
+        // quarter of it at most.
+        let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
+        latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
     }
     let json = cli.json;
     let starting = matches!(cli.command, Command::Up { .. });
@@ -4834,6 +4840,7 @@ fn set_saved(
         crate::daemon::settings::exit_node_supported()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
+    crate::daemon::settle_former_network(state_dir)?;
     let mut saved = change.applied_to(state::load_preferences(&location)?);
     if let crate::daemon::settings::Change::ExitNode(on) = change {
         let mut list = latchet_tun::joined::Joined::load(state_dir)?;
@@ -4853,7 +4860,7 @@ fn set_saved(
     }
     state::save_preferences(&location, &saved)?;
     if !state_dir.join(naming::STATE_FILE).exists() {
-        crate::daemon::keep_for_next_network(state_dir, name)?;
+        state::note_chosen(&location, change.name())?;
     }
     let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {

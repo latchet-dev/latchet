@@ -36,6 +36,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   the server, the relays and other nodes goes through the exit node too.
 - A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
   ports did not count the UDP ports from start options or a config file.
+- The daemon asks the system for room for more open files. The nodes of one
+  network can hold at most a quarter of it, and 4,096 connections, to the ports a
+  device publishes and through its routes together.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
 

@@ -475,8 +475,11 @@ async fn run_session(
         .with_hint("Use another --state-dir for a node with --state-secret, --status-configmap or --cross-org-dir."));
     }
 
-    if !options.ephemeral {
-        forget_former_network(&state_dir)?;
+    // A state that cannot be read is reported when the node starts.
+    if !options.ephemeral
+        && latchet_core::state::load(&StateLocation::directory(&state_dir)).is_ok()
+    {
+        settle_former_network(&state_dir)?;
     }
 
     let mut saved = if options.ephemeral {
@@ -671,15 +674,22 @@ async fn run_session(
                 .flatten()
                 .map(|state| state.node_id)
         };
+        if !options.ephemeral && join_token.is_some() {
+            if let Err(error) = latchet_core::state::note_former_network(&config.location) {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                return Err(error);
+            }
+        }
         match Node::start(config).await {
             Ok(node) => {
                 // The settings were read before the network was known.
                 let former = if options.ephemeral {
                     Ok(false)
                 } else {
-                    forget_former_network(&state_dir)
+                    settle_former_network(&state_dir)
                 };
                 if !matches!(former, Ok(false)) {
+                    let is_stopping = *shutdown_rx.borrow();
                     stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                     shut_down(Some(&node)).await;
                     former?;
@@ -687,6 +697,9 @@ async fn run_session(
                     if let Some((store, digest)) = secret_sync {
                         let mut guard = digest.lock().await;
                         store.push_if_changed(&state_dir, &mut guard).await?;
+                    }
+                    if is_stopping {
+                        return Ok(SessionEnd::Stopped);
                     }
                     return Ok(SessionEnd::Restart(Restart {
                         previous: None,
@@ -970,33 +983,13 @@ async fn shut_down(node: Option<&Node>) {
     }
 }
 
-/// Clears what another network left in the directory: the server removed this
-/// device from that one, and it has joined this one since. One that comes back
-/// to the same network goes on with it. True when there was something.
-fn forget_former_network(state_dir: &Path) -> Result<bool, ErrorObject> {
-    let Some(before) = latchet_tun::networks::claims::former(state_dir) else {
-        return Ok(false);
-    };
-    let location = StateLocation::directory(state_dir);
-    // A state that cannot be read ends the start of the node.
-    match latchet_core::state::load(&location) {
-        Ok(Some(state)) if state.network.id != before.network => {}
-        _ => return Ok(false),
+/// Clears what another network left in the directory. True when it did.
+pub(crate) fn settle_former_network(state_dir: &Path) -> Result<bool, ErrorObject> {
+    let cleared = latchet_core::state::settle_former_network(&StateLocation::directory(state_dir))?;
+    if cleared {
+        tracing::warn!("this device is in another network now: the published ports, the forwards, and the router, gateway and exit node settings of the one before are cleared");
     }
-    latchet_core::state::forget_former_network(&location, &before.chosen)?;
-    tracing::warn!("this device is in another network now: the published ports, the forwards, and the router, gateway and exit node settings of the one before are cleared");
-    Ok(true)
-}
-
-/// Says that a setting which is saved while the device is in no network is for
-/// the one it joins next, see [forget_former_network].
-pub(crate) fn keep_for_next_network(state_dir: &Path, name: &str) -> Result<(), ErrorObject> {
-    latchet_tun::networks::claims::note_chosen(state_dir, name).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::IoError,
-            format!("The setting could not be saved: {error}."),
-        )
-    })
+    Ok(cleared)
 }
 
 /// How the node of the first network is started, without a join key.

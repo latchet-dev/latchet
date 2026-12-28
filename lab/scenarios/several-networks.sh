@@ -35,6 +35,8 @@
 #                      restart although the second network routes the proxy
 #   first-slow         a slow first server with many saved ports does not hold
 #                      up the second network
+#   open-files         nodes of one network that hold very many connections to a
+#                      published port do not keep the other from working
 #   relay-covered      a relay of the second network that a route of the first
 #                      covers is reached, and then left out of that route
 #   server-covered     so is the server of a network that the device joins, and
@@ -571,6 +573,40 @@ for port in 9101 9102 9103 9104 9105 9106; do
     both expose del "$port" --network "$SUFFIX1" >/dev/null 2>&1
 done
 check first-slow "$problems"
+
+# --- Room for open files -------------------------------------------------------------------
+# Nodes of the first network hold more connections to a published port than the
+# daemon can have open.
+open_files() { run_on node_a sh -c 'grep "open files" "/proc/$(pgrep -f "[l]atchet up --state-dir" | tail -1)/limits"' | awk '{print $4, $5}'; }
+both down >/dev/null 2>&1
+lab_exec_detached node_a sh -c "ulimit -Sn 128; ulimit -Hn 256; $LATCHET up --state-dir $STATE --tun --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+problems="$(wait_for "one registered two registered " 60 states
+    wait_for "256 256" 5 open_files)"
+both expose add 9000 --network "$SUFFIX1" >/dev/null 2>&1
+run_on node_b "$LATCHET" --state-dir "$STATE" forward add 29001 both1:9000 >/dev/null 2>&1
+problems+="$(wait_for device 10 ask node_b 127.0.0.1 4 29001
+    wait_for device 10 ask node_a2 127.0.0.1 4 29000)"
+lab_exec_detached node_b python3 -c '
+import socket, time
+held = []
+for port in (29000, 29001):
+    for _ in range(150):
+        held.append(socket.create_connection(("127.0.0.1", port)))
+        time.sleep(0.01)
+time.sleep(60)' sev-hold
+sleep 5
+for _ in 1 2 3; do
+    problems+="$(wait_for device 8 ask node_a2 127.0.0.1 4 29000)"
+done
+both expose add 9201 --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" the second network could not publish"
+[ -z "$(ask node_b 127.0.0.1 4 29001)" ] || problems+=" the first network was not held back"
+run_on node_b sh -c 'pkill -f "[s]ev-hold"; true' >/dev/null 2>&1
+problems+="$(wait_for device 30 ask node_b 127.0.0.1 4 29001)"
+both expose del 9201 --network "$SUFFIX2" >/dev/null 2>&1
+both expose del 9000 --network "$SUFFIX1" >/dev/null 2>&1
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+check open-files "$problems"
 
 # --- Whose way out it is --------------------------------------------------------------------
 EXTRA='{"name": "extra", "via": "node:db", "src": ["*"], "targets": ["198.51.101.0/24"], "ports": ["*"]}'

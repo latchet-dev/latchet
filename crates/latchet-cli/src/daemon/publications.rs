@@ -963,6 +963,10 @@ async fn run_udp_expose_association(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    let Some(_place) = reply.local_socket() else {
+        reply.record_drop(UdpDropReason::ReceiveDropped);
+        return;
+    };
     let bind = if local.is_ipv4() {
         "0.0.0.0:0"
     } else {

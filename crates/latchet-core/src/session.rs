@@ -1331,6 +1331,10 @@ struct TcpSlot {
     generation: u64,
 }
 
+/// What a routed request holds.
+#[cfg(feature = "router")]
+type RoutedPermit = (crate::routes::SourcePermit, LocalSocket);
+
 #[derive(Debug)]
 struct UdpSlot {
     tx: mpsc::Sender<IncomingUdp>,
@@ -1340,7 +1344,7 @@ struct UdpSlot {
 struct IncomingTcp {
     /// The port the peer asked for.
     port: u16,
-    backend: Option<(tokio::net::TcpStream, OwnedSemaphorePermit)>,
+    backend: Option<(tokio::net::TcpStream, BackendPermit)>,
     stream: TcpStream,
     peer: PeerInfo,
 }
@@ -1646,6 +1650,8 @@ struct Inner {
     /// The connection attempt round running for each peer, if any.
     dial_rounds: Mutex<HashMap<NodeKey, DialRound>>,
     streams: Arc<StreamRegistry>,
+    /// See [limit_local_sockets].
+    local_sockets: Arc<Semaphore>,
     events: Arc<EventSink>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     opened_connections: AtomicU64,
@@ -1774,6 +1780,12 @@ pub struct SessionLayer {
 }
 
 impl SessionLayer {
+    /// A place for a local socket that a peer makes this node open, or none
+    /// when its peers have enough of them.
+    pub fn local_socket(&self) -> Option<LocalSocket> {
+        self.inner.local_socket()
+    }
+
     pub(crate) fn set_udp_drop_reporter(&self, reporter: UdpDropReporter) {
         let _ = self.inner.udp_drop_reporter.set(reporter);
     }
@@ -1897,6 +1909,7 @@ impl SessionLayer {
                 udp_listeners: Mutex::new(HashMap::new()),
                 connections: Mutex::new(HashMap::new()),
                 dial_rounds: Mutex::new(HashMap::new()),
+                local_sockets: Arc::new(Semaphore::new(LOCAL_SOCKETS.load(Ordering::Relaxed))),
                 streams: Arc::new(StreamRegistry::default()),
                 events,
                 udp_drop_reporter: Arc::default(),
@@ -2683,6 +2696,11 @@ impl Inner {
     }
 
     // ------------------------------------------------------------- listening
+
+    fn local_socket(&self) -> Option<LocalSocket> {
+        let sockets = Arc::clone(&self.local_sockets);
+        sockets.try_acquire_owned().ok().map(LocalSocket)
+    }
 
     /// The listener that serves a port: its own one, or else the one that
     /// publishes every port. The first member is its key in the table.
@@ -4416,7 +4434,7 @@ impl Inner {
         // A replica may be retried only until success is sent.
         let needs_backend = backend.is_some();
         let backend = match backend {
-            Some((target, permits)) => connect_backend(target, permits).await,
+            Some((target, permits)) => connect_backend(target, permits, self.local_socket()).await,
             None => None,
         };
         let shared = self.streams.register(
@@ -4673,9 +4691,10 @@ impl Inner {
         let limiter = self
             .router_limiter
             .get_or_init(|| Arc::new(SourceLimiter::default()));
-        let Some(permit) = limiter.try_acquire(peer_id) else {
+        let permit = limiter.try_acquire(peer_id).zip(self.local_socket());
+        let Some(permit) = permit else {
             self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
-            debug!(peer = %ShortPeer(&peer), port, "a routed request exceeded the per-source limit");
+            debug!(peer = %ShortPeer(&peer), port, "a routed request exceeded the limit of its source or of this node");
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
@@ -4925,7 +4944,7 @@ impl Inner {
         port: u16,
         target: ViaTarget,
         (mut send, recv): (SendStream, RecvStream),
-        permit: crate::routes::SourcePermit,
+        permit: RoutedPermit,
     ) {
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
@@ -5064,8 +5083,12 @@ pub struct TcpListener {
 async fn connect_backend(
     target: crate::services::LocalTarget,
     permits: Arc<Semaphore>,
-) -> Option<(tokio::net::TcpStream, OwnedSemaphorePermit)> {
-    let capacity = permits.try_acquire_owned().ok()?;
+    node: Option<LocalSocket>,
+) -> Option<(tokio::net::TcpStream, BackendPermit)> {
+    let capacity = BackendPermit {
+        _port: permits.try_acquire_owned().ok()?,
+        _node: node?,
+    };
     // Reply before a reused 0.2.x session times out (5s) and drops other streams.
     let socket = tokio::time::timeout(Duration::from_secs(1), target.connect())
         .await
@@ -5077,6 +5100,30 @@ async fn connect_backend(
         return None;
     }
     Some((socket, capacity))
+}
+
+/// How many local sockets the peers of one node can hold open.
+static LOCAL_SOCKETS: AtomicUsize = AtomicUsize::new(Semaphore::MAX_PERMITS);
+
+/// Limits, for nodes started later, how many local sockets the peers of one
+/// node can hold open together: connections to its published ports and the
+/// requests it routes.
+///
+/// The nodes of a process share its file descriptors, and one network must not
+/// be able to take those the others need.
+pub fn limit_local_sockets(count: usize) {
+    LOCAL_SOCKETS.store(count.clamp(1, Semaphore::MAX_PERMITS), Ordering::Relaxed);
+}
+
+/// The place of one local socket that is open for a peer.
+#[derive(Debug)]
+pub struct LocalSocket(#[allow(dead_code)] OwnedSemaphorePermit);
+
+/// What a connection to a published port holds: a place of the port and one of
+/// the node.
+pub(crate) struct BackendPermit {
+    _port: OwnedSemaphorePermit,
+    _node: LocalSocket,
 }
 
 fn backend_slot(
@@ -5098,7 +5145,7 @@ impl TcpListener {
             TcpStream,
             PeerInfo,
             u16,
-            (tokio::net::TcpStream, OwnedSemaphorePermit),
+            (tokio::net::TcpStream, BackendPermit),
         ),
         SessionError,
     > {
@@ -5113,7 +5160,10 @@ impl TcpListener {
                         .get(&self.port)
                         .and_then(|slot| slot.backend.clone())
                         .ok_or(SessionError::Closed)?;
-                    let Some(backend) = connect_backend(target, permits).await else {
+                    let Some(backend) =
+                        connect_backend(target, permits, self.registration.inner.local_socket())
+                            .await
+                    else {
                         continue;
                     };
                     backend
@@ -5773,7 +5823,7 @@ fn spawn_udp_via(
     mut incoming: mpsc::Receiver<QueuedUdp>,
     conn: PeerConn,
     // The per-source slot the association holds until it ends.
-    permit: crate::routes::SourcePermit,
+    permit: RoutedPermit,
     spawn: &Spawn,
 ) -> JoinHandle<()> {
     let mut cancel = shared.cancel.subscribe();

@@ -1323,6 +1323,8 @@ try {
                 if ($attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)) {
                     Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
                     Clear-LatchetStaleIdentity -StateDir $state
+                    # Once more: what was set before is for the network that removed the node.
+                    Set-LatchetSettings
                     $registered = $false
                     $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                     $Key = $login.Key
@@ -1436,6 +1438,7 @@ try {
                     Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
                 }
                 Clear-LatchetStaleIdentity -StateDir $state
+                Set-LatchetSettings -DeferProxy:$deferProxy
                 $registered = $false
                 $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                 $Key = $login.Key

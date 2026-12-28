@@ -190,6 +190,9 @@ pub const NETWORKS_DIR: &str = "networks";
 /// File that keeps which names and addresses a network last had on this
 /// machine, so that no other network takes them while it is away.
 pub const CLAIMS_FILE: &str = "claims.json";
+/// File that says which network the settings and ports in a state directory are
+/// from. It exists only from the end of a membership until the next join.
+pub const FORMER_FILE: &str = "former-network.json";
 /// Server policy file name.
 pub const POLICY_FILE: &str = "policy.json";
 /// Server admin socket file name.
