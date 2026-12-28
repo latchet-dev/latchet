@@ -47,6 +47,7 @@ ring = { workspace = true }
 # The Kubernetes secret output encodes its values with the standard alphabet.
 base64 = { workspace = true }
 webpki-roots = { workspace = true }
+zeroize = { workspace = true }
 
 # The packet stack of TUN mode, on every platform that has a device layer.
 latchet-tun = { version = "0.2.7", path = "../latchet-tun" }

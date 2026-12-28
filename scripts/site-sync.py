@@ -593,6 +593,21 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
     def emit(rel, fields, body):
         write_file(os.path.join(content_dir, rel), frontmatter(fields) + body.rstrip("\n") + "\n")
 
+    # Bilingual 404 page: omitted from manifest, raw Markdown, and Pagefind.
+    not_found_body = (
+        "This page does not exist or has moved. Use the search bar above to find documentation, "
+        "or continue from one of the links below:\n\n"
+        "- [Documentation home](/)\n"
+        "- [Quickstart](/quickstart)\n\n"
+        "## \u9875\u9762\u672a\u627e\u5230\n\n"
+        "\u6b64\u9875\u9762\u4e0d\u5b58\u5728\u6216\u5df2\u79fb\u52a8\u3002"
+        "\u8bf7\u4f7f\u7528\u9876\u90e8\u641c\u7d22\u67e5\u627e\u6587\u6863\uff0c"
+        "\u6216\u4ece\u4ee5\u4e0b\u94fe\u63a5\u7ee7\u7eed\uff1a\n\n"
+        "- [\u4e2d\u6587\u6587\u6863\u9996\u9875](/zh)\n"
+        "- [\u5feb\u901f\u5f00\u59cb](/zh/quickstart)\n"
+    )
+    emit("404.md", {"title": "Page not found", "pagefind": False}, not_found_body)
+
     for name, text in extra.items():
         raw(name, text)
         if cloud and name.startswith("cloud/"):
