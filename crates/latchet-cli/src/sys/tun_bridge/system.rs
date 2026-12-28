@@ -524,7 +524,13 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
-    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
+    let exit = ExitNode::new(
+        exit,
+        &device_name,
+        options.state_dir.as_deref(),
+        address_v6.is_some(),
+        runner.as_ref(),
+    );
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);

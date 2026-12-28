@@ -632,6 +632,88 @@ pub fn parse_route_print(
     (interfaces, (routes, gateways))
 }
 
+/// One active IPv4 route from Windows `netsh interface ipv4 show route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetshRoute {
+    pub cidr: Ipv4Cidr,
+    pub metric: u32,
+    /// Windows interface index (`Idx`), accepted by `netsh interface ipv4 add|delete route`.
+    pub interface: u32,
+    /// Gateway IPv4 address when routed through a next hop; `None` when on-link.
+    pub gateway: Option<Ipv4Addr>,
+    /// Interface name when the route is on-link and Windows printed the alias.
+    pub interface_name: Option<String>,
+}
+
+/// Parses Windows `netsh interface ipv4 show route` in a locale-safe way.
+///
+/// The headings and the first two columns (`Publish`, `Type`) are translated on
+/// localised systems and may vary in word count, so each row is anchored on its
+/// `a.b.c.d/p` prefix column: the token before it is the metric, the token
+/// after it is the interface index, and the trimmed remainder is either the
+/// gateway address or the interface alias.
+pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
+    let mut routes = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let mut tokens: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0;
+        for part in line.split_whitespace() {
+            let start = line[offset..]
+                .find(part)
+                .map(|at| offset + at)
+                .unwrap_or(offset);
+            tokens.push((start, part));
+            offset = start + part.len();
+        }
+        let Some(cidr_pos) = tokens
+            .iter()
+            .position(|(_, token)| parse_ipv4_cidr_strict(token).is_some())
+        else {
+            continue;
+        };
+        if cidr_pos == 0 || cidr_pos + 1 >= tokens.len() {
+            continue;
+        }
+        let Some(cidr) = parse_ipv4_cidr_strict(tokens[cidr_pos].1) else {
+            continue;
+        };
+        let Ok(metric) = tokens[cidr_pos - 1].1.parse::<u32>() else {
+            continue;
+        };
+        let (idx_start, idx_str) = tokens[cidr_pos + 1];
+        let Ok(interface) = idx_str.parse::<u32>() else {
+            continue;
+        };
+        let tail = line[idx_start + idx_str.len()..].trim();
+        let (gateway, interface_name) = if tail.is_empty() {
+            (None, None)
+        } else if let Ok(address) = tail.parse::<Ipv4Addr>() {
+            if address.is_unspecified() {
+                (None, None)
+            } else {
+                (Some(address), None)
+            }
+        } else {
+            (None, Some(tail.to_owned()))
+        };
+        routes.push(NetshRoute {
+            cidr,
+            metric,
+            interface,
+            gateway,
+            interface_name,
+        });
+    }
+    routes
+}
+
+fn parse_ipv4_cidr_strict(text: &str) -> Option<Ipv4Cidr> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 32).then(|| Ipv4Cidr::new(addr, prefix))
+}
+
 /// Parses the name servers of a resolver file.
 pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
     text.lines()
@@ -1237,6 +1319,61 @@ Ständige Routen:
         assert_eq!(
             routes[1].cidr,
             Ipv4Cidr::new(Ipv4Addr::new(10, 20, 120, 0), 24)
+        );
+    }
+
+    #[test]
+    fn windows_netsh_show_route_parses_localised_and_half_routes() {
+        let text = "\
+Veröff.  Typ       Met  Präfix                    Idx  Gateway/Schnittstellenname
+-------  --------  ---  ------------------------  ---  --------------------------
+Nein     Manuell   25   0.0.0.0/0                  15  10.20.2.1
+Nein     Manuell   0    0.0.0.0/0                  12  10.20.1.1
+Nein     Manuell   5    0.0.0.0/1                  19  latchet0
+Nein     Manuell   5    128.0.0.0/1                19  latchet0
+Nein     System    256  10.20.1.0/24               12  Ethernet 2
+Nein     System    256  127.0.0.0/8                 1  Loopback Pseudo-Interface 1
+";
+        let routes = parse_netsh_routes(text);
+        assert_eq!(routes.len(), 6);
+        assert_eq!(
+            routes[0],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+                metric: 25,
+                interface: 15,
+                gateway: Some(Ipv4Addr::new(10, 20, 2, 1)),
+                interface_name: None,
+            }
+        );
+        assert_eq!(
+            routes[1],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+                metric: 0,
+                interface: 12,
+                gateway: Some(Ipv4Addr::new(10, 20, 1, 1)),
+                interface_name: None,
+            }
+        );
+        assert_eq!(
+            routes[2],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 1),
+                metric: 5,
+                interface: 19,
+                gateway: None,
+                interface_name: Some(String::from("latchet0")),
+            }
+        );
+        assert_eq!(
+            routes[4].interface_name.as_deref(),
+            Some("Ethernet 2"),
+            "spaces in interface names are kept"
+        );
+        assert_eq!(
+            routes[5].interface_name.as_deref(),
+            Some("Loopback Pseudo-Interface 1")
         );
     }
 

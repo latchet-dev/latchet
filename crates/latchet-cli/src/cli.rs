@@ -193,7 +193,7 @@ pub struct UpArgs {
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
     /// Send this machine's traffic through an exit node, and keep doing so at
-    /// the next start (Linux and macOS, needs TUN mode).
+    /// the next start (Linux, macOS and Windows, needs TUN mode).
     ///
     /// Same as latchet set exit-node on. Takes effect while an approved route
     /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
@@ -201,9 +201,10 @@ pub struct UpArgs {
     /// network, other VPNs and the daemon's own connections keep their path.
     /// Exit routes carry IPv4. On Linux, other IPv6 traffic is blocked while
     /// the exit node is on if the kernel supports IPv6 policy routing; on
-    /// macOS, IPv6 is not covered. Everything is removed when the route goes
-    /// away or the daemon stops. On Linux, change the daemon's socket mark
-    /// with --bypass-mark.
+    /// Windows, public IPv6 is rejected through the TUN adapter while IPv6 is
+    /// active on it; on macOS, IPv6 is not covered. Everything is removed when
+    /// the route goes away or the daemon stops. On Linux, change the daemon's
+    /// socket mark with --bypass-mark.
     #[arg(long, help_heading = "Access and networking")]
     pub exit_node: bool,
 
@@ -471,7 +472,7 @@ pub enum Command {
     /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
     /// exit-node sends this machine's traffic through the router of an approved
-    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux, macOS and Windows.
     ///
     /// router, exit-node and relay switch at once; the others start the node
     /// again inside the daemon, which takes a few seconds and keeps its

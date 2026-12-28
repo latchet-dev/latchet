@@ -208,6 +208,31 @@ new gateway within a few seconds.
 IPv6 is not covered on macOS either; turn it off for the network service while
 the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.
 
-On Windows `latchet set exit-node on` and `--exit-node` are refused; use `latchet proxy` through the router
-there. The proxy address stays the same across restarts, so you can store it in the
-proxy app; see [The proxy address](cli.md#the-proxy-address).
+## Windows
+
+The command is the same (run from an Administrator PowerShell with TUN mode on).
+Windows uses `netsh` active routes (`store=active`) so nothing persists across a
+reboot:
+
+- Before installing the split default routes, every address the daemon's own
+  transport uses (the control server, relays, public peer endpoints) that the
+  default route would carry gets a `/32` host route through the lowest-metric
+  underlay gateway and interface. Local LAN routes and other VPN routes keep
+  their path.
+- It installs `0.0.0.0/1` and `128.0.0.0/1` onto `latchet0`. If another VPN or
+  proxy app already holds either half, Latchet leaves it alone, reports the
+  conflict in `latchet status`, and retries every few seconds until it clears.
+- When IPv6 is active on `latchet0`, it also installs `::/1` and `8000::/1` onto
+  `latchet0` so the userspace TUN stack rejects public IPv6 packets immediately
+  and prevents dual-stack leaks.
+
+When you turn the exit node off, the route goes away or the daemon stops,
+Latchet removes the `/1` routes first, then the `/32` host routes and their
+record file. If the daemon is killed, Wintun removes the adapter and its active
+`/1` routes, and the next start removes the `/32` host routes recorded in
+`exit-routes` inside the daemon state directory. When you switch networks, the
+daemon detects the new underlay gateway within a few seconds and moves the
+bypass routes to it.
+
+You can also use `latchet proxy` through the router for individual apps; see
+[The proxy address](cli.md#the-proxy-address).

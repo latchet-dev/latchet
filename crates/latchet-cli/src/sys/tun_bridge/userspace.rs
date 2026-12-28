@@ -114,6 +114,7 @@ pub async fn start(
     options.instance = tun::instance_tag(&guard.state_location());
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
+    let exit_state_dir = state_dir.clone();
     options.state_dir = state_dir;
     let mut overlay6_cidr = None;
     if let Some(map) = node.netmap() {
@@ -204,7 +205,13 @@ pub async fn start(
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
-    let exit = ExitNode::new(exit, bridge.device_name(), &SystemRunner);
+    let exit = ExitNode::new(
+        exit,
+        bridge.device_name(),
+        exit_state_dir.as_deref(),
+        ip6,
+        &SystemRunner,
+    );
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let attached = Attached {
@@ -269,7 +276,8 @@ impl Attached {
     /// Takes IPv6 off the device after the guard found its overlay leaking:
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
-    fn withdraw_ipv6(&self, reason: &str) {
+    fn withdraw_ipv6(&mut self, reason: &str) {
+        self.exit.withdraw_ipv6(&SystemRunner);
         let address = self.node.netmap().map(|map| map.self_node.ip6);
         self.bridge.withdraw_ipv6(address);
         self.names.withdraw_ipv6();

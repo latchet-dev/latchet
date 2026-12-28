@@ -21,7 +21,7 @@ need an Administrator PowerShell).
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` is an HTTPS proxy with certificates; `latchet expose` forwards raw TCP or UDP. |
 | `tailscale funnel <port>` | **Public ingress**, `--gateway`, or [nginx](../reference/recipe-public-tcp-udp.md) | Hosted ingress is HTTPS-only under **Public ingress**; self-hosted uses `--gateway` and `endpoints`. |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + `routes` | Needs both the router role and an approved policy route. |
-| Exit node | `sudo latchet set router on` on the exit node + `0.0.0.0/0` route, then `sudo latchet set exit-node on` on the client | IPv4 only, on Linux and macOS. |
+| Exit node | `sudo latchet set router on` on the exit node + `0.0.0.0/0` route, then `sudo latchet set exit-node on` on the client | IPv4 only, on Linux, macOS and Windows. |
 | `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; see [Rollback](#rollback) to restart the service. |
 | MagicDNS | Private DNS names (`<node>.<suffix>`, **Names**) | No shared IPv4; TUN maps names to a host-local block. See [Give a service a name](../reference/recipe-split-domain.md). |
 | `tsnet` | [Latchet SDKs](../reference/install-sdk.md) | Rust, Go, Python, Node.js, Kotlin, Swift. |
@@ -49,7 +49,7 @@ Full CLI options: [Command line reference](../reference/cli.md).
   ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
 - **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
   open connections back into Latchet.
-- **Exit nodes carry IPv4 only, on Linux and macOS.**
+- **Exit nodes carry IPv4 only, on Linux, macOS and Windows.**
 - **Self-hosted servers need their own ports open.** Nodes are outbound-only,
   but `latchet-server` needs TCP 7300 and UDP/TCP 7301 open
   ([Operating the control server](server.md)).

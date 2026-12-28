@@ -1,4 +1,4 @@
-<!-- source-sha256: 548e01dd52e9081039746baaf8635b194f4f11177aa43041f1347568d704f476 -->
+<!-- source-sha256: 1fe6bb62aa0a120c2fff9ba0d9753a15cb37c01e114f27a7a38c9670214fa7ee -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -15,6 +15,7 @@
 - SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点。
 - Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
+- Windows 出口节点：`latchet up --tun --exit-node` 和 `latchet set exit-node on` 使用 `netsh` 活动半默认路由和底层主机旁路路由，将互联网流量经出口节点转发；`latchet0` 启用 IPv6 时会同时拦截公网 IPv6 流量，避免绕过出口节点。
 
 ### 修复
 

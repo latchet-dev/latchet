@@ -199,7 +199,7 @@ pub fn exit_node_supported() -> Result<(), ErrorObject> {
     }
     Err(ErrorObject::new(
         ErrorCode::Unsupported,
-        "Sending this machine's traffic through an exit node only works on Linux and macOS.",
+        "Sending this machine's traffic through an exit node only works on Linux, macOS and Windows.",
     )
     .with_hint("Point the apps that need the exit node at the address latchet proxy prints."))
 }
