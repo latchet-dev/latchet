@@ -130,7 +130,7 @@ impl Check {
         }
     }
 
-    fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
+    pub(crate) fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
         Self {
             name: name.to_owned(),
             verdict: Verdict::Fail,
@@ -186,11 +186,6 @@ pub struct Report {
 }
 
 impl Report {
-    /// The exit code the command returns.
-    pub fn exit_ok(&self) -> bool {
-        self.ok
-    }
-
     /// Marks whether a standalone report ran on a temporary throwaway node.
     pub fn with_standalone_context(mut self, temporary_node: bool) -> Self {
         if self.mode == "standalone" {
@@ -936,6 +931,15 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
             ));
         }
     }
+    if let Some(name) = inputs.snapshot.bypass_interface.as_deref() {
+        if let Err(error) = latchet_core::egress::set_transport_interface(Some(name)) {
+            checks.push(Check::warn(
+                "relay-route",
+                format!("The relay probe below goes through the tunnel, because its sockets cannot be kept on {name}: {error}."),
+                String::from("Run latchet doctor again. If the network of this device just changed, wait a moment first."),
+            ));
+        }
+    }
     checks.push(token_check(&inputs));
     let registered = inputs.snapshot.status.control.is_registered();
     // A running daemon keeps using its last network map while the control
@@ -1416,7 +1420,7 @@ async fn probe_relay_tcp(
                 .connect(&target, remaining)
                 .await
                 .map_err(|error| error.to_string())?,
-            None => latchet_core::egress::connect_tcp(address.as_str())
+            None => latchet_core::egress::connect_past_tunnel(address.as_str())
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -1441,11 +1445,11 @@ async fn probe_relay(
         .parse()
         .map_err(|_| format!("{address} is not an address"))?;
     let bind_addr = if address.is_ipv6() {
-        "[::]:0"
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
     } else {
-        "0.0.0.0:0"
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
     };
-    let socket = latchet_core::egress::bind_udp(bind_addr)
+    let socket = latchet_core::egress::bind_past_tunnel(bind_addr)
         .await
         .map_err(|error| error.to_string())?;
     socket
@@ -2064,80 +2068,6 @@ fn known_control_endpoint(snapshot: &DoctorSnapshot) -> Option<(String, u16, Nod
     ))
 }
 
-/// Records the certificate a TLS peer presents without trusting it.
-///
-/// The doctor needs to know which key the far end of the tunnel presented. The
-/// handshake itself is expected to fail when the far end is the control plane,
-/// because that listener requires a client certificate; the certificate is
-/// recorded before the handshake ends, which is all this check needs.
-#[derive(Debug)]
-struct ObserveCertificate {
-    seen: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for ObserveCertificate {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if !intermediates.is_empty() {
-            return Err(bad_certificate());
-        }
-        // The certificate is recorded as it arrived and interpreted later: a
-        // proxy that decrypts TLS can present any key type, and the check only
-        // needs to know whether it is the pinned key or something else.
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = Some(end_entity.as_ref().to_vec());
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::PeerIncompatible(
-            rustls::PeerIncompatible::Tls12NotOffered,
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        // Every scheme the provider can verify is offered. The probe must reach
-        // the certificate of a proxy that terminates TLS, and such a proxy may
-        // hold any key type; advertising only ed25519 would make it fail the
-        // handshake before it ever sends a certificate.
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// The error a certificate that is not a well formed ed25519 one produces.
-fn bad_certificate() -> rustls::Error {
-    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-}
-
 /// Which key the far end of a proxy tunnel presents.
 async fn observed_server_certificate(
     settings: &ProxySettings,
@@ -2148,22 +2078,12 @@ async fn observed_server_certificate(
     // an intercepting proxy typically presents an RSA or ECDSA certificate and
     // would abort the handshake before sending it if we only advertised Ed25519.
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let verifier = std::sync::Arc::new(ObserveCertificate {
-        seen: seen.clone(),
-        provider: provider.clone(),
-    });
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| ProxyError::Handshake {
-            reason: error.to_string(),
-        })?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
-    config.enable_early_data = false;
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let (connector, seen) =
+        crate::tls_probe::control_probe_connector(provider).map_err(|error| {
+            ProxyError::Handshake {
+                reason: error.to_string(),
+            }
+        })?;
     let Ok(server_name) = rustls::pki_types::ServerName::try_from(String::from("node")) else {
         return Ok(None);
     };
@@ -2737,36 +2657,6 @@ impl Prober for DaemonProber {
     }
 }
 
-/// Runs every check against the daemon of one state directory.
-pub async fn daemon_report(state_dir: &Path, mode: &str) -> Result<Report, ErrorObject> {
-    let snapshot: DoctorSnapshot =
-        protocol::call_typed_once(state_dir, Method::Doctor, serde_json::json!({})).await?;
-    let prober = DaemonProber::new(state_dir);
-    Ok(report(
-        Inputs {
-            mode: mode.to_owned(),
-            snapshot,
-            token: TokenState::Unverified,
-            targets: Vec::new(),
-        },
-        &prober,
-    )
-    .await)
-}
-
-/// Runs every check against a node the caller started itself.
-pub async fn node_report(
-    node: &Node,
-    mode: &str,
-    state_dir: &Path,
-    token: TokenState,
-    targets: Vec<ConnectTarget>,
-) -> Report {
-    node_report_with_snapshot(node, mode, state_dir, token, targets)
-        .await
-        .0
-}
-
 /// Runs every check against a node the caller started itself, returning both the
 /// report and the snapshot used to build it.
 pub async fn node_report_with_snapshot(
@@ -2924,6 +2814,7 @@ mod tests {
             settings: None,
             peer_relay: None,
             exit_node: None,
+            inactive: Vec::new(),
         }
     }
 
@@ -2989,6 +2880,7 @@ mod tests {
             tun_check: None,
             names: Vec::new(),
             bypass_mark: None,
+            bypass_interface: None,
             outbound_proxy: None,
             outbound_proxy_has_auth: false,
             outbound_no_proxy: None,
@@ -3903,6 +3795,7 @@ mod tests {
                 ingress: None,
                 source: None,
                 message: None,
+                network: None,
             },
             EventView {
                 seq: 2,
@@ -3917,6 +3810,7 @@ mod tests {
                 ingress: None,
                 source: Some(String::from("198.51.100.77:54321")),
                 message: None,
+                network: None,
             },
         ];
 

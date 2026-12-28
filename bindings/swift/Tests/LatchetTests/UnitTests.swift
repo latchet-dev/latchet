@@ -110,6 +110,22 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(lagged.missed, 4)
     }
 
+    func testChildKeyParsesAndRedacts() throws {
+        let key = try ChildKey(json: #"{"token":"latchet1.secret-child-token","key_id":"k42","expires_at":1700000000}"#)
+        XCTAssertEqual(key.token, "latchet1.secret-child-token")
+        XCTAssertEqual(key.keyId, "k42")
+        XCTAssertEqual(key.expiresAt, 1_700_000_000)
+        XCTAssertFalse(key.description.contains("secret-child-token"))
+        XCTAssertFalse(key.debugDescription.contains("secret-child-token"))
+        XCTAssertTrue(key.description.contains("<redacted>"))
+        XCTAssertTrue(key.description.contains("k42"))
+
+        let legacy = try ChildKey(json: #"{"token":"latchet1.legacy","key_id":null,"expires_at":null}"#)
+        XCTAssertEqual(legacy.token, "latchet1.legacy")
+        XCTAssertNil(legacy.keyId)
+        XCTAssertNil(legacy.expiresAt)
+    }
+
     func testNativeEventStreamPullsOnDemandAndDeliversLagged() async throws {
         final class PullCounter: @unchecked Sendable {
             private let lock = NSLock()

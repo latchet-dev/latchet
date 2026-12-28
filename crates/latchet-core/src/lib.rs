@@ -37,7 +37,9 @@ pub mod lock;
 pub mod netmap_view;
 #[doc(hidden)]
 pub mod node;
-mod own_ports;
+#[doc(hidden)]
+pub mod own_ports;
+pub mod pace;
 #[doc(hidden)]
 pub mod path;
 #[doc(hidden)]

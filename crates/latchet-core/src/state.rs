@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 use latchet_proto::control::RegisterResult;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+#[cfg(feature = "daemon")]
+use latchet_proto::identity::NetworkId;
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
 use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
 use latchet_proto::netmap::Network;
@@ -135,6 +137,14 @@ pub struct NodeState {
     /// backup endpoint. Omitted when `control` itself is the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_primary: Option<String>,
+    /// The endpoint of the last registration, when it is not `control`: a
+    /// list from the server can start with one that never answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_reached: Option<String>,
+    /// The address it was reached at, for when its name cannot be looked up at
+    /// the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_address: Option<std::net::IpAddr>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -182,6 +192,8 @@ impl NodeState {
             control: first.to_string(),
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             control_primary,
+            control_reached: None,
+            control_address: None,
             server_key,
             network: result.network.clone(),
             lock_required: false,
@@ -206,7 +218,15 @@ impl NodeState {
         Ok(all[0].clone())
     }
 
-    /// The control endpoint that answered last.
+    /// The host of the control endpoint this node last registered at, which
+    /// proved to have the server key.
+    pub fn reached_host(&self) -> Option<String> {
+        let reached = self.control_reached.as_ref().unwrap_or(&self.control);
+        let endpoint = ControlEndpoint::parse(reached).ok()?;
+        Some(endpoint.host().to_owned())
+    }
+
+    /// The control endpoint to try first.
     pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
         self.endpoints().map(|mut all| all.remove(0))
     }
@@ -718,42 +738,196 @@ pub fn clear_identity_if_matches(
     if saved.node_id != expected {
         return Ok(false);
     }
+    note_former_network(location)?;
     // Remove state.json first so an interrupted deletion cannot leave a
     // state.json without its matching node.key.
     for name in [
         STATE_FILE,
         SERVER_KEY_NEXT_FILE,
         NODE_KEY_FILE,
-        LOCAL_NAMES_FILE,
         "cross-org-state.json",
     ] {
         remove_saved_file(directory, name)?;
+    }
+    if !has_other_networks(directory) {
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
     }
     Ok(true)
 }
 
+/// The files that belong to one network, the identity last.
+///
+/// Everything else in a state directory belongs to the machine: its settings
+/// and the local addresses of the names.
+pub const NETWORK_FILES: [&str; 9] = [
+    NODE_KEY_FILE,
+    SERVER_KEY_NEXT_FILE,
+    latchet_proto::naming::PUBLISHED_FILE,
+    latchet_proto::naming::PROXY_FILE,
+    latchet_proto::naming::CLAIMS_FILE,
+    latchet_proto::naming::FORMER_FILE,
+    crate::lock::LOCK_STATE_FILE,
+    // Keep the constant literal here so SDK builds without the `cross-org`
+    // feature still clean up stale connector files on logout.
+    "cross-org-state.json",
+    STATE_FILE,
+];
+
 /// Forgets a registration after an explicit logout that the server accepted.
-pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
+///
+/// The settings of the machine go with its last network. While the machine is
+/// in others, they stay.
+pub fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    for name in [
-        NODE_KEY_FILE,
-        SERVER_KEY_NEXT_FILE,
-        NODE_CONFIG_FILE,
-        LOCAL_NAMES_FILE,
-        latchet_proto::naming::PUBLISHED_FILE,
-        latchet_proto::naming::PROXY_FILE,
-        crate::lock::LOCK_STATE_FILE,
-        // Keep the constant literal here so SDK builds without the `cross-org`
-        // feature still clean up stale connector files on logout.
-        "cross-org-state.json",
-        SDK_PID_FILE,
-        STATE_FILE,
-    ] {
+    if has_other_networks(directory) {
+        forget_network_roles(location)?;
+    } else {
+        remove_saved_file(directory, NODE_CONFIG_FILE)?;
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
+    }
+    remove_saved_file(directory, SDK_PID_FILE)?;
+    for name in NETWORK_FILES {
         remove_saved_file(directory, name)?;
     }
     Ok(())
+}
+
+fn has_other_networks(directory: &Path) -> bool {
+    directory
+        .join(latchet_proto::naming::NETWORKS_FILE)
+        .is_file()
+}
+
+/// Turns off what the settings let one network do with this machine, so the
+/// next network in the same directory does not get it.
+pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject> {
+    let saved = load_preferences(location)?;
+    let kept = NodePreferences {
+        router: false,
+        gateway: false,
+        // Hosting peer relays is on by default; only the refusal is the user's.
+        relay: saved.relay.filter(|on| !on),
+        ..saved
+    };
+    if kept == saved {
+        return Ok(());
+    }
+    save_preferences(location, &kept)
+}
+
+/// The network a device was in before, see [note_former_network].
+#[cfg(feature = "daemon")]
+#[derive(Serialize, Deserialize)]
+struct Former {
+    network: NetworkId,
+    /// The server key, and the next one when it was announced. The id alone is
+    /// what a server says.
+    servers: Vec<NodeId>,
+    /// The settings that were switched on since, for the next network.
+    #[serde(default)]
+    chosen: Vec<String>,
+}
+
+#[cfg(feature = "daemon")]
+fn save_former(directory: &Path, former: &Former) -> Result<(), ErrorObject> {
+    write_state_file(
+        directory,
+        latchet_proto::naming::FORMER_FILE,
+        serde_json::to_vec(former),
+        "The former network could not be encoded.",
+    )
+}
+
+#[cfg(feature = "daemon")]
+fn load_former(directory: &Path) -> Result<Option<Former>, ErrorObject> {
+    let path = directory.join(latchet_proto::naming::FORMER_FILE);
+    let bytes = read_state_file(&path, "former network", MAX_NODE_CONFIG_BYTES)?;
+    // Without a network it is another one than any that is joined.
+    Ok(bytes.map(|bytes| {
+        serde_json::from_slice(&bytes).unwrap_or(Former {
+            network: NetworkId::NONE,
+            servers: Vec::new(),
+            chosen: Vec::new(),
+        })
+    }))
+}
+
+/// Keeps which network the settings and ports in the directory are from, before
+/// its registration is cleared or a join key replaces it.
+#[cfg(feature = "daemon")]
+pub fn note_former_network(location: &StateLocation) -> Result<(), ErrorObject> {
+    let (Some(directory), Some(saved)) = (location.path(), load(location)?) else {
+        return Ok(());
+    };
+    // One that cannot be read says nothing, and must not keep the identity.
+    let next = load_server_key_next(location).ok().flatten();
+    let next = next.map(|record| record.key);
+    let former = Former {
+        network: saved.network.id,
+        servers: std::iter::once(saved.server_key).chain(next).collect(),
+        chosen: Vec::new(),
+    };
+    save_former(directory, &former)
+}
+
+/// Says that a setting which is switched on while the device is in no network is
+/// for the one it joins next.
+#[cfg(feature = "daemon")]
+pub fn note_chosen(location: &StateLocation, setting: &str) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    match load_former(directory)? {
+        Some(mut former) if !former.chosen.iter().any(|one| one == setting) => {
+            former.chosen.push(setting.to_owned());
+            save_former(directory, &former)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Clears what the network this device was in before left in the directory once
+/// it has joined another one: its published ports and forwards, and what the
+/// settings let it do. A device that is back in the same network goes on with
+/// them. True when they were cleared.
+#[cfg(feature = "daemon")]
+pub fn settle_former_network(location: &StateLocation) -> Result<bool, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(false);
+    };
+    let Some(former) = load_former(directory)? else {
+        return Ok(false);
+    };
+    let Some(state) = load(location)? else {
+        return Ok(false);
+    };
+    let is_same = state.network.id == former.network && former.servers.contains(&state.server_key);
+    if !is_same {
+        let saved = load_preferences(location)?;
+        let is_chosen = |name: &str| former.chosen.iter().any(|one| one == name);
+        let kept = NodePreferences {
+            router: saved.router && is_chosen("router"),
+            gateway: saved.gateway && is_chosen("gateway"),
+            exit_node: saved.exit_node && is_chosen("exit-node"),
+            relay: saved.relay.filter(|on| !on || is_chosen("relay")),
+            ..saved
+        };
+        if kept != saved {
+            save_preferences(location, &kept)?;
+        }
+        for name in [
+            latchet_proto::naming::PUBLISHED_FILE,
+            latchet_proto::naming::PROXY_FILE,
+            latchet_proto::naming::CLAIMS_FILE,
+        ] {
+            remove_saved_file(directory, name)?;
+        }
+    }
+    // Last: it says whose the rest is.
+    remove_saved_file(directory, latchet_proto::naming::FORMER_FILE)?;
+    Ok(!is_same)
 }
 
 /// An embedded SDK process currently holding a persistent state directory.
@@ -1013,6 +1187,8 @@ mod tests {
             control: "control.example:7000".to_owned(),
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             control_primary: Some("198.51.100.7:7000".to_owned()),
+            control_reached: None,
+            control_address: None,
             server_key: key(2),
             network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
@@ -1566,6 +1742,125 @@ mod tests {
         assert!(!path.join(NODE_KEY_FILE).exists());
         assert!(path.join(NODE_CONFIG_FILE).exists());
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn only_the_same_network_gets_what_the_former_one_left() {
+        let path = directory("former-network");
+        let location = StateLocation::directory(&path);
+        let ports = path.join(latchet_proto::naming::PUBLISHED_FILE);
+        let former = path.join(latchet_proto::naming::FORMER_FILE);
+        let machine = NodePreferences {
+            tun: true,
+            relay: Some(false),
+            ..NodePreferences::default()
+        };
+        let given = NodePreferences {
+            router: true,
+            gateway: true,
+            exit_node: true,
+            ..machine
+        };
+        let next_key = NodeId::from_bytes([0xA1; 32]);
+        // Joins with a new node key, after the server removed the old one.
+        let join = |change: &dyn Fn(&mut NodeState)| {
+            let identity = load_or_create_identity(&location).unwrap();
+            let mut state = sample_state();
+            state.node_id = NodeId::from_bytes(identity.node_key());
+            change(&mut state);
+            save(&location, &state).unwrap();
+            state.node_id
+        };
+        let removed = |node| {
+            save_preferences(&location, &given).unwrap();
+            fs::write(&ports, "x").unwrap();
+            assert!(!settle_former_network(&location).unwrap());
+            let record = ServerKeyNextRecord {
+                key: next_key,
+                at: 1,
+            };
+            save_server_key_next(&location, &record).unwrap();
+            assert!(clear_identity_if_matches(&location, node).unwrap());
+            assert!(!settle_former_network(&location).unwrap(), "in none yet");
+        };
+        let preferences = || load_preferences(&location).unwrap();
+
+        removed(join(&|_| {}));
+        note_chosen(&location, "router").unwrap();
+        let node = join(&|state| state.server_key = next_key);
+        assert!(!settle_former_network(&location).unwrap(), "the same one");
+        assert!(preferences() == given && ports.exists() && !former.exists());
+
+        // What was chosen for that one is not chosen for the next.
+        removed(node);
+        let node = join(&|state| state.network.id = NetworkId::from_bytes([9; 16]));
+        assert!(settle_former_network(&location).unwrap());
+        assert!(preferences() == machine && !ports.exists() && !former.exists());
+
+        removed(node);
+        note_chosen(&location, "router").unwrap();
+        // Another server that says it is the same network.
+        let node = join(&|state| {
+            state.network.id = NetworkId::from_bytes([9; 16]);
+            state.server_key = NodeId::from_bytes([0xA2; 32]);
+        });
+        assert!(settle_former_network(&location).unwrap());
+        let router = NodePreferences {
+            router: true,
+            ..machine
+        };
+        assert!(preferences() == router && !ports.exists());
+
+        // A file that cannot be read gives nothing away.
+        removed(node);
+        fs::write(&former, "{").unwrap();
+        join(&|_| {});
+        assert!(settle_former_network(&location).unwrap());
+        assert_eq!(preferences(), machine);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_logout_keeps_the_machine_settings_while_other_networks_are_left() {
+        let path = directory("logout-one-of-several");
+        let location = StateLocation::directory(&path);
+        let machine_files = [NODE_CONFIG_FILE, LOCAL_NAMES_FILE];
+        for others in [true, false] {
+            fs::create_dir_all(&path).unwrap();
+            for name in NETWORK_FILES.into_iter().chain([LOCAL_NAMES_FILE]) {
+                fs::write(path.join(name), "x").unwrap();
+            }
+            let saved = NodePreferences {
+                router: true,
+                gateway: true,
+                tun: true,
+                exit_node: true,
+                relay: Some(false),
+                ..NodePreferences::default()
+            };
+            save_preferences(&location, &saved).unwrap();
+            if others {
+                fs::write(path.join(latchet_proto::naming::NETWORKS_FILE), "{}").unwrap();
+            }
+            clear_registration(&location).unwrap();
+            for name in NETWORK_FILES {
+                assert!(!path.join(name).exists(), "{name}");
+            }
+            for name in machine_files {
+                assert_eq!(path.join(name).exists(), others, "{name}");
+            }
+            if others {
+                let kept = load_preferences(&location).unwrap();
+                let expected = NodePreferences {
+                    router: false,
+                    gateway: false,
+                    ..saved
+                };
+                assert_eq!(kept, expected);
+            }
+            fs::remove_dir_all(&path).unwrap();
+        }
     }
 
     #[cfg(feature = "daemon")]

@@ -12,7 +12,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{DaemonProbe, OPERATOR_SID_FILE};
-use latchet_core::sys::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe, OperatorSid};
+use latchet_core::sys::{
+    create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,
+    OperatorSid,
+};
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
@@ -141,6 +144,7 @@ impl Listener {
         }
         Ok(Stream {
             inner: Inner::Server(current),
+            operator: self.operator.is_some(),
         })
     }
 
@@ -153,6 +157,26 @@ impl Listener {
 /// An accepted or connected client stream.
 pub struct Stream {
     inner: Inner,
+    /// Whether an account without administrator rights can be on it.
+    operator: bool,
+}
+
+impl Stream {
+    /// Whether the client may choose the networks of this machine. The account
+    /// the installer recorded controls the node an administrator set up, but a
+    /// network it adds could take over the names and routes of every account.
+    ///
+    /// Ask after a request was read.
+    pub fn may_add_networks(&self) -> bool {
+        match &self.inner {
+            Inner::Server(pipe) if self.operator => pipe_client_is_administrator(pipe)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the rights of a client could not be read");
+                    false
+                }),
+            _ => true,
+        }
+    }
 }
 
 enum Inner {
@@ -215,6 +239,7 @@ pub async fn connect(state_dir: &Path) -> io::Result<Stream> {
             Ok(pipe) => {
                 return Ok(Stream {
                     inner: Inner::Client(pipe),
+                    operator: false,
                 })
             }
             Err(error) if std::time::Instant::now() >= deadline => return Err(error),

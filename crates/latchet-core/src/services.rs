@@ -307,10 +307,10 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let named = OwnPort::claim(listen.port());
+        let named = OwnPort::claim(Proto::Tcp, listen);
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(local.port()));
+        let own = (named, OwnPort::claim(Proto::Tcp, local));
         self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let accepting = forward_loop(
@@ -350,10 +350,10 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let named = OwnPort::claim(listen.port());
+        let named = OwnPort::claim(Proto::Tcp, listen);
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(local.port()));
+        let own = (named, OwnPort::claim(Proto::Tcp, local));
         let session = self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
@@ -429,7 +429,7 @@ impl Services {
                 "The proxy token is not one this node generated.",
             ));
         }
-        let named = OwnPort::claim(port);
+        let named = OwnPort::claim(Proto::Tcp, (Ipv4Addr::LOCALHOST, port).into());
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| {
@@ -445,7 +445,10 @@ impl Services {
             .local_addr()
             .map_err(|error| local_io_error("read the loopback proxy address", error))?
             .port();
-        let own = (named, OwnPort::claim(port));
+        let own = (
+            named,
+            OwnPort::claim(Proto::Tcp, (Ipv4Addr::LOCALHOST, port).into()),
+        );
         let token = Arc::new(match token {
             Some(token) => token,
             None => random_token()?,
@@ -532,6 +535,17 @@ impl fmt::Display for LocalTarget {
     }
 }
 
+/// Behind the own TUN device is what the networks give this device, not the
+/// peers of the one a port is published in. Those must not learn either whether
+/// something answers there, so it is not even tried.
+#[cfg(feature = "daemon")]
+fn behind_own_tunnel() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::HostUnreachable,
+        "the target is reached through Latchet itself",
+    )
+}
+
 impl LocalTarget {
     /// Opens a TCP connection to the target.
     ///
@@ -539,7 +553,21 @@ impl LocalTarget {
     /// tried with Happy Eyeballs v2 (RFC 8305). The caller bounds the whole
     /// attempt.
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
+        let socket = self.connect_anywhere().await?;
+        // Again, for the routes can have changed meanwhile.
+        #[cfg(feature = "daemon")]
+        if crate::routes::enters_own_tunnel(socket.peer_addr()?) {
+            return Err(behind_own_tunnel());
+        }
+        Ok(socket)
+    }
+
+    async fn connect_anywhere(&self) -> std::io::Result<tokio::net::TcpStream> {
         let (host, port) = match self {
+            #[cfg(feature = "daemon")]
+            Self::Addr(addr) if crate::routes::enters_own_tunnel(*addr) => {
+                return Err(behind_own_tunnel())
+            }
             Self::Addr(addr) => return crate::egress::connect_tcp(addr).await,
             Self::Name(host, port) => (host.as_str(), *port),
         };
@@ -556,6 +584,15 @@ impl LocalTarget {
                 "the name has no address",
             ));
         }
+        #[cfg(feature = "daemon")]
+        let addresses = {
+            let mut addresses = addresses;
+            addresses.retain(|address| !crate::routes::enters_own_tunnel(*address));
+            if addresses.is_empty() {
+                return Err(behind_own_tunnel());
+            }
+            addresses
+        };
         crate::egress::connect_tcp_addrs(addresses).await
     }
 }
@@ -681,7 +718,7 @@ impl ExposeAllHandle {
     /// Whether peers may reach this port through the handle: not the ports this
     /// node's own forwards and proxies listen on.
     pub fn covers(&self, port: u16) -> bool {
-        !crate::own_ports::is_own(port)
+        !crate::own_ports::is_own(Proto::Tcp, port)
     }
 }
 
@@ -1657,17 +1694,26 @@ async fn open_remote(
     access: &ProxyAccess,
     target: &ProxyTarget,
 ) -> Result<Box<dyn TunnelStream>, ErrorObject> {
-    match access {
-        ProxyAccess::Local(local) if !local.is_private(&target.host) => {
-            connect_direct(&target.host, target.port, |address| {
-                local.is_own_listener(address)
-            })
-            .await
-        }
-        _ => Ok(Box::new(
-            connect_target(services, &target.host, target.port).await?,
-        )),
-    }
+    let through;
+    let services = match access {
+        ProxyAccess::Token(_) => services,
+        ProxyAccess::Local(local) => match local.destination(&target.host) {
+            crate::local_proxy::Destination::Public => {
+                return connect_direct(&target.host, target.port, |address| {
+                    local.is_own_listener(address)
+                })
+                .await;
+            }
+            crate::local_proxy::Destination::Private => services,
+            crate::local_proxy::Destination::Through(node) => {
+                through = node.services()?;
+                &through
+            }
+        },
+    };
+    Ok(Box::new(
+        connect_target(services, &target.host, target.port).await?,
+    ))
 }
 
 /// Opens the far end for a token-protected proxy target.

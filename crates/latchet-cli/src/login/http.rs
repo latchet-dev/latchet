@@ -171,21 +171,9 @@ impl Server {
             let stream = latchet_core::egress::connect_tcp((self.host.as_str(), self.port))
                 .await
                 .ok()?;
-            let provider = latchet_core::tls::crypto_provider();
-            let seen_cert = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
-            let verifier = Arc::new(ProbeControlCert {
-                seen: seen_cert.clone(),
-                provider: provider.clone(),
-            });
-            let mut config = ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .ok()?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
-            config.enable_early_data = false;
-            let connector = TlsConnector::from(Arc::new(config));
+            let (connector, seen_cert) =
+                crate::tls_probe::control_probe_connector(latchet_core::tls::crypto_provider())
+                    .ok()?;
             let server_name = ServerName::try_from(String::from("node")).ok()?;
             let alpn_matched = match connector.connect(server_name, stream).await {
                 Ok(tls) => {
@@ -247,61 +235,6 @@ fn tls_connector() -> Result<TlsConnector, HttpError> {
             .with_root_certificates(roots)
             .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
-}
-
-#[derive(Debug)]
-struct ProbeControlCert {
-    seen: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for ProbeControlCert {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if intermediates.is_empty() {
-            if let Ok(mut seen) = self.seen.lock() {
-                *seen = Some(end_entity.as_ref().to_vec());
-            }
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::PeerIncompatible(
-            rustls::PeerIncompatible::Tls12NotOffered,
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
 }
 
 async fn send_and_read<S>(stream: &mut S, request: &[u8]) -> Result<Vec<u8>, HttpError>
@@ -476,5 +409,87 @@ mod tests {
         assert!(
             parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").is_err()
         );
+    }
+
+    async fn spawn_tls_probe_listener(
+        cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key_der: rustls::pki_types::PrivateKeyDer<'static>,
+        alpn: Vec<u8>,
+    ) -> (Server, tokio::task::JoinHandle<()>) {
+        let mut server_cfg =
+            rustls::ServerConfig::builder_with_provider(latchet_core::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("tls13")
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key_der)
+                .expect("server config");
+        server_cfg.alpn_protocols = vec![alpn];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+        let server = Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("server");
+        (server, task)
+    }
+
+    #[tokio::test]
+    async fn looks_like_control_plane_matches_single_ed25519_cert_with_control_alpn() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.to_pkcs8().to_vec()),
+        );
+        let (server, task) = spawn_tls_probe_listener(
+            vec![identity.certificate().clone()],
+            key_der,
+            latchet_proto::naming::CONTROL_ALPN.to_vec(),
+        )
+        .await;
+
+        assert!(server.looks_like_control_plane().await);
+        task.await.expect("listener finished");
+    }
+
+    #[tokio::test]
+    async fn looks_like_control_plane_rejects_non_control_alpn() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.to_pkcs8().to_vec()),
+        );
+        let (server, task) = spawn_tls_probe_listener(
+            vec![identity.certificate().clone()],
+            key_der,
+            b"http/1.1".to_vec(),
+        )
+        .await;
+
+        assert!(!server.looks_like_control_plane().await);
+        task.await.expect("listener finished");
+    }
+
+    #[tokio::test]
+    async fn looks_like_control_plane_rejects_intermediate_certificates() {
+        let leaf = latchet_core::tls::Identity::generate().expect("leaf identity");
+        let intermediate = latchet_core::tls::Identity::generate().expect("intermediate identity");
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.to_pkcs8().to_vec()),
+        );
+        let (server, task) = spawn_tls_probe_listener(
+            vec![
+                leaf.certificate().clone(),
+                intermediate.certificate().clone(),
+            ],
+            key_der,
+            latchet_proto::naming::CONTROL_ALPN.to_vec(),
+        )
+        .await;
+
+        assert!(!server.looks_like_control_plane().await);
+        task.await.expect("listener finished");
     }
 }

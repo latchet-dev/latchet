@@ -6,7 +6,7 @@
 //! A destination of the private network goes through it; any other destination
 //! is connected directly, as the client would have done without a proxy. The
 //! embedding program decides which is which through
-//! [LocalProxyHost::is_private]; everything else (the listener, the handshakes,
+//! [LocalProxyHost::destination]; everything else (the listener, the handshakes,
 //! the dial and the byte splice) is the code of the token protected proxy.
 //!
 //! The same port also answers plain requests for a few loopback documents (an
@@ -23,14 +23,18 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::NodeId;
+use latchet_proto::policy::Proto;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::node::{Node, Target};
 use crate::own_ports::OwnPort;
 use crate::services::{
-    http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, Services,
-    PROXY_HEADER_LIMIT, SOCKS5_VERSION,
+    http_reject, proxy_loop, split_authority, ProxyAccess, ProxyReject, ProxyTarget, ServiceHost,
+    Services, PROXY_HEADER_LIMIT, SOCKS5_VERSION,
 };
+use crate::session::SessionLayer;
 
 /// Most tunnels one local proxy carries at the same time.
 ///
@@ -51,13 +55,24 @@ pub struct Endpoint {
     pub body: Vec<u8>,
 }
 
+/// Where a [LocalProxy] sends a connection.
+#[derive(Debug, Clone)]
+pub enum Destination {
+    /// Not part of a private network: connected directly.
+    Public,
+    /// The network of the node the proxy was started on. A proxy started with
+    /// [serve] has no such node and refuses the connection.
+    Private,
+    /// The network of this node.
+    Through(Node),
+}
+
 /// What the embedding program decides for a [LocalProxy].
 pub trait LocalProxyHost: Send + Sync + 'static {
-    /// True when the destination belongs to the private network and goes
-    /// through it; every other destination is connected directly.
+    /// The private network the destination belongs to, if it belongs to one.
     ///
     /// `host` is exactly what the client wrote: a name, or an IP literal.
-    fn is_private(&self, host: &str) -> bool;
+    fn destination(&self, host: &str) -> Destination;
 
     /// The document served at a loopback path, or none for a 404.
     ///
@@ -114,6 +129,44 @@ impl std::fmt::Debug for LocalProxy {
     }
 }
 
+/// Starts a local proxy that belongs to no node: every private destination
+/// names the node that serves it. See [Services::local_proxy].
+pub async fn serve(
+    addr: SocketAddr,
+    host: Arc<dyn LocalProxyHost>,
+) -> Result<LocalProxy, ErrorObject> {
+    Arc::new(Services::new(Arc::new(NoNode)))
+        .local_proxy(addr, host)
+        .await
+}
+
+/// Stands in for the node of a proxy started with [serve].
+#[derive(Debug)]
+struct NoNode;
+
+fn away() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The network of this destination is not connected.",
+    )
+}
+
+impl ServiceHost for NoNode {
+    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        Err(away())
+    }
+
+    fn resolve(&self, _: &Target) -> Result<NodeId, ErrorObject> {
+        Err(away())
+    }
+
+    fn publish(&self, _: Proto, _: u16) {}
+
+    fn withdraw(&self, _: Proto, _: u16) {}
+
+    fn report_service_health(&self, _: Proto, _: u16, _: bool) {}
+}
+
 /// The access rule of one listener, shared by every connection it accepts.
 pub(crate) struct LocalAccess {
     host: Arc<dyn LocalProxyHost>,
@@ -121,8 +174,8 @@ pub(crate) struct LocalAccess {
 }
 
 impl LocalAccess {
-    pub(crate) fn is_private(&self, host: &str) -> bool {
-        self.host.is_private(host)
+    pub(crate) fn destination(&self, host: &str) -> Destination {
+        self.host.destination(host)
     }
 
     /// True for an address that leads back to this proxy's own listener, which
@@ -173,7 +226,7 @@ impl Services {
             )
             .with_hint("Use 127.0.0.1:7378 or another loopback address."));
         }
-        let own = OwnPort::claim(addr.port());
+        let own = OwnPort::claim(Proto::Tcp, addr);
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,

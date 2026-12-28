@@ -107,10 +107,19 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```swift
+let key = try await node.mintChildKey(tags: ["agent"], ttl: 300)
+if let keyId = key.keyId {
+    try await node.revokeChildKey(keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 let token = try await node.mintJoinToken(tags: ["agent"], ttl: 300)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.description` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 

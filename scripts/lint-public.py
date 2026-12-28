@@ -119,11 +119,12 @@ PLAN_LITERAL = {"X25519", "L2", "L3", "L4", "L7", "L8", "Q1", "Q3", "S1", "S2", 
 CHINESE_DOCS = {"README.zh.md"}
 LOCALE_PREFIXES = ("docs/zh/",)
 SITE_LOCALE_PREFIXES = ("zh/",)
+SITE_BILINGUAL_PAGES = {"404.html"}
 LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')
 SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")
 LATCHET_SUBCOMMANDS = {
     "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set", "policy",
-    "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "update", "admin", "events", "doctor", "audit", "cross-org",
+    "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "update", "admin", "events", "doctor", "completion", "request", "audit", "cross-org",
     "version", "help", "--version", "-V", "--help", "-h",
 }
 LATCHET_SERVER_SUBCOMMANDS = {
@@ -248,7 +249,7 @@ def allowed(rule, match, file, line, allowlist=PROSE_ALLOWLIST):
         return token in PLAN_LITERAL or (file.endswith("crates/latchet-audit/tests/vectors.rs") and
                                         token in {"L" + "123456", "N" + "123", "N" + "456"})
     if rule == "CJK text":
-        if file in CHINESE_DOCS or file.startswith(LOCALE_PREFIXES) or file.startswith(SITE_LOCALE_PREFIXES):
+        if file in CHINESE_DOCS or file in SITE_BILINGUAL_PAGES or file.startswith(LOCALE_PREFIXES) or file.startswith(SITE_LOCALE_PREFIXES):
             return True
         # The Terms table names each term in every language.
         if file == TERMS_FILE and line.startswith("|"):

@@ -25,8 +25,8 @@ use tokio::sync::watch;
 use crate::daemon::view::TunView;
 use crate::tun_guard::{BlockMove, TunGuard};
 use crate::tun_names::LocalNames;
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::networks::Networks;
 use latchet_tun::{Blocked, LocalBlock, Responder};
 
 /// A running TUN bridge of either termination mode.
@@ -276,20 +276,20 @@ pub fn system_stack_available() -> bool {
 /// Every address TUN mode hands out comes from the local block, so the bridge
 /// needs nothing from the node but its names.
 pub async fn start(
-    node: Node,
+    networks: Arc<Networks>,
     settings: &TunSettings,
     given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
     first_block_that_starts(given_up, |given_up| {
-        let node = node.clone();
+        let networks = Arc::clone(&networks);
         let settings = settings.clone();
         async move {
             if settings.system_stack && system_stack_available() {
-                system::start_system(node, settings, &given_up)
+                system::start_system(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::System(Box::new(bridge)))
             } else {
-                userspace::start(node, settings, &given_up)
+                userspace::start(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::Userspace(Box::new(bridge)))
             }
@@ -336,8 +336,6 @@ pub struct TunSettings {
     pub dns: DnsSettings,
     /// The rewrite mode instead of the userspace stack, where available.
     pub system_stack: bool,
-    /// Control plane host name or address.
-    pub control_host: Option<String>,
     /// Whether this machine's traffic goes through an exit node; it can change
     /// while the bridge runs.
     pub exit: Arc<exit::ExitSwitch>,
@@ -496,6 +494,10 @@ async fn serve_dns_on(
         }
     }
     for listen in addresses {
+        let own = latchet_core::own_ports::OwnPort::claim(
+            latchet_proto::policy::Proto::Udp,
+            listen.into(),
+        );
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
@@ -508,12 +510,16 @@ async fn serve_dns_on(
                         forward::own_addresses(listen, reserved),
                     )
                 });
-                listeners.push(tokio::spawn(serve_dns(
+                let serving = serve_dns(
                     socket,
                     Arc::clone(responder),
                     !listen.ip().is_loopback(),
                     forwarder,
-                )));
+                );
+                listeners.push(tokio::spawn(async move {
+                    let _own = own;
+                    serving.await;
+                }));
             }
             Err(error) => {
                 for listener in listeners {

@@ -10,7 +10,7 @@
 //! next to the server key. Admissions and policy activations publish their
 //! state and network maps after the atomic state-file replacement succeeds.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -282,9 +282,10 @@ pub struct NodeRecord {
     /// Delegation scope granted by the join key that admitted the node.
     ///
     /// Only a node whose key was created with a scope can mint child keys, and
-    /// only inside this scope. The scope is copied at registration, so revoking
-    /// the key later does not silently take the capability away; removing the
-    /// node does, together with its children.
+    /// only inside this scope. The scope is copied at registration, but
+    /// revoking the admitting key later stops the node from minting further
+    /// keys and revokes its unused child keys; removing the node also removes
+    /// its live children.
     pub delegation: Option<DelegableScope>,
     /// Node that minted the key this node joined with, for a child node.
     pub parent: Option<NodeId>,
@@ -2962,7 +2963,8 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
         }
         // A child key is only usable while the parent that minted it is in
-        // the network, and only while that node is below its child limit.
+        // the network, its admitting key has not been revoked, and it is below
+        // its child limit.
         if let Some(parent_id) = join_key.parent {
             let parent = state
                 .nodes
@@ -2979,6 +2981,16 @@ impl Server {
                 .is_some_and(|expires_at| now >= expires_at)
             {
                 return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let parent_key_still_valid = parent
+                .join_key_id
+                .and_then(|id| state.join_keys.iter().find(|record| record.id == id))
+                .is_some_and(|record| !record.revoked);
+            if !parent_key_still_valid {
+                return Err(ErrorObject::new(
+                    ErrorCode::JoinSecretRevoked,
+                    "The join key that admitted the parent node was revoked, so its child keys can no longer be used.",
+                ));
             }
             let scope = parent.delegation.clone().ok_or_else(|| {
                 ErrorObject::new(
@@ -3961,6 +3973,26 @@ impl Server {
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
             let record = record.clone();
+            // Revoking a parent's admitting key also revokes its delegation
+            // right, so cascade revocation to any child keys minted by nodes
+            // admitted under this key. Already admitted nodes keep access.
+            let affected_parents: Vec<NodeId> = state
+                .nodes
+                .iter()
+                .filter(|node| node.join_key_id == Some(id))
+                .map(|node| node.id)
+                .collect();
+            if !affected_parents.is_empty() {
+                for child_key in &mut state.join_keys {
+                    if !child_key.revoked
+                        && child_key
+                            .parent
+                            .is_some_and(|parent_id| affected_parents.contains(&parent_id))
+                    {
+                        child_key.revoked = true;
+                    }
+                }
+            }
             // A locked network also revokes the grant, so the chain cannot be
             // used again even while the replayable signed policy does not list
             // it yet. The next signed policy carries the entry.
@@ -4305,10 +4337,39 @@ impl Server {
     ) -> Result<(), ErrorObject> {
         let source = NodeId::from_bytes(key);
         let now = unix_now();
+        let mut unknown_peers: HashSet<NodeId> = params
+            .events
+            .iter()
+            .filter(|event| {
+                event.dir == EventDirection::Inbound
+                    && event.peer != source
+                    && event.ts.saturating_add(EVENT_RETENTION_SECS) >= now
+                    && event.ts <= now.saturating_add(60)
+            })
+            .map(|event| event.peer)
+            .collect();
         self.update(false, false, |state| {
-            if !state.nodes.iter().any(|node| node.id == source) {
+            let mut source_known = false;
+            for node in &state.nodes {
+                if node.id == source {
+                    source_known = true;
+                } else if !unknown_peers.is_empty() {
+                    unknown_peers.remove(&node.id);
+                }
+                if source_known && unknown_peers.is_empty() {
+                    break;
+                }
+            }
+            if !source_known {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             }
+            if params.events.is_empty() {
+                return Ok(());
+            }
+            let mut event_index = self
+                .event_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in &params.events {
                 if event.ts.saturating_add(EVENT_RETENTION_SECS) < now
                     || event.ts > now.saturating_add(60)
@@ -4318,15 +4379,11 @@ impl Server {
                     continue;
                 }
                 if event.dir == EventDirection::Inbound
-                    && (event.peer == source
-                        || !state.nodes.iter().any(|node| node.id == event.peer))
+                    && (event.peer == source || unknown_peers.contains(&event.peer))
                 {
                     continue;
                 }
-                self.event_index
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .note(&mut state.events, source, event, now);
+                event_index.note(&mut state.events, source, event, now);
             }
             Ok(())
         })
@@ -6453,7 +6510,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: RevokeChildKeyParams,
     ) -> Result<(), ErrorObject> {
-        Server::revoke_child_key(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::revoke_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::revoke_child_key(self, key, params)
+        }
     }
 
     async fn request_access(
@@ -7988,6 +8051,158 @@ mod tests {
     }
 
     #[test]
+    fn report_events_validates_membership_and_batch_filtering() {
+        let (directory, report) = initialized("events-membership");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let make_inbound = |peer: [u8; 32], port: u16, ts: u64| ConnectionEvent {
+            peer: NodeId::from_bytes(peer),
+            dir: EventDirection::Inbound,
+            proto: latchet_proto::policy::Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+            ts,
+        };
+
+        // Unknown reporter is rejected with Unauthorized.
+        let err = server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect_err("unknown reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+
+        // Register nodes a and b.
+        server
+            .register(
+                key(30),
+                registration(Some("a"), Some(secret.as_str()), "host-a"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join a");
+        server
+            .register(
+                key(31),
+                registration(Some("b"), Some(secret.as_str()), "host-b"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join b");
+
+        // Empty batch from an authorized node succeeds.
+        server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect("empty batch");
+        assert!(server.event_summaries().is_empty());
+
+        // Valid inbound event is recorded; self, unknown peer, stale, and
+        // far-future events are silently dropped.
+        let now = unix_now();
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(30), 8080, now),
+                        make_inbound(key(31), 8081, now),
+                        make_inbound(key(99), 8082, now),
+                        make_inbound(key(30), 8083, now.saturating_sub(EVENT_RETENTION_SECS + 60)),
+                        make_inbound(key(30), 8084, now.saturating_add(120)),
+                    ],
+                },
+            )
+            .expect("mixed batch");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].source, NodeId::from_bytes(key(30)));
+        assert_eq!(summaries[0].destination, NodeId::from_bytes(key(31)));
+        assert_eq!(summaries[0].port, 8080);
+
+        // Newly registered node is immediately recognized as reporter and peer.
+        let (_, ephemeral_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: Vec::new(),
+                ephemeral: true,
+                reusable: true,
+                max_uses: None,
+                ttl_secs: Some(3600),
+                delegable: None,
+            })
+            .expect("ephemeral join key");
+        server
+            .register(
+                key(32),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join c");
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(32), 8085, now)],
+                },
+            )
+            .expect("inbound from c");
+        assert_eq!(server.event_summaries().len(), 2);
+
+        // Replacing node c with a new key immediately rejects the replaced key
+        // and accepts the new key.
+        server
+            .register(
+                key(33),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("replace c");
+        let err = server
+            .report_events(
+                key(32),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8086, now)],
+                },
+            )
+            .expect_err("replaced reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(32), 8087, now),
+                        make_inbound(key(33), 8088, now),
+                    ],
+                },
+            )
+            .expect("post-replace inbound");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.port != 8087));
+        assert!(summaries.iter().any(|s| s.port == 8088));
+
+        // Removing node a immediately rejects a as both reporter and inbound peer.
+        let name_a = NodeName::parse("a").expect("name a");
+        server.remove_node(&name_a).expect("remove a");
+        let err = server
+            .report_events(
+                key(30),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8089, now)],
+                },
+            )
+            .expect_err("removed reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(30), 8090, now)],
+                },
+            )
+            .expect("inbound from removed a");
+        assert_eq!(server.event_summaries().len(), 3);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_map_above_one_frame_is_delivered_in_parts() {
         let (directory, _report) = initialized("map-parts");
         let server = Server::open(&directory).expect("open");
@@ -8577,6 +8792,66 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
+    #[tokio::test]
+    async fn handler_revoke_child_key_offloads_blocking_commit() {
+        use crate::control::Handler;
+        use std::sync::mpsc;
+
+        let (directory, _report) = initialized("revoke-child-key-offload");
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.expect("key_id");
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_server = Arc::clone(&server);
+        let holder = std::thread::spawn(move || {
+            let _commit = holder_server.lock_commit_gate();
+            acquired_tx.send(()).expect("signal commit_gate held");
+            release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        acquired_rx.recv().expect("commit_gate acquired");
+
+        // On the single-threaded runtime, this task can only run while
+        // Handler::revoke_child_key is suspended on spawn_blocking.
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = release_tx.send(());
+        });
+
+        let result = Handler::revoke_child_key(
+            server.as_ref(),
+            key(1),
+            RevokeChildKeyParams {
+                key_id: key_id.clone(),
+            },
+        )
+        .await;
+        releaser.await.expect("releaser task");
+        let released_by_sibling = holder.join().expect("holder thread");
+
+        assert!(
+            released_by_sibling,
+            "Handler::revoke_child_key blocked the Tokio worker thread while waiting on commit_gate"
+        );
+        assert!(result.is_ok(), "revoke_child_key failed: {result:?}");
+        let parsed_id = RevokeChildKeyParams { key_id }.parse_id().expect("id");
+        assert!(
+            server
+                .lock()
+                .join_keys
+                .iter()
+                .any(|record| record.id == parsed_id && record.revoked),
+            "child key must be marked revoked"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn revoked_child_keys_count_toward_the_expired_child_key_bound() {
         let (directory, _report) = initialized("child-revoked-bound");
@@ -8713,6 +8988,107 @@ mod tests {
             .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
             .expect_err("above the child limit");
         assert_eq!(error.code, ErrorCode::DelegationLimit);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn revoking_parent_join_key_cascades_to_child_keys_and_blocks_join() {
+        let (directory, _report) = initialized("revoke-parent-key-cascade");
+        let server = Server::open(&directory).expect("open");
+        let (parent_key_record, parent_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("orchestrator")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: Some(agent_scope(900, 4)),
+            })
+            .expect("delegable key");
+        let parent_id = NodeId::from_bytes(key(1));
+        register_node(&server, 1, "orchestrator", parent_secret.as_str());
+
+        // Mint two child keys and admit one child before revoking the parent's key.
+        let used_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint used key");
+        let used_secret = secret_from_token(&used_minted.token);
+        register_node(&server, 2, "existing-child", used_secret.as_str());
+
+        let pre_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 2))
+            .expect("mint unused key");
+        let pre_minted_secret = secret_from_token(&pre_minted.token);
+        let pre_minted_id =
+            JoinKeyRecord::parse_id(pre_minted.key_id.as_deref().expect("child key id"))
+                .expect("parse child key id");
+
+        // Revoking the parent's admitting key cascades to its child keys,
+        // without disconnecting already admitted parent or child nodes.
+        server
+            .revoke_join_key(parent_key_record.id)
+            .expect("revoke parent key");
+
+        let nodes = server.snapshot().nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "orchestrator"),
+            "already admitted parent must remain in the network"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "existing-child"),
+            "already admitted child must remain in the network"
+        );
+
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
+            .iter()
+            .filter(|record| record.parent == Some(parent_id))
+            .collect();
+        assert!(!child_keys.is_empty());
+        assert!(
+            child_keys.iter().all(|record| record.revoked),
+            "all child keys of the affected parent must be reported as revoked"
+        );
+
+        // Attempting to join with the pre-minted child key must fail as revoked.
+        let error = server
+            .register(
+                key(3),
+                registration(Some("late-child"), Some(pre_minted_secret.as_str()), "host"),
+                "127.0.0.1:1001".parse().expect("address"),
+            )
+            .expect_err("pre-minted child key must be rejected");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
+        // Defense-in-depth: even if the child key record is unrevoked (e.g. from
+        // persisted state written before cascading existed), Server::join still
+        // rejects it because parent.join_key_id is revoked.
+        {
+            let mut guard = server.lock();
+            let child_record = guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == pre_minted_id)
+                .expect("child key record");
+            child_record.revoked = false;
+        }
+        let error = server
+            .register(
+                key(4),
+                registration(
+                    Some("bypass-child"),
+                    Some(pre_minted_secret.as_str()),
+                    "host",
+                ),
+                "127.0.0.1:1002".parse().expect("address"),
+            )
+            .expect_err("Server::join must check parent.join_key_id revocation");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
         let _ = fs::remove_dir_all(&directory);
     }
 

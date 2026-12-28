@@ -154,6 +154,8 @@ type DialFuture =
 pub(crate) trait IngressHost: fmt::Debug + Send + Sync {
     /// Opens a `TCP_CONNECT` stream to `port` on `target`.
     fn dial(&self, target: NodeId, port: u16) -> DialFuture;
+    /// Takes the place of one more local socket, held until it is dropped.
+    fn place(&self) -> Option<Box<dyn Send>>;
     /// Records one served or refused public connection.
     fn record(&self, connection: &IngressConnection);
 }
@@ -188,6 +190,11 @@ impl IngressHost for NodeHost {
             }
             Ok(Box::new(stream) as Box<dyn BridgeIo>)
         })
+    }
+
+    fn place(&self) -> Option<Box<dyn Send>> {
+        let place = self.node.upgrade()?.session().ok()?.local_socket()?;
+        Some(Box::new(place))
     }
 
     fn record(&self, connection: &IngressConnection) {
@@ -543,7 +550,7 @@ async fn serve_ingress(
         return;
     };
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-    let _own = OwnPort::claim(port);
+    let _own = OwnPort::claim(Proto::Tcp, bind);
     let listener = match TcpListener::bind(bind).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -586,9 +593,10 @@ async fn serve_ingress(
                     drop(public);
                     continue;
                 }
-                let permit = match permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
+                let permit = permits.clone().try_acquire_owned().ok();
+                let permit = match permit.zip(inner.host.place()) {
+                    Some(permit) => permit,
+                    None => {
                         debug!(ingress = %entry.name, source = %source, limit = inner.connections, "public ingress connection limit reached");
                         record(&inner, &entry, source, IngressResult::Denied);
                         drop(public);
@@ -617,7 +625,7 @@ async fn bridge(
     entry: IngressEndpoint,
     source: SocketAddr,
     mut public: TcpStream,
-    permit: OwnedSemaphorePermit,
+    permit: (OwnedSemaphorePermit, Box<dyn Send>),
 ) {
     // Holding the permit here, not in the accept loop, is what makes the
     // concurrency limit cover the whole life of a bridged connection.
@@ -770,6 +778,10 @@ mod tests {
                     .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
                 Ok(Box::new(stream) as Box<dyn BridgeIo>)
             })
+        }
+
+        fn place(&self) -> Option<Box<dyn Send>> {
+            Some(Box::new(()))
         }
 
         fn record(&self, connection: &IngressConnection) {

@@ -3,7 +3,7 @@
 
 //! Network map assembly, version tracking, and delivery.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -540,27 +540,48 @@ fn visible_names<'a>(
     if defs.is_empty() {
         return Vec::new();
     }
-    let visible: HashMap<NodeId, &[Tag]> = outbound_peers
+    let mut need_nodes = false;
+    let mut by_tag: HashMap<&Tag, Vec<NodeId>> = HashMap::new();
+    for def in defs {
+        for source in &def.targets {
+            match source {
+                NameSource::Node { .. } => need_nodes = true,
+                NameSource::Tag { tag } => {
+                    by_tag.entry(tag).or_default();
+                }
+            }
+        }
+    }
+    let mut visible: HashSet<NodeId> = HashSet::new();
+    for (key, tags) in outbound_peers
         .into_iter()
         .chain(std::iter::once((receiver, receiver_tags)))
-        .collect();
+    {
+        if need_nodes {
+            visible.insert(key);
+        }
+        if !by_tag.is_empty() {
+            for tag in tags {
+                if let Some(nodes) = by_tag.get_mut(tag) {
+                    nodes.push(key);
+                }
+            }
+        }
+    }
     let mut entries = Vec::new();
     for def in defs {
         let mut targets: BTreeSet<NodeId> = BTreeSet::new();
         for source in &def.targets {
             match source {
                 NameSource::Node { key } => {
-                    if visible.contains_key(key) {
+                    if visible.contains(key) {
                         targets.insert(*key);
                     }
                 }
                 NameSource::Tag { tag } => {
-                    targets.extend(
-                        visible
-                            .iter()
-                            .filter(|(_, tags)| tags.contains(tag))
-                            .map(|(key, _)| *key),
-                    );
+                    if let Some(nodes) = by_tag.get(tag) {
+                        targets.extend(nodes.iter().copied());
+                    }
                 }
             }
         }

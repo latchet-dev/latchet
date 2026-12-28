@@ -617,15 +617,27 @@ func ffiSetPowerMode(node uint64, mode int32) *Error {
 	return nil
 }
 
-// ffiMint asks the node for a narrower join key.
-func ffiMint(node uint64, tags string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
+// ffiMintChildKey asks the node for a narrower join key and returns its JSON object.
+func ffiMintChildKey(node uint64, tags string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
 	text, free := cText(tags)
 	defer free()
-	var token *C.char
+	var payload *C.char
 	var object *C.char
-	status := C.latchet_mint_join_token(C.latchet_node(node), text, C.uint32_t(ttlSeconds), C.uint32_t(maxUses), C.int32_t(timeoutMS), &token, &object)
+	status := C.latchet_mint_child_key(C.latchet_node(node), text, C.uint32_t(ttlSeconds), C.uint32_t(maxUses), C.int32_t(timeoutMS), &payload, &object)
 	if status != C.LATCHET_OK {
 		return "", takeError(status, object)
 	}
-	return takeText(token), nil
+	return takeText(payload), nil
+}
+
+// ffiRevokeChildKey revokes an unused child join key minted by this node.
+func ffiRevokeChildKey(node uint64, keyID string, timeoutMS int32) *Error {
+	text, free := cText(keyID)
+	defer free()
+	var object *C.char
+	status := C.latchet_revoke_child_key(C.latchet_node(node), text, C.int32_t(timeoutMS), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }

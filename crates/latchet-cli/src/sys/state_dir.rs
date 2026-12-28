@@ -366,15 +366,11 @@ pub struct InstalledDaemon {
     pub service_installed: bool,
 }
 
-/// Whether `dir` holds a node registration (`state.json`).
+/// Whether `dir` holds a node registration, in one network or several.
 ///
 /// Returns `None` when the caller lacks permission to inspect `dir`.
 pub fn registration_state(dir: &Path) -> Option<bool> {
-    match std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)) {
-        Ok(_) => Some(true),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
-        Err(_) => Some(false),
-    }
+    latchet_tun::joined::is_joined(dir)
 }
 
 /// True when a system-wide Latchet service (unit, installer drop-in, launchd
@@ -566,35 +562,32 @@ fn detect_installed_daemon_with(
         .cloned()
 }
 
-/// Filename checked by [`has_daemon_socket`] inside a state directory.
-pub fn daemon_marker_file() -> &'static str {
+/// True when `dir` appears to hold an installed system daemon endpoint. A named
+/// pipe leaves no file, so Windows goes by the registration.
+pub fn has_daemon_socket(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        latchet_proto::naming::DAEMON_SOCKET_FILE
+        let socket = dir.join(latchet_proto::naming::DAEMON_SOCKET_FILE);
+        match std::fs::symlink_metadata(socket) {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
     #[cfg(windows)]
     {
-        latchet_proto::naming::STATE_FILE
-    }
-}
-
-/// True when `dir` appears to hold an installed system daemon endpoint.
-pub fn has_daemon_socket(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir.join(daemon_marker_file())) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        registration_state(dir) != Some(false)
     }
 }
 
 /// True when `dir` holds a node registration, which is what makes the machine a
 /// node. A node key alone is what a start that never joined leaves behind.
 pub fn has_registration(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    registration_state(dir) == Some(true)
 }
 
 /// True when `dir` holds a saved node registration or identity key.
 pub fn has_saved_state(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    has_registration(dir)
         || std::fs::symlink_metadata(dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
 }
 

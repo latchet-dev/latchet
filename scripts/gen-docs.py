@@ -133,6 +133,9 @@ EXTRA_PAGES = [
     ("docs/stability.md", "stability.md", "What is stable",
      "Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.",
      "Background"),
+    ("docs/changelog.md", "changelog.md", "Changelog",
+     "What changed for users in each release, and what to do before you upgrade.",
+     "Background"),
     ("docs/operator/install.md", "operator/install.md", "Install a Latchet node",
      "Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.",
      "Operate"),
@@ -180,6 +183,9 @@ EXTRA_PAGES = [
      "Reference"),
     ("docs/troubleshooting.md", "troubleshooting.md", "Troubleshooting",
      "What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.",
+     "Reference"),
+    ("docs/reference/firewall-ports.md", "reference/firewall-ports.md", "Firewall ports and NAT traversal",
+     "Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.",
      "Reference"),
 ]
 

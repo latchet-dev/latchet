@@ -14,6 +14,7 @@ functions for scripts and frameworks that do not run an event loop, and
 from __future__ import annotations
 
 from ._latchet import (
+    ChildKey,
     Conn,
     ConnReader,
     ConnWriter,
@@ -88,6 +89,7 @@ LatchetError.__str__ = _error_text
 Error = LatchetError
 
 __all__ = [
+    "ChildKey",
     "Conn",
     "ConnReader",
     "ConnWriter",
