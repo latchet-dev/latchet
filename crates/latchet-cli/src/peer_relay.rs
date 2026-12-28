@@ -287,11 +287,12 @@ impl PeerRelayHost for DaemonPeerRelayHost {
             return;
         }
         for &target in addrs.iter().take(MAX_PEER_RELAY_UDP_ADDRS) {
-            if !is_safe_punch_target(target, own_addrs) {
-                continue;
-            }
+            // Before the check, which asks the system for the route.
             if !inner.punch_bucket.try_take(now_ms, 1.0) {
                 break;
+            }
+            if !is_safe_punch_target(target, own_addrs) {
+                continue;
             }
             if let Some(bytes) = inner
                 .engine
@@ -379,8 +380,9 @@ impl PeerRelayHost for DaemonPeerRelayHost {
 /// Host-side destination address filter for `peer_relay_punch` (§10.2).
 ///
 /// Rejects unspecified, loopback, link-local, multicast, broadcast, port 0,
-/// and any of the host's own addresses so a compromised control server cannot
-/// bounce UDP packets off this host toward loopback/link-local services or itself.
+/// any of the host's own addresses and what is behind its own TUN device, so a
+/// compromised control server cannot bounce UDP packets off this host toward
+/// loopback/link-local services, itself or another network it is in.
 pub fn is_safe_punch_target(target: EndpointAddr, own_addrs: &[EndpointAddr]) -> bool {
     if !target.is_valid_unicast_endpoint() {
         return false;
@@ -389,7 +391,7 @@ pub fn is_safe_punch_target(target: EndpointAddr, own_addrs: &[EndpointAddr]) ->
     if own_addrs.iter().any(|own| *own == target || own.ip() == ip) {
         return false;
     }
-    true
+    !latchet_core::routes::enters_own_tunnel(target.to_socket_addr())
 }
 
 #[cfg(test)]
@@ -579,6 +581,10 @@ mod tests {
         ));
         assert!(!is_safe_punch_target(
             EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 9), 0),
+            &own
+        ));
+        assert!(!is_safe_punch_target(
+            EndpointAddr::from_ip("fd81:a0f3:8d5a:1::5".parse().unwrap(), 4000).unwrap(),
             &own
         ));
         assert!(is_safe_punch_target(

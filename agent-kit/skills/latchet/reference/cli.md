@@ -7,7 +7,7 @@ accepts these global flags:
 |---|---|
 | `--json` | Print one JSON object instead of human text. Every value below is the JSON form. |
 | `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramData%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
-| `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
+| `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. `--join -` reads the key as one line from standard input, so it is not on the command line. |
 
 With `--json`, an error is one object printed on standard output, with exit
 status 1. That includes command-line argument and subcommand parse errors, which
@@ -61,7 +61,8 @@ Foreground login takes the options of `latchet up`. Both modes accept
   person cannot use is ignored and the page lets them choose.
 
 Without `--name` the node gets the name chosen in the browser. `latchet login`
-takes no `--join`.
+takes no `--join`, except to
+[add another network](#several-networks).
 
 With `--json` the first line has `"login":"pending"`, `verification_uri`,
 `verification_uri_complete`, `user_code` and `expires_in`. The second has
@@ -77,7 +78,6 @@ It stops with an error when:
 * the person refuses (`forbidden`);
 * the code runs out (`timeout`; run it again);
 * the service is rate limiting (`rate_limited`);
-* the machine already belongs to a network (run `latchet logout` first);
 * the server is self-hosted (`unsupported`; self-hosted servers use join keys).
 
 For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
@@ -142,6 +142,90 @@ In containers and Kubernetes, declare these at startup:
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional
   `--state-secret-namespace` / `LATCHET_STATE_SECRET_NAMESPACE`): persist node
   state in a Kubernetes Secret instead of a volume.
+
+### Several networks
+
+One device can be in up to 8 networks at once. Run `latchet login` again while
+the node runs, or join with a key:
+
+```sh
+latchet login                                       # sign in and add another network
+latchet login --join -                              # add one: paste the join key
+latchet status                                      # one section per network
+latchet ping db.beta-owl                            # the full name says which network
+latchet expose add 5432 --network beta-owl
+latchet logout --network beta-owl                   # leave only this one
+latchet logout --all                                # leave every network and stop
+```
+
+`--network` takes the network's suffix, or its ID when two networks have the
+same suffix. `status`, `peers`, `services`
+and `routes` show every network without it. Adding or removing with `expose`
+and `forward`, and `set exit-node`, use the network that was joined first,
+unless a forward names its target in full. The same goes for ports, forwards and
+the router role from a config file, the environment or the flags of `up`: once
+the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. A program that already sends UDP to
+a subnet of a network goes on sending when you leave it, and then in clear over
+the ordinary network: close it first. Joining or leaving
+a network does not interrupt the others. On Windows, adding one to the system
+service needs an administrator.
+
+A name or an address belongs to one network. When two networks claim the same,
+the one joined first has it:
+
+* a short name such as `db` always means the first network;
+* a subnet route that overlaps a route of an earlier network is not used;
+* what this device serves as a router or an exit node is not routed into another
+  network;
+* a public address of a control server or a relay of a later network goes there
+  directly once the server has proved its key, also when a route of an earlier
+  network covers it. Until then the connection goes through that route;
+* the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
+  network;
+* while an exit node carries the traffic, only its network gives routes to
+  public addresses;
+* a network whose suffix equals or contains that of an earlier one has no names
+  on this device. Use node keys there.
+
+When a server has another key than before, `latchet status` says so and the node
+keeps trying. If its administrator set up a new server, run
+`latchet logout --network NAME --force`, then join again with a new key. This
+also works while the node is stopped. A Wi-Fi or company network that inspects
+connections causes the same message: try another network before you leave.
+
+`latchet status` and `latchet doctor` list what does not work and which network
+has it. A network whose server is away keeps what it has. If its exit node was in
+use, public addresses stay unreachable until the network is back or you run
+`latchet set exit-node off`. When you leave the network of the exit node, no
+other exit node takes over until you choose one. To change the order,
+leave a network and join it again.
+
+With the outbound proxy on this machine, also in a container or a virtual
+machine, the exit node carries what the proxy sends:
+
+- After a restart, public addresses go the ordinary way until the network of the
+  exit node is connected. The proxy needs that to connect.
+- When the connection is lost later, public addresses stay unreachable, and the
+  proxy may not get through either. If `latchet status` says so for more than a
+  minute, run `latchet set exit-node off`, wait until the network is connected,
+  then run `latchet set exit-node on`.
+
+An exit node carries what no network has a name or a route for. While it
+does, no other network gives routes to public addresses, but their names still
+lead to them, also names under public domains. When its network stops offering
+it, those routes are used again, and other public addresses go the ordinary way.
+
+Nodes of one network cannot reach another network through this device. Each
+network has its own node key and its own list of published ports. The operators
+of two networks can still see the same public IP address.
+
+Only the network joined first can use this device as a router or a gateway.
+`--ephemeral`, `--state-secret` and `--cross-org-dir` work with one network.
+
+With `--json`, the fields are those of the first network, and `networks` has one
+entry per network with its `id` and `suffix`. `networks` is only there when the
+device is in several. `expose list` and `forward list` stay one list: each entry
+names its network, and one that is away has an entry with an `error`.
 
 ### Settings
 
@@ -318,7 +402,11 @@ peers, which is when it can reach them. Check it instead of the state word.
 daemon that is already stopped it succeeds too, and prints
 `{"stopped": true, "already_stopped": true}`. After a logout, or after an
 administrator removed the node, `status` and the other commands say how to join
-again.
+again. A removed node that joins the same network again keeps its saved ports,
+forwards and settings. If it joins another network, the saved ports and forwards
+are gone and the router, gateway and exit node settings are off, unless you
+switched them on after the removal. A node that was in a network with a network
+lock joins again only from a new state directory.
 
 `services` shows the local proxy by its address only. `latchet proxy` prints the
 URLs that hold its token.

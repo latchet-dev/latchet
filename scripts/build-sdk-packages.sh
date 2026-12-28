@@ -247,7 +247,7 @@ if want go; then
     # by latchet-ffi (no lab/, tests/, latchet-cli, latchet-control,
     # latchet-policy, latchet-audit, latchet-server, or latchet-relay).
     python3 - "$ROOT" "$stage_go" "$COMMIT" <<'PY'
-import importlib.util, shutil, subprocess, sys
+import importlib.util, re, shutil, subprocess, sys
 from pathlib import Path
 root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
@@ -295,6 +295,16 @@ def unused_in_build(rel):
         return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
 
+def without_tests(source):
+    # Test modules written inside a source file go the same way. rustfmt puts
+    # the closing brace of a top-level module in the first column.
+    return re.sub(
+        r"^#\[cfg\((?:test|all\(test, [^\n]*\))\)\]\n(?:#\[[^\n]*\]\n)*mod \w+ \{\n.*?^\}\n",
+        "",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+
 go_crates = (
     "crates/latchet/",
     "crates/latchet-core/",
@@ -315,6 +325,14 @@ for rel in all_tracked:
     # Keep Cargo.toml, build.rs, README.md, src/**, and include/** only (no tests/).
     if len(parts) >= 3 and (parts[2] in ("Cargo.toml", "build.rs", "README.md", "src", "include")):
         copy_file(rel, f"native/{rel}")
+        out = dst / "native" / rel
+        if rel.endswith(".rs"):
+            out.write_text(without_tests(out.read_text(encoding="utf-8")), encoding="utf-8")
+        elif rel.endswith("/Cargo.toml"):
+            # Only tests use these, and one of them is a crate that is left out.
+            manifest = out.read_text(encoding="utf-8")
+            manifest = re.sub(r"(?ms)^\[dev-dependencies\]\n.*?(?=^\[|\Z)", "", manifest)
+            out.write_text(manifest, encoding="utf-8")
 # The workspace patches crates.io crates with local copies; without them the
 # [patch] path is missing and Cargo refuses to build the archive.
 for rel in all_tracked:

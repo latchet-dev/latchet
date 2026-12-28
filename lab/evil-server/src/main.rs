@@ -18,6 +18,8 @@
 //!          ahead of this build would, with the error the product builds
 //!   serve  --listen ADDR --seed FILE --attack no-alpn
 //!          completes TLS without selecting the control ALPN
+//!   serve  --listen ADDR --seed FILE --relay-map FILE --attack storm
+//!          pushes without end; STORM_AT names its relays and peers, see `storm.rs`
 //!   register-probe --input TOKEN_FILE --protocol N --release VERSION [--alpn no]
 //!          sends one register to the control plane the token names, as a
 //!          node of that protocol and release would (with a member this build
@@ -31,6 +33,7 @@
 
 mod evil_peer_relay;
 mod sharing;
+mod storm;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -325,6 +328,9 @@ async fn serve(options: Options) -> Result<(), String> {
     } else {
         None
     };
+    if options.attack == "storm" {
+        tokio::spawn(storm::Storm::stall(storm::address()?));
+    }
     let listener = TcpListener::bind(address)
         .await
         .map_err(|error| format!("bind {address}: {error}"))?;
@@ -943,6 +949,10 @@ async fn connection(
                     build_maps(&attack, node, &server_key, &network_key, now)
                         .map_err(|error| error.message.clone())?
                 };
+                if attack == "storm" {
+                    let base = maps.into_iter().next().ok_or("no map")?;
+                    return serve_storm(reader, write_half, base).await;
+                }
                 for map in maps {
                     let payload = PushEvent::Netmap(Box::new(map))
                         .encode()
@@ -962,6 +972,34 @@ async fn connection(
         }
     }
     Ok(())
+}
+
+/// Pushes without end and answers what the node asks meanwhile.
+async fn serve_storm<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: FrameReader<R>,
+    mut write_half: tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+    base: Netmap,
+) -> Result<(), String> {
+    let mut storm = storm::Storm::new(base, storm::address()?);
+    loop {
+        tokio::select! {
+            biased;
+            frame = reader.next_frame() => {
+                let Some(frame) = frame? else { return Ok(()) };
+                if let Ok(request) = Request::decode(&frame) {
+                    write_response(&mut write_half, Response::ok(request.id)).await?;
+                }
+            }
+            () = std::future::ready(()) => {
+                let payload = storm.next()?.encode().map_err(|error| error.to_string())?;
+                let frame = encode_frame(&payload).map_err(|error| error.to_string())?;
+                write_half
+                    .write_all(&frame)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
 }
 
 async fn write_response(

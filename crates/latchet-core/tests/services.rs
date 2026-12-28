@@ -20,7 +20,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 #[cfg(feature = "daemon")]
-use latchet_core::local_proxy::{Endpoint, LocalProxyHost};
+use latchet_core::local_proxy::{Destination, Endpoint, LocalProxyHost};
 use latchet_core::node::Target;
 #[cfg(feature = "daemon")]
 use latchet_core::services::ExposeOptions;
@@ -1444,8 +1444,12 @@ struct OnlyApi;
 
 #[cfg(feature = "daemon")]
 impl LocalProxyHost for OnlyApi {
-    fn is_private(&self, host: &str) -> bool {
-        host == "api"
+    fn destination(&self, host: &str) -> Destination {
+        if host == "api" {
+            Destination::Private
+        } else {
+            Destination::Public
+        }
     }
 
     fn endpoint(&self, _path: &str, _local: SocketAddr) -> Option<Endpoint> {

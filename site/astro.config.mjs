@@ -43,7 +43,7 @@ export default defineConfig({
         root: { label: 'English', lang: 'en' },
         zh: { label: '\u7b80\u4f53\u4e2d\u6587', lang: 'zh-CN' },
       },
-      head: [{ tag: 'script', content: languageScript }],
+      head: [{ tag: 'script', attrs: { 'data-lang-redirect': 'true' }, content: languageScript }],
       sidebar: site.sidebar,
       customCss: ['./src/styles/fonts.css', './src/styles/brand.css'],
       components: {

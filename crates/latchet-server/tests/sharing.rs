@@ -19,16 +19,17 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use latchet_core::node::{Node, NodeConfig};
+use latchet_core::node::{ConnectionState, Node, NodeConfig};
 use latchet_core::session::{PeerInfo, TcpStream};
 use latchet_core::state::StateLocation;
 use latchet_core::tls::Identity;
+use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName};
 use latchet_proto::netmap::Relay;
 use latchet_relay::config::RelayConfig;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use two_networks::{control_identity, join_secret, Control, X, Y};
+use two_networks::{control_identity, join_secret, network_id, Control, X, Y};
 
 /// Two networks on one control plane, with real relays.
 struct Cluster {
@@ -80,6 +81,10 @@ impl Cluster {
     }
 
     async fn node(&self, net: usize, name: &str) -> Node {
+        Node::start(self.config(net, name)).await.unwrap()
+    }
+
+    fn config(&self, net: usize, name: &str) -> NodeConfig {
         let mut config = NodeConfig::new(StateLocation::Memory);
         config.token = Some(JoinToken::new(
             ControlEndpoint::parse(&self.address.to_string()).unwrap(),
@@ -87,7 +92,7 @@ impl Cluster {
             join_secret(net),
         ));
         config.name = Some(NodeName::parse(name).unwrap());
-        Node::start(config).await.unwrap()
+        config
     }
 
     async fn stop(mut self, nodes: Vec<Node>) {
@@ -403,4 +408,27 @@ async fn networks_without_a_common_relay_meet_on_the_receivers_relay() {
     .await;
     until("the receiver's map", 5, || app.peers().is_empty()).await;
     cluster.stop(vec![db, app]).await;
+}
+
+/// A device keeps what belongs to a network under its id, so a server that
+/// takes the id of another network would get what is kept for that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_does_not_follow_its_server_into_another_network() {
+    let mut cluster = Cluster::start(false).await;
+    let known = cluster.config(X, "known").with_network(network_id(Y));
+    let refused = Node::start(known).await.expect_err("another network");
+    assert_eq!(refused.code, ErrorCode::NetmapInvalid);
+
+    let node = cluster.node(X, "db").await;
+    cluster.stop_control();
+    for member in &mut cluster.control.state.lock().unwrap().members {
+        member.net = Y;
+    }
+    cluster.serve().await;
+    until("the refusal", 60, || {
+        matches!(node.status().state, ConnectionState::Failed(_))
+    })
+    .await;
+    assert_eq!(node.network().unwrap().id, network_id(X));
+    cluster.stop(vec![node]).await;
 }
