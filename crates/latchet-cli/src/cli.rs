@@ -2531,6 +2531,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                         ));
                     }
                     require_stopped_system_write(&state_dir)?;
+                    wait_until_stopped(&state_dir).await?;
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -3280,14 +3281,7 @@ async fn leave_offline(
         ));
     }
     require_stopped_system_write(state_dir)?;
-    // One that starts has the networks in memory before it answers.
-    if !wait_for_daemon_exit(state_dir).await {
-        return Err(ErrorObject::new(
-            ErrorCode::Timeout,
-            "Latchet is starting or stopping on this device.",
-        )
-        .with_hint("Run the command again in a moment."));
-    }
+    wait_until_stopped(state_dir).await?;
     let last = daemon::forget_offline(state_dir, network)?;
     if last {
         let dir = state_dir.to_path_buf();
@@ -4173,6 +4167,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
         tun_check: None,
         names: Vec::new(),
         bypass_mark: None,
+        bypass_interface: None,
         outbound_proxy: None,
         outbound_proxy_has_auth: false,
         outbound_no_proxy: None,
@@ -4767,6 +4762,19 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     true
+}
+
+/// Waits before the files of a daemon that does not answer are changed: one
+/// that starts has the networks in memory already.
+async fn wait_until_stopped(state_dir: &Path) -> Result<(), ErrorObject> {
+    if wait_for_daemon_exit(state_dir).await {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::Timeout,
+        "Latchet is starting or stopping on this device.",
+    )
+    .with_hint("Run the command again in a moment."))
 }
 
 /// Refuses early when a command must write the state of the stopped system

@@ -653,6 +653,10 @@ impl Host {
     async fn leave(&self, params: LeaveParams) -> Result<Value, ErrorObject> {
         let id = self.find(&params.network)?;
         let changing = self.inner.changing.lock().await;
+        // Stopped meanwhile, which empties the list of networks.
+        if *self.inner.shutdown.borrow() {
+            return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+        }
         let places = self.places();
         let Some(place) = places.iter().find(|place| place.id == id).cloned() else {
             return Err(unknown_network(&params.network));
@@ -689,7 +693,7 @@ impl Host {
                 // The node stopped to log out. It is still a member.
                 self.set_away(&place);
                 self.supervise(&place);
-                return Err(error);
+                return Err(still_in(error, &self.label(&place)));
             }
         };
         self.forget(&place).await?;
@@ -1220,6 +1224,7 @@ impl Host {
                         .bypass_mark
                         .filter(|mark| *mark != tun_bridge::EXIT_MARK);
                 }
+                snapshot.bypass_interface = latchet_core::egress::transport_interface();
                 snapshot.status.exit_node = Some(exit_node);
                 value(snapshot)
             }
@@ -1436,6 +1441,9 @@ impl Host {
             return Ok(off);
         }
         let _changing = self.inner.changing.lock().await;
+        if *self.inner.shutdown.borrow() {
+            return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+        }
         let places = self.places();
         let id = match named {
             Some(text) => Some(self.find(text)?),
@@ -1591,7 +1599,14 @@ fn saved_suffix(dir: &Path) -> Option<String> {
 /// Whether a join key is for the server of the network saved in a directory.
 fn is_server_of(token: &latchet_proto::identity::JoinToken, dir: &Path) -> bool {
     let saved = latchet_core::state::load(&StateLocation::directory(dir.to_path_buf()));
-    let saved = saved.ok().flatten().map(|saved| saved.endpoints());
+    let saved = saved.ok().flatten().map(|saved| {
+        // The server can have been joined at an address it does not list.
+        let reached = saved.control_reached.as_deref();
+        let reached =
+            reached.and_then(|text| latchet_proto::identity::ControlEndpoint::parse(text).ok());
+        let endpoints = saved.endpoints()?;
+        Ok::<_, ErrorObject>(endpoints.into_iter().chain(reached).collect::<Vec<_>>())
+    });
     // What cannot be read may be that network.
     let Some(Ok(endpoints)) = saved else {
         return true;
@@ -1928,6 +1943,11 @@ mod tests {
         for other in ["other.example:443", "control.example:8443"] {
             assert!(!is_server_of(&token(other), &root), "{other}");
         }
+        // Joined at an address the server does not list.
+        let mut state = state;
+        state["control_reached"] = json!("other.example:443");
+        std::fs::write(root.join(naming::STATE_FILE), state.to_string()).unwrap();
+        assert!(is_server_of(&token("other.example:443"), &root));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

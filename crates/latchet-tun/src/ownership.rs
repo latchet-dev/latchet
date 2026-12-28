@@ -490,7 +490,13 @@ impl Ownership {
                     && (range_owner(&carried, first, last).is_some()
                         || carries_exit && !is_private(*cidr));
                 let owner = self.route_owner(first, last);
-                if let Some(owner) = owner.or(is_carried.then_some(0)) {
+                // On a cloud machine the default route leads to the service
+                // with its credentials, so no route of the host stands for it.
+                let link_local = Ipv4Cidr::new(Ipv4Addr::new(169, 254, 0, 0), 16);
+                let (link_first, link_last) = bounds(link_local);
+                if index > 0 && first <= link_last && last >= link_first {
+                    self.refuse(index, Claim::Route(*cidr), None);
+                } else if let Some(owner) = owner.or(is_carried.then_some(0)) {
                     self.refuse(index, Claim::Route(*cidr), Some(owner));
                 } else if other_exit.is_some() {
                     self.refuse_route(index, *cidr, other_exit, Why::Exit);
@@ -560,11 +566,21 @@ impl Ownership {
         self.control_hosts().any(|host| host == name)
     }
 
+    /// The network whose wildcard is around the host of its own control plane.
+    /// The device itself keeps the addresses the server had, see
+    /// [is_own_address](latchet_core::routes::is_own_address).
+    fn around_own_host(&self, name: &str) -> Option<usize> {
+        let owner = self.wildcard_above(name)?;
+        (self.control_hosts.get(owner)?.as_deref() == Some(name)).then_some(owner)
+    }
+
     /// The network that answers for a full name, if any does.
     ///
     /// The host name of a control plane has no owner: the device has to find
-    /// that host itself. The exception is a control plane that is a node of a
-    /// network the device is in, which may be its own.
+    /// that host itself. The exceptions are a control plane that is a node of a
+    /// network the device is in, which may be its own, and one below a wildcard
+    /// of its own network. The system sends the lookup of that name here, so
+    /// without an answer no program on the device could find the host.
     pub fn network_of_name(&self, name: &str) -> Option<usize> {
         let Some(name) = normalize(name) else {
             // Not the name of a node, `_dns.db.corp` for one, but still below
@@ -579,7 +595,7 @@ impl Ownership {
             return (owner == 0 || name.contains('.')).then_some(owner);
         }
         if self.is_control_host(&name) {
-            return None;
+            return self.around_own_host(&name);
         }
         let exact = self.exact.get(&name).copied();
         exact.or_else(|| self.wildcard_above(&name))
@@ -633,10 +649,17 @@ impl Ownership {
     }
 
     /// The host names of the control planes and of the proxies that lead to
-    /// them, which nothing here may answer for.
+    /// them. No claim of exactly such a name is in force.
     pub fn control_hosts(&self) -> impl Iterator<Item = &str> {
         let hosts = self.control_hosts.iter().flatten();
         hosts.chain(&self.proxies).map(String::as_str)
+    }
+
+    /// Those of [control_hosts](Self::control_hosts) that nothing here may
+    /// answer for.
+    pub fn outside_hosts(&self) -> impl Iterator<Item = &str> {
+        let hosts = self.control_hosts();
+        hosts.filter(|host| self.around_own_host(host).is_none())
     }
 
     /// The claims that are not in force.
@@ -797,6 +820,51 @@ mod tests {
         assert!(!table.holds_suffix(1));
     }
 
+    /// The system sends the lookups below a wildcard here, so a refusal would
+    /// leave the programs on this device without an address of the server.
+    #[test]
+    fn a_wildcard_of_a_network_answers_for_the_host_of_its_own_server() {
+        let mut first = network("alpha-fox", &["*.corp.example"], &[]);
+        first.control_host = String::from("latchet.corp.example");
+        let mut second = network("beta-owl", &[], &[]);
+        second.control_host = String::from("other.corp.example");
+        let outside = |table: &Ownership| -> Vec<String> {
+            // Another test names an outbound proxy for the whole process.
+            let hosts = table
+                .outside_hosts()
+                .filter(|host| host.ends_with("corp.example"));
+            hosts.map(str::to_owned).collect()
+        };
+        let alone = Ownership::resolve(std::slice::from_ref(&first));
+        assert_eq!(alone.network_of_name("latchet.corp.example"), Some(0));
+        assert!(outside(&alone).is_empty());
+        let both = Ownership::resolve(&[first.clone(), second]);
+        assert_eq!(both.network_of_name("latchet.corp.example"), Some(0));
+        assert_eq!(both.network_of_name("other.corp.example"), None);
+        assert_eq!(outside(&both), ["other.corp.example"]);
+        // Exactly this name is still not taken.
+        first.names = vec![String::from("latchet.corp.example")];
+        let exact = Ownership::resolve(&[first]);
+        assert_eq!(exact.network_of_name("latchet.corp.example"), None);
+        assert_eq!(outside(&exact), ["latchet.corp.example"]);
+    }
+
+    /// A cloud machine reads its credentials from there.
+    #[test]
+    fn only_the_first_network_routes_link_local_addresses() {
+        let routes = ["169.254.169.254/32", "168.0.0.0/7", "10.1.0.0/16"];
+        let table = Ownership::resolve(&[
+            network("alpha-fox", &[], &[]),
+            network("beta-owl", &[], &routes),
+        ]);
+        let owner = |text: &str| table.network_of_ipv4(text.parse().unwrap());
+        assert_eq!(owner("169.254.169.254"), None);
+        assert_eq!(owner("10.1.0.1"), Some(1));
+        assert_eq!(table.refused().len(), 2);
+        let table = Ownership::resolve(&[network("alpha-fox", &[], &routes)]);
+        assert_eq!(table.refused().len(), 0);
+    }
+
     #[test]
     fn a_changed_suffix_does_not_displace_one_in_use() {
         let mut later = network("beta-owl", &[], &[]);
@@ -841,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn a_control_plane_host_belongs_to_nobody() {
+    fn a_control_plane_host_belongs_to_no_other_network() {
         let mut second = network(
             "beta-owl",
             &["control.alpha-fox.example", "*.beta.example"],
@@ -858,7 +926,7 @@ mod tests {
                     "x.beta.example"
                 ]
             ),
-            [None, None, Some(1)]
+            [None, Some(1), Some(1)]
         );
         assert_eq!(
             refusals(&table),

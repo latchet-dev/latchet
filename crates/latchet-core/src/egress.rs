@@ -152,6 +152,15 @@ pub fn set_transport_interface(name: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
+/// The name of the interface set with [set_transport_interface].
+#[cfg(feature = "daemon")]
+pub fn transport_interface() -> Option<String> {
+    let index = INTERFACE.load(Ordering::SeqCst);
+    let mut all = if_addrs::get_if_addrs().ok()?.into_iter();
+    all.find(|interface| index != 0 && interface.index == Some(index))
+        .map(|interface| interface.name)
+}
+
 /// Binds a path socket to the interface in force, now and when it changes.
 pub(crate) fn keep_path_socket(socket: &Arc<UdpSocket>) -> io::Result<()> {
     #[cfg(feature = "daemon")]
@@ -770,6 +779,12 @@ pub(crate) async fn control_addresses(
                 Ok(Ok::<_, io::Error>(found)) => found,
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
+            // A route of the network can cover the name of its own server. The
+            // way to the server must not need the network.
+            let found: Vec<_> = found
+                .into_iter()
+                .filter(|address| !crate::routes::is_own_address(address.ip()))
+                .collect();
             earlier.retain(|address| !found.contains(address) && Some(*address) != proven);
             let answered = !found.is_empty();
             let parts = [found, proven.into_iter().collect(), earlier];

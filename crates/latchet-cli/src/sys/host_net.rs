@@ -64,19 +64,10 @@ pub fn gather(
     } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
-    // All at once: a name server that does not answer for one network must not
-    // add to the wait of the others.
-    std::thread::scope(|scope| {
-        let lookups: Vec<_> = control_hosts
-            .iter()
-            .map(|host| (host, scope.spawn(move || resolve_ipv4(host))))
-            .collect();
-        for (host, lookup) in lookups {
-            let found = lookup.join().unwrap_or_default();
-            facts.control.extend(&found);
-            facts.control_of.insert(host.clone(), found);
-        }
-    });
+    facts.control_of = lookup_all(control_hosts, LOOKUP_WAIT, resolve_ipv4);
+    for host in control_hosts {
+        facts.control.extend(&facts.control_of[host]);
+    }
     facts.fake_ip = match probe {
         FakeIp::Probe => fake_ip_probe().flatten(),
         FakeIp::Remembered(probe) => probe.answer(
@@ -88,6 +79,47 @@ pub fn gather(
         FakeIp::Skip => None,
     };
     Ok(facts)
+}
+
+/// How long one reading waits for the control servers' names. A name server
+/// belongs to one network, and the start of the others waits for it.
+const LOOKUP_WAIT: Duration = Duration::from_secs(3);
+
+/// Looks every host up at once and returns what was found in time, with an
+/// entry for each host. A lookup that takes longer is dropped when it is done.
+///
+/// An address of this device itself is left out: a route of a network can cover
+/// the name of its own server.
+fn lookup_all(
+    hosts: &[String],
+    wait: Duration,
+    lookup: fn(&str) -> Vec<Ipv4Addr>,
+) -> std::collections::HashMap<String, Vec<Ipv4Addr>> {
+    let mut found: std::collections::HashMap<_, _> = hosts
+        .iter()
+        .map(|host| (host.clone(), Vec::new()))
+        .collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut open = 0;
+    for host in found.keys().cloned() {
+        let sender = sender.clone();
+        let thread = std::thread::Builder::new().name(String::from("control-lookup"));
+        let started = thread.spawn(move || {
+            let addresses = lookup(&host);
+            let _ = sender.send((host, addresses));
+        });
+        open += usize::from(started.is_ok());
+    }
+    let until = std::time::Instant::now() + wait;
+    for _ in 0..open {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let Ok((host, mut addresses)) = receiver.recv_timeout(left) else {
+            break;
+        };
+        addresses.retain(|address| !latchet_core::routes::is_own_address((*address).into()));
+        found.insert(host, addresses);
+    }
+    found
 }
 
 /// How a reading of the host learns whether the system resolver hands out
@@ -891,6 +923,22 @@ fn parse_destination(text: &str) -> Option<Ipv4Cidr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_server_that_does_not_answer_holds_up_no_other_lookup() {
+        let lookup = |host: &str| {
+            if host == "slow" {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            vec![Ipv4Addr::new(192, 0, 2, 1)]
+        };
+        let hosts = ["slow", "quick"].map(String::from);
+        let begun = std::time::Instant::now();
+        let found = lookup_all(&hosts, Duration::from_millis(500), lookup);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert!(found["slow"].is_empty());
+        assert_eq!(found["quick"], [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
 
     /// The probe runs at the first reading and again only after the name
     /// servers or the default gateways changed, or the answer got old; in

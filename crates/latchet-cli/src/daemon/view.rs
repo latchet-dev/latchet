@@ -1056,6 +1056,10 @@ pub struct DoctorSnapshot {
     /// the tunnel; a probe needs the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_mark: Option<u32>,
+    /// The interface the daemon keeps its own sockets on for the same reason,
+    /// where there are no marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_interface: Option<String>,
     /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_proxy: Option<String>,
@@ -1308,6 +1312,7 @@ pub fn doctor_snapshot(
         routes_in,
         icmp_support,
         bypass_mark: latchet_core::egress::bypass_mark(),
+        bypass_interface: None,
         outbound_proxy,
         outbound_proxy_has_auth,
         outbound_no_proxy,

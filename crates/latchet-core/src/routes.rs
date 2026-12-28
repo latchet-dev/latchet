@@ -49,6 +49,18 @@ fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
 
+/// True for an address that means something only behind this host's own TUN
+/// device: a peer or a name that a network answers for.
+pub fn is_own_address(ip: IpAddr) -> bool {
+    let Some(block) = own_block() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(ip) => block.contains(ip),
+        IpAddr::V6(ip) => crate::path::in_reserved_ipv6(ip),
+    }
+}
+
 /// Counts the changes to the system routes into this host's TUN device, and to
 /// the ports this process listens on for its own user.
 static OWN_ROUTES: AtomicU32 = AtomicU32::new(0);
@@ -727,8 +739,23 @@ mod tests {
         assert_eq!(allowed(), ([true, true], 2));
         set_own_block(Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16)));
         let with_block = allowed();
+        // A lookup of a control server that this device answered itself.
+        #[cfg(feature = "daemon")]
+        let found = {
+            let host = own.to_string();
+            crate::egress::remember_control(&host, &[other]);
+            let looked_up = crate::egress::control_addresses(None, &host, 443);
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_all().build().unwrap();
+            runtime.block_on(looked_up).unwrap()
+        };
         set_own_block(None);
         assert_eq!(with_block, ([false, true], 1));
+        #[cfg(feature = "daemon")]
+        {
+            assert!(!found.answered);
+            assert_eq!(found.parts, [[SocketAddr::from((other, 443))]]);
+        }
 
         #[cfg(feature = "daemon")]
         {

@@ -540,7 +540,7 @@ impl Records {
     /// itself, so a second one could answer one half of a name's addresses.
     pub fn join(parts: Vec<(usize, Self)>, ownership: &Ownership) -> Self {
         let mut joined = Self {
-            outside: ownership.control_hosts().map(str::to_owned).collect(),
+            outside: ownership.outside_hosts().map(str::to_owned).collect(),
             ..Self::default()
         };
         let several = parts.len() > 1;

@@ -936,6 +936,15 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
             ));
         }
     }
+    if let Some(name) = inputs.snapshot.bypass_interface.as_deref() {
+        if let Err(error) = latchet_core::egress::set_transport_interface(Some(name)) {
+            checks.push(Check::warn(
+                "relay-route",
+                format!("The relay probe below goes through the tunnel, because its sockets cannot be kept on {name}: {error}."),
+                String::from("Run latchet doctor again. If the network of this device just changed, wait a moment first."),
+            ));
+        }
+    }
     checks.push(token_check(&inputs));
     let registered = inputs.snapshot.status.control.is_registered();
     // A running daemon keeps using its last network map while the control
@@ -2906,6 +2915,7 @@ mod tests {
             tun_check: None,
             names: Vec::new(),
             bypass_mark: None,
+            bypass_interface: None,
             outbound_proxy: None,
             outbound_proxy_has_auth: false,
             outbound_no_proxy: None,

@@ -420,6 +420,18 @@ fn a_second_network_is_reached_by_its_full_names() {
     assert_eq!(private_network(&view_greedy, "127.0.0.1"), None);
     assert_eq!(private_network(&view_greedy, "10.99.1.2"), Some(1));
 
+    // The addresses of the first network's nodes on this device are in the
+    // local block, which a route of the second one covers.
+    let block = latchet_tun::LocalBlock::candidates()[0].cidr();
+    let local = std::net::Ipv4Addr::from(u32::from(block.network()) + 700);
+    let mut over = second.clone();
+    over.self_node.routes_out = Some(vec![route("lab", &[&block.to_string(), "10.99.0.0/16"])]);
+    let view_over = View::of_all(&[&first, &over]);
+    latchet_core::routes::set_own_block(Some(block));
+    let found = [&local.to_string(), "10.99.1.2"].map(|host| private_network(&view_over, host));
+    latchet_core::routes::set_own_block(None);
+    assert_eq!(found, [None, Some(1)]);
+
     let one = PrivateNames::from_view(&View::of(&first));
     assert_eq!(
         one,

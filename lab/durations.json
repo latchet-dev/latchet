@@ -87,6 +87,7 @@
   "relay-session": 179000,
   "relay-stats": 93000,
   "release-signature": 2000,
+  "release-upgrade": 57000,
   "restricted-network": 116000,
   "roaming": 104000,
   "router": 185000,

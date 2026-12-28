@@ -1051,6 +1051,12 @@ fn two_networks_answer_their_own_names_from_one_block() {
     let domains = responder.records().domains();
     assert_eq!(domains.search, std::slice::from_ref(&first.network.suffix));
     assert!(domains.route.contains(&second.network.suffix));
+    // The server of the network with the pattern has a name here.
+    let alone = Ownership::resolve(&[Claims::from_map(&first, "api.corp.internal", true)]);
+    let part = Records::from_block(&first, block, &pinned);
+    responder.set_records(Records::join(vec![(0, part)], &alone));
+    let (code, address) = asked(&responder, "api.corp.internal", TYPE_A);
+    assert_eq!((code, address.len()), (0, 4));
 }
 
 #[test]

@@ -791,7 +791,7 @@ fn still_connecting() -> ErrorObject {
         "This device is still connecting to the network it is in.",
     )
     .with_hint(
-        "To add another network, run latchet login again once latchet status shows it is connected.",
+        "To add another network, run latchet login again once latchet status shows it is connected. If the server of this network is gone for good, leave the network with latchet logout --network NAME --force first.",
     )
 }
 

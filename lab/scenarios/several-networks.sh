@@ -22,6 +22,9 @@
 #                      network is not routed into the second
 #   logout-asks        logout without a network leaves nothing
 #   first-stream       a connection in the first network lived through all this
+#   proxy-address      a route of the second network over the addresses that the
+#                      names of the first one have here takes nothing from the
+#                      local proxy
 #   first-away         with the first server down, a restarted device uses the
 #                      second network, and nothing of the first moves to it or
 #                      leaves the device
@@ -387,6 +390,33 @@ printf '%s' "$answer" | grep -q "several networks: $SUFFIX1, $SUFFIX2" || proble
 problems+="$(wait_for "one registered two registered " 5 states)"
 check logout-asks "$problems"
 check first-stream "$(moving /tmp/sev-stream1)"
+
+# A client of the local proxy that looks the name up itself.
+ask_proxy() { # ADDRESS
+    run_on node_a python3 - "$1" "$PORT" 2>/dev/null <<'PY' | tr -d '\r\n'
+import socket, struct, sys
+with socket.create_connection(("127.0.0.1", 7378), timeout=5) as sock:
+    sock.settimeout(8)
+    sock.sendall(b"\x05\x01\x00")
+    sock.recv(2)
+    sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(sys.argv[1]) + struct.pack(">H", int(sys.argv[2])))
+    assert sock.recv(10)[1] == 0
+    print(sock.recv(64).decode().strip())
+PY
+}
+local_address="$(run_on node_a python3 -c '
+import socket, sys
+print(socket.getaddrinfo(sys.argv[1], 8000, socket.AF_INET)[0][4][0])' "db.$SUFFIX1" | tr -d '\r')"
+# Changing this setting starts the daemon again.
+both set local-proxy on >/dev/null 2>&1
+problems="$(wait_for first 15 ask_proxy "$local_address")"
+problems+="$(second_routes "\"198.51.100.0/24\", \"${local_address%.*.*}.0.0/16\", \"10.79.0.0/16\"")"
+problems+="$(wait_for "dev latchet" 20 into_device 10.79.0.1)"
+answer="$(ask_proxy "$local_address")"
+[ "$answer" = first ] || problems+=" $local_address through the proxy gave [$answer]"
+problems+="$(second_routes '"198.51.100.0/24"')"
+both set local-proxy off >/dev/null 2>&1
+check proxy-address "$problems"
 
 # Whether each name is asked at the next name server in the list. The first two
 # answers are for a name that has to be seen, or the rest says nothing.

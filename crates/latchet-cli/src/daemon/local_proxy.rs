@@ -282,10 +282,15 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
 /// Short names are those of the first network only, as everywhere else.
 ///
 /// An address of this machine or its local network never leads into a network
-/// joined later, as it does not for other programs here.
+/// joined later, as it does not for other programs here. With several networks
+/// the local block stays where it is whatever routes they have, so an address
+/// in it is left to the TUN device, which knows whose it is.
 pub fn private_network(view: &View, host: &str) -> Option<usize> {
     let owner = match host.trim_end_matches('.').parse::<Ipv4Addr>() {
         Ok(ip) => {
+            if view.is_shared() && latchet_core::routes::is_own_address(ip.into()) {
+                return None;
+            }
             let owner = view.ownership().network_of_ipv4(ip);
             if owner.is_some_and(|owner| owner > 0) && latchet_core::egress::is_local(ip) {
                 return None;

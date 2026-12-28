@@ -49,8 +49,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Before you upgrade
 
-- A custom name or a route for the host of the control server itself is no longer
-  used: a node has to find its server without the network.
+- A custom name or a route for exactly the host of the control server is no longer
+  used: a node has to find its server without the network. A wildcard around that
+  host still covers it.
 - On Windows, commands only talk to a node that runs as the system service, as
   an administrator or as the same user.
 - `latchet login` on a device that is already joined now adds a network. With

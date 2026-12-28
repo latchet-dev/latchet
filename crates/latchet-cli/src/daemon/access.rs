@@ -394,6 +394,10 @@ impl Runner {
 
     /// TUN mode cannot run: the local proxy carries the applications.
     async fn fall_back(&mut self, error: &StartError) {
+        // Without the device no address is behind it, and no exit node carries
+        // the traffic that the routes of other networks may then have.
+        latchet_core::routes::set_own_block(None);
+        self.networks.set_exit_on(false);
         let fallback = error.fallback();
         let reason = fallback_reason(error);
         let blocked = match error {

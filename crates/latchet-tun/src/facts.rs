@@ -21,10 +21,13 @@ pub fn route_targets(map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
 
 /// The addresses of the relays in a map.
 pub fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
+    // Most relays have one address for both, and callers take only so many.
+    let mut seen = std::collections::HashSet::new();
     map.relays
         .iter()
         .flat_map(|relay| relay.udp.iter().chain(relay.tcp.iter()))
         .filter_map(|address| address.ipv4())
+        .filter(|address| seen.insert(*address))
         .collect()
 }
 

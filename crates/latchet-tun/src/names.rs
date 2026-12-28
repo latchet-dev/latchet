@@ -244,7 +244,12 @@ impl LocalNames {
         let now = Owners::of(view);
         let several = before.networks.len() > 1 || now.networks.len() > 1;
         if several || before.networks != now.networks {
-            mapping.retain(|name| before.of_name(name) == now.of_name(name));
+            // One without an owner could get the next network as its owner
+            // later, when the device is in a single network again.
+            mapping.retain(|name| {
+                let owner = now.of_name(name);
+                before.of_name(name) == owner && (owner.is_some() || !view.is_known_whole())
+            });
         }
         *before = now;
     }
@@ -492,6 +497,27 @@ mod tests {
             names.forget_moved(&view(&[(&later, true)]), &mapping);
             assert_eq!(mapping.lookup(address, 1), None);
         }
+    }
+
+    /// The device was in the second network only for a while.
+    #[test]
+    fn a_name_no_network_has_loses_its_address_before_another_one_takes_it() {
+        let block = crate::dns::block_fixture().0;
+        let bare = |byte, suffix| {
+            let mut map = map_of(byte, suffix, NODES.map(String::from));
+            map.names = None;
+            map
+        };
+        let (first, second) = (bare(1, "alpha-fox"), bare(2, "beta-owl"));
+        let names = LocalNames::new(block, [7; 16], &StateLocation::Memory, false);
+        let mapping = Responder::for_block(block, 64, 300_000).mapping().clone();
+        names.forget_moved(&view(&[(&first, true)]), &mapping);
+        let address = mapping.bind("crm.example.com", 0).unwrap();
+        names.forget_moved(&view(&[(&first, true)]), &mapping);
+        assert!(mapping.lookup(address, 1).is_some());
+        names.forget_moved(&view(&[(&first, true), (&second, true)]), &mapping);
+        names.forget_moved(&view(&[(&second, true)]), &mapping);
+        assert_eq!(mapping.lookup(address, 1), None);
     }
 
     #[test]

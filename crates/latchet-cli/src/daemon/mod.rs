@@ -1566,6 +1566,7 @@ impl WaitingStatus {
             tun_check: None,
             names: Vec::new(),
             bypass_mark: latchet_core::egress::bypass_mark(),
+            bypass_interface: None,
             outbound_proxy,
             outbound_proxy_has_auth,
             outbound_no_proxy,
