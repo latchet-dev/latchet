@@ -11,13 +11,12 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet ping <node> -c N` repeats the ping `N` times.
 - `latchet doctor` lists every relay with its reachability and round trip.
 - The installer shows download progress and says when the node starts.
-- Commands that only read, such as `latchet status`, ask to run again through
-  `sudo` when a system install needs it.
-- SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
-  traffic goes through a relay.
+- Commands that only read, such as `latchet status`, run again through `sudo`
+  when a system install needs it.
+- SDKs: path events report why traffic goes through a relay (`fallbackReason` in
+  Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
+  Go).
 - Packet mode: IPv6 between nodes, and a choice of exit node.
-- Kubernetes operator: with a hosted network, every proxy it starts joins with a
-  key of its own.
 - Exit node on Windows: `latchet up --tun --exit-node` and `latchet set exit-node on`
   route internet traffic through an exit node using active `netsh` split routes,
   underlay host bypasses, and IPv6 leak capture when IPv6 is active on `latchet0`.

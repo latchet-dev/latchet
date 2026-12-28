@@ -1,4 +1,4 @@
-<!-- source-sha256: 1fe6bb62aa0a120c2fff9ba0d9753a15cb37c01e114f27a7a38c9670214fa7ee -->
+<!-- source-sha256: 37ffba8447fc7d1a44933b2dccd9b57c5be408f86167c42acc598f70fa4ea35f -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -11,10 +11,9 @@
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
-- 系统安装下，`latchet status` 这类只读命令权限不够时，会询问是否用 `sudo` 重新运行。
-- SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
+- 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
+- SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点。
-- Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
 - Windows 出口节点：`latchet up --tun --exit-node` 和 `latchet set exit-node on` 使用 `netsh` 活动半默认路由和底层主机旁路路由，将互联网流量经出口节点转发；`latchet0` 启用 IPv6 时会同时拦截公网 IPv6 流量，避免绕过出口节点。
 
 ### 修复
