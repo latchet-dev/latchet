@@ -536,6 +536,10 @@ impl TunGuard {
             node.and_then(latchet_core::egress::connected_control)
                 .is_some()
         };
+        let v4 = |address: IpAddr| match address {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
+        };
         let control = |index: usize| {
             let host = hosts.get(index).map(std::slice::from_ref);
             let mut control = self.control_of(host.unwrap_or_default());
@@ -556,15 +560,24 @@ impl TunGuard {
             others: (0..hosts.len())
                 .filter(|other| *other != index)
                 .flat_map(|other| {
-                    let relays = view.relays_of(other).into_iter();
-                    let relays = relays.take(MAX_RELAYS_LEFT_OUT);
-                    // Inside a private range the order of joining decides.
-                    let keeps = move |address: &Ipv4Addr| {
-                        !address.is_loopback()
-                            && (other < index || !is_private(Ipv4Cidr::new(*address, 32)))
-                    };
-                    control(other).into_iter().chain(relays).filter(keeps)
+                    if other < index {
+                        let relays = view.relays_of(other).into_iter();
+                        let mut servers = control(other);
+                        servers.extend(relays.take(MAX_RELAYS_LEFT_OUT));
+                        return servers;
+                    }
+                    // What goes to an address that is left out leaves in the
+                    // clear, so a network joined later has to show that its
+                    // server is there. Inside a private range not even then.
+                    let node = hosts.get(other).and_then(|(_, node)| *node);
+                    let control = node.map(latchet_core::egress::proven_controls);
+                    let control = control.into_iter().flatten().filter_map(v4);
+                    let mut servers: Vec<Ipv4Addr> = control.collect();
+                    servers.extend(view.proven_relays_of(other));
+                    servers.retain(|address| !is_private(Ipv4Cidr::new(*address, 32)));
+                    servers
                 })
+                .filter(|address| !address.is_loopback())
                 .chain(proxies.iter().copied())
                 .chain(control(index).into_iter().filter(|_| !is_connected(index)))
                 .collect(),
@@ -1146,7 +1159,8 @@ mod tests {
     }
 
     /// An earlier network could otherwise keep a later one offline with one
-    /// route to its server.
+    /// route to its server. The later one could take the traffic of the earlier
+    /// one out of the tunnel if its word were enough.
     #[test]
     fn a_route_leaves_out_the_public_servers_of_the_other_networks() {
         let guard = bare_guard();
@@ -1168,6 +1182,16 @@ mod tests {
         second.network.id = NetworkId::from_bytes([2; 16]);
         second.network.suffix = String::from("beta-owl");
         second.self_node.routes_out = None;
+        second.self_node.key = NodeId::from_bytes([0x5a; 32]);
+        second.relays = vec![latchet_proto::netmap::Relay {
+            id: latchet_proto::netmap::RelayId::parse("r1").unwrap(),
+            key: NodeId::from_bytes([0x33; 32]),
+            udp: vec!["203.0.113.77:7301".parse().unwrap()],
+            tcp: Vec::new(),
+            region: String::from("default"),
+            shared: false,
+        }];
+        let node = second.self_node.key;
         let view = View::of_parts(&[
             (first.network.id, "a.example", Some(&first), None),
             (second.network.id, "b.example", Some(&second), None),
@@ -1184,7 +1208,18 @@ mod tests {
                 .filter(|(network, prefix)| Ipv4Cidr::new(*network, *prefix).contains(at(address)));
             holding.count()
         };
-        assert_eq!((routed("203.0.113.9"), routed("192.0.9.7")), (0, 0));
+        // What the later network says of its servers takes nothing away.
+        let servers = ["203.0.113.9", "192.0.9.7", "203.0.113.77"];
+        assert_eq!(servers.map(routed), [1, 1, 1]);
+        for (host, address) in [("b.example", servers[0]), ("b2.example", servers[1])] {
+            latchet_core::egress::recall_control(node, host, at(address).into());
+        }
+        for relay in [servers[2], "203.0.113.78"] {
+            latchet_core::egress::prove_relay(node, at(relay).into());
+        }
+        assert_eq!(servers.map(routed), [0, 0, 0]);
+        // It is not a relay any more.
+        assert_eq!(routed("203.0.113.78"), 1);
         for address in [
             "203.0.113.0",
             "203.0.113.8",

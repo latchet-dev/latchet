@@ -50,8 +50,8 @@ fn share_room(names: &mut [(NetworkId, Vec<String>)], room: usize) {
 
 /// Which network owns a name, by network id: the place in the join order
 /// changes when an earlier network is left.
-#[derive(Default)]
-struct Owners {
+#[derive(Debug, Default)]
+pub(crate) struct Owners {
     ownership: Ownership,
     /// Every network the device is in, also those without a map.
     networks: Vec<NetworkId>,
@@ -65,7 +65,7 @@ impl Owners {
         }
     }
 
-    fn of_name(&self, name: &str) -> Option<NetworkId> {
+    pub(crate) fn of_name(&self, name: &str) -> Option<NetworkId> {
         let index = self.ownership.network_of_name(name)?;
         self.networks.get(index).copied()
     }
@@ -81,7 +81,7 @@ pub struct LocalNames {
     /// Saves the table after a change, when the node has a state directory.
     writer: Option<LocalNamesWriter>,
     /// Who owned the names at the last [forget_moved](Self::forget_moved).
-    owners: Mutex<Owners>,
+    owners: Mutex<Arc<Owners>>,
     /// The networks at the last call.
     networks: Mutex<Vec<NetworkId>>,
 }
@@ -241,7 +241,7 @@ impl LocalNames {
             .owners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Owners::of(view);
+        let now = Arc::new(Owners::of(view));
         let several = before.networks.len() > 1 || now.networks.len() > 1;
         if several || before.networks != now.networks {
             // One without an owner could get the next network as its owner
@@ -251,6 +251,7 @@ impl LocalNames {
                 before.of_name(name) == owner && (owner.is_some() || !view.is_known_whole())
             });
         }
+        mapping.set_owners(Arc::clone(&now));
         *before = now;
     }
 
@@ -496,6 +497,46 @@ mod tests {
             names.forget_moved(&view(&[(&second, false)]), &mapping);
             names.forget_moved(&view(&[(&later, true)]), &mapping);
             assert_eq!(mapping.lookup(address, 1), None);
+        }
+    }
+
+    /// A page of one network can make a browser look up any number of its names.
+    #[test]
+    fn a_network_does_not_get_the_mapped_addresses_of_another() {
+        let block = crate::dns::block_fixture().0;
+        let with_name = |byte, suffix, name: &str| {
+            let mut map = map_of(byte, suffix, NODES.map(String::from));
+            let mut entry = map.names.take().unwrap().swap_remove(0);
+            entry.name = name.to_owned();
+            map.names = Some(vec![entry]);
+            map
+        };
+        let first = with_name(1, "alpha-fox", "*.crm.example");
+        let second = with_name(2, "beta-owl", "*.b.example");
+        let names = LocalNames::new(block, [7; 16], &StateLocation::Memory, false);
+        let mapping = Responder::for_block(block, 256, 300_000).mapping().clone();
+        names.forget_moved(&view(&[(&first, true)]), &mapping);
+        let of_first: Vec<_> = (0..200)
+            .map(|name| mapping.bind(&format!("n{name}.crm.example"), 0).unwrap())
+            .collect();
+        names.forget_moved(&view(&[(&first, true), (&second, true)]), &mapping);
+        let mut taken = std::collections::HashSet::new();
+        for name in 0..40_000 {
+            let name = format!("n{name}.b.example");
+            taken.insert(mapping.bind(&name, 1).unwrap());
+        }
+        assert!(of_first.iter().all(|address| !taken.contains(address)));
+        // Each has half of the room, and the first one still gets addresses.
+        let kept = of_first.iter();
+        let kept = kept.filter(|address| mapping.lookup(**address, 2).is_some());
+        assert_eq!(kept.count(), 128);
+        let new = mapping.bind("new.crm.example", 3).unwrap();
+        assert!(!taken.contains(&new));
+        // Also after the second one lost all its names.
+        names.forget_moved(&view(&[(&first, true)]), &mapping);
+        for name in 0..2_000 {
+            let name = format!("m{name}.crm.example");
+            assert!(!taken.contains(&mapping.bind(&name, 4).unwrap()));
         }
     }
 

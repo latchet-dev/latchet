@@ -13,8 +13,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::joined::MAX_NETWORKS;
+use crate::names::Owners;
+
+use latchet_proto::identity::NetworkId;
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, RouteTarget};
@@ -193,11 +197,54 @@ struct Inner {
     by_name: HashMap<String, Ipv4Addr>,
     /// Next address to try; the allocator walks the range from here.
     cursor: u32,
+    /// Which network a name belongs to.
+    owners: Arc<Owners>,
+    given: Given,
+}
+
+/// Which network each address of the range was given to first. It stays with
+/// that network: an application may keep an address for as long as it runs, and
+/// must not meet a host of another network there.
+#[derive(Debug, Default)]
+struct Given {
+    /// The networks seen so far, and how many addresses each has.
+    networks: Vec<(Option<NetworkId>, usize)>,
+    /// The place of the network in that list plus one, by address. Zero is an
+    /// address nobody had.
+    by_offset: Vec<u8>,
+}
+
+impl Given {
+    fn tag(&mut self, network: Option<NetworkId>) -> u8 {
+        let known = self.networks.iter().position(|(id, _)| *id == network);
+        let place = known.unwrap_or_else(|| {
+            // So many networks in one run share the last place.
+            if self.networks.len() < usize::from(u8::MAX) {
+                self.networks.push((network, 0));
+            }
+            self.networks.len() - 1
+        });
+        place as u8 + 1
+    }
+
+    fn count(&self, tag: u8) -> usize {
+        self.networks[usize::from(tag) - 1].1
+    }
+
+    fn give(&mut self, offset: usize, tag: u8) {
+        let before = std::mem::replace(&mut self.by_offset[offset], tag);
+        if before != 0 {
+            self.networks[usize::from(before) - 1].1 -= 1;
+        }
+        self.networks[usize::from(tag) - 1].1 += 1;
+    }
 }
 
 #[derive(Debug)]
 struct Entry {
     name: String,
+    /// The network it was made for, see [Given].
+    tag: u8,
     expires_ms: u64,
 }
 
@@ -219,6 +266,8 @@ impl MappingTable {
                 entries: HashMap::new(),
                 by_name: HashMap::new(),
                 cursor: u32::from(range.network()).saturating_add(1),
+                owners: Arc::default(),
+                given: Given::default(),
             }),
         }
     }
@@ -234,6 +283,11 @@ impl MappingTable {
             let offset = u32::from_ne_bytes(random) % (usable_addresses(self.range) as u32).max(1);
             self.lock().cursor = u32::from(self.range.network()).saturating_add(1 + offset);
         }
+    }
+
+    /// Says which network each name belongs to from now on.
+    pub(crate) fn set_owners(&self, owners: Arc<Owners>) {
+        self.lock().owners = owners;
     }
 
     /// The address range mapped names come from.
@@ -266,7 +320,8 @@ impl MappingTable {
     /// Returns `None` when the name is outside the range of what the table
     /// accepts, or when every address of the range is taken. When the table is
     /// full the entry closest to expiry is dropped first, so a new name is served
-    /// instead of failing while old entries sit at their last seconds.
+    /// instead of failing while old entries sit at their last seconds. It is one
+    /// of the network with the most names, so none pushes out the others.
     pub fn bind(&self, name: &str, now_ms: u64) -> Option<Ipv4Addr> {
         let name = normalize(name)?;
         let mut inner = self.lock();
@@ -274,12 +329,15 @@ impl MappingTable {
         if let Some(address) = inner.by_name.get(&name) {
             return Some(*address);
         }
+        let owner = inner.owners.of_name(&name);
+        let tag = inner.given.tag(owner);
         if inner.entries.len() >= self.capacity {
-            inner.evict_earliest();
+            inner.evict_earliest(tag);
         }
-        let address = inner.allocate(self.range, u32::from(self.range.network()))?;
+        let address = inner.allocate(self.range, tag)?;
         let entry = Entry {
             name: name.clone(),
+            tag,
             expires_ms: now_ms.saturating_add(self.ttl_ms),
         };
         inner.by_name.insert(name, address);
@@ -335,7 +393,7 @@ impl MappingTable {
     /// Drops the mappings of the names `keep` refuses.
     ///
     /// The allocator goes on from where it was, so a dropped address is given
-    /// to another name only once the whole range has been used.
+    /// to another name of its network only once the whole range has been used.
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
         let mut inner = self.lock();
         let Inner {
@@ -379,10 +437,17 @@ impl Inner {
         }
     }
 
-    fn evict_earliest(&mut self) {
+    /// Makes room for a name of the network `tag`.
+    fn evict_earliest(&mut self, tag: u8) {
+        let mut counts = [0usize; 256];
+        for entry in self.entries.values() {
+            counts[usize::from(entry.tag)] += 1;
+        }
+        let most = (0..=u8::MAX).max_by_key(|other| (counts[usize::from(*other)], *other == tag));
         let victim = self
             .entries
             .iter()
+            .filter(|(_, entry)| Some(entry.tag) == most)
             .min_by_key(|(_, entry)| entry.expires_ms)
             .map(|(address, _)| *address);
         if let Some(address) = victim {
@@ -392,29 +457,51 @@ impl Inner {
         }
     }
 
-    /// Finds the next free address, walking the range from the cursor.
-    fn allocate(&mut self, range: Ipv4Cidr, network: u32) -> Option<Ipv4Addr> {
-        let last = u32::from(range.network()) | (u32::MAX >> range.prefix());
+    /// Finds the next free address for a name of the network `tag`, walking the
+    /// range from the cursor.
+    ///
+    /// It is one the network had before or one nobody had. Of those each of
+    /// several networks takes only its share. When there is none, it is one of
+    /// the network that was given the most.
+    fn allocate(&mut self, range: Ipv4Cidr, tag: u8) -> Option<Ipv4Addr> {
+        let network = u32::from(range.network());
+        let last = network | (u32::MAX >> range.prefix());
         // The first and last addresses of the range are the network and the
         // broadcast address; they never name a host.
         if last <= network + 1 {
             return None;
         }
         let span = last - network - 1;
-        let mut cursor = self.cursor.clamp(network + 1, last - 1);
-        for _ in 0..=span {
-            let address = Ipv4Addr::from(cursor);
-            cursor = if cursor >= last - 1 {
-                network + 1
-            } else {
-                cursor + 1
-            };
-            if !self.entries.contains_key(&address) {
-                self.cursor = cursor;
-                return Some(address);
+        self.given.by_offset.resize(span as usize + 1, 0);
+        let share = (span as usize / MAX_NETWORKS).max(1);
+        let takes_new = self.given.networks.len() < 2 || self.given.count(tag) < share;
+        let most = (1..=self.given.networks.len() as u8).max_by_key(|tag| self.given.count(*tag));
+        let start = self.cursor.clamp(network + 1, last - 1);
+        let (mut any, mut other) = (None, None);
+        let mut found = None;
+        for step in 0..span {
+            let address = network + 1 + (start - network - 1 + step) % span;
+            if self.entries.contains_key(&Ipv4Addr::from(address)) {
+                continue;
+            }
+            let had = self.given.by_offset[(address - network) as usize];
+            if had == tag || had == 0 && takes_new {
+                found = Some(address);
+                break;
+            }
+            any = any.or(Some(address));
+            if Some(had) == most {
+                other = other.or(Some(address));
             }
         }
-        None
+        let address = found.or(other).or(any)?;
+        self.given.give((address - network) as usize, tag);
+        self.cursor = if address >= last - 1 {
+            network + 1
+        } else {
+            address + 1
+        };
+        Some(Ipv4Addr::from(address))
     }
 }
 

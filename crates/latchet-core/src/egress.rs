@@ -312,6 +312,8 @@ struct Reached {
     proven: Vec<(String, IpAddr)>,
     /// What the lookups gave since the connection was lost.
     tried: Vec<IpAddr>,
+    /// Where relays of the network proved their key, the last one last.
+    relays: Vec<IpAddr>,
 }
 
 #[cfg(feature = "daemon")]
@@ -665,11 +667,10 @@ pub(crate) async fn connect_proxy(host: &str, port: u16) -> io::Result<TcpStream
     connect_parts(found).await
 }
 
-/// Keeps the address the control server of a node proved its key at. One that
-/// leads through the network itself says nothing about where the server is.
+/// Keeps the address the control server of a node proved its key at.
 pub(crate) fn prove_control(node: NodeId, host: &str, address: IpAddr) {
     #[cfg(feature = "daemon")]
-    if !crate::routes::is_own_address(address) {
+    {
         control_servers().set_proven(node, host, address);
     }
     #[cfg(not(feature = "daemon"))]
@@ -751,6 +752,57 @@ pub fn control_candidates(node: NodeId) -> Vec<IpAddr> {
         }
     }
     all
+}
+
+/// Where servers of a node's network proved who they are: the address it is
+/// connected to its control server at, or else every one that had the key.
+#[cfg(feature = "daemon")]
+pub fn proven_controls(node: NodeId) -> Vec<IpAddr> {
+    let servers = control_servers();
+    let mut nodes = servers.nodes.iter();
+    let Some((_, reached)) = nodes.find(|(id, _)| *id == node) else {
+        return Vec::new();
+    };
+    match reached.connected {
+        Some(at) => vec![at],
+        None => reached.proven.iter().map(|(_, at)| *at).collect(),
+    }
+}
+
+/// Keeps the address a relay of a node's network proved its key at.
+pub fn prove_relay(node: NodeId, address: IpAddr) {
+    #[cfg(feature = "daemon")]
+    {
+        let mut servers = control_servers();
+        let relays = &mut servers.node(node).relays;
+        if !relays.contains(&address) {
+            if relays.len() >= MAX_CONTROL {
+                relays.remove(0);
+            }
+            relays.push(address);
+            CONTROL_CHANGED.notify_one();
+        }
+    }
+    #[cfg(not(feature = "daemon"))]
+    let _ = (node, address);
+}
+
+/// The addresses of [prove_relay], also those of an earlier run.
+pub fn proven_relays(node: NodeId) -> Vec<IpAddr> {
+    #[cfg(feature = "daemon")]
+    {
+        let servers = control_servers();
+        let mut nodes = servers.nodes.iter();
+        let found = nodes.find(|(id, _)| *id == node);
+        found
+            .map(|(_, reached)| reached.relays.clone())
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = node;
+        Vec::new()
+    }
 }
 
 /// Whether some node knows where the control server of this name is.

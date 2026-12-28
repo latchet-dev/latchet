@@ -4642,22 +4642,30 @@ async fn set_command(
     network: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, ErrorObject> {
-    let reply: Value = match protocol::call_typed_once(
-        state_dir,
-        Method::Set,
-        for_network(json!({ "name": name, "value": value }), network),
-    )
-    .await
-    {
-        Ok(reply) => reply,
-        // Like a service that is enabled without being started: the setting is
-        // saved and the node uses it when it starts.
-        Err(error) if error.code == ErrorCode::NotRunning && network.is_none() => {
-            require_stopped_system_write(state_dir)?;
-            wait_until_stopped(state_dir).await?;
-            return set_saved(state_dir, name, value, json);
+    let started = Instant::now();
+    let reply: Value = loop {
+        let params = for_network(json!({ "name": name, "value": value }), network);
+        match protocol::call_typed_once(state_dir, Method::Set, params).await {
+            Ok(reply) => break reply,
+            Err(error) if error.code == ErrorCode::NotRunning && network.is_none() => {
+                if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+                    let action = protocol::SdkCliAction::Inspect;
+                    return Err(protocol::sdk_process_running_error(state_dir, &sdk, action));
+                }
+                require_stopped_system_write(state_dir)?;
+                // Like a service that is enabled without being started: the
+                // setting is saved and the node uses it when it starts.
+                if !daemon_holds(state_dir) {
+                    return set_saved(state_dir, name, value, json);
+                }
+                // One that starts answers in a moment, one that stops goes.
+                if started.elapsed() > DAEMON_EXIT_WAIT {
+                    return Err(starting_or_stopping());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     if reply["restart"] == json!(true) {
         // The daemon answers, then stops this run of the node and starts the
@@ -4748,6 +4756,14 @@ async fn set_command(
     Ok(ExitCode::SUCCESS)
 }
 
+const DAEMON_EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a daemon has the state directory now, see [wait_for_daemon_exit].
+fn daemon_holds(state_dir: &Path) -> bool {
+    let lock = std::fs::File::open(state_dir.join(latchet_core::state::SDK_LOCK_FILE));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// Waits until the daemon's process has released the state directory: it
 /// answers before it has removed its device, routes and names. A daemon holds a
 /// shared lock on the directory for its whole life; where this account cannot
@@ -4758,7 +4774,7 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
     };
     let started = Instant::now();
     while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        if started.elapsed() > Duration::from_secs(30) {
+        if started.elapsed() > DAEMON_EXIT_WAIT {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4772,11 +4788,15 @@ async fn wait_until_stopped(state_dir: &Path) -> Result<(), ErrorObject> {
     if wait_for_daemon_exit(state_dir).await {
         return Ok(());
     }
-    Err(ErrorObject::new(
+    Err(starting_or_stopping())
+}
+
+fn starting_or_stopping() -> ErrorObject {
+    ErrorObject::new(
         ErrorCode::Timeout,
         "Latchet is starting or stopping on this device.",
     )
-    .with_hint("Run the command again in a moment."))
+    .with_hint("Run the command again in a moment.")
 }
 
 /// Refuses early when a command must write the state of the stopped system

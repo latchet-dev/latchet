@@ -173,6 +173,9 @@ the one joined first has it:
 * a subnet route that overlaps a route of an earlier network is not used;
 * what this device serves as a router or an exit node is not routed into another
   network;
+* a public address of a control server or a relay of a later network goes there
+  directly once the server has proved its key, also when a route of an earlier
+  network covers it;
 * the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
   network;
 * while an exit node is on, only its network gives routes to public addresses;

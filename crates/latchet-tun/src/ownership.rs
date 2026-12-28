@@ -91,6 +91,8 @@ pub struct Claims {
     pub served: Served,
     /// The first 48 bits of its IPv6 addresses.
     pub overlay_v6: Option<[u8; 6]>,
+    /// Where its relays proved their key.
+    pub relays: Vec<Ipv4Addr>,
 }
 
 impl Claims {
@@ -135,6 +137,7 @@ impl Claims {
             exit: crate::facts::offers_exit(map),
             served: Served::from_map(map),
             overlay_v6: Some(latchet_proto::names::network_prefix(&map.network.id)),
+            relays: Vec::new(),
         }
     }
 }
@@ -708,6 +711,7 @@ mod tests {
             exit: false,
             served: Served::default(),
             overlay_v6: None,
+            relays: Vec::new(),
         }
     }
 
@@ -1119,6 +1123,7 @@ mod tests {
                     exit: false,
                     served: Served::default(),
                     overlay_v6: Some([0xfd, 0, 0, 0, 0, pick(3) as u8]),
+                    relays: Vec::new(),
                 });
             }
             let last = networks.pop().unwrap();

@@ -753,7 +753,7 @@ async fn run_session(
             Networks::new(vec![member], None)
         }
     };
-    networks.set_exit_on(options.exit_node);
+    networks.set_exit_on(options.exit_node && options.tun);
     let (access, access_task) = match access::start(
         Arc::clone(&networks),
         tun_settings,

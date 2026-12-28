@@ -309,11 +309,12 @@ pub fn private_network(view: &View, host: &str) -> Option<usize> {
         }
     };
     // Not public while its network is away: the name would leak.
-    // Only the host of a control server goes out, as in the DNS answers.
+    // Only the host of its own control server goes out, or it could not return.
     let bare = host.trim_end_matches('.');
     if let Some(away) = owner.filter(|owner| view.maps().all(|(index, _)| index != *owner)) {
-        let mut servers = view.ownership().control_hosts();
-        return (!servers.any(|server| server.eq_ignore_ascii_case(bare))).then_some(away);
+        let servers = view.control_servers();
+        let own = servers.get(away).map(|(host, _)| host.as_str());
+        return (!own.is_some_and(|host| host.eq_ignore_ascii_case(bare))).then_some(away);
     }
     let short = !bare.contains('.');
     let is_it = |name: &&str| name.eq_ignore_ascii_case(bare);

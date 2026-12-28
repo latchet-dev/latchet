@@ -48,7 +48,8 @@
 #                      settings, where an older release would look for it
 #   exit-no-device     while the device cannot be made and the local proxy runs
 #                      instead, switching the exit node on takes no route from
-#                      the second network
+#                      the second network; nor does one that is on when TUN mode
+#                      is switched off
 #   leave-first        leaving the first network gives its subnet to the second
 #   stream             a connection in the second network lived through that
 #   restart-alone      the device starts with the second network only
@@ -678,6 +679,18 @@ answer="$(ask_proxy 198.51.101.7)"
 [ "$answer" = second ] || problems+=" with the exit node on the proxy gave [$answer]"
 both set exit-node off >/dev/null 2>&1
 run_on node_a mv /dev/net/tun.sev /dev/net/tun
+both down >/dev/null 2>&1
+lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+problems+="$(wait_for "one registered two registered " 60 states)"
+for setting in "tun on" "exit-node on" "local-proxy on" "tun off"; do
+    # shellcheck disable=SC2086 # a name and a value
+    both set $setting >/dev/null 2>&1 || problems+=" set $setting failed"
+    problems+="$(wait_for "one registered two registered " 60 states)"
+done
+answer="$(wait_for second 10 ask_proxy 198.51.101.7)"
+[ -z "$answer" ] || problems+=" with TUN mode off $answer"
+both set exit-node off >/dev/null 2>&1
+both set local-proxy off >/dev/null 2>&1
 run_on node_a2 ip addr del 198.51.101.7/32 dev lo >/dev/null 2>&1
 restart_both
 problems+="$(wait_for "one registered two registered " 60 states)"

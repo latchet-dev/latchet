@@ -1497,7 +1497,7 @@ impl Host {
         let outcome = exit.outcome();
         // Once the bridge acted on the switch, its result counts. Without a
         // device no exit node carries anything, however the switch is.
-        let used = !self.inner.machine.access.fell_back();
+        let used = !self.inner.machine.access.has_no_device();
         let on = used && exit.wanted() && (!outcome.wanted || outcome.installed);
         self.inner.networks.set_exit_on(on);
     }

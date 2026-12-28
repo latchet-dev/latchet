@@ -61,8 +61,15 @@ impl Member {
             let state = latchet_core::state::load(&location).ok().flatten()?;
             Some(state.node_id)
         };
+        let node_id = node.as_ref().map(Node::node_id).or_else(saved_id);
+        // Before a route of another network can cover them.
+        if let (Some(node), Some(saved)) = (node_id, &saved) {
+            for relay in &saved.relays {
+                latchet_core::egress::prove_relay(node, (*relay).into());
+            }
+        }
         Self {
-            node_id: node.as_ref().map(Node::node_id).or_else(saved_id),
+            node_id,
             node,
             id,
             control_host,
@@ -70,6 +77,17 @@ impl Member {
             saved,
             without_ipv6: false,
         }
+    }
+
+    fn proven_relays(&self) -> Vec<Ipv4Addr> {
+        let proven = self.node_id.map(latchet_core::egress::proven_relays);
+        let proven = proven.into_iter().flatten();
+        proven
+            .filter_map(|address| match address {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
+            })
+            .collect()
     }
 
     /// Keeps the suffix in the node's own state for a network without saved
@@ -365,6 +383,7 @@ impl Networks {
             };
             let claims = Claims {
                 held_suffix: view.ownership.holds_suffix(index),
+                relays: entry.member.proven_relays(),
                 ..entry.claims()
             };
             if entry.member.saved.as_deref() == Some(&claims) {
@@ -730,6 +749,20 @@ impl View {
             .get(network)
             .and_then(|entry| entry.map.as_deref());
         map.map(crate::facts::relay_addresses).unwrap_or_default()
+    }
+
+    /// Those of the relays of one network that proved their key, also while it
+    /// is away. A map can name any address.
+    pub fn proven_relays_of(&self, network: usize) -> Vec<Ipv4Addr> {
+        let Some(entry) = self.entries.get(network) else {
+            return Vec::new();
+        };
+        let mut proven = entry.member.proven_relays();
+        if entry.map.is_some() {
+            let listed = self.relays_of(network);
+            proven.retain(|relay| listed.contains(relay));
+        }
+        proven
     }
 
     /// The addresses of every relay, in turn from each network: where only so

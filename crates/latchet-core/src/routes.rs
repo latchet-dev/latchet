@@ -750,7 +750,8 @@ mod tests {
             let found = runtime.block_on(looked_up).unwrap();
             let node = NodeId::from_bytes([77; 32]);
             crate::egress::prove_control(node, &host, own.into());
-            assert_eq!(crate::egress::proven_control(node, &host), None);
+            // The server can be a node of another network of this device.
+            assert_eq!(crate::egress::proven_control(node, &host), Some(own.into()));
             found
         };
         set_own_block(None);

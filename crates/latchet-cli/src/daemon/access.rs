@@ -117,10 +117,10 @@ impl Access {
         self.now().view.wanted == "tun"
     }
 
-    /// True when TUN mode was asked for and could not run.
-    pub fn fell_back(&self) -> bool {
+    /// True when no TUN device is there or on its way.
+    pub fn has_no_device(&self) -> bool {
         let now = self.now();
-        now.view.wanted == "tun" && now.view.reason_code.is_some()
+        now.view.wanted != "tun" || now.view.reason_code.is_some()
     }
 
     /// Restores any system proxy setting Latchet applied for this run.

@@ -717,7 +717,10 @@ async fn udp_authenticate(
                 auth_ok,
                 grant,
                 rtt,
-            } => return Ok(build_session(auth_ok, grant, link, rtt)),
+            } => {
+                crate::egress::prove_relay(credentials.local_id, addr.ip());
+                return Ok(build_session(auth_ok, grant, link, rtt));
+            }
             HandshakeOutcome::ChallengeTimedOut => {
                 debug!(relay = %config.id, %addr, "UDP HELLO went unanswered");
                 continue;
@@ -816,7 +819,10 @@ async fn tcp_authenticate(
             remaining.clear();
         }
         match authenticate_tcp_link(config, credentials, link, peer).await {
-            Ok(Some(session)) => return Ok(session),
+            Ok(Some(session)) => {
+                crate::egress::prove_relay(credentials.local_id, peer.ip());
+                return Ok(session);
+            }
             Ok(None) => continue,
             Err(failure) => return Err(failure),
         }
@@ -1422,6 +1428,7 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                                 config.path_layer.as_ref(),
                                             );
                                         }
+                                        crate::egress::prove_relay(credentials.local_id, current.addr.ip());
                                         break 'serve Served::Switched(build_session(
                                             ok,
                                             grant.clone(),
