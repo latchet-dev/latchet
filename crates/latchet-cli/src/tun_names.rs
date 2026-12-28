@@ -373,11 +373,6 @@ impl NameFiles {
         self.resolver.as_deref().map(Resolver::kind)
     }
 
-    /// True when the hosts block is written.
-    pub fn has_hosts(&self) -> bool {
-        self.hosts.is_some()
-    }
-
     /// Writes the hosts block and the resolver configuration.
     ///
     /// A hosts block that cannot be written is logged and the resolver is

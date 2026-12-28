@@ -41,7 +41,7 @@ Run `latchet doctor` (with `sudo` for a system install) or
 
 * **`control`**: reached the control server and registered. Failures
   (`control_unavailable`, `timeout`, `proxy`) mean outbound TCP/TLS is blocked or
-  intercepted.
+  intercepted (see [Firewall ports and NAT traversal](reference/firewall-ports.md)).
 * **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
 * **`path`**: direct or relayed peer path.
 * **`connect:<peer>:<port>`**: dials the target service on another peer and reports the error code
@@ -65,7 +65,7 @@ To see why direct UDP failed, inspect `fallback_reasons` on the `path` check in
 Staying on a relay usually means a firewall or symmetric NAT blocks UDP hole
 punching (`udp_blocked`, `hole_punch_timeout`, `direct_blackhole`, or
 `direct_send_error`); allowing outbound UDP and avoiding double NAT lets
-Latchet upgrade to `direct`. If the reason is `no_direct_candidates`, the peer
+Latchet upgrade to `direct` (see [Firewall ports and NAT traversal](reference/firewall-ports.md)). If the reason is `no_direct_candidates`, the peer
 has not published a direct address: run `latchet doctor` on that peer to check
 its network.
 
@@ -642,8 +642,9 @@ administrator for one), or create the child join key directly in the panel.
 
 ### `delegation_tag_denied`
 
-**When it appears.** A minted token asks for tags outside the delegation scope,
-or for no tags.
+**When it appears.** A minted token asks for tags outside the delegation scope.
+An empty tag list fails earlier with `invalid_argument` in SDK clients or
+`invalid_params` on direct control requests.
 
 **How to confirm.** Check the parent join key's allowed tags on the **Join keys**
 tab of the panel (or, on a self-hosted server, run
@@ -804,8 +805,10 @@ reached through one.
 in the network over UDP and the TCP fallback. `latchet peers --json` shows
 which paths are missing.
 
-**What to do.** Check that the relay runs and that this host may send UDP to it,
-then retry. A network without a relay still works over direct paths only.
+**What to do.** Check that the relay runs and that this host may send UDP (or
+TCP fallback) to it, then retry (see
+[Firewall ports and NAT traversal](reference/firewall-ports.md)). A network
+without a relay still works over direct paths only.
 
 ### `relay_auth_failed`
 
@@ -851,7 +854,9 @@ state does not accept a TCP connection.
 `control.state` as `reconnecting`.
 
 **What to do.** Check the control address in the join key and that outbound TCP
-to it is allowed, then retry. The node keeps retrying with backoff.
+to it is allowed, then retry (see
+[Firewall ports and NAT traversal](reference/firewall-ports.md)). The node keeps
+retrying with backoff.
 
 ### `tls_invalid`
 
@@ -1233,7 +1238,8 @@ proxy also stays `ok` on relayed paths as long as the relay answers.
     `direct_send_error`: outbound UDP is blocked, timed out, refused, or
     stopped passing traffic. Allow outbound UDP (the relay UDP ports and
     ephemeral UDP ports for direct peer-to-peer traffic) in your firewall or NAT,
-    then run `latchet doctor` again.
+    then run `latchet doctor` again (see
+    [Firewall ports and NAT traversal](reference/firewall-ports.md)).
 
 ### policy
 

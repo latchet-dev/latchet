@@ -1,4 +1,4 @@
-<!-- source-sha256: 9c412905c364c4aeddaab8e5dd2fcf2dcb7592a10ce729a31d0a66b167d2d307 -->
+<!-- source-sha256: 25d37e95c00c99d1198897a18cba97d59182940acc55ddd813952d6df4d816d4 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -14,12 +14,11 @@
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
-- 系统安装下，`latchet status` 这类只读命令权限不够时，会询问是否用 `sudo` 重新运行。
-- SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
+- 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
+- SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。
-- Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
 
 ### 变化
 

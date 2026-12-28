@@ -73,7 +73,8 @@ network, replace that starting rule with least-privilege rules using
 [Policy guide](../reference/policy-guide.md#self-hosted)).
 
 Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
-built-in relay. Run `latchet-server run` under systemd or another supervisor.
+built-in relay (see [Firewall ports and NAT traversal](../reference/firewall-ports.md)).
+Run `latchet-server run` under systemd or another supervisor.
 
 Make a join key for each node or group of nodes and install the nodes with it
 ([Install a Latchet node](install.md)). A key admits one node unless you pass
