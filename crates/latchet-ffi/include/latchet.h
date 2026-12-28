@@ -96,6 +96,7 @@ extern "C" {
 /* Flags for latchet_options.flags. */
 #define LATCHET_FLAG_EPHEMERAL 0x1
 #define LATCHET_FLAG_GATEWAY 0x2
+#define LATCHET_FLAG_ROUTER 0x4
 
 /* An invalid handle. The library never returns it. */
 #define LATCHET_INVALID_HANDLE 0
@@ -696,6 +697,36 @@ void latchet_events_free(latchet_event_stream stream);
  * The handle must be a value returned by latchet_up or zero.
  */
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
+
+/*
+ * Switches the router role on or off while the node runs.
+ *
+ * Pass a non-zero enabled value to serve routed requests or zero to refuse
+ * them from the next request on. This is the node's own opt-in; an
+ * administrator-approved route through this node is still required before any
+ * traffic is forwarded. Returns LATCHET_UNSUPPORTED when the library was
+ * built without the router feature and enabled is non-zero.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero. out_error
+ * may be null or point to a writable char *.
+ */
+int32_t latchet_set_router(latchet_node node, int32_t enabled, char ** out_error);
+
+/*
+ * Reports whether this node currently has the router role enabled.
+ *
+ * Writes 1 to out_enabled when the router role is enabled and 0
+ * otherwise.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero. out_enabled
+ * must be writable for one int32_t. out_error may be null or point to a
+ * writable char *.
+ */
+int32_t latchet_is_router(latchet_node node, int32_t * out_enabled, char ** out_error);
 
 /*
  * Mints a narrower, shorter lived join key for a child node and writes a

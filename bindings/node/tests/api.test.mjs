@@ -613,3 +613,34 @@ test('events map path_changed fallbackReason, udp_drop peer/port, and shutdown_i
     streams: 1,
   })
 })
+
+test('up() validates router option and Node exposes setRouter/isRouter', async () => {
+  const bad = await rejected(up({ ephemeral: true, router: 'yes' }))
+  assert.ok(bad instanceof LatchetError)
+  assert.equal(bad.code, 'invalid_argument')
+
+  let routerEnabled = false
+  const node = new Node({
+    isRouter: () => routerEnabled,
+    setRouter: (enabled) => {
+      routerEnabled = enabled
+    },
+    shutdown: async () => {},
+  })
+  assert.equal(node.isRouter(), false)
+  node.setRouter(true)
+  assert.equal(node.isRouter(), true)
+  node.setRouter(false)
+  assert.equal(node.isRouter(), false)
+
+  assert.throws(
+    () => node.setRouter('true'),
+    (error) => error instanceof LatchetError && error.code === 'invalid_argument',
+  )
+
+  await node.shutdown()
+  assert.throws(
+    () => node.setRouter(true),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+})

@@ -224,7 +224,7 @@ asyncio.run(main())
 ```
 
 `up()` arguments: `join` (defaults to `LATCHET_JOIN`), `name`, `ephemeral`,
-`state_dir` and `shutdown_timeout` (seconds). A node has to be told where its key
+`state_dir`, `router` (defaults to `False`), and `shutdown_timeout` (seconds). A node has to be told where its key
 lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keeps
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
@@ -349,11 +349,14 @@ also have its router role on.
 conn = await node.dial_via("connector1", "10.20.0.5", 5432)
 socket = await node.dial_udp_via("connector1", "10.20.0.7", 9300)
 print(node.routes())     # [{"name", "via", "targets", "ports"}, ...]
+
+node.set_router(True)    # turn the router role on while running (default False)
+print(node.is_router())
 ```
 
 A routed target is an IPv4 address or a host name; a name is resolved by the
 router once and the connection uses that address. A target no route covers fails
-locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](reference/cli.md#settings)).
+locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up(..., router=True)`, at runtime with `node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see [Settings](reference/cli.md#settings)).
 
 ## Delegation
 
@@ -417,6 +420,7 @@ import { up } from 'latchet'
 const node = await up({ stateDir: './latchet-state' })   // reads LATCHET_JOIN
 // const node = await up({ name: 'api', stateDir: './latchet-state' })
 // const node = await up({ ephemeral: true })   // key in memory: tests, CI, sandboxes
+// const node = await up({ stateDir: './latchet-state', router: true })   // opt-in router role
 ```
 
 A node has to be told where its key lives. `stateDir` keeps the key and the
@@ -530,11 +534,14 @@ also have its router role on.
 const stream = await node.dialVia('connector1', '10.20.0.5', 5432)
 const socket = await node.dialUdpVia('connector1', '10.20.0.7', 9300)
 console.log(node.routes())   // [{ name, via, targets, ports }]
+
+node.setRouter(true)         // turn the router role on while running (default false)
+console.log(node.isRouter())
 ```
 
 A routed target is an IPv4 address or a host name, never a member name. A name is
 resolved by the router once and the connection uses that address. A target no
-route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](reference/cli.md#settings)).
+route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up({ ..., router: true })`, at runtime with `node.setRouter(true)`, or on a CLI daemon with `latchet set router on` (see [Settings](reference/cli.md#settings)).
 
 ## Delegation
 
@@ -616,6 +623,7 @@ defer node.Close()
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
 | `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
+| `Router` | serve as a subnet router for policy-approved routes (default `false`; requires cgo) |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 
@@ -719,10 +727,14 @@ Payloads above `latchet.MaxUDPPayload` (65,507 bytes) fail with
 db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
 dns, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 routes, err := node.Routes()   // []RouteInfo { Name, Via, Targets, Ports, Standby }
+
+err = node.SetRouter(true)     // turn the router role on while running (requires cgo)
+active := node.IsRouter()
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-See [Recipe: deploy a router node](reference/recipe-router.md).
+The router role is off by default; turn it on with `Options{Router: true}` or
+`node.SetRouter(true)`. See [Recipe: deploy a router node](reference/recipe-router.md).
 
 ## Delegation
 
@@ -804,6 +816,7 @@ A build without cgo has these differences:
 - It refuses a [locked network](spec/lock.md): `Up` fails with `unsupported`,
   for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
+- Serving as a router (`Options.Router` or `SetRouter(true)`) fails with `unsupported`.
 - It cannot be [shared into another network](spec/sharing.md). It can
   reach a node that another network shares with its own.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or

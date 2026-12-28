@@ -60,7 +60,7 @@ build_archive() { # TRIPLE
     remap_flags="--remap-path-prefix=${ROOT}=latchet --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=/usr/local/cargo=cargo --remap-path-prefix=/work=latchet"
     ( cd "$ROOT" && export "$var_name=${cur_flags:+$cur_flags }${remap_flags}" && \
         CARGO_PROFILE_RELEASE_LTO=fat \
-        cargo rustc "${flags[@]}" --target "$1" -p latchet-ffi --lib --crate-type staticlib ) || return 1
+        cargo rustc --no-default-features "${flags[@]}" --target "$1" -p latchet-ffi --lib --crate-type staticlib ) || return 1
     [ -f "$TARGET_DIR/$1/$PROFILE/liblatchet_ffi.a" ]
 }
 

@@ -14,6 +14,7 @@ import { up } from 'latchet'
 const node = await up({ stateDir: './latchet-state' })   // reads LATCHET_JOIN
 // const node = await up({ name: 'api', stateDir: './latchet-state' })
 // const node = await up({ ephemeral: true })   // key in memory: tests, CI, sandboxes
+// const node = await up({ stateDir: './latchet-state', router: true })   // opt-in router role
 ```
 
 A node has to be told where its key lives. `stateDir` keeps the key and the
@@ -127,11 +128,14 @@ also have its router role on.
 const stream = await node.dialVia('connector1', '10.20.0.5', 5432)
 const socket = await node.dialUdpVia('connector1', '10.20.0.7', 9300)
 console.log(node.routes())   // [{ name, via, targets, ports }]
+
+node.setRouter(true)         // turn the router role on while running (default false)
+console.log(node.isRouter())
 ```
 
 A routed target is an IPv4 address or a host name, never a member name. A name is
 resolved by the router once and the connection uses that address. A target no
-route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](cli.md#settings)).
+route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up({ ..., router: true })`, at runtime with `node.setRouter(true)`, or on a CLI daemon with `latchet set router on` (see [Settings](cli.md#settings)).
 
 ## Delegation
 

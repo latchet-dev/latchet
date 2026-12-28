@@ -25,7 +25,7 @@ asyncio.run(main())
 ```
 
 `up()` arguments: `join` (defaults to `LATCHET_JOIN`), `name`, `ephemeral`,
-`state_dir` and `shutdown_timeout` (seconds). A node has to be told where its key
+`state_dir`, `router` (defaults to `False`), and `shutdown_timeout` (seconds). A node has to be told where its key
 lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keeps
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
@@ -150,11 +150,14 @@ also have its router role on.
 conn = await node.dial_via("connector1", "10.20.0.5", 5432)
 socket = await node.dial_udp_via("connector1", "10.20.0.7", 9300)
 print(node.routes())     # [{"name", "via", "targets", "ports"}, ...]
+
+node.set_router(True)    # turn the router role on while running (default False)
+print(node.is_router())
 ```
 
 A routed target is an IPv4 address or a host name; a name is resolved by the
 router once and the connection uses that address. A target no route covers fails
-locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](cli.md#settings)).
+locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on at startup with `up(..., router=True)`, at runtime with `node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see [Settings](cli.md#settings)).
 
 ## Delegation
 

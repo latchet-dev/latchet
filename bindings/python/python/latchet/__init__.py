@@ -47,6 +47,7 @@ async def up(
     ephemeral: bool | None = None,
     state_dir: str | None = None,
     shutdown_timeout: float | None = None,
+    router: bool | None = None,
 ) -> Node:
     """Join the network and return a node.
 
@@ -60,6 +61,9 @@ async def up(
     `shutdown_timeout` bounds how long `node.shutdown()` waits for the peers to
     acknowledge data that was already written (default 2 seconds).
 
+    `router=True` opts this node into serving administrator-approved subnet
+    routes (default False).
+
     This is a plain Python coroutine so the call can be made before the event
     loop exists, which asyncio.run(latchet.up(...)) depends on.
     """
@@ -69,6 +73,7 @@ async def up(
         ephemeral=ephemeral,
         state_dir=state_dir,
         shutdown_timeout=shutdown_timeout,
+        router=router,
     )
     node._claim()
     return node

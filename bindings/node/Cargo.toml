@@ -20,7 +20,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-default = []
+default = ["router"]
+# Enables serving routed VIA requests (up({ router: true }) and Node.setRouter).
+router = ["latchet/router"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped packages.
 track-alloc = ["latchet/track-alloc"]
 

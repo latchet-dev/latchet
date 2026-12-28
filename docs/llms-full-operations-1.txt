@@ -1500,6 +1500,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `sudo` when a system install needs it.
 - SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
   traffic goes through a relay.
+- SDKs: Python, Node.js, Go (with cgo), and the C ABI can now serve as a subnet
+  router and toggle the router role while running (`set_router` / `setRouter` /
+  `SetRouter` / `latchet_set_router`).
 - Packet mode: IPv6 between nodes, and a choice of exit node.
 - Kubernetes operator: with a hosted network, every proxy it starts joins with a
   key of its own.

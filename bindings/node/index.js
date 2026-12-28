@@ -615,6 +615,29 @@ class Node {
     return this.#native.routes()
   }
 
+  /**
+   * Switches the router role on or off while the node runs.
+   *
+   * This is this node's own opt-in; an administrator-approved route through
+   * this node is still required before any traffic is forwarded.
+   */
+  setRouter(enabled) {
+    this.#assertOpen('set router mode')
+    if (typeof enabled !== 'boolean') {
+      throw new LatchetError(
+        'invalid_argument',
+        'setRouter() takes a boolean.',
+        'Pass true to serve approved subnet routes, or false to stop.',
+      )
+    }
+    call(() => this.#native.setRouter(enabled))
+  }
+
+  /** True when this node currently has the router role enabled. */
+  isRouter() {
+    return this.#native.isRouter()
+  }
+
   #checkRouterTarget(router, target) {
     if (typeof router !== 'string' || router.length === 0) {
       throw new LatchetError(
@@ -996,7 +1019,14 @@ async function up(options = {}) {
     throw new LatchetError(
       'invalid_argument',
       'up() takes an options object.',
-      'Call up({ join, name, ephemeral, stateDir, shutdownTimeoutMs }).',
+      'Call up({ join, name, ephemeral, stateDir, shutdownTimeoutMs, router }).',
+    )
+  }
+  if (options.router !== undefined && typeof options.router !== 'boolean') {
+    throw new LatchetError(
+      'invalid_argument',
+      'router must be a boolean.',
+      'Pass router: true to opt into serving approved subnet routes, or omit it.',
     )
   }
   const nativeNode = await settle(
@@ -1006,6 +1036,7 @@ async function up(options = {}) {
       ephemeral: options.ephemeral ?? undefined,
       stateDir: options.stateDir ?? undefined,
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? undefined,
+      router: options.router ?? undefined,
     }),
   )
   return new Node(nativeNode)

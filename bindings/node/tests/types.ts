@@ -21,7 +21,7 @@ import type {
 } from '../index.js'
 
 async function useApi(): Promise<void> {
-  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true }
+  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true, router: true }
   const node: Node = await up(options)
   const nodeId: string = node.nodeId
   const name: string | null = node.name
@@ -102,6 +102,12 @@ async function useApi(): Promise<void> {
   routedSocket.send(Buffer.from('ping'))
   await routedSocket.close()
   const routes: RouteInfo[] = node.routes()
+  const routerActive: boolean = node.isRouter()
+  void routerActive
+  node.setRouter(true)
+  node.setRouter(false)
+  // @ts-expect-error setRouter expects a boolean
+  node.setRouter('true')
   for (const route of routes) {
     const routeName: string = route.name
     const router: string = route.via

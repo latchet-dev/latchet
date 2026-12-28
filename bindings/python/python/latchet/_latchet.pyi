@@ -212,6 +212,12 @@ class Node:
         the router is not a visible peer), `targets` and `ports` as text forms.
         """
         ...
+    def is_router(self) -> bool:
+        """True when this node currently has the router role enabled."""
+        ...
+    def set_router(self, enabled: bool) -> None:
+        """Switch the router role on or off while the node runs."""
+        ...
 
 
     async def proxy(self) -> str: ...
@@ -240,4 +246,5 @@ async def up(
     ephemeral: Optional[bool] = None,
     state_dir: Optional[Union[str, os.PathLike[str]]] = None,
     shutdown_timeout: Optional[float] = None,
+    router: Optional[bool] = None,
 ) -> Node: ...

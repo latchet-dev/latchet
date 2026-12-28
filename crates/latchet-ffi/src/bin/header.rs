@@ -499,6 +499,7 @@ extern "C" {
 /* Flags for latchet_options.flags. */
 #define LATCHET_FLAG_EPHEMERAL 0x1
 #define LATCHET_FLAG_GATEWAY 0x2
+#define LATCHET_FLAG_ROUTER 0x4
 
 /* An invalid handle. The library never returns it. */
 #define LATCHET_INVALID_HANDLE 0

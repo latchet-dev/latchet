@@ -41,7 +41,9 @@ ring = { workspace = true }
 # The base library has streams and datagrams only. Packet mode, for a host that
 # owns a virtual network interface itself, is a separate artifact built with
 # this feature; its symbols are declared in include/latchet_packet.h.
-default = []
+default = ["router"]
+# Enables serving routed VIA requests (LATCHET_FLAG_ROUTER and latchet_set_router).
+router = ["latchet/router"]
 packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state", "latchet-core/routed-icmp"]
 # Smaller flow tables for a memory-constrained packet tunnel provider.
 packet-extension = ["packet", "latchet-core/packet-extension"]

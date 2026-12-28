@@ -164,6 +164,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_events_close`
 - `latchet_events_free`
 - `latchet_set_power_mode`
+- `latchet_set_router`
+- `latchet_is_router`
 - `latchet_mint_child_key`
 - `latchet_revoke_child_key`
 - `latchet_mint_join_token`

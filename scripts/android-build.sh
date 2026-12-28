@@ -53,6 +53,6 @@ for target in "${targets[@]}"; do
     AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar" \
     RANLIB_aarch64_linux_android="$TOOLCHAIN/llvm-ranlib" \
     RANLIB_x86_64_linux_android="$TOOLCHAIN/llvm-ranlib" \
-        cargo build --target "$target" -p latchet-core -p latchet-tun -p latchet-ffi \
+        cargo build --no-default-features --target "$target" -p latchet-core -p latchet-tun -p latchet-ffi \
             --features latchet-ffi/packet
 done

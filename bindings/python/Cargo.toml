@@ -22,7 +22,9 @@ name = "_latchet"
 crate-type = ["cdylib"]
 
 [features]
-default = []
+default = ["router"]
+# Enables serving routed VIA requests (up(router=True) and Node.set_router).
+router = ["latchet/router"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped wheels.
 track-alloc = ["latchet/track-alloc"]
 
