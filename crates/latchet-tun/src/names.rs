@@ -35,16 +35,28 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
     PinnedNames::restore(block, seed, saved)
 }
 
-/// Cuts the names of the networks to what fits in `room` together. Each has an
+/// Divides `room` places among networks that want so many each. Each has an
 /// even share, and what one does not need goes to the others in join order.
-fn share_room(names: &mut [(NetworkId, Vec<String>)], room: usize) {
-    let share = room / names.len().max(1);
-    let least = |names: &Vec<String>| names.len().min(share);
-    let mut spare = room - names.iter().map(|(_, names)| least(names)).sum::<usize>();
-    for (_, names) in names {
-        let more = (names.len() - least(names)).min(spare);
+pub fn shares(wanted: impl Iterator<Item = usize> + Clone, room: usize) -> Vec<usize> {
+    let share = room / wanted.clone().count().max(1);
+    let mut spare = room
+        - wanted
+            .clone()
+            .map(|wanted| wanted.min(share))
+            .sum::<usize>();
+    let give = |wanted: usize| {
+        let more = wanted.saturating_sub(share).min(spare);
         spare -= more;
-        names.truncate(least(names) + more);
+        wanted.min(share) + more
+    };
+    wanted.map(give).collect()
+}
+
+/// Cuts the names of the networks to what fits in `room` together.
+fn share_room(names: &mut [(NetworkId, Vec<String>)], room: usize) {
+    let shares = shares(names.iter().map(|(_, names)| names.len()), room);
+    for ((_, names), share) in names.iter_mut().zip(shares) {
+        names.truncate(share);
     }
 }
 
@@ -532,6 +544,17 @@ mod tests {
         assert_eq!(kept.count(), 128);
         let new = mapping.bind("new.crm.example", 3).unwrap();
         assert!(!taken.contains(&new));
+        // An address is used again only after all the others of its network.
+        let mut before: Vec<_> = Vec::new();
+        for name in 0..5_000 {
+            let name = format!("o{name}.b.example");
+            before.push(mapping.bind(&name, 4).unwrap());
+            let own = mapping.bind(&format!("p{}.crm.example", before.len()), 4);
+            assert!(!taken.contains(&own.unwrap()));
+        }
+        let newest = before[4_999];
+        let distance = before.iter().rev().skip(1).position(|at| *at == newest);
+        assert!(distance.unwrap() > 1_000, "{distance:?}");
         // Also after the second one lost all its names.
         names.forget_moved(&view(&[(&first, true)]), &mapping);
         for name in 0..2_000 {

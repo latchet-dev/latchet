@@ -754,6 +754,10 @@ async fn run_session(
         }
     };
     networks.set_exit_on(options.exit_node && options.tun);
+    let carrying = Arc::downgrade(&networks);
+    latchet_core::egress::set_carrier(Box::new(move |address| {
+        carrying.upgrade()?.view().carrier(address)
+    }));
     let (access, access_task) = match access::start(
         Arc::clone(&networks),
         tun_settings,

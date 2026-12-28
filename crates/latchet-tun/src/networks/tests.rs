@@ -57,7 +57,7 @@ fn a_network_that_is_away_keeps_its_names() {
             routes: vec![latchet_proto::ip::Ipv4Cidr::parse("10.4.0.0/16").unwrap()],
             exit: true,
         },
-        relays: vec!["192.0.2.7".parse().unwrap()],
+        servers: vec!["192.0.2.7".parse().unwrap()],
         ..both.entries[0].claims()
     };
     claims::save(&dir, first.member.id, &had).unwrap();
@@ -133,7 +133,7 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
         exit: false,
         served: Default::default(),
         overlay_v6: Some([0xfd, 1, 2, 3, 4, 5]),
-        relays: Vec::new(),
+        servers: Vec::new(),
     }));
     let second = fixture(2, "office.example", None);
     let view = view(&[(&first, false), (&second, true)], None);

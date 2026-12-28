@@ -2437,6 +2437,12 @@ async fn connect_parts(
         if addresses.is_empty() {
             continue;
         }
+        let node = NodeId::from_bytes(params.identity.node_key());
+        let showing: Vec<_> = addresses
+            .iter()
+            .copied()
+            .filter(|address| crate::egress::shows_server(node, *address))
+            .collect();
         let connect = crate::egress::connect_relay(addresses.clone());
         let (stream, address) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(connected)) => connected,
@@ -2459,8 +2465,13 @@ async fn connect_parts(
         };
         match authenticate(params, endpoint, stream).await {
             Ok(done) => {
-                let node = NodeId::from_bytes(params.identity.node_key());
                 crate::egress::prove_control(node, endpoint.host(), address.ip());
+                let shows =
+                    showing.contains(&address) && crate::egress::shows_server(node, address);
+                if shows && crate::egress::reached_server(node, address).await {
+                    parts.push_front(vec![address]);
+                    continue;
+                }
                 return Ok(done);
             }
             Err(ConnectionError::ServerKeyChanged) => {

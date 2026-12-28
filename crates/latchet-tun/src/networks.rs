@@ -64,8 +64,8 @@ impl Member {
         let node_id = node.as_ref().map(Node::node_id).or_else(saved_id);
         // Before a route of another network can cover them.
         if let (Some(node), Some(saved)) = (node_id, &saved) {
-            for relay in &saved.relays {
-                latchet_core::egress::prove_relay(node, (*relay).into());
+            for server in &saved.servers {
+                latchet_core::egress::prove_server(node, (*server).into());
             }
         }
         Self {
@@ -79,8 +79,8 @@ impl Member {
         }
     }
 
-    fn proven_relays(&self) -> Vec<Ipv4Addr> {
-        let proven = self.node_id.map(latchet_core::egress::proven_relays);
+    fn proven_servers(&self) -> Vec<Ipv4Addr> {
+        let proven = self.node_id.map(latchet_core::egress::proven_servers);
         let proven = proven.into_iter().flatten();
         proven
             .filter_map(|address| match address {
@@ -383,7 +383,7 @@ impl Networks {
             };
             let claims = Claims {
                 held_suffix: view.ownership.holds_suffix(index),
-                relays: entry.member.proven_relays(),
+                servers: entry.member.proven_servers(),
                 ..entry.claims()
             };
             if entry.member.saved.as_deref() == Some(&claims) {
@@ -751,13 +751,22 @@ impl View {
         map.map(crate::facts::relay_addresses).unwrap_or_default()
     }
 
-    /// Those of the relays of one network that proved their key, also while it
-    /// is away. A map can name any address.
+    /// The node whose network has the route that takes an address.
+    pub fn carrier(&self, address: IpAddr) -> Option<NodeId> {
+        let IpAddr::V4(address) = address else {
+            return None;
+        };
+        let network = self.ownership.network_of_ipv4(address)?;
+        self.entries.get(network)?.member.node_id
+    }
+
+    /// Those of the relays of one network that proved their key. A map can name
+    /// any address. While the network is away, it is every server that did.
     pub fn proven_relays_of(&self, network: usize) -> Vec<Ipv4Addr> {
         let Some(entry) = self.entries.get(network) else {
             return Vec::new();
         };
-        let mut proven = entry.member.proven_relays();
+        let mut proven = entry.member.proven_servers();
         if entry.map.is_some() {
             let listed = self.relays_of(network);
             proven.retain(|relay| listed.contains(relay));

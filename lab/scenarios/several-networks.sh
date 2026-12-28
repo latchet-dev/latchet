@@ -35,6 +35,8 @@
 #                      restart although the second network routes the proxy
 #   first-slow         a slow first server with many saved ports does not hold
 #                      up the second network
+#   relay-covered      a relay of the second network that a route of the first
+#                      covers is reached, and then left out of that route
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
 #   exit-withdrawn     when the first network stops offering the exit node, the
@@ -182,7 +184,7 @@ if ! lab_network_init || ! lab_server_start; then
     exit 1
 fi
 mapfile -t lock_args < <(lab_lock_args)
-run_on node_wan sh -c "rm -rf $DATA2; $SERVER --json --data $DATA2 init --listen 0.0.0.0:7400 --relay 0.0.0.0:7401 --advertise $LATCHET_LAB_WAN_IP" >/dev/null 2>&1
+server2_key="$(run_on node_wan sh -c "rm -rf $DATA2; $SERVER --json --data $DATA2 init --listen 0.0.0.0:7400 --relay 0.0.0.0:7401 --advertise $LATCHET_LAB_WAN_IP" 2>/dev/null | json_field server_key)"
 start_server2 || { fail_step second-server "it did not start"; exit 1; }
 admin1 suffix set "$SUFFIX1" >/dev/null && admin2 suffix set "$SUFFIX2" >/dev/null || { fail_step suffix "it was not set"; exit 1; }
 run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
@@ -577,6 +579,37 @@ import json, sys
 print([[one["value"], one.get("reason")] for one in json.load(sys.stdin).get("inactive", [])
        if one["value"].startswith("198.51.101.")])' 2>/dev/null
 }
+
+# The relay is not on the address of the server, and it proves its key through
+# db of the first network before the device goes there directly.
+RELAY_IP=198.51.101.66
+relay_way() { run_on node_a ip route get "$RELAY_IP" 2>/dev/null | grep -o 'dev latchet'; }
+beside_relay() { run_on node_a ip route get 198.51.101.7 2>/dev/null | grep -o 'dev latchet'; }
+for router in router_a router_b; do
+    run_on "$router" nft -f - <<EOF
+table ip lab_relay {
+    chain pre {
+        type nat hook prerouting priority dstnat;
+        ip daddr $RELAY_IP dnat to $LATCHET_LAB_WAN_IP
+    }
+}
+EOF
+done
+problems=""
+routes_policy admin1 "$SHARED, $EXTRA" || problems+=" policy of the first"
+problems+="$(wait_for "dev latchet" 20 relay_way)"
+lab_exec_detached node_wan sh -c "$(lab_binary latchet-relay) run --server-key $server2_key --listen 0.0.0.0:7501 --advertise $RELAY_IP:7501 --key-file /tmp/second-relay.key >/tmp/second-relay.out 2>/tmp/second-relay.log"
+lab_wait_for_text node_wan /tmp/second-relay.out "relay-key:" 30 || problems+=" the relay did not start"
+relay_key="$(run_on node_wan sh -c "grep '^relay-key: ' /tmp/second-relay.out | head -1 | cut -d' ' -f2" | tr -d '\r')"
+admin2 relay add covered "$relay_key" --udp "$RELAY_IP:7501" --tcp "$RELAY_IP:7501" >/dev/null || problems+=" relay add"
+problems+="$(wait_for "" 40 relay_way
+    wait_for "dev latchet" 5 beside_relay)"
+admin2 relay remove covered >/dev/null 2>&1 || problems+=" relay remove"
+problems+="$(wait_for "dev latchet" 20 relay_way)"
+run_on node_wan sh -c "pkill -f '[r]elay run --server-key'; true" >/dev/null 2>&1
+for router in router_a router_b; do run_on "$router" nft delete table ip lab_relay >/dev/null 2>&1; done
+check relay-covered "$problems"
+
 problems=""
 routes_policy admin1 "$SHARED, $EVERYTHING" || problems+=" policy of the first"
 routes_policy admin2 "$SHARED, $EXTRA" || problems+=" policy of the second"
@@ -680,7 +713,7 @@ answer="$(ask_proxy 198.51.101.7)"
 both set exit-node off >/dev/null 2>&1
 run_on node_a mv /dev/net/tun.sev /dev/net/tun
 both down >/dev/null 2>&1
-lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --dns=resolv-conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
 problems+="$(wait_for "one registered two registered " 60 states)"
 for setting in "tun on" "exit-node on" "local-proxy on" "tun off"; do
     # shellcheck disable=SC2086 # a name and a value

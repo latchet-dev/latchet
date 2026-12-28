@@ -22,7 +22,7 @@ use std::sync::Arc;
 #[cfg(feature = "tun-state")]
 use std::sync::Mutex;
 #[cfg(feature = "daemon")]
-use std::sync::Weak;
+use std::sync::{RwLock, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "daemon")]
@@ -312,8 +312,8 @@ struct Reached {
     proven: Vec<(String, IpAddr)>,
     /// What the lookups gave since the connection was lost.
     tried: Vec<IpAddr>,
-    /// Where relays of the network proved their key, the last one last.
-    relays: Vec<IpAddr>,
+    /// See [proven_servers], the last one last.
+    servers: Vec<IpAddr>,
 }
 
 #[cfg(feature = "daemon")]
@@ -647,6 +647,17 @@ pub(crate) async fn connect_proxy(host: &str, port: u16) -> io::Result<TcpStream
     if let Some(known) = known() {
         return dial(known).await;
     }
+    // Another network can have a hand in the lookup, so what is known has the
+    // first turn.
+    #[cfg(feature = "daemon")]
+    if several_networks() {
+        let known = control_servers().proxy_addresses(host).into_iter();
+        let known = known.map(|at| SocketAddr::new(at, port)).collect();
+        let dialed = tokio::time::timeout(CONTROL_LOOKUP_WAIT, connect_parts(vec![known])).await;
+        if let Ok(Ok(stream)) = dialed {
+            return Ok(stream);
+        }
+    }
     let found = control_addresses(None, host, port).await?.parts;
     // Switched on during the lookup.
     #[cfg(feature = "daemon")]
@@ -754,8 +765,8 @@ pub fn control_candidates(node: NodeId) -> Vec<IpAddr> {
     all
 }
 
-/// Where servers of a node's network proved who they are: the address it is
-/// connected to its control server at, or else every one that had the key.
+/// Those of [proven_servers] where the control server is: the address the node
+/// is connected at, or else every one that had the key.
 #[cfg(feature = "daemon")]
 pub fn proven_controls(node: NodeId) -> Vec<IpAddr> {
     let servers = control_servers();
@@ -763,39 +774,120 @@ pub fn proven_controls(node: NodeId) -> Vec<IpAddr> {
     let Some((_, reached)) = nodes.find(|(id, _)| *id == node) else {
         return Vec::new();
     };
-    match reached.connected {
+    let mut controls: Vec<IpAddr> = match reached.connected {
         Some(at) => vec![at],
         None => reached.proven.iter().map(|(_, at)| *at).collect(),
+    };
+    controls.retain(|at| reached.servers.contains(at));
+    controls
+}
+
+/// Says whose node takes what enters this host's own TUN device for an address.
+#[cfg(feature = "daemon")]
+pub type Carrier = Box<dyn Fn(IpAddr) -> Option<NodeId> + Send + Sync>;
+
+#[cfg(feature = "daemon")]
+static CARRIER: RwLock<Option<Carrier>> = RwLock::new(None);
+
+/// Sets the [Carrier] of this process.
+#[cfg(feature = "daemon")]
+pub fn set_carrier(carrier: Carrier) {
+    *CARRIER.write().unwrap_or_else(|error| error.into_inner()) = Some(carrier);
+}
+
+/// Whether another network of this device carries what goes to a public address.
+#[cfg(feature = "daemon")]
+pub(crate) fn is_carried_by_other(node: NodeId, address: SocketAddr) -> bool {
+    let IpAddr::V4(ip) = address.ip().to_canonical() else {
+        return false;
+    };
+    if ip.is_private() || ip.is_link_local() || crate::routes::is_own_address(ip.into()) {
+        return false;
+    }
+    let carrier = CARRIER.read().unwrap_or_else(|error| error.into_inner());
+    let by = carrier.as_ref().and_then(|carrier| carrier(ip.into()));
+    by.is_some_and(|by| by != node)
+}
+
+/// Whether what has the key of a server at an address shows that the server is
+/// there. Not where the network of the server carries the connection itself:
+/// one of its nodes can answer at any address then.
+pub(crate) fn shows_server(node: NodeId, address: SocketAddr) -> bool {
+    #[cfg(feature = "daemon")]
+    return !crate::routes::transport_enters_own_tunnel(address)
+        || is_carried_by_other(node, address);
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = (node, address);
+        true
     }
 }
 
-/// Keeps the address a relay of a node's network proved its key at.
-pub fn prove_relay(node: NodeId, address: IpAddr) {
+/// Keeps the address a server of a node's network, a relay or the control
+/// server, proved its key at, see [shows_server].
+///
+/// The routes of the networks joined earlier then leave it out. True when a
+/// connection went through one of them and has to be opened again.
+pub(crate) async fn reached_server(node: NodeId, address: SocketAddr) -> bool {
     #[cfg(feature = "daemon")]
     {
-        let mut servers = control_servers();
-        let relays = &mut servers.node(node).relays;
-        if !relays.contains(&address) {
-            if relays.len() >= MAX_CONTROL {
-                relays.remove(0);
+        let through = crate::routes::transport_enters_own_tunnel(address);
+        if !prove_server(node, address.ip()) || !through {
+            return false;
+        }
+        for _ in 0..LEFT_OUT_WAIT {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !crate::routes::transport_enters_own_tunnel(address) {
+                return true;
             }
-            relays.push(address);
-            CONTROL_CHANGED.notify_one();
         }
     }
     #[cfg(not(feature = "daemon"))]
     let _ = (node, address);
+    false
 }
 
-/// The addresses of [prove_relay], also those of an earlier run.
-pub fn proven_relays(node: NodeId) -> Vec<IpAddr> {
+/// How often [reached_server] looks at the routes, ten times a second.
+#[cfg(feature = "daemon")]
+const LEFT_OUT_WAIT: u32 = 50;
+
+/// Most addresses kept of the servers of one network.
+#[cfg(feature = "daemon")]
+const MAX_SERVERS: usize = 2 * MAX_CONTROL;
+
+/// Keeps an address for [proven_servers]. False when it is known.
+pub fn prove_server(node: NodeId, address: IpAddr) -> bool {
+    #[cfg(feature = "daemon")]
+    {
+        let mut servers = control_servers();
+        let known = &mut servers.node(node).servers;
+        if known.contains(&address) {
+            return false;
+        }
+        if known.len() >= MAX_SERVERS {
+            known.remove(0);
+        }
+        known.push(address);
+        CONTROL_CHANGED.notify_one();
+        true
+    }
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = (node, address);
+        false
+    }
+}
+
+/// Where the servers of a node's network proved their key, also in an earlier
+/// run.
+pub fn proven_servers(node: NodeId) -> Vec<IpAddr> {
     #[cfg(feature = "daemon")]
     {
         let servers = control_servers();
         let mut nodes = servers.nodes.iter();
         let found = nodes.find(|(id, _)| *id == node);
         found
-            .map(|(_, reached)| reached.relays.clone())
+            .map(|(_, reached)| reached.servers.clone())
             .unwrap_or_default()
     }
     #[cfg(not(feature = "daemon"))]

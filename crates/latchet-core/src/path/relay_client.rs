@@ -718,7 +718,9 @@ async fn udp_authenticate(
                 grant,
                 rtt,
             } => {
-                crate::egress::prove_relay(credentials.local_id, addr.ip());
+                if outside_own_tunnel(addr) {
+                    crate::egress::reached_server(credentials.local_id, addr).await;
+                }
                 return Ok(build_session(auth_ok, grant, link, rtt));
             }
             HandshakeOutcome::ChallengeTimedOut => {
@@ -785,7 +787,9 @@ async fn tcp_authenticate(
     }
 
     let mut remaining = config.tcp_addrs.clone();
-    remaining.retain(|addr| outside_own_tunnel(*addr));
+    // A route of another network can cover the relay until it proved its key.
+    let node = credentials.local_id;
+    remaining.retain(|addr| crate::egress::shows_server(node, *addr));
     while !remaining.is_empty() {
         if stopping(config) {
             return Err(AuthFailure::Retry);
@@ -820,7 +824,10 @@ async fn tcp_authenticate(
         }
         match authenticate_tcp_link(config, credentials, link, peer).await {
             Ok(Some(session)) => {
-                crate::egress::prove_relay(credentials.local_id, peer.ip());
+                let shows = crate::egress::shows_server(node, peer);
+                if shows && crate::egress::reached_server(node, peer).await {
+                    return Err(AuthFailure::Retry);
+                }
                 return Ok(session);
             }
             Ok(None) => continue,
@@ -1428,7 +1435,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                                 config.path_layer.as_ref(),
                                             );
                                         }
-                                        crate::egress::prove_relay(credentials.local_id, current.addr.ip());
+                                        if outside_own_tunnel(current.addr) {
+                                            crate::egress::reached_server(credentials.local_id, current.addr).await;
+                                        }
                                         break 'serve Served::Switched(build_session(
                                             ok,
                                             grant.clone(),

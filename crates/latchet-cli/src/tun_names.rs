@@ -134,19 +134,19 @@ pub struct HostsPlan {
 /// points at the pinned address of the first of its targets that is online, or
 /// the first one when none is; a hosts file cannot choose again per connection
 /// and cannot hold a wildcard. At most [MAX_HOSTS_NAMES] names are written, in
-/// name order within a network, and every network keeps this node's own name.
+/// name order within a network. Every network has an even share of them and keeps
+/// this node's own name.
 pub fn hosts_plan(view: &View, block: LocalBlock, pinned: &PinnedNames, ip6: bool) -> HostsPlan {
     let mut plan = HostsPlan {
         entries: Vec::new(),
         local: Vec::new(),
         over_limit: false,
     };
-    let networks = view.maps().count();
-    let mut room = MAX_HOSTS_NAMES;
-    for (place, (index, map)) in view.maps().enumerate() {
-        let mut names = network_names(view, index, map, block, pinned);
-        // One place stays free for this node's name in each later network.
-        let limit = room.saturating_sub(networks - 1 - place);
+    let named = |(index, map)| (index, network_names(view, index, map, block, pinned));
+    let networks: Vec<(usize, Vec<HostName>)> = view.maps().map(named).collect();
+    let wanted = networks.iter().map(|(_, names)| names.len());
+    let limits = latchet_tun::names::shares(wanted, MAX_HOSTS_NAMES);
+    for ((index, mut names), limit) in networks.into_iter().zip(limits) {
         plan.over_limit |= names.len() > limit;
         let own = names
             .iter()
@@ -161,7 +161,6 @@ pub fn hosts_plan(view: &View, block: LocalBlock, pinned: &PinnedNames, ip6: boo
                 names.push(own.clone());
             }
         }
-        room -= names.len().min(room);
         // A custom name shares its target's address, and a reverse lookup
         // through the hosts file answers with the first name on an address:
         // node names go first so that answer is the node's full name, as the
@@ -1110,7 +1109,9 @@ mod tests {
         let (_, set) = apply(&names, &View::of_all(&[&large, &second]));
         assert!(set.over_limit);
         let own_b = second.self_node.name.with_suffix("beta-owl");
-        assert!(set.hosts.iter().any(|(_, name)| *name == own_b));
+        for name in [own_b, own(&second)] {
+            assert!(set.hosts.iter().any(|(_, entry)| *entry == name), "{name}");
+        }
     }
 
     /// A network that asks for the suffix of another one has peers with the

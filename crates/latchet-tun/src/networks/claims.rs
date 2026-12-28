@@ -36,7 +36,7 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Served::is_empty")]
     served: Served,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    relays: Vec<std::net::Ipv4Addr>,
+    servers: Vec<std::net::Ipv4Addr>,
 }
 
 /// Writes what the network has.
@@ -51,7 +51,7 @@ pub fn save(dir: &Path, network: NetworkId, claims: &Claims) -> io::Result<()> {
         routes: claims.routes.clone(),
         exit: claims.exit,
         served: claims.served.clone(),
-        relays: claims.relays.clone(),
+        servers: claims.servers.clone(),
     };
     let mut bytes = serde_json::to_vec(&saved)?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -86,7 +86,7 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
         routes: saved.routes,
         exit: saved.exit,
         served: saved.served,
-        relays: saved.relays,
+        servers: saved.servers,
         overlay_v6: Some(latchet_proto::names::network_prefix(&network)),
     })
 }

@@ -1214,8 +1214,10 @@ mod tests {
         for (host, address) in [("b.example", servers[0]), ("b2.example", servers[1])] {
             latchet_core::egress::recall_control(node, host, at(address).into());
         }
-        for relay in [servers[2], "203.0.113.78"] {
-            latchet_core::egress::prove_relay(node, at(relay).into());
+        // The key can have come from a node of that network.
+        assert_eq!(servers.map(routed), [1, 1, 1]);
+        for relay in [servers[0], servers[1], servers[2], "203.0.113.78"] {
+            latchet_core::egress::prove_server(node, at(relay).into());
         }
         assert_eq!(servers.map(routed), [0, 0, 0]);
         // It is not a relay any more.

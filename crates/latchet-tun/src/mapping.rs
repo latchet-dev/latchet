@@ -195,8 +195,6 @@ struct Inner {
     entries: HashMap<Ipv4Addr, Entry>,
     /// The same entries keyed by name, so a repeated query reuses the address.
     by_name: HashMap<String, Ipv4Addr>,
-    /// Next address to try; the allocator walks the range from here.
-    cursor: u32,
     /// Which network a name belongs to.
     owners: Arc<Owners>,
     given: Given,
@@ -207,20 +205,38 @@ struct Inner {
 /// must not meet a host of another network there.
 #[derive(Debug, Default)]
 struct Given {
-    /// The networks seen so far, and how many addresses each has.
-    networks: Vec<(Option<NetworkId>, usize)>,
+    /// The networks seen so far.
+    networks: Vec<GivenTo>,
     /// The place of the network in that list plus one, by address. Zero is an
     /// address nobody had.
     by_offset: Vec<u8>,
+    /// Where a network starts, see [MappingTable::begin_anywhere].
+    begin: u32,
+}
+
+#[derive(Debug)]
+struct GivenTo {
+    network: Option<NetworkId>,
+    /// How many addresses it has.
+    count: usize,
+    /// The last one it was given, by its place in the range.
+    last: u32,
 }
 
 impl Given {
     fn tag(&mut self, network: Option<NetworkId>) -> u8 {
-        let known = self.networks.iter().position(|(id, _)| *id == network);
+        let known = self
+            .networks
+            .iter()
+            .position(|known| known.network == network);
         let place = known.unwrap_or_else(|| {
             // So many networks in one run share the last place.
             if self.networks.len() < usize::from(u8::MAX) {
-                self.networks.push((network, 0));
+                self.networks.push(GivenTo {
+                    network,
+                    count: 0,
+                    last: self.begin,
+                });
             }
             self.networks.len() - 1
         });
@@ -228,15 +244,17 @@ impl Given {
     }
 
     fn count(&self, tag: u8) -> usize {
-        self.networks[usize::from(tag) - 1].1
+        self.networks[usize::from(tag) - 1].count
     }
 
-    fn give(&mut self, offset: usize, tag: u8) {
-        let before = std::mem::replace(&mut self.by_offset[offset], tag);
+    fn give(&mut self, offset: u32, tag: u8) {
+        let before = std::mem::replace(&mut self.by_offset[offset as usize], tag);
         if before != 0 {
-            self.networks[usize::from(before) - 1].1 -= 1;
+            self.networks[usize::from(before) - 1].count -= 1;
         }
-        self.networks[usize::from(tag) - 1].1 += 1;
+        let to = &mut self.networks[usize::from(tag) - 1];
+        to.count += 1;
+        to.last = offset;
     }
 }
 
@@ -265,7 +283,6 @@ impl MappingTable {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 by_name: HashMap::new(),
-                cursor: u32::from(range.network()).saturating_add(1),
                 owners: Arc::default(),
                 given: Given::default(),
             }),
@@ -281,7 +298,7 @@ impl MappingTable {
         let mut random = [0; 4];
         if ring::rand::SystemRandom::new().fill(&mut random).is_ok() {
             let offset = u32::from_ne_bytes(random) % (usable_addresses(self.range) as u32).max(1);
-            self.lock().cursor = u32::from(self.range.network()).saturating_add(1 + offset);
+            self.lock().given.begin = offset;
         }
     }
 
@@ -458,11 +475,11 @@ impl Inner {
     }
 
     /// Finds the next free address for a name of the network `tag`, walking the
-    /// range from the cursor.
+    /// range from the last one it was given.
     ///
-    /// It is one the network had before or one nobody had. Of those each of
-    /// several networks takes only its share. When there is none, it is one of
-    /// the network that was given the most.
+    /// It is one nobody had, of which each of several networks takes only its
+    /// share, or else the one the network gave up longest ago. When there is
+    /// none, it is one of the network that was given the most.
     fn allocate(&mut self, range: Ipv4Cidr, tag: u8) -> Option<Ipv4Addr> {
         let network = u32::from(range.network());
         let last = network | (u32::MAX >> range.prefix());
@@ -476,32 +493,22 @@ impl Inner {
         let share = (span as usize / MAX_NETWORKS).max(1);
         let takes_new = self.given.networks.len() < 2 || self.given.count(tag) < share;
         let most = (1..=self.given.networks.len() as u8).max_by_key(|tag| self.given.count(*tag));
-        let start = self.cursor.clamp(network + 1, last - 1);
-        let (mut any, mut other) = (None, None);
-        let mut found = None;
-        for step in 0..span {
-            let address = network + 1 + (start - network - 1 + step) % span;
-            if self.entries.contains_key(&Ipv4Addr::from(address)) {
-                continue;
-            }
-            let had = self.given.by_offset[(address - network) as usize];
-            if had == tag || had == 0 && takes_new {
-                found = Some(address);
-                break;
-            }
-            any = any.or(Some(address));
-            if Some(had) == most {
-                other = other.or(Some(address));
-            }
-        }
-        let address = found.or(other).or(any)?;
-        self.given.give((address - network) as usize, tag);
-        self.cursor = if address >= last - 1 {
-            network + 1
-        } else {
-            address + 1
-        };
-        Some(Ipv4Addr::from(address))
+        let start = self.given.networks[usize::from(tag) - 1].last;
+        let walk = (0..span).map(|step| (start + step) % span + 1);
+        let had = |offset: u32| self.given.by_offset[offset as usize];
+        let at = |offset: u32| Ipv4Addr::from(network + offset);
+        let is_free = |offset: &u32| !self.entries.contains_key(&at(*offset));
+        let new = || walk.clone().find(|offset| had(*offset) == 0);
+        let of = |tag| move |offset: &u32| had(*offset) == tag;
+        let offset = takes_new
+            .then(new)
+            .flatten()
+            .or_else(|| walk.clone().filter(of(tag)).find(is_free))
+            .or_else(|| walk.clone().filter(of(most?)).find(is_free))
+            .or_else(|| walk.clone().find(is_free))?;
+        let address = at(offset);
+        self.given.give(offset, tag);
+        Some(address)
     }
 }
 

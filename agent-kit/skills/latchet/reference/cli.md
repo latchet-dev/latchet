@@ -175,7 +175,7 @@ the one joined first has it:
   network;
 * a public address of a control server or a relay of a later network goes there
   directly once the server has proved its key, also when a route of an earlier
-  network covers it;
+  network covers it. Until then the connection goes through that route;
 * the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
   network;
 * while an exit node is on, only its network gives routes to public addresses;
