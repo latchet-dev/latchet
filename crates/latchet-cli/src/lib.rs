@@ -13,6 +13,7 @@ pub mod docs_link;
 pub mod doctor;
 pub mod k8s_secret;
 pub mod local_proxy;
+mod log_limit;
 pub mod login;
 mod network_report;
 pub mod peer_relay;

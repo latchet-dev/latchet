@@ -1386,6 +1386,7 @@ fn init_logging() {
                 .with_target(false),
         )
         .with(targets)
+        .with(crate::log_limit::LogLimit::default())
         .try_init();
 }
 

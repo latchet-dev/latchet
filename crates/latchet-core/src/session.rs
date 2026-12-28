@@ -1336,6 +1336,8 @@ struct ConnEntry {
     /// The shares of the node's windows it was given last, if any.
     receive_window: Option<u64>,
     send_window: Option<u64>,
+    /// Earlier connections of the peer that still count, see [Receiver].
+    held: usize,
     direction: Direction,
     state: Arc<ConnectionState>,
     task: JoinHandle<()>,
@@ -1679,7 +1681,7 @@ struct Inner {
     netmap: Arc<NetmapView>,
     tcp_listeners: Mutex<HashMap<u16, TcpSlot>>,
     udp_listeners: Mutex<HashMap<u16, UdpSlot>>,
-    connections: Mutex<HashMap<NodeKey, ConnEntry>>,
+    connections: Mutex<Connections>,
     /// The connection attempt round running for each peer, if any.
     dial_rounds: Mutex<HashMap<NodeKey, DialRound>>,
     streams: Arc<StreamRegistry>,
@@ -1947,7 +1949,7 @@ impl SessionLayer {
                 started_at: Instant::now(),
                 tcp_listeners: Mutex::new(HashMap::new()),
                 udp_listeners: Mutex::new(HashMap::new()),
-                connections: Mutex::new(HashMap::new()),
+                connections: Mutex::default(),
                 dial_rounds: Mutex::new(HashMap::new()),
                 local_sockets: Arc::new(Semaphore::new(LOCAL_SOCKETS.load(Ordering::Relaxed))),
                 max_connections: CONNECTIONS.load(Ordering::Relaxed),
@@ -2570,7 +2572,7 @@ impl Inner {
                 .collect()
         };
         for key in gone {
-            let departed = remove_connection(&mut lock(&self.connections), &key);
+            let departed = lock(&self.connections).end(&key);
             let Some(entry) = departed else {
                 // No connection: still make sure a stream of that peer cannot
                 // outlive the map change.
@@ -2933,7 +2935,7 @@ impl Inner {
                 return Ok(());
             }
         }
-        let replaced = remove_connection(&mut connections, &peer);
+        let replaced = connections.end(&peer);
         if direction == Direction::Accepted
             && replaced.is_none()
             && connections.len() >= self.max_connections
@@ -2948,7 +2950,7 @@ impl Inner {
                 conn.close(CLOSE_NO_ERROR, b"");
                 return Ok(());
             };
-            if let Some(entry) = remove_connection(&mut connections, &idle) {
+            if let Some(entry) = connections.end(&idle) {
                 entry.state.closed.store(true, Ordering::Release);
                 entry.conn.close(CLOSE_NO_ERROR, b"");
                 entry.task.abort();
@@ -2969,6 +2971,7 @@ impl Inner {
                 conn: conn.clone(),
                 receive_window: None,
                 send_window: None,
+                held: 0,
                 direction,
                 state,
                 task,
@@ -3097,7 +3100,7 @@ impl Inner {
         if is_current {
             // Dropping the entry would only detach the keepalive task, which
             // waits up to one interval; close the connection first so it exits.
-            if let Some(entry) = remove_connection(&mut connections, &peer) {
+            if let Some(entry) = connections.end(&peer) {
                 entry.keepalive.abort();
             }
             crate::shrink_map_if_sparse(&mut connections, 16);
@@ -3161,7 +3164,7 @@ impl Inner {
     }
 
     /// Gives a connection with a stream its share of the node's windows, see
-    /// [share_windows]. Called after the stream is registered.
+    /// [Connections::share_windows]. Called after the stream is registered.
     fn widen(&self, state: &Arc<ConnectionState>) {
         if state.wide.swap(true, Ordering::SeqCst) {
             return;
@@ -3173,7 +3176,7 @@ impl Inner {
             .get(peer.as_bytes())
             .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
         {
-            share_windows(&mut connections);
+            connections.share_windows();
         }
     }
 
@@ -3222,6 +3225,7 @@ impl Inner {
                     failures = 0;
                     continue;
                 }
+                lock(&inner.connections).settle();
                 let received_before = conn.connection().stats().udp_rx.datagrams;
                 let failed = match tokio::time::timeout(KEEPALIVE_TIMEOUT, ping(&conn)).await {
                     Ok(Ok(())) => None,
@@ -3283,7 +3287,7 @@ impl Inner {
             return None;
         }
         state.closed.store(true, Ordering::Release);
-        let removed = remove_connection(&mut connections, peer);
+        let removed = connections.end(peer);
         crate::shrink_map_if_sparse(&mut connections, 16);
         drop(connections);
         conn.close(CLOSE_NO_ERROR, b"");
@@ -3598,7 +3602,7 @@ impl Inner {
     fn forget_connection(&self, peer: NodeKey) {
         let removed = {
             let mut connections = lock(&self.connections);
-            let removed = remove_connection(&mut connections, &peer);
+            let removed = connections.end(&peer);
             if removed.is_some() {
                 crate::shrink_map_if_sparse(&mut connections, 16);
             }
@@ -6129,73 +6133,132 @@ async fn answer(send: &mut SendStream, bytes: &[u8]) -> bool {
     )
 }
 
-/// Divides the windows of a node between its connections.
-///
-/// What a stream sends and the application does not read stays in memory up to
-/// the window, so the windows of all peers together have to have a bound too.
-/// What this side sends can be limited at any time, so the connections with a
-/// stream now share that equally.
-///
-/// What a peer may send cannot be taken back once it was told: a smaller window
-/// would leave the peer no room at all until everything it sent is read. So a
-/// connection gets its receive window with its first stream, by how many came
-/// before it, keeps it until it ends, and only moves up when one before it ends.
-fn share_windows(connections: &mut HashMap<NodeKey, ConnEntry>) {
-    let (mut receivers, mut senders) = (0, 0);
-    for entry in connections.values_mut() {
-        receivers += usize::from(entry.receive_window.is_some());
-        if !entry.state.wide.load(Ordering::SeqCst) {
-            continue;
-        }
-        // Withdrawn before looking: a stream that is registered meanwhile
-        // either shows here or finds the share gone and asks again.
-        entry.state.wide.store(false, Ordering::SeqCst);
-        if entry.state.active_streams.load(Ordering::SeqCst) > 0 {
+/// The connections of a node, one per peer, and how its windows are divided.
+#[derive(Default)]
+struct Connections {
+    live: HashMap<NodeKey, ConnEntry>,
+    /// The peers with a receive window, in the order they got one.
+    receivers: Vec<Receiver>,
+}
+
+/// A peer that can have sent data nobody has read yet.
+struct Receiver {
+    peer: NodeKey,
+    /// Its connections that ended. A local application that does not read keeps
+    /// the streams of one, and with them what the peer had sent, so a peer must
+    /// not get the whole window again just by connecting again.
+    ended: Vec<Weak<ConnectionState>>,
+}
+
+impl std::ops::Deref for Connections {
+    type Target = HashMap<NodeKey, ConnEntry>;
+    fn deref(&self) -> &Self::Target {
+        &self.live
+    }
+}
+
+impl std::ops::DerefMut for Connections {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.live
+    }
+}
+
+impl Connections {
+    /// Divides the windows of a node between its connections.
+    ///
+    /// What a stream sends and the application does not read stays in memory up
+    /// to the window, so the windows of all peers together have to have a bound
+    /// too. What this side sends can be limited at any time, so the connections
+    /// with a stream now share that equally.
+    ///
+    /// What a peer may send cannot be taken back once it was told: a smaller
+    /// window would leave the peer no room at all until everything it sent is
+    /// read. So a connection gets its receive window with its first stream, by
+    /// how many peers came before, keeps it until it ends, and only gets more
+    /// when something before it ends.
+    fn share_windows(&mut self) {
+        let mut senders = 0;
+        for (peer, entry) in &mut self.live {
+            if !entry.state.wide.load(Ordering::SeqCst) {
+                continue;
+            }
+            // Withdrawn before looking: a stream that is registered meanwhile
+            // either shows here or finds the share gone and asks again.
+            entry.state.wide.store(false, Ordering::SeqCst);
+            if entry.state.active_streams.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
             entry.state.wide.store(true, Ordering::SeqCst);
             senders += 1;
+            if entry.receive_window.is_none() {
+                entry.receive_window = Some(0);
+                if !self.receivers.iter().any(|known| known.peer == *peer) {
+                    self.receivers.push(Receiver {
+                        peer: *peer,
+                        ended: Vec::new(),
+                    });
+                }
+            }
+        }
+        self.settle();
+        // What an ended connection had not sent yet is still there as well.
+        let live = &self.live;
+        senders += self
+            .receivers
+            .iter()
+            .filter(|known| {
+                let sends = |entry: &ConnEntry| entry.state.wide.load(Ordering::SeqCst);
+                !known.ended.is_empty() && !live.get(&known.peer).is_some_and(sends)
+            })
+            .count();
+        for entry in self.live.values_mut() {
+            let wide = entry.state.wide.load(Ordering::SeqCst);
+            let send = wide.then(|| crate::transport::shared_window(senders, entry.held));
+            if entry.send_window != send {
+                entry.send_window = send;
+                entry.conn.set_send_window(send);
+            }
         }
     }
-    let send = crate::transport::shared_window(senders);
-    for entry in connections.values_mut() {
-        let wide = entry.state.wide.load(Ordering::SeqCst);
-        if wide && entry.receive_window.is_none() {
-            receivers += 1;
-            set_receive_window(entry, receivers);
-        }
-        let send = wide.then_some(send);
-        if entry.send_window != send {
-            entry.send_window = send;
-            entry.conn.set_send_window(send);
-        }
-    }
-}
 
-/// Takes a connection out, and gives those that came after it the receive
-/// windows of the places before theirs.
-fn remove_connection(
-    connections: &mut HashMap<NodeKey, ConnEntry>,
-    peer: &NodeKey,
-) -> Option<ConnEntry> {
-    let ended = connections.remove(peer)?;
-    if ended.receive_window.is_none() {
-        return Some(ended);
+    /// Forgets the peers that hold nothing any more, and gives the others the
+    /// receive window of their place.
+    fn settle(&mut self) {
+        let live = &mut self.live;
+        self.receivers.retain_mut(|known| {
+            known.ended.retain(|state| {
+                state.upgrade().is_some_and(|state| {
+                    // An open that is under way becomes a stream.
+                    state.pending_dials.load(Ordering::SeqCst) > 0
+                        || state.active_streams.load(Ordering::SeqCst) > 0
+                })
+            });
+            let receives = |entry: &ConnEntry| entry.receive_window.is_some();
+            !known.ended.is_empty() || live.get(&known.peer).is_some_and(receives)
+        });
+        for (before, known) in self.receivers.iter().enumerate() {
+            let Some(entry) = live.get_mut(&known.peer) else {
+                continue;
+            };
+            entry.held = known.ended.len();
+            let window = crate::transport::shared_window(before + 1, entry.held);
+            if entry.receive_window.is_some_and(|given| given < window) {
+                entry.receive_window = Some(window);
+                entry.conn.set_receive_window(window);
+            }
+        }
     }
-    let mut receivers: Vec<_> = connections
-        .values_mut()
-        .filter(|entry| entry.receive_window.is_some())
-        .collect();
-    receivers.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.receive_window));
-    for (before, entry) in receivers.into_iter().enumerate() {
-        set_receive_window(entry, before + 1);
-    }
-    Some(ended)
-}
 
-fn set_receive_window(entry: &mut ConnEntry, place: usize) {
-    let window = crate::transport::shared_window(place);
-    if entry.receive_window < Some(window) {
-        entry.receive_window = Some(window);
-        entry.conn.set_receive_window(window);
+    /// Takes out a connection that ends.
+    fn end(&mut self, peer: &NodeKey) -> Option<ConnEntry> {
+        let entry = self.live.remove(peer)?;
+        if entry.receive_window.is_some() {
+            if let Some(known) = self.receivers.iter_mut().find(|known| known.peer == *peer) {
+                known.ended.push(Arc::downgrade(&entry.state));
+            }
+            self.settle();
+        }
+        Some(entry)
     }
 }
 

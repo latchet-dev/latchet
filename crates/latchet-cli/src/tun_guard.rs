@@ -703,10 +703,12 @@ impl TunGuard {
                 }
                 // What an exit node may have answered says nothing.
                 let direct = !latchet_core::egress::exit_in_use();
-                let inputs = Arc::new(guard.round_inputs(&view, direct));
-                let first = run_round(Arc::clone(&inputs)).await;
+                let inputs = guard.round_inputs(&view, direct);
+                let probe = inputs.probe;
+                let first = run_round(Arc::new(inputs)).await;
                 let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
-                    let inputs = Arc::clone(&inputs);
+                    // A network can have been left meanwhile.
+                    let inputs = Arc::new(guard.round_inputs(&networks.view(), direct));
                     // The confirming round asks the resolver again instead of
                     // repeating the answer that led to the finding.
                     inputs.fake_ip.forget();
@@ -750,7 +752,7 @@ impl TunGuard {
                     checks.egress = egress;
                     checks.conflicts = conflicts;
                     checks.ipv6_disabled = ipv6_disabled;
-                    if inputs.probe {
+                    if probe {
                         checks.fake_ip = fake_ip;
                     }
                 }

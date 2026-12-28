@@ -639,6 +639,53 @@ async fn an_unread_stream_does_not_block_the_others() {
     }
 }
 
+/// A local application that does not read keeps what a peer sent also after the
+/// connection ended. Connecting again must not give the peer all the room again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_gets_no_new_room_by_connecting_again() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9404)]), 1).await;
+    let mut listener = node.layer.listen_tcp(9404).expect("listen");
+    let block = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut kept = Vec::new();
+    let mut round = async |kept: &mut Vec<_>| {
+        let conn = raws[0].connect(node.id()).await;
+        let mut sends = Vec::new();
+        for _ in 0..2 {
+            let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+            let header = [STREAM_TCP_CONNECT, 0x24, 0xbc];
+            send.write_all(&header).await.expect("write");
+            assert_eq!(read_status(&mut recv).await, 0);
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // A stream gets more room only once it is read.
+            for _ in 0..128 {
+                let (write, read) =
+                    tokio::join!(send.write_all(&block), stream.read_exact(&mut buffer));
+                write.expect("write");
+                read.expect("read");
+            }
+            sends.push(send);
+            kept.push(stream);
+        }
+        let unread: usize = futures_join(sends.iter_mut().map(fill))
+            .await
+            .into_iter()
+            .sum();
+        conn.close(0, b"");
+        unread
+    };
+    let mut total = 0;
+    for _ in 0..10 {
+        total += round(&mut kept).await;
+    }
+    assert!(total <= 36 * 1024 * 1024, "{total}");
+    // Once the application let go of it, all the room is there again.
+    kept.clear();
+    let after = round(&mut kept).await;
+    assert!(after >= 12 * 1024 * 1024, "{after}");
+}
+
 async fn futures_join<F: std::future::Future>(all: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut all: Vec<_> = all.map(Box::pin).map(Some).collect();
     let mut done: Vec<Option<F::Output>> = all.iter().map(|_| None).collect();

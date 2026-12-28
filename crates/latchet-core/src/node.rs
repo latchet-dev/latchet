@@ -3551,6 +3551,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
         if inner.is_stopped() {
             return;
         }
+        let start = tokio::time::Instant::now();
         match event {
             ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
@@ -3563,7 +3564,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => pace.run(|| on_netmap(inner, map)),
+            ControlEvent::Netmap(map) => on_netmap(inner, map),
             ControlEvent::NetmapRejected(error) => {
                 on_netmap_rejected(inner, error);
             }
@@ -3594,6 +3595,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                 }
             }
         }
+        pace.count(start);
     }
 }
 

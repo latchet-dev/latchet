@@ -55,6 +55,10 @@ const CONFLICT_MARKER: &str = "latchet-conflict";
 /// Most domains one rule lists; a map with more is cut at this many.
 const MAX_DOMAINS: usize = 256;
 
+/// Most names in one rule. Windows 10 takes hundreds, but others who write such
+/// rules report that some versions ignore one with more than this.
+const MAX_RULE_NAMES: usize = 50;
+
 /// The NRPT rule and the adapter suffix of one TUN adapter.
 pub struct NrptRules {
     device: String,
@@ -369,7 +373,8 @@ pub fn write_script(device: &str, instance: &str, resolver: Ipv4Addr, domains: &
     steps.push(remove_rules(instance));
     if !names.is_empty() {
         steps.push(format!(
-            "if ($free.Count -gt 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace $free -NameServers {} -Comment {} }}",
+            "for ($at = 0; $at -lt $free.Count; $at += {MAX_RULE_NAMES}) {{ if ($free.Count -gt 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace $free[$at..($at + {})] -NameServers {} -Comment {} }} }}",
+            MAX_RULE_NAMES - 1,
             quote(&resolver.to_string()),
             quote(&rule_comment(instance))
         ));

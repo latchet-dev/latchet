@@ -115,15 +115,17 @@ const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
 
 /// The window of each connection that sends while a node has this many of them,
 /// and the receive window of the last of this many. It moves in powers of two, so
-/// that it seldom changes.
-pub(crate) fn shared_window(connections: usize) -> u64 {
+/// that it seldom changes. It is halved for each earlier connection of the same
+/// peer whose streams still hold data.
+pub(crate) fn shared_window(connections: usize, held: usize) -> u64 {
     let largest = if crate::sys::MEMORY_FIRST {
         MEMORY_FIRST_CONNECTION_WINDOW
     } else {
         CONNECTION_RECEIVE_WINDOW
     };
     let sharers = (connections.max(1) as u64).next_power_of_two();
-    (NODE_WINDOW_BUDGET / sharers).clamp(UNUSED_CONNECTION_WINDOW, largest)
+    let window = (NODE_WINDOW_BUDGET / sharers).min(largest);
+    (window >> held.min(63)).max(UNUSED_CONNECTION_WINDOW)
 }
 
 /// Where a wildcard bind lands when the socket can carry both families.

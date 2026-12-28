@@ -36,9 +36,14 @@ impl Pace {
     pub fn run<T>(&mut self, work: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let done = work();
+        self.count(start);
+        done
+    }
+
+    /// Counts the time since the start of a piece of work.
+    pub fn count(&mut self, start: Instant) {
         let end = Instant::now();
         self.next = (self.next.max(end) + (end - start) * 9).min(end + Self::LONGEST);
-        done
     }
 }
 

@@ -287,11 +287,12 @@ impl PeerRelayHost for DaemonPeerRelayHost {
             return;
         }
         for &target in addrs.iter().take(MAX_PEER_RELAY_UDP_ADDRS) {
-            if !is_safe_punch_target(target, own_addrs) {
-                continue;
-            }
+            // Before the check, which asks the system for the route.
             if !inner.punch_bucket.try_take(now_ms, 1.0) {
                 break;
+            }
+            if !is_safe_punch_target(target, own_addrs) {
+                continue;
             }
             if let Some(bytes) = inner
                 .engine

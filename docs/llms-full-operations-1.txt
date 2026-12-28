@@ -1069,8 +1069,10 @@ this way is bounded, for one peer and for all of them together:
 - **Data.** The QUIC receive window of a connection is 32 KiB until it carries a
   stream. The first four that do get 16 MiB each, the next four 8 MiB, the next
   eight 4 MiB and so on, so each time the number of such peers doubles, 32 MiB
-  is added. One stream takes at most half the window of its connection, or
-  320 KiB where that is more.
+  is added. Data of a connection that ended counts until the application lets go
+  of it: a peer with such connections gets half the window for each when it
+  connects again, so at most twice as much in all. One stream takes at most half
+  the window of its connection, or 320 KiB where that is more.
 - **What the data takes.** Every received datagram is copied into a buffer of
   its own, and data split by gaps is kept as separate pieces. A connection counts
   the buffers and the bookkeeping of all its streams. When they take more than
