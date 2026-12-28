@@ -5019,7 +5019,130 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
     true
 }
 
-/// Waits until the newly started daemon's node reaches its running state (not
+/// Reads saved control server endpoints (`(network_id, control_endpoint)`) from
+/// `state_dir` and any joined further networks under `networks/`.
+fn saved_control_servers(state_dir: &Path) -> Vec<(String, String)> {
+    let mut servers = Vec::new();
+    let mut read_dir = |dir: &Path| {
+        let location = StateLocation::directory(dir.to_path_buf());
+        if let Ok(Some(saved)) = state::load(&location) {
+            if !saved.control.is_empty() {
+                servers.push((saved.network.id.to_string(), saved.control));
+            }
+        }
+    };
+    read_dir(state_dir);
+    if let Ok(joined) = latchet_tun::joined::Joined::load(state_dir) {
+        for further in joined.networks {
+            read_dir(&further.path(state_dir));
+        }
+    }
+    servers
+}
+
+fn unanswered_servers(
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> Vec<String> {
+    let saved = saved_control_servers(state_dir);
+    let mut servers: Vec<String> = networks
+        .iter()
+        .filter(|net| !net.running)
+        .filter_map(|net| {
+            saved
+                .iter()
+                .find(|(id, _)| id == &net.network.id)
+                .map(|(_, server)| server.clone())
+        })
+        .collect();
+    if servers.is_empty() {
+        servers = saved.into_iter().map(|(_, server)| server).collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    servers.retain(|server| seen.insert(server.clone()));
+    servers
+}
+
+fn still_connecting_timeout_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> ErrorObject {
+    let label = service_label(scope);
+    let servers = unanswered_servers(state_dir, networks);
+    let (message, hint) = match servers.as_slice() {
+        [] => (
+            format!("The {label} is running and still connecting, but the server does not answer."),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        [server] => (
+            format!(
+                "The {label} is running and still connecting, but the server at {server} does not answer."
+            ),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        many => (
+            format!(
+                "The {label} is running and still connecting, but these servers do not answer: {}.",
+                many.join(", ")
+            ),
+            "It connects on its own as soon as a server answers. Run `latchet status` to check.",
+        ),
+    };
+    ErrorObject::new(ErrorCode::Timeout, message).with_hint(hint)
+}
+
+fn status_terminal_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    status: &StatusView,
+) -> Option<ErrorObject> {
+    match status.control.state.as_str() {
+        "failed" => Some(status.control.error.clone().unwrap_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "The {} at {} failed to start.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope))
+        })),
+        "waiting" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} started, but it is waiting for a join key.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)),
+        ),
+        "stopped" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} stopped before the node became ready.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)),
+        ),
+        _ => None,
+    }
+}
+
+fn is_connected_status(status: &StatusView) -> bool {
+    matches!(
+        status.control.state.as_str(),
+        "registered" | "reconnecting" | "paused"
+    ) && !status.node.is_empty()
+}
+
+/// Waits until the newly started daemon has at least one connected network (not
 /// just an open socket while `Node::start` is still running and could still
 /// fail and exit).
 async fn wait_for_daemon_started(
@@ -5035,117 +5158,160 @@ async fn wait_for_daemon_started(
         Duration::from_millis(500),
         |dir| {
             let dir = dir.to_path_buf();
-            async move { protocol::call_typed_once::<StatusView>(&dir, Method::Status, json!({})).await }
+            async move { network_report::list(&dir).await }
+        },
+        |dir, network| {
+            let dir = dir.to_path_buf();
+            async move {
+                let params = network_report::for_network(json!({}), network.as_deref());
+                protocol::call_typed_once::<StatusView>(&dir, Method::Status, params).await
+            }
         },
         sys::state_dir::removal_reason,
-        move || {
-            tokio::task::spawn_blocking(move || sys::service::is_active(scope))
-        },
+        move || tokio::task::spawn_blocking(move || sys::service::is_active(scope)),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_daemon_started_with<F, Fut, A, AFut>(
+async fn wait_for_daemon_started_with<N, NFut, F, Fut, A, AFut>(
     scope: sys::state_dir::InstalledScope,
     state_dir: &Path,
     timeout: Duration,
     poll_interval: Duration,
     exit_check_grace: Duration,
+    mut query_networks: N,
     mut query_status: F,
     mut removal_reason: impl FnMut(&Path) -> Option<String>,
     mut check_service_active: A,
 ) -> Result<StatusView, ErrorObject>
 where
-    F: FnMut(&Path) -> Fut,
+    N: FnMut(&Path) -> NFut,
+    NFut: std::future::Future<
+        Output = Result<Vec<crate::daemon::view::NetworkStateView>, ErrorObject>,
+    >,
+    F: FnMut(&Path, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<StatusView, ErrorObject>>,
     A: FnMut() -> AFut,
     AFut: std::future::Future<Output = Result<Option<bool>, tokio::task::JoinError>>,
 {
     let started = Instant::now();
     let mut saw_socket = false;
+    let mut still_connecting = false;
+    let mut last_networks: Vec<crate::daemon::view::NetworkStateView> = Vec::new();
     let mut last_error: Option<ErrorObject> = None;
 
     loop {
-        match query_status(state_dir).await {
-            Ok(status) => {
+        let poll_error = match query_networks(state_dir).await {
+            Ok(networks) => {
                 saw_socket = true;
-                match status.control.state.as_str() {
-                    "failed" => {
-                        return Err(status.control.error.unwrap_or_else(|| {
-                            ErrorObject::new(
-                                ErrorCode::ControlUnavailable,
-                                format!(
-                                    "The {} at {} failed to start.",
-                                    service_label(scope),
-                                    state_dir.display()
-                                ),
-                            )
-                            .with_hint(sys::service::service_logs_hint(scope))
-                        }));
-                    }
-                    "waiting" => {
-                        return Err(ErrorObject::new(
-                            ErrorCode::NotRunning,
-                            format!(
-                                "The {} at {} started, but it is waiting for a join key.",
-                                service_label(scope),
-                                state_dir.display()
-                            ),
-                        )
-                        .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
-                    }
-                    "stopped" => {
-                        return Err(ErrorObject::new(
-                            ErrorCode::NotRunning,
-                            format!(
-                                "The {} at {} stopped before the node became ready.",
-                                service_label(scope),
-                                state_dir.display()
-                            ),
-                        )
-                        .with_hint(sys::service::service_logs_hint(scope)));
-                    }
-                    "registered" | "reconnecting" | "paused" if !status.node.is_empty() => {
-                        return Ok(status);
-                    }
-                    _ => {
-                        if let Some(error) = status.control.error {
-                            last_error = Some(error);
+                if networks.is_empty() {
+                    match query_status(state_dir, None).await {
+                        Ok(status) => {
+                            if let Some(error) = status_terminal_error(scope, state_dir, &status) {
+                                return Err(error);
+                            }
+                            if is_connected_status(&status) {
+                                return Ok(status);
+                            }
+                            still_connecting = true;
+                            if let Some(error) = status.control.error {
+                                last_error = Some(error);
+                            }
+                            None
                         }
-                    }
-                }
-            }
-            Err(error) if error.code == ErrorCode::PermissionDenied => {
-                return Err(error);
-            }
-            Err(error) => {
-                if let Some(reason) = removal_reason(state_dir) {
-                    return Err(ErrorObject::new(
-                        ErrorCode::NodeRemoved,
-                        format!("{reason} This machine is not logged in."),
-                    )
-                    .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
-                }
-                if error.code == ErrorCode::NotRunning {
-                    let exited_after_socket = saw_socket;
-                    let manager_stopped = started.elapsed() >= exit_check_grace
-                        && check_service_active().await.ok().flatten() == Some(false);
-                    if exited_after_socket || manager_stopped {
-                        return Err(last_error.unwrap_or_else(|| {
-                            ErrorObject::new(
-                                ErrorCode::NotRunning,
-                                format!(
-                                    "Started the {}, but the daemon exited before the node was ready.",
-                                    service_label(scope)
-                                ),
-                            )
-                            .with_hint(sys::service::service_logs_hint(scope))
-                        }));
+                        Err(error) => Some(error),
                     }
                 } else {
-                    last_error = Some(error);
+                    let mut all_terminal = true;
+                    let mut first_terminal: Option<ErrorObject> = None;
+                    let mut transport_error: Option<ErrorObject> = None;
+
+                    for network in &networks {
+                        if !network.running {
+                            all_terminal = false;
+                            if let Some(error) = &network.error {
+                                last_error = Some(error.clone());
+                            }
+                            continue;
+                        }
+                        match query_status(state_dir, Some(network.network.id.clone())).await {
+                            Ok(status) => {
+                                if is_connected_status(&status) {
+                                    return Ok(status);
+                                }
+                                if let Some(error) =
+                                    status_terminal_error(scope, state_dir, &status)
+                                {
+                                    if first_terminal.is_none() {
+                                        first_terminal = Some(error);
+                                    }
+                                } else {
+                                    all_terminal = false;
+                                    if let Some(error) = status.control.error {
+                                        last_error = Some(error);
+                                    }
+                                }
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::PermissionDenied | ErrorCode::NotRunning
+                                ) =>
+                            {
+                                transport_error = Some(error);
+                                break;
+                            }
+                            Err(error) => {
+                                all_terminal = false;
+                                last_error = Some(error);
+                            }
+                        }
+                    }
+
+                    if let Some(error) = transport_error {
+                        Some(error)
+                    } else if let Some(error) = first_terminal.filter(|_| all_terminal) {
+                        return Err(error);
+                    } else {
+                        still_connecting = true;
+                        last_networks = networks;
+                        None
+                    }
                 }
+            }
+            Err(error) => Some(error),
+        };
+
+        if let Some(error) = poll_error {
+            if error.code == ErrorCode::PermissionDenied {
+                return Err(error);
+            }
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if error.code == ErrorCode::NotRunning {
+                let exited_after_socket = saw_socket;
+                let manager_stopped = started.elapsed() >= exit_check_grace
+                    && check_service_active().await.ok().flatten() == Some(false);
+                if exited_after_socket || manager_stopped {
+                    return Err(last_error.unwrap_or_else(|| {
+                        ErrorObject::new(
+                            ErrorCode::NotRunning,
+                            format!(
+                                "Started the {}, but the daemon exited before the node was ready.",
+                                service_label(scope)
+                            ),
+                        )
+                        .with_hint(sys::service::service_logs_hint(scope))
+                    }));
+                }
+            } else {
+                last_error = Some(error);
             }
         }
 
@@ -5156,6 +5322,13 @@ where
                     format!("{reason} This machine is not logged in."),
                 )
                 .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if still_connecting {
+                return Err(still_connecting_timeout_error(
+                    scope,
+                    state_dir,
+                    &last_networks,
+                ));
             }
             return Err(last_error.unwrap_or_else(|| {
                 ErrorObject::new(
@@ -8851,7 +9024,7 @@ mod tests {
         };
 
         // Connecting with empty node id must keep polling until registered with a real node id.
-        let mut calls = 0usize;
+        let calls = std::cell::Cell::new(0usize);
         let started = wait_for_daemon_started_with(
             InstalledScope::System,
             Path::new("/tmp/test-started"),
@@ -8859,11 +9032,21 @@ mod tests {
             Duration::from_millis(5),
             Duration::from_millis(50),
             |_| {
-                calls += 1;
-                let response = match calls {
-                    1 => Err(ErrorObject::from_code(ErrorCode::NotRunning)),
-                    2 => Ok(make_status("", "connecting", None)),
-                    _ => Ok(make_status("node-123", "registered", None)),
+                let n = calls.get() + 1;
+                calls.set(n);
+                let response = if n == 1 {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let n = calls.get();
+                let response = if n == 2 {
+                    Ok(make_status("", "connecting", None))
+                } else {
+                    Ok(make_status("node-123", "registered", None))
                 };
                 async move { response }
             },
@@ -8873,7 +9056,7 @@ mod tests {
         .await
         .expect("node registered");
         assert_eq!(started.node, "node-123");
-        assert_eq!(calls, 3);
+        assert_eq!(calls.get(), 3);
 
         // Daemon opens socket while starting, then node is removed and daemon exits.
         let mut removed_calls = 0usize;
@@ -8886,11 +9069,15 @@ mod tests {
             |_| {
                 removed_calls += 1;
                 let response = if removed_calls == 1 {
-                    Ok(make_status("", "connecting", None))
+                    Ok(Vec::new())
                 } else {
                     Err(ErrorObject::from_code(ErrorCode::NotRunning))
                 };
                 async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
             },
             |_| Some(String::from("This node was removed from the network.")),
             || async { Ok(Some(false)) },
@@ -8911,11 +9098,15 @@ mod tests {
             |_| {
                 exit_calls += 1;
                 let response = if exit_calls == 1 {
-                    Ok(make_status("", "connecting", None))
+                    Ok(Vec::new())
                 } else {
                     Err(ErrorObject::from_code(ErrorCode::NotRunning))
                 };
                 async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
             },
             |_| None,
             || async { Ok(Some(false)) },
@@ -8932,6 +9123,7 @@ mod tests {
             Duration::from_millis(5),
             Duration::from_millis(10),
             |_| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_, _| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
             |_| None,
             || async { Ok(Some(false)) },
         )
@@ -8946,7 +9138,8 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_millis(5),
             Duration::from_millis(50),
-            |_| {
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
                 let err = ErrorObject::new(ErrorCode::NodeRemoved, "Node was removed.");
                 let view = make_status("node-123", "failed", Some(err));
                 async move { Ok(view) }
@@ -8958,14 +9151,15 @@ mod tests {
         .expect_err("failed control state must fail");
         assert_eq!(failed.code, ErrorCode::NodeRemoved);
 
-        // Timeout while stuck connecting returns Timeout.
+        // Timeout while stuck connecting says the service is running and still connecting.
         let timed_out = wait_for_daemon_started_with(
             InstalledScope::System,
             Path::new("/tmp/test-timeout"),
             Duration::from_millis(20),
             Duration::from_millis(5),
             Duration::from_millis(50),
-            |_| {
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
                 let view = make_status("", "connecting", None);
                 async move { Ok(view) }
             },
@@ -8975,6 +9169,150 @@ mod tests {
         .await
         .expect_err("stuck connecting must time out");
         assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(timed_out.message.contains("running and still connecting"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_handles_two_networks() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_tun::joined::{Further, Joined};
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        let first_id = NetworkId::from_bytes([1; 16]);
+        let second_id = NetworkId::from_bytes([2; 16]);
+        let make_network =
+            |id: NetworkId, suffix: &str, running: bool| crate::daemon::view::NetworkStateView {
+                network: crate::daemon::view::NetworkView {
+                    id: id.to_string(),
+                    suffix: suffix.to_owned(),
+                },
+                running,
+                exit: false,
+                error: None,
+            };
+
+        let dir =
+            std::env::temp_dir().join(format!("latchet-wait-two-networks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let further = Further {
+            id: second_id,
+            dir: String::from("2"),
+        };
+        std::fs::create_dir_all(further.path(&dir)).unwrap();
+        let write_state = |path: &Path, id: NetworkId, suffix: &str, control: &str| {
+            let state = json!({
+                "version": 1,
+                "node_id": "11".repeat(32),
+                "name": "box",
+                "control": control,
+                "server_key": "22".repeat(32),
+                "network": {
+                    "id": id.to_string(),
+                    "suffix": suffix,
+                },
+            });
+            std::fs::write(path.join(naming::STATE_FILE), state.to_string()).unwrap();
+        };
+        write_state(&dir, first_id, "first.latchet", "first.example:443");
+        write_state(
+            &further.path(&dir),
+            second_id,
+            "second.latchet",
+            "second.example:443",
+        );
+        let mut list = Joined::default();
+        list.networks.push(further);
+        list.save(&dir).unwrap();
+
+        // First network cannot reach its server, while the second network connects.
+        let mut polls = 0usize;
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                polls += 1;
+                let nets = if polls == 1 {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", false),
+                    ]
+                } else {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", true),
+                    ]
+                };
+                async move { Ok(nets) }
+            },
+            |_, network| {
+                let view = if network.as_deref() == Some(&second_id.to_string()) {
+                    make_status("node-second", "registered")
+                } else {
+                    make_status("node-first", "connecting")
+                };
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect("connected second network counts as started");
+        assert_eq!(started.node, "node-second");
+        assert_eq!(polls, 2);
+
+        // Neither network connects: timeout says the service runs and is still connecting,
+        // and names the servers that do not answer.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let nets = vec![
+                    make_network(first_id, "first.latchet", false),
+                    make_network(second_id, "second.latchet", false),
+                ];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting");
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("unconnected networks must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(
+            timed_out.message.contains("running and still connecting"),
+            "unexpected message: {}",
+            timed_out.message
+        );
+        assert!(
+            timed_out.message.contains("first.example:443")
+                && timed_out.message.contains("second.example:443"),
+            "expected both unanswered servers in message: {}",
+            timed_out.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
