@@ -466,6 +466,51 @@ fn source_name(map: &Netmap, src: &str) -> SourceSide {
     }
 }
 
+/// One node fixture for offline `policy draft-check --offline --nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineNode {
+    /// Node name, validated with `NodeName`.
+    pub name: NodeName,
+    /// Optional tags granted to the node, validated with `Tag`.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+}
+
+/// Parses a JSON array of node fixtures for offline self tests.
+pub fn parse_offline_nodes(bytes: &[u8]) -> Result<Vec<OfflineNode>, ErrorObject> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The offline nodes fixture input is empty.",
+        )
+        .with_hint("Pass a JSON array of node objects, such as [{\"name\": \"api\", \"tags\": [\"app\"]}]."));
+    }
+    let nodes: Vec<OfflineNode> = serde_json::from_slice(bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The offline nodes fixture is not valid: {error}."),
+        )
+        .with_hint(
+            "Pass a JSON array of objects with `name` (lowercase DNS label) and optional `tags` (list of lowercase tag names).",
+        )
+    })?;
+    let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+    for node in &nodes {
+        if !seen.insert(node.name.as_str()) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Duplicate node name `{}` in the offline nodes fixture.",
+                    node.name
+                ),
+            )
+            .with_hint("Give each fixture node a unique `name`."));
+        }
+    }
+    Ok(nodes)
+}
+
 /// Validates a policy draft and diffs it against this node's view.
 pub fn draft_check(
     node: &Node,
@@ -508,12 +553,119 @@ pub fn draft_check(
     Ok(serde_json::to_value(view).expect("draft view encodes"))
 }
 
-fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
+/// Validates a policy draft locally without a running daemon or live network map.
+pub fn draft_check_offline(
+    draft: &serde_json::Value,
+    fixture_nodes: Option<&[OfflineNode]>,
+) -> Result<DraftCheckView, ErrorObject> {
+    let bytes = serde_json::to_vec(draft).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The policy draft could not be read: {error}."),
+        )
+    })?;
+    let scope = offline_scope(fixture_nodes);
+    let document = match PolicyDocument::parse_json(&bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Ok(DraftCheckView {
+                valid: false,
+                errors: vec![format!("{error}")],
+                tests: Vec::new(),
+                diff: DraftDiffView {
+                    scope,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    truncated: false,
+                },
+                widening: None,
+                routes: Vec::new(),
+                endpoints: Vec::new(),
+                notes: vec![String::from(
+                    "The document did not parse or validate, so no self tests were run and live netmap diffing was skipped.",
+                )],
+            });
+        }
+    };
+
+    let visible: Vec<VisibleNode> = fixture_nodes
+        .unwrap_or(&[])
+        .iter()
+        .map(|node| VisibleNode {
+            name: node.name.clone(),
+            tags: node.tags.clone(),
+        })
+        .collect();
     let mut errors = Vec::new();
-    let nodes = visible_nodes(map);
+    let unmatched_note = if fixture_nodes.is_some() {
+        "No fixture node matches one of the selectors, so the test was not checked here."
+    } else {
+        "No fixture nodes were provided; pass --nodes <FILE> to run self tests offline."
+    };
+    let tests = evaluate_tests(&document, &visible, unmatched_note, &mut errors);
+    let routes = summarize_routes(&document);
+    let endpoints = summarize_endpoints(&document);
+    let mut notes = vec![String::from(
+        "Offline mode: syntax and schema were validated locally; live netmap diffing and widening checks were skipped.",
+    )];
+    let unmatched_tests = tests.iter().filter(|test| test.pairs == 0).count();
+    if fixture_nodes.is_none() && unmatched_tests > 0 {
+        notes.push(String::from(
+            "No --nodes fixture was provided, so self tests were not evaluated; pass --nodes <FILE> to run them offline.",
+        ));
+    } else if unmatched_tests > 0 {
+        notes.push(if unmatched_tests == 1 {
+            String::from("1 self test matched no fixture node pair and was not checked here.")
+        } else {
+            format!(
+                "{unmatched_tests} self tests matched no fixture node pair and was not checked here."
+            )
+        });
+    }
+    if !routes.is_empty() {
+        notes.push(String::from(
+            "This draft declares routes; show it to a person before it is proposed.",
+        ));
+    }
+    if !endpoints.is_empty() {
+        notes.push(String::from(
+            "This draft changes the public exposure of the network; show it to a person before it is proposed.",
+        ));
+    }
+    Ok(DraftCheckView {
+        valid: errors.is_empty(),
+        errors,
+        tests,
+        diff: DraftDiffView {
+            scope,
+            added: Vec::new(),
+            removed: Vec::new(),
+            truncated: false,
+        },
+        widening: None,
+        routes,
+        endpoints,
+        notes,
+    })
+}
+
+fn offline_scope(fixture_nodes: Option<&[OfflineNode]>) -> String {
+    if fixture_nodes.is_some() {
+        String::from("offline (fixture nodes; live netmap diff skipped)")
+    } else {
+        String::from("offline (no live netmap; diff skipped)")
+    }
+}
+
+fn evaluate_tests(
+    document: &PolicyDocument,
+    nodes: &[VisibleNode],
+    unmatched_note: &str,
+    errors: &mut Vec<String>,
+) -> Vec<DraftTestView> {
     let mut tests = Vec::new();
     for (index, test) in document.tests.iter().enumerate() {
-        match run_test(document, &nodes, index, test) {
+        match run_test(document, nodes, index, test, unmatched_note) {
             Ok(view) => {
                 if view.passed == Some(false) {
                     errors.push(format!(
@@ -526,9 +678,11 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
             Err(message) => errors.push(message),
         }
     }
+    tests
+}
 
-    let diff = diff_against_netmap(document, map, &nodes);
-    let routes = document
+fn summarize_routes(document: &PolicyDocument) -> Vec<String> {
+    document
         .routes
         .iter()
         .map(|route| {
@@ -562,8 +716,11 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
                 route.name
             )
         })
-        .collect::<Vec<_>>();
-    let endpoints = document
+        .collect()
+}
+
+fn summarize_endpoints(document: &PolicyDocument) -> Vec<String> {
+    document
         .endpoints
         .iter()
         .map(|endpoint| {
@@ -572,7 +729,22 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
                 endpoint.name, endpoint.gateway, endpoint.listen, endpoint.target, endpoint.port
             )
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
+    let mut errors = Vec::new();
+    let nodes = visible_nodes(map);
+    let tests = evaluate_tests(
+        document,
+        &nodes,
+        "No visible node matches one of the selectors, so the test was not checked here.",
+        &mut errors,
+    );
+
+    let diff = diff_against_netmap(document, map, &nodes);
+    let routes = summarize_routes(document);
+    let endpoints = summarize_endpoints(document);
     let route_widens = document
         .routes
         .iter()
@@ -665,6 +837,7 @@ fn run_test(
     nodes: &[VisibleNode],
     index: usize,
     test: &latchet_proto::policy::PolicyTest,
+    unmatched_note: &str,
 ) -> Result<DraftTestView, String> {
     let (proto, port) = single_port(&test.port.to_string()).map_err(|_| {
         format!(
@@ -694,12 +867,7 @@ fn run_test(
         }
     }
     let (passed, note) = if pairs == 0 {
-        (
-            None,
-            Some(String::from(
-                "No visible node matches one of the selectors, so the test was not checked here.",
-            )),
-        )
+        (None, Some(unmatched_note.to_owned()))
     } else {
         let actual = match test.expect {
             Expect::Allow => all_allowed,
@@ -1709,5 +1877,175 @@ mod tests {
         )
         .unwrap();
         assert_eq!(evaluate_draft(&widened_endpoint, &map).widening, Some(true));
+    }
+
+    #[test]
+    fn draft_check_offline_validates_without_nodes_and_reports_unmatched_tests() {
+        let draft: serde_json::Value = serde_json::json!({
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+                {"src": "node:web", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": [
+                {
+                    "name": "corp",
+                    "via": "node:router",
+                    "targets": ["10.0.0.0/8"],
+                    "ports": ["tcp:443"],
+                    "src": ["node:api"]
+                }
+            ]
+        });
+
+        let view = draft_check_offline(&draft, None).expect("offline view");
+        assert!(view.valid);
+        assert!(view.errors.is_empty());
+        assert_eq!(view.widening, None);
+        assert!(view.diff.added.is_empty());
+        assert!(view.diff.removed.is_empty());
+        assert!(!view.diff.truncated);
+        assert!(view.diff.scope.contains("offline"), "{}", view.diff.scope);
+        assert_eq!(view.routes.len(), 1);
+        assert!(view.routes[0].contains("corp"));
+        assert_eq!(view.tests.len(), 2);
+        for test in &view.tests {
+            assert_eq!(test.passed, None);
+            assert_eq!(test.pairs, 0);
+            assert!(
+                test.note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("--nodes")),
+                "{:?}",
+                test.note
+            );
+        }
+        assert!(view
+            .notes
+            .iter()
+            .any(|note| note.contains("live netmap diffing")));
+        assert!(view.notes.iter().any(|note| note.contains("--nodes")));
+    }
+
+    #[test]
+    fn draft_check_offline_rejects_invalid_document_and_malformed_test_port() {
+        let invalid_schema = serde_json::json!({
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["not-a-port"]}
+            ],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        });
+        let view = draft_check_offline(&invalid_schema, None).expect("invalid view");
+        assert!(!view.valid);
+        assert!(!view.errors.is_empty());
+        assert_eq!(view.widening, None);
+        assert!(view.diff.scope.contains("offline"));
+
+        let bad_test_port = serde_json::json!({
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "node:db", "port": "tcp:8000-8001", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        });
+        let bad_port_view = draft_check_offline(&bad_test_port, None).expect("bad port view");
+        assert!(!bad_port_view.valid);
+        assert!(
+            !bad_port_view.errors.is_empty(),
+            "expected malformed test port error"
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_runs_allow_and_deny_tests_with_fixture_nodes() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]},
+                {"name": "web", "tags": ["frontend"]},
+                {"name": "db", "tags": ["data"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+
+        let passing = serde_json::json!({
+            "rules": [
+                {"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "tag:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+                {"src": "tag:frontend", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        });
+        let pass_view = draft_check_offline(&passing, Some(&nodes)).expect("passing offline");
+        assert!(pass_view.valid);
+        assert!(pass_view.errors.is_empty());
+        assert_eq!(pass_view.widening, None);
+        assert!(pass_view.diff.scope.contains("fixture nodes"));
+        assert_eq!(pass_view.tests.len(), 2);
+        assert_eq!(pass_view.tests[0].passed, Some(true));
+        assert_eq!(pass_view.tests[0].pairs, 1);
+        assert_eq!(pass_view.tests[1].passed, Some(true));
+        assert_eq!(pass_view.tests[1].pairs, 1);
+
+        let failing_deny = serde_json::json!({
+            "rules": [
+                {"src": ["*"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "tag:frontend", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        });
+        let fail_view =
+            draft_check_offline(&failing_deny, Some(&nodes)).expect("failing deny offline");
+        assert!(!fail_view.valid);
+        assert_eq!(fail_view.tests[0].passed, Some(false));
+        assert_eq!(fail_view.tests[0].pairs, 1);
+        assert!(fail_view
+            .errors
+            .iter()
+            .any(|err| err.contains("expected deny")));
+    }
+
+    #[test]
+    fn parse_offline_nodes_rejects_invalid_fixture_schemas() {
+        // Non-array JSON
+        let err = parse_offline_nodes(br#"{"name": "api"}"#).expect_err("non-array");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Empty input
+        let err = parse_offline_nodes(b"   ").expect_err("empty");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Unknown field
+        let err = parse_offline_nodes(br#"[{"name": "api", "tag": ["app"]}]"#)
+            .expect_err("unknown field");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Invalid NodeName (uppercase)
+        let err = parse_offline_nodes(br#"[{"name": "API", "tags": []}]"#)
+            .expect_err("invalid node name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Invalid Tag (contains colon)
+        let err = parse_offline_nodes(br#"[{"name": "api", "tags": ["tag:app"]}]"#)
+            .expect_err("invalid tag");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Duplicate node names
+        let err = parse_offline_nodes(br#"[{"name": "api"}, {"name": "api", "tags": ["app"]}]"#)
+            .expect_err("duplicate node name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }

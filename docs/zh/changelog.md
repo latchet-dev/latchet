@@ -1,4 +1,4 @@
-<!-- source-sha256: 548e01dd52e9081039746baaf8635b194f4f11177aa43041f1347568d704f476 -->
+<!-- source-sha256: d4a98bd0e51924617bc2206ffb9b5eef7c539a9e2401c5ab52f22ad62dcbb77b -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。

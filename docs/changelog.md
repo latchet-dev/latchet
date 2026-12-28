@@ -6,6 +6,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- `latchet policy draft-check --offline` validates policy drafts without a
+  running daemon, with optional `--nodes <file>` fixtures for self tests.
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for
   your shell.
 - `latchet ping <node> -c N` repeats the ping `N` times.

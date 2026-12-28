@@ -754,9 +754,11 @@ latchet policy explain <src> <dst> tcp:<port>          # human summary of verdic
 latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
 latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
 cat latchet-policy.json | latchet policy draft-check - --json
+latchet policy draft-check --offline latchet-policy.json --json                   # validate syntax and schema without a daemon
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json # also run self tests against fixture nodes
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. It prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate a draft without a running daemon; offline mode skips live netmap diffing, reports `widening: unknown`, and accepts `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to evaluate self tests. When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
 ## Update
 

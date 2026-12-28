@@ -782,13 +782,19 @@ pub enum PolicyCommand {
         #[arg(value_name = "PORT")]
         port: String,
     },
-    /// Validate a policy draft and diff it against this node's network map.
+    /// Validate a policy draft against this node's network map, or locally with `--offline`.
     ///
     /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
     DraftCheck {
         /// Path to a JSON policy draft file, or `-` for standard input.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
+        /// Validate syntax, schema, and self tests locally without a running daemon.
+        #[arg(long)]
+        offline: bool,
+        /// Path to a JSON node fixture file (`[{"name": "...", "tags": [...]}]`) for offline self tests.
+        #[arg(long, value_name = "FILE", requires = "offline")]
+        nodes: Option<PathBuf>,
     },
 }
 
@@ -2464,14 +2470,26 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 print_policy_explain(json, &view);
                 Ok(ExitCode::SUCCESS)
             }
-            PolicyCommand::DraftCheck { file } => {
+            PolicyCommand::DraftCheck {
+                file,
+                offline,
+                nodes,
+            } => {
                 let policy = read_policy_draft_input(file.as_deref())?;
-                let view: crate::policy::DraftCheckView = protocol::call_typed_once(
-                    &state_dir,
-                    Method::PolicyDraftCheck,
-                    json!({ "policy": policy }),
-                )
-                .await?;
+                let view: crate::policy::DraftCheckView = if offline {
+                    let fixture_nodes = match nodes.as_deref() {
+                        Some(path) => Some(read_offline_nodes_input(path)?),
+                        None => None,
+                    };
+                    crate::policy::draft_check_offline(&policy, fixture_nodes.as_deref())?
+                } else {
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::PolicyDraftCheck,
+                        json!({ "policy": policy }),
+                    )
+                    .await?
+                };
                 print_policy_draft_check(json, &view);
                 Ok(if view.valid {
                     ExitCode::SUCCESS
@@ -5087,6 +5105,45 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
     })
 }
 
+fn read_offline_nodes_input(path: &Path) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    use std::io::Read as _;
+
+    let handle = std::fs::File::open(path).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not open {}: {error}.", path.display()),
+        )
+        .with_hint("Check the --nodes fixture file path and permissions.")
+    })?;
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    handle
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not read {}: {error}.", path.display()),
+            )
+            .with_hint("Check that the --nodes path is a readable file.")
+        })?;
+    parse_offline_nodes_bytes(&bytes)
+}
+
+fn parse_offline_nodes_bytes(bytes: &[u8]) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The offline nodes fixture is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON nodes fixture file."));
+    }
+    crate::policy::parse_offline_nodes(bytes)
+}
+
 fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
     use std::fmt::Write as _;
 
@@ -6790,9 +6847,16 @@ mod tests {
         assert!(draft_file.json);
         match draft_file.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -6801,9 +6865,16 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check", "-"]).expect("dash stdin");
         match draft_dash.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -6812,12 +6883,75 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check"]).expect("omitted stdin");
         match draft_stdin.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert!(file.is_none());
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let draft_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--offline",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+            "--json",
+        ])
+        .expect("offline draft-check with nodes");
+        assert!(draft_offline.json);
+        match draft_offline.command {
+            Command::Policy {
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(offline);
+                assert_eq!(nodes.as_deref(), Some(Path::new("nodes.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nodes_without_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+        ]);
+        assert!(
+            nodes_without_offline.is_err(),
+            "--nodes must require --offline"
+        );
+    }
+
+    #[test]
+    fn offline_nodes_bytes_enforces_size_limit_and_schema() {
+        let valid =
+            parse_offline_nodes_bytes(br#"[{"name":"api","tags":["app"]}]"#).expect("valid nodes");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].name.as_str(), "api");
+
+        let oversized = vec![b' '; MAX_POLICY_DRAFT_BYTES + 1];
+        let err = parse_offline_nodes_bytes(&oversized).expect_err("oversized nodes");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let invalid = parse_offline_nodes_bytes(br#"{"not":"an-array"}"#).expect_err("invalid");
+        assert_eq!(invalid.code, ErrorCode::InvalidArgument);
     }
 
     #[test]
