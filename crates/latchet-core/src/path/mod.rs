@@ -853,7 +853,7 @@ impl Sender for PathLayer {
             return;
         }
         if self.peer_relay_active.load(Ordering::Relaxed)
-            && self.lock_peer_relay().active_path_info(peer).is_some()
+            && self.lock_peer_relay().has_active_peer_relay(peer)
         {
             for chunk in datagram.chunks(segment_size.max(1)) {
                 Sender::send(self, peer, chunk);
@@ -2549,24 +2549,21 @@ impl PathLayer {
     #[inline(never)]
     fn try_send_peer_relay(&self, peer: PeerKey, datagram: &[u8]) -> bool {
         let now = std::time::Instant::now();
-        let pr_send = {
-            let mut pr = self.lock_peer_relay();
-            if pr.has_active_peer_relay(peer) {
-                Some(pr.send_quic(peer, datagram, now))
-            } else {
-                None
-            }
-        };
-        let Some(outcome) = pr_send else {
-            return false;
-        };
-        if let Some((action, dual_fallback)) = outcome {
-            self.execute_peer_relay_action(action);
-            if dual_fallback && datagram.len() <= DUAL_SEND_MAX_LEN {
-                self.send_relayed(peer, datagram);
+        let outcome = self.lock_peer_relay().try_send_quic(peer, datagram, now);
+        match outcome {
+            peer_relay::PeerRelaySend::NotActive => false,
+            peer_relay::PeerRelaySend::Dropped => true,
+            peer_relay::PeerRelaySend::Send {
+                action,
+                dual_fallback,
+            } => {
+                self.execute_peer_relay_action(action);
+                if dual_fallback && datagram.len() <= DUAL_SEND_MAX_LEN {
+                    self.send_relayed(peer, datagram);
+                }
+                true
             }
         }
-        true
     }
 
     #[inline(never)]
@@ -3081,10 +3078,15 @@ impl PathLayer {
     #[inline(never)]
     fn evaluate_peer_relay(&self, now: std::time::Instant) {
         let mut inputs: Vec<peer_relay::PeerEvalInput> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
         {
             let connected = lock_unpoison(&self.connected);
+            inputs.reserve(connected.len());
+            seen.reserve(connected.len());
             for &key in connected.keys() {
-                inputs.push(peer_relay::PeerEvalInput::new(NodeId::from_bytes(key)));
+                let id = NodeId::from_bytes(key);
+                seen.insert(id);
+                inputs.push(peer_relay::PeerEvalInput::new(id));
             }
         }
         {
@@ -3094,7 +3096,7 @@ impl PathLayer {
                 let (key, ts) = dialing[i];
                 if now.saturating_duration_since(ts) < Duration::from_secs(15) {
                     let id = NodeId::from_bytes(key);
-                    if !inputs.iter().any(|p| p.peer == id) {
+                    if seen.insert(id) {
                         inputs.push(peer_relay::PeerEvalInput::new(id));
                     }
                     i += 1;
