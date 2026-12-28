@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 3;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -90,6 +90,99 @@ pub fn check_port_list(ports: &[u16]) -> Result<(), ErrorObject> {
         }
     }
     Ok(())
+}
+
+/// Validates and normalizes a DNS query name and record type.
+///
+/// Used by both the CLI (`ErrorCode::InvalidArgument`) and the daemon
+/// (`ErrorCode::InvalidParams`) so both sides enforce the same rules.
+/// For `PTR` queries, a bare IPv4 or IPv6 address is accepted and converted to
+/// its `*.in-addr.arpa` or `*.ip6.arpa` reverse name.
+pub fn check_dns_query(
+    name: &str,
+    record_type: Option<&str>,
+    code: ErrorCode,
+) -> Result<(String, u16, &'static str), ErrorObject> {
+    let type_text = record_type.unwrap_or("A").trim();
+    let qtype = latchet_tun::dns::parse_qtype(type_text).ok_or_else(|| {
+        ErrorObject::new(code, format!("Unsupported DNS record type '{type_text}'."))
+            .with_hint("Use A, AAAA, or PTR.")
+    })?;
+    let qtype_label = latchet_tun::dns::qtype_name(qtype).unwrap_or("A");
+
+    let raw = name.trim();
+    if raw.is_empty() {
+        return Err(ErrorObject::new(code, "A DNS name is required.")
+            .with_hint("Pass a host name such as db.net.internal or an IP address for PTR."));
+    }
+
+    if qtype == latchet_tun::dns::TYPE_PTR {
+        if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+            let reverse = match ip {
+                std::net::IpAddr::V4(v4) => latchet_tun::dns::reverse_name_v4(v4),
+                std::net::IpAddr::V6(v6) => latchet_tun::dns::reverse_name_v6(v6),
+            };
+            return Ok((reverse, qtype, qtype_label));
+        }
+    }
+
+    let lowered = raw.to_ascii_lowercase();
+    let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if trimmed.is_empty()
+        || trimmed.len() > latchet_tun::dns::MAX_NAME
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return Err(
+            ErrorObject::new(code, format!("'{raw}' is not a valid DNS name."))
+                .with_hint("Use ASCII letters, digits, hyphens, underscores, and dots (at most 253 characters)."),
+        );
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(
+                ErrorObject::new(code, format!("'{raw}' is not a valid DNS name."))
+                    .with_hint("Each DNS label must be 1 to 63 ASCII letters, digits, hyphens, or underscores."),
+            );
+        }
+    }
+    Ok((trimmed.to_owned(), qtype, qtype_label))
+}
+
+/// Parses a `whois` target formatted as `ip`, `ip:port`, or `[ipv6]:port`.
+///
+/// Used by both the CLI (`ErrorCode::InvalidArgument`) and the daemon
+/// (`ErrorCode::InvalidParams`).
+pub fn parse_whois_address(
+    input: &str,
+    code: ErrorCode,
+) -> Result<(std::net::IpAddr, Option<u16>), ErrorObject> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err(
+            ErrorObject::new(code, "An IP address is required.")
+                .with_hint("Pass an IP address such as 100.127.0.2, 100.127.0.2:8080, fd00::1, or [fd00::1]:8080."),
+        );
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Ok((ip, None));
+    }
+    if let Ok(socket) = raw.parse::<std::net::SocketAddr>() {
+        return Ok((socket.ip(), Some(socket.port())));
+    }
+    Err(ErrorObject::new(
+        code,
+        format!("'{raw}' is not a valid IP address or IP:port."),
+    )
+    .with_hint(
+        "Pass an IP address such as 100.127.0.2, 100.127.0.2:8080, fd00::1, or [fd00::1]:8080.",
+    ))
 }
 
 /// One method the daemon serves.
@@ -148,6 +241,12 @@ pub enum Method {
     RequestAccess,
     /// List this node's submitted access requests and their current status.
     ListAccessRequests,
+    /// Inspect active DNS resolver wiring, addresses, and routed domains.
+    DnsStatus,
+    /// Run a test DNS query against the daemon's live DNS records.
+    DnsQuery,
+    /// Resolve an overlay IPv6 or TUN IPv4 address back to its owning node or mapping.
+    Whois,
 }
 
 impl Method {
@@ -180,6 +279,9 @@ impl Method {
             Method::PolicyDraftCheck => "policy_draft_check",
             Method::RequestAccess => "request_access",
             Method::ListAccessRequests => "list_access_requests",
+            Method::DnsStatus => "dns_status",
+            Method::DnsQuery => "dns_query",
+            Method::Whois => "whois",
         }
     }
 
@@ -212,6 +314,9 @@ impl Method {
             "policy_draft_check" => Method::PolicyDraftCheck,
             "request_access" => Method::RequestAccess,
             "list_access_requests" => Method::ListAccessRequests,
+            "dns_status" => Method::DnsStatus,
+            "dns_query" => Method::DnsQuery,
+            "whois" => Method::Whois,
             _ => return None,
         })
     }
@@ -762,10 +867,15 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
-        let error = decode_response(body).expect_err("another version must be refused");
+        let other = LOCAL_PROTOCOL_VERSION + 1;
+        let body = format!(r#"{{"v":{other},"id":1,"result":{{"new_shape":true}},"extra":1}}"#);
+        let error = decode_response(body.as_bytes()).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 3"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("version {other}")),
+            "{}",
+            error.message
+        );
         assert!(
             error
                 .message
@@ -781,6 +891,56 @@ mod tests {
             error.hint
         );
         assert!(!error.hint.contains("latchet down"), "{}", error.hint);
+    }
+
+    #[test]
+    fn dns_and_whois_methods_round_trip() {
+        for (method, name) in [
+            (Method::DnsStatus, "dns_status"),
+            (Method::DnsQuery, "dns_query"),
+            (Method::Whois, "whois"),
+        ] {
+            assert_eq!(method.as_str(), name);
+            assert_eq!(Method::parse(name), Some(method));
+        }
+    }
+
+    #[test]
+    fn dns_query_and_whois_validators_accept_valid_and_reject_invalid() {
+        let (name, qtype, label) =
+            check_dns_query("DB.Net.Internal.", None, ErrorCode::InvalidArgument).expect("valid");
+        assert_eq!(name, "db.net.internal");
+        assert_eq!(qtype, latchet_tun::dns::TYPE_A);
+        assert_eq!(label, "A");
+
+        let (rev, qtype, label) =
+            check_dns_query("100.127.0.2", Some("ptr"), ErrorCode::InvalidArgument).expect("ptr");
+        assert_eq!(rev, "2.0.127.100.in-addr.arpa");
+        assert_eq!(qtype, latchet_tun::dns::TYPE_PTR);
+        assert_eq!(label, "PTR");
+
+        let err = check_dns_query("db.net.internal", Some("MX"), ErrorCode::InvalidParams)
+            .expect_err("bad type");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        let err = check_dns_query("bad..name", Some("A"), ErrorCode::InvalidArgument)
+            .expect_err("bad name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        assert_eq!(
+            parse_whois_address("100.127.0.2", ErrorCode::InvalidArgument).expect("v4"),
+            ("100.127.0.2".parse().unwrap(), None)
+        );
+        assert_eq!(
+            parse_whois_address("100.127.0.2:5432", ErrorCode::InvalidArgument).expect("v4:port"),
+            ("100.127.0.2".parse().unwrap(), Some(5432))
+        );
+        assert_eq!(
+            parse_whois_address("[fd00::1]:443", ErrorCode::InvalidArgument).expect("v6:port"),
+            ("fd00::1".parse().unwrap(), Some(443))
+        );
+        let err = parse_whois_address("not-an-ip", ErrorCode::InvalidParams).expect_err("bad ip");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
     }
 
     /// Daemons up to 0.2.6 answered `policy_draft_check` with `widening: false`

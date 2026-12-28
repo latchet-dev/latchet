@@ -527,7 +527,7 @@ pub async fn start_system(
     let exit = ExitNode::new(exit, &device_name, runner.as_ref());
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
-    let attachment = Attachment::new(&guard, &names);
+    let attachment = Attachment::new(&guard, &names, &responder);
     let mut route_state = RouteState {
         routes,
         map_routes: Vec::new(),

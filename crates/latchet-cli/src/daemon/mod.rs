@@ -45,15 +45,16 @@ use latchet_proto::policy::Proto;
 use crate::config::{
     self, DeclarativeConfig, DeclarativeExpose, DeclarativeForward, ForwardKey, ForwardTarget,
 };
-use crate::daemon::protocol::{check_port_list, Method};
+use crate::daemon::protocol::{check_dns_query, check_port_list, parse_whois_address, Method};
 use crate::daemon::publications::{
     Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
 };
 use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
-    doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
-    AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
-    ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
+    dns_status_view, doctor_snapshot, peer_views, route_views, services_view, status_view,
+    whois_lookup, AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
+    DialCheckView, DnsQueryView, DnsStatusView, EventView, EventsView, ExitNodeView, ExposeView,
+    ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView, WhoisView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
@@ -2383,7 +2384,122 @@ impl DaemonState {
                 self.request_access(params).await
             }
             Method::ListAccessRequests => self.list_access_requests().await,
+            Method::DnsStatus => value(self.dns_status()),
+            Method::DnsQuery => {
+                let params: DnsQueryParams = decode(params)?;
+                value(self.dns_query(params)?)
+            }
+            Method::Whois => {
+                let params: WhoisParams = decode(params)?;
+                value(self.whois(params)?)
+            }
         }
+    }
+
+    fn dns_status(&self) -> DnsStatusView {
+        let access = self.inner.access.view();
+        let tun = self.inner.access.tun_view();
+        let local_dns = self.inner.access.local_proxy().dns;
+        let domains = if let Some(names) = self.inner.access.names() {
+            let domains = names.domains();
+            if domains.route.is_empty() && domains.search.is_empty() {
+                if let Some(responder) = self.inner.access.responder() {
+                    latchet_tun::lock_responder(&responder).records().domains()
+                } else {
+                    domains
+                }
+            } else {
+                domains
+            }
+        } else if let Some(map) = self.inner.node.netmap() {
+            latchet_tun::dns::Records::from_netmap_names(&map).domains()
+        } else {
+            latchet_tun::dns::Domains::default()
+        };
+        dns_status_view(&access, tun.as_ref(), local_dns, domains)
+    }
+
+    fn dns_query(&self, params: DnsQueryParams) -> Result<DnsQueryView, ErrorObject> {
+        let (name, qtype, qtype_label) = check_dns_query(
+            &params.name,
+            params.record_type.as_deref(),
+            ErrorCode::InvalidParams,
+        )?;
+        let now_ms = latchet_tun::now_ms();
+        let outcome = if let Some(responder) = self.inner.access.responder() {
+            latchet_tun::lock_responder(&responder).query(&name, qtype, now_ms)
+        } else if self.inner.access.local_proxy().dns.is_some() {
+            let mut responder =
+                latchet_tun::Responder::placeholder(naming::LOCAL_PROXY_PLACEHOLDER_ADDR);
+            if let Some(map) = self.inner.node.netmap() {
+                responder.set_records(latchet_tun::dns::Records::from_netmap_names(&map));
+            }
+            responder.query(&name, qtype, now_ms)
+        } else {
+            let table = Arc::new(latchet_tun::mapping::MappingTable::new(
+                latchet_tun::mapping::HOST_MAPPING_CIDR,
+                16,
+                60_000,
+            ));
+            let mut responder = latchet_tun::Responder::new(naming::DNS_OVERLAY_ADDR, table);
+            if let Some(map) = self.inner.node.netmap() {
+                let mut records = latchet_tun::dns::Records::from_netmap_names(&map)
+                    .with_overlay_v6(latchet_proto::names::network_prefix(&map.network.id))
+                    .with_node_v6(map.self_node.name.as_str(), map.self_node.ip6);
+                for peer in map.named_peers() {
+                    records = records.with_node_v6(peer.name.as_str(), peer.ip6);
+                }
+                responder.set_records(records);
+            }
+            responder.query(&name, qtype, now_ms)
+        };
+        Ok(DnsQueryView {
+            name,
+            qtype: qtype_label.to_owned(),
+            rcode: outcome.rcode.to_owned(),
+            ttl: outcome.ttl,
+            answers: outcome.answers,
+            source: outcome.source.to_owned(),
+        })
+    }
+
+    fn whois(&self, params: WhoisParams) -> Result<WhoisView, ErrorObject> {
+        let (ip, port) = parse_whois_address(&params.address, ErrorCode::InvalidParams)?;
+        let map = self.inner.node.netmap().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::NotFound,
+                format!("No network map is loaded yet, so {ip} cannot be resolved."),
+            )
+            .with_hint(
+                "Wait until this node registers with the control plane, then check latchet status.",
+            )
+        })?;
+        let control = ControlView::from_state(&self.inner.node.status().state);
+        let self_services = self
+            .inner
+            .publications
+            .lock()
+            .expect("publications")
+            .published_ports();
+        let names = self.inner.access.names();
+        let peers = peer_views(&self.inner.node, names.as_deref());
+        let mapping = self
+            .inner
+            .access
+            .responder()
+            .map(|responder| Arc::clone(latchet_tun::lock_responder(&responder).mapping()));
+        whois_lookup(
+            params.address.trim(),
+            ip,
+            port,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            names.as_deref(),
+            mapping.as_deref(),
+            latchet_tun::now_ms(),
+        )
     }
 
     fn has_expose(&self, view: &ExposeView) -> bool {
@@ -3893,6 +4009,20 @@ struct RequestAccessDaemonParams {
     proto: String,
     port: u16,
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsQueryParams {
+    name: String,
+    #[serde(default, rename = "type")]
+    record_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhoisParams {
+    address: String,
 }
 
 fn annotate_access_request_error(error: ErrorObject) -> ErrorObject {

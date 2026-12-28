@@ -22,9 +22,9 @@ use serde_json::{json, Value};
 use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
-    AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
-    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView, DnsQueryView,
+    DnsStatusView, DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView,
+    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView, WhoisView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -633,6 +633,17 @@ pub enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Inspect DNS resolver wiring or test a query against the daemon answerer.
+    Dns {
+        #[command(subcommand)]
+        action: DnsCommand,
+    },
+    /// Identify the node or TUN mapping behind an overlay or TUN IP address.
+    Whois {
+        /// Overlay IPv6 or TUN IPv4 address, optionally with port (ip, ip:port, or [ipv6]:port).
+        #[arg(value_name = "IP[:PORT]")]
+        address: String,
+    },
     /// Cross-organization key and signature tooling, all offline.
     CrossOrg {
         #[command(subcommand)]
@@ -799,6 +810,22 @@ pub enum AdminCommand {
     Stats,
 }
 
+/// The read-only DNS diagnostic subcommands.
+#[derive(Debug, Subcommand)]
+pub enum DnsCommand {
+    /// Show active DNS resolver wiring, addresses, hosts file, routed domains, and warnings.
+    Status,
+    /// Evaluate a DNS query against the daemon's live answerer.
+    Query {
+        /// Host name to resolve, or an IP address for PTR queries.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// DNS record type: A, AAAA, or PTR (defaults to A).
+        #[arg(value_name = "TYPE")]
+        record_type: Option<String>,
+    },
+}
+
 /// The offline cross-organization subcommands.
 #[derive(Debug, Subcommand)]
 pub enum CrossOrgCommand {
@@ -954,6 +981,8 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Diagnostics & maintenance",
         &[
+            "dns",
+            "whois",
             "doctor",
             "events",
             "admin",
@@ -2522,6 +2551,40 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Command::Dns { action } => match action {
+            DnsCommand::Status => {
+                let status: DnsStatusView =
+                    protocol::call_typed_once(&state_dir, Method::DnsStatus, json!({})).await?;
+                print_dns_status(json, &status);
+                Ok(ExitCode::SUCCESS)
+            }
+            DnsCommand::Query { name, record_type } => {
+                let (normalized, _, qtype_label) = protocol::check_dns_query(
+                    &name,
+                    record_type.as_deref(),
+                    ErrorCode::InvalidArgument,
+                )?;
+                let answer: DnsQueryView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::DnsQuery,
+                    json!({ "name": normalized, "type": qtype_label }),
+                )
+                .await?;
+                print_dns_query(json, &answer);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Whois { address } => {
+            protocol::parse_whois_address(&address, ErrorCode::InvalidArgument)?;
+            let view: WhoisView = protocol::call_typed_once(
+                &state_dir,
+                Method::Whois,
+                json!({ "address": address.trim() }),
+            )
+            .await?;
+            print_whois(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
         Command::CrossOrg { command } => match command {
             CrossOrgCommand::Keygen { out } => {
                 let public = crate::cross_org::keygen(&out)?;
@@ -4661,6 +4724,169 @@ fn print_status(json: bool, status: &StatusView) {
         return;
     }
     for line in status_lines(status) {
+        println!("{line}");
+    }
+}
+
+fn dns_status_lines(status: &DnsStatusView) -> Vec<String> {
+    let mut lines = vec![
+        format!("mode     {}", status.mode),
+        format!("dns      {}", status.dns),
+    ];
+    if let Some(address) = &status.dns_address {
+        lines.push(format!("address  {address}"));
+    }
+    if let Some(listen) = &status.dns_listen {
+        lines.push(format!("listen   {listen}"));
+    }
+    if let Some(hosts_file) = &status.hosts_file {
+        lines.push(format!("hosts    {hosts_file}"));
+    }
+    if let Some(block) = &status.local_block {
+        lines.push(format!("block    {block}"));
+    }
+    if let Some(ip6) = &status.ip6_prefix {
+        lines.push(format!("ip6      {ip6}"));
+    }
+    if !status.search_domains.is_empty() {
+        lines.push(format!("search   {}", status.search_domains.join(", ")));
+    }
+    if !status.routed_domains.is_empty() {
+        lines.push(format!("routed   {}", status.routed_domains.join(", ")));
+    }
+    if let Some(local) = &status.local_dns {
+        let detail = match &local.placeholder {
+            Some(placeholder) => format!("{} ({} -> {placeholder})", local.address, local.answers),
+            None => format!("{} ({})", local.address, local.answers),
+        };
+        lines.push(format!("local    {detail}"));
+    }
+    if let Some(checks) = &status.checks {
+        if let Some(reason) = &checks.dns_unused {
+            lines.push(format!("warning  resolver unused: {reason}"));
+        }
+        if checks.libc_skips_resolver {
+            lines.push(String::from(
+                "warning  libc skips systemd-resolved; only the hosts file names peers for C-library programs.",
+            ));
+        }
+        for note in &checks.notes {
+            lines.push(format!("warning  {}", note_text(note)));
+        }
+        for conflict in &checks.conflicts {
+            lines.push(format!("conflict {}", conflict.text()));
+        }
+    }
+    lines
+}
+
+fn print_dns_status(json: bool, status: &DnsStatusView) {
+    if json {
+        print_json(status);
+        return;
+    }
+    for line in dns_status_lines(status) {
+        println!("{line}");
+    }
+}
+
+fn dns_query_lines(result: &DnsQueryView) -> Vec<String> {
+    let mut lines = vec![
+        format!("name     {}", result.name),
+        format!("type     {}", result.qtype),
+        format!("status   {}", result.rcode),
+        format!("source   {}", result.source),
+    ];
+    if result.ttl > 0 {
+        lines.push(format!("ttl      {}s", result.ttl));
+    }
+    if result.answers.is_empty() {
+        lines.push(String::from("answer   (none)"));
+    } else {
+        for answer in &result.answers {
+            lines.push(format!("answer   {answer}"));
+        }
+    }
+    lines
+}
+
+fn print_dns_query(json: bool, result: &DnsQueryView) {
+    if json {
+        print_json(result);
+        return;
+    }
+    for line in dns_query_lines(result) {
+        println!("{line}");
+    }
+}
+
+fn whois_lines(view: &WhoisView) -> Vec<String> {
+    let endpoint = match view.port {
+        Some(port) if view.ip.contains(':') => format!("[{}]:{port}", view.ip),
+        Some(port) => format!("{}:{port}", view.ip),
+        None => view.ip.clone(),
+    };
+    let mut lines = vec![format!("ip       {endpoint} ({})", view.matched_by)];
+    if let Some(name) = &view.name {
+        let mut label = match &view.fqdn {
+            Some(fqdn) if fqdn != name => format!("{name} ({fqdn})"),
+            _ => name.clone(),
+        };
+        if view.is_self {
+            label.push_str(" [self]");
+        } else if view.shared {
+            label.push_str(" [shared]");
+        }
+        lines.push(format!("node     {label}"));
+    }
+    if let Some(key) = &view.key {
+        lines.push(format!("id       {key}"));
+    }
+    if let Some(ip6) = &view.ip6 {
+        lines.push(format!("ip6      {ip6}"));
+    }
+    if let Some(tun) = &view.tun_addr {
+        lines.push(format!("tun      {tun}"));
+    }
+    if let Some(mapped) = &view.mapped_name {
+        lines.push(format!("mapped   {mapped}"));
+    }
+    if let Some(route) = &view.route {
+        lines.push(format!("route    {route}"));
+    }
+    if let Some(online) = view.online {
+        let state = if view.paused {
+            "paused"
+        } else if online {
+            "online"
+        } else {
+            "offline"
+        };
+        lines.push(format!("state    {state}"));
+    }
+    if let Some(path) = &view.path {
+        let text = match view.rtt_ms {
+            Some(rtt) => format!("{path} ({rtt} ms)"),
+            None => path.clone(),
+        };
+        lines.push(format!("path     {text}"));
+    }
+    if !view.tags.is_empty() {
+        lines.push(format!("tags     {}", view.tags.join(", ")));
+    }
+    if !view.services.is_empty() {
+        let services: Vec<String> = view.services.iter().map(ServiceView::text).collect();
+        lines.push(format!("services {}", services.join(", ")));
+    }
+    lines
+}
+
+fn print_whois(json: bool, view: &WhoisView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    for line in whois_lines(view) {
         println!("{line}");
     }
 }
@@ -7005,7 +7231,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 25);
+        assert_eq!(registered.len(), 27);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -7753,5 +7979,128 @@ mod tests {
             Some(Path::new("latchet-doctor-report.json")),
         );
         assert_eq!(other_err.hint, "orig");
+    }
+
+    #[test]
+    fn parses_dns_and_whois_subcommands() {
+        let status =
+            Cli::try_parse_from(["latchet", "dns", "status", "--json"]).expect("dns status parses");
+        assert!(status.json);
+        assert!(matches!(
+            status.command,
+            Command::Dns {
+                action: DnsCommand::Status
+            }
+        ));
+
+        let query = Cli::try_parse_from(["latchet", "dns", "query", "db.net.internal", "AAAA"])
+            .expect("dns query parses");
+        assert!(matches!(
+            query.command,
+            Command::Dns {
+                action: DnsCommand::Query {
+                    ref name,
+                    record_type: Some(ref ty),
+                }
+            } if name == "db.net.internal" && ty == "AAAA"
+        ));
+
+        let whois = Cli::try_parse_from(["latchet", "whois", "[fd00::1]:5432", "--json"])
+            .expect("whois parses");
+        assert!(whois.json);
+        assert!(matches!(
+            whois.command,
+            Command::Whois { ref address } if address == "[fd00::1]:5432"
+        ));
+    }
+
+    #[test]
+    fn formats_dns_status_query_and_whois_lines() {
+        let checks = crate::tun_check::TunChecks {
+            dns_unused: Some(String::from("another resolver owns net.internal")),
+            libc_skips_resolver: true,
+            ..Default::default()
+        };
+        let dns_status = DnsStatusView {
+            mode: String::from("tun"),
+            dns: String::from("hosts"),
+            dns_address: Some(String::from("100.127.255.1")),
+            dns_listen: Some(String::from("172.17.0.1:53")),
+            hosts_file: Some(String::from("/etc/hosts")),
+            local_block: Some(String::from("100.127.0.0/16")),
+            ip6_prefix: Some(String::from("fd00:1234:5678::/48")),
+            search_domains: vec![String::from("net.internal")],
+            routed_domains: vec![
+                String::from("net.internal"),
+                String::from("api.example.com"),
+            ],
+            checks: Some(checks),
+            local_dns: None,
+        };
+        let status_text = dns_status_lines(&dns_status).join("\n");
+        assert!(
+            status_text.contains("address  100.127.255.1"),
+            "{status_text}"
+        );
+        assert!(
+            status_text.contains("listen   172.17.0.1:53"),
+            "{status_text}"
+        );
+        assert!(status_text.contains("hosts    /etc/hosts"), "{status_text}");
+        assert!(
+            status_text.contains("routed   net.internal, api.example.com"),
+            "{status_text}"
+        );
+        assert!(status_text.contains("resolver unused"), "{status_text}");
+        assert!(
+            status_text.contains("libc skips systemd-resolved"),
+            "{status_text}"
+        );
+
+        let query_view = DnsQueryView {
+            name: String::from("db.net.internal"),
+            qtype: String::from("A"),
+            rcode: String::from("NOERROR"),
+            ttl: 60,
+            answers: vec![String::from("100.127.0.2")],
+            source: String::from("node"),
+        };
+        let query_text = dns_query_lines(&query_view).join("\n");
+        assert!(query_text.contains("status   NOERROR"), "{query_text}");
+        assert!(query_text.contains("ttl      60s"), "{query_text}");
+        assert!(query_text.contains("answer   100.127.0.2"), "{query_text}");
+
+        let whois_view = WhoisView {
+            query: String::from("100.127.0.2:5432"),
+            ip: String::from("100.127.0.2"),
+            port: Some(5432),
+            matched_by: String::from("tun_pinned"),
+            is_self: false,
+            key: Some(String::from("abcd")),
+            name: Some(String::from("db")),
+            fqdn: Some(String::from("db.net.internal")),
+            ip6: Some(String::from("fd00::2")),
+            tun_addr: Some(String::from("100.127.0.2")),
+            tags: vec![String::from("database")],
+            shared: false,
+            online: Some(true),
+            paused: false,
+            path: Some(String::from("direct")),
+            rtt_ms: Some(4),
+            services: vec![ServiceView::new(latchet_proto::policy::Proto::Tcp, 5432)],
+            mapped_name: None,
+            route: None,
+        };
+        let whois_text = whois_lines(&whois_view).join("\n");
+        assert!(
+            whois_text.contains("ip       100.127.0.2:5432 (tun_pinned)"),
+            "{whois_text}"
+        );
+        assert!(
+            whois_text.contains("node     db (db.net.internal)"),
+            "{whois_text}"
+        );
+        assert!(whois_text.contains("tags     database"), "{whois_text}");
+        assert!(whois_text.contains("services tcp:5432"), "{whois_text}");
     }
 }

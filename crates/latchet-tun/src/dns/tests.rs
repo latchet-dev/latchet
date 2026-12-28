@@ -964,3 +964,74 @@ fn the_block_fixture_answers_within_the_message_limit() {
         assert!(reply.len() <= MAX_MESSAGE);
     }
 }
+
+#[test]
+fn structured_query_covers_nodes_custom_routes_reverse_and_errors() {
+    let (block, pinned, map) = block_fixture();
+    let mut responder = Responder::for_block(block, 8, 60_000);
+    responder.set_records(Records::from_block(&map, block, &pinned));
+
+    // Node A and AAAA.
+    let db_a = responder.query("DB.latchet.internal.", TYPE_A, 1_000);
+    assert_eq!(db_a.rcode, "NOERROR");
+    assert_eq!(db_a.ttl, TTL_SECS);
+    assert_eq!(db_a.source, "node");
+    let db_v4: Ipv4Addr = db_a.answers[0].parse().expect("valid ipv4");
+    assert_eq!(Some(db_v4), pinned.address_of("db.latchet.internal"));
+
+    let db_aaaa = responder.query("db.latchet.internal", TYPE_AAAA, 1_000);
+    assert_eq!(db_aaaa.rcode, "NOERROR");
+    assert_eq!(db_aaaa.ttl, TTL_SECS);
+    assert_eq!(db_aaaa.source, "node");
+    assert_eq!(db_aaaa.answers, vec![map.peers[0].ip6.to_string()]);
+
+    // Custom name allocates a dynamic mapping and answers reverse PTR.
+    let custom = responder.query("api.example.com", TYPE_A, 1_000);
+    assert_eq!(custom.rcode, "NOERROR");
+    assert_eq!(custom.source, "custom");
+    let mapped_v4: Ipv4Addr = custom.answers[0].parse().expect("mapped ipv4");
+    let mapped_ptr = responder.query(&reverse_name_v4(mapped_v4), TYPE_PTR, 1_000);
+    assert_eq!(mapped_ptr.rcode, "NOERROR");
+    assert_eq!(mapped_ptr.source, "mapping");
+    assert_eq!(mapped_ptr.answers, vec!["api.example.com"]);
+
+    // Routed host domain.
+    let routed = responder.query("app.corp.internal", TYPE_A, 1_000);
+    assert_eq!(routed.rcode, "NOERROR");
+    assert_eq!(routed.source, "route");
+    assert_eq!(routed.answers.len(), 1);
+
+    // Reverse PTR for pinned node IPv4 and overlay IPv6.
+    let ptr_v4 = responder.query(&reverse_name_v4(db_v4), TYPE_PTR, 1_000);
+    assert_eq!(ptr_v4.rcode, "NOERROR");
+    assert_eq!(ptr_v4.source, "node");
+    assert_eq!(ptr_v4.answers, vec!["db.latchet.internal"]);
+
+    let ptr_v6 = responder.query(&reverse_name_v6(map.peers[0].ip6), TYPE_PTR, 1_000);
+    assert_eq!(ptr_v6.rcode, "NOERROR");
+    assert_eq!(ptr_v6.source, "node");
+    assert_eq!(ptr_v6.answers, vec!["db.latchet.internal"]);
+
+    // Unknown name under network suffix -> NXDOMAIN.
+    let missing = responder.query("missing.latchet.internal", TYPE_A, 1_000);
+    assert_eq!(missing.rcode, "NXDOMAIN");
+    assert_eq!(missing.ttl, 0);
+    assert!(missing.answers.is_empty());
+    assert_eq!(missing.source, "suffix");
+
+    // External name -> REFUSED.
+    let external = responder.query("example.net", TYPE_A, 1_000);
+    assert_eq!(external.rcode, "REFUSED");
+    assert_eq!(external.ttl, 0);
+    assert!(external.answers.is_empty());
+    assert_eq!(external.source, "none");
+
+    // Helper parsing.
+    assert_eq!(parse_qtype("a"), Some(TYPE_A));
+    assert_eq!(parse_qtype("AAAA"), Some(TYPE_AAAA));
+    assert_eq!(parse_qtype("ptr"), Some(TYPE_PTR));
+    assert_eq!(parse_qtype("TXT"), None);
+    assert_eq!(qtype_name(TYPE_A), Some("A"));
+    assert_eq!(qtype_name(TYPE_AAAA), Some("AAAA"));
+    assert_eq!(qtype_name(TYPE_PTR), Some("PTR"));
+}

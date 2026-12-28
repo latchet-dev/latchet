@@ -206,7 +206,7 @@ pub async fn start(
     let (ended_tx, ended) = watch::channel(false);
     let exit = ExitNode::new(exit, bridge.device_name(), &SystemRunner);
     let name_sync = NameSync::start(files, initial);
-    let attachment = Attachment::new(&guard, &names);
+    let attachment = Attachment::new(&guard, &names, &responder);
     let attached = Attached {
         node: node.clone(),
         bridge,

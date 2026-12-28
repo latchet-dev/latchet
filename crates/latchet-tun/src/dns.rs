@@ -67,6 +67,54 @@ pub const CLASS_IN: u16 = 1;
 /// host keeps a cached answer.
 pub const TTL_SECS: u32 = 60;
 
+/// Parses a DNS record type name (`A`, `AAAA`, or `PTR`, case-insensitive).
+pub fn parse_qtype(text: &str) -> Option<u16> {
+    if text.eq_ignore_ascii_case("A") {
+        Some(TYPE_A)
+    } else if text.eq_ignore_ascii_case("AAAA") {
+        Some(TYPE_AAAA)
+    } else if text.eq_ignore_ascii_case("PTR") {
+        Some(TYPE_PTR)
+    } else {
+        None
+    }
+}
+
+/// The canonical text form of a supported DNS record type.
+pub const fn qtype_name(qtype: u16) -> Option<&'static str> {
+    match qtype {
+        TYPE_A => Some("A"),
+        TYPE_AAAA => Some("AAAA"),
+        TYPE_PTR => Some("PTR"),
+        _ => None,
+    }
+}
+
+/// Formats an IPv4 address as its `*.in-addr.arpa` reverse lookup name.
+pub fn reverse_name_v4(address: Ipv4Addr) -> String {
+    let [a, b, c, d] = address.octets();
+    format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+}
+
+/// Formats an IPv6 address as its 32-nibble `*.ip6.arpa` reverse lookup name.
+pub fn reverse_name_v6(address: Ipv6Addr) -> String {
+    reverse_domain_v6_bytes(&address.octets())
+}
+
+/// Structured result of evaluating a DNS query against the live answerer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryResult {
+    /// DNS response code (`NOERROR`, `NXDOMAIN`, `REFUSED`, or `SERVFAIL`).
+    pub rcode: &'static str,
+    /// Cache TTL in seconds (`0` when no answers are returned).
+    pub ttl: u32,
+    /// Matching record values (IPv4/IPv6 addresses or PTR hostnames).
+    pub answers: Vec<String>,
+    /// Where the answer came from (`node`, `custom`, `route`, `mapping`,
+    /// `placeholder`, `suffix`, `reverse`, `reserved`, or `none`).
+    pub source: &'static str,
+}
+
 const HEADER_LEN: usize = 12;
 const POINTER: u8 = 0xc0;
 const MAX_POINTER_JUMPS: usize = 16;
@@ -684,6 +732,190 @@ impl Responder {
     /// The mapping table answers for routed host names come from.
     pub fn mapping(&self) -> &Arc<MappingTable> {
         &self.mapping
+    }
+
+    /// Evaluates one `A`, `AAAA`, or `PTR` query against the live records and
+    /// mapping table, returning structured answers, response code, TTL, and
+    /// resolution source.
+    pub fn query(&self, name: &str, qtype: u16, now_ms: u64) -> QueryResult {
+        let normalized = name.to_ascii_lowercase();
+        let name = normalized.strip_suffix('.').unwrap_or(&normalized);
+        let no_answers = |rcode: &'static str, source: &'static str| QueryResult {
+            rcode,
+            ttl: 0,
+            answers: Vec::new(),
+            source,
+        };
+        let single = |answer: String, source: &'static str| QueryResult {
+            rcode: "NOERROR",
+            ttl: TTL_SECS,
+            answers: vec![answer],
+            source,
+        };
+
+        let first_label = name.split('.').next().unwrap_or("");
+        if latchet_proto::identity::is_reserved_label(first_label) {
+            return if self.owns(name) {
+                no_answers("NXDOMAIN", "reserved")
+            } else {
+                no_answers("REFUSED", "none")
+            };
+        }
+        if let Some(address) = self.placeholder {
+            let known = self.records.names.contains_key(name)
+                || self.custom_name(name).is_some()
+                || self.covers_host(name);
+            if known {
+                return if qtype == TYPE_A {
+                    single(address.to_string(), "placeholder")
+                } else {
+                    no_answers("NOERROR", "placeholder")
+                };
+            }
+            if self.under_suffix(name) {
+                return no_answers("NXDOMAIN", "suffix");
+            }
+            return no_answers("REFUSED", "none");
+        }
+        if name.ends_with(".in-addr.arpa") {
+            return self.query_reverse(name, qtype, now_ms);
+        }
+        if name.ends_with(".ip6.arpa") {
+            return self.query_reverse_v6(name, qtype, now_ms);
+        }
+        if let Some(address) = self.records.names.get(name) {
+            if let (TYPE_A, Some(address)) = (qtype, address) {
+                return single(address.to_string(), "node");
+            }
+            if qtype == TYPE_AAAA {
+                if let Some(address_v6) = self.records.names_v6.get(name) {
+                    return single(address_v6.to_string(), "node");
+                }
+            }
+            return no_answers("NOERROR", "node");
+        }
+        let service = self.custom_name(name);
+        if service.is_some() || self.covers_host(name) {
+            let source = if service.is_some() { "custom" } else { "route" };
+            let host = service.unwrap_or(name);
+            if qtype == TYPE_A {
+                return match self.mapping.bind(host, now_ms) {
+                    Some(address) => single(address.to_string(), source),
+                    None => no_answers("SERVFAIL", source),
+                };
+            }
+            if qtype == TYPE_AAAA && self.records.overlay_v6.is_some() {
+                return match self.mapping.bind_v6(host, now_ms) {
+                    Some(address) => single(address.to_string(), source),
+                    None => no_answers("SERVFAIL", source),
+                };
+            }
+            return no_answers("NOERROR", source);
+        }
+        if self.under_suffix(name) {
+            return no_answers("NXDOMAIN", "suffix");
+        }
+        no_answers("REFUSED", "none")
+    }
+
+    fn query_reverse_miss(&self, name: &str) -> QueryResult {
+        let rcode = if self.records.block.is_some() && self.owns(name) {
+            "NXDOMAIN"
+        } else {
+            "REFUSED"
+        };
+        QueryResult {
+            rcode,
+            ttl: 0,
+            answers: Vec::new(),
+            source: if rcode == "NXDOMAIN" {
+                "reverse"
+            } else {
+                "none"
+            },
+        }
+    }
+
+    fn query_reverse(&self, name: &str, qtype: u16, now_ms: u64) -> QueryResult {
+        let Some(address) = parse_reverse(name) else {
+            return self.query_reverse_miss(name);
+        };
+        let owned_overlay = self
+            .records
+            .overlay
+            .is_some_and(|overlay| overlay.contains(address));
+        let owned_mapped = match self.records.block {
+            Some(_) => self.mapping.range().contains(address),
+            None => mapping::MAPPED_RANGES_CIDR.contains(address),
+        };
+        if !owned_overlay && !owned_mapped {
+            return self.query_reverse_miss(name);
+        }
+        let (resolved, source) = if owned_mapped {
+            (self.mapping.lookup(address, now_ms), "mapping")
+        } else {
+            (self.records.reverse.get(&address).cloned(), "node")
+        };
+        match resolved {
+            Some(target) if qtype == TYPE_PTR => QueryResult {
+                rcode: "NOERROR",
+                ttl: TTL_SECS,
+                answers: vec![target],
+                source,
+            },
+            Some(_) => QueryResult {
+                rcode: "NOERROR",
+                ttl: 0,
+                answers: Vec::new(),
+                source,
+            },
+            None => QueryResult {
+                rcode: "NXDOMAIN",
+                ttl: 0,
+                answers: Vec::new(),
+                source: "reverse",
+            },
+        }
+    }
+
+    fn query_reverse_v6(&self, name: &str, qtype: u16, now_ms: u64) -> QueryResult {
+        let Some(address) = parse_reverse_v6(name) else {
+            return self.query_reverse_miss(name);
+        };
+        let owned_overlay = self
+            .records
+            .overlay_v6
+            .is_some_and(|prefix| address.octets()[..6] == prefix);
+        let owned_mapped =
+            self.records.overlay_v6.is_some() && mapping::is_host_mapping_v6(address);
+        if !owned_overlay && !owned_mapped {
+            return self.query_reverse_miss(name);
+        }
+        let (resolved, source) = if owned_mapped {
+            (self.mapping.lookup_v6(address, now_ms), "mapping")
+        } else {
+            (self.records.reverse_v6.get(&address).cloned(), "node")
+        };
+        match resolved {
+            Some(target) if qtype == TYPE_PTR => QueryResult {
+                rcode: "NOERROR",
+                ttl: TTL_SECS,
+                answers: vec![target],
+                source,
+            },
+            Some(_) => QueryResult {
+                rcode: "NOERROR",
+                ttl: 0,
+                answers: Vec::new(),
+                source,
+            },
+            None => QueryResult {
+                rcode: "NXDOMAIN",
+                ttl: 0,
+                answers: Vec::new(),
+                source: "reverse",
+            },
+        }
     }
 
     /// A packet host may fall back to the system resolver on REFUSED. Keep

@@ -23,11 +23,40 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 struct FakeHandler;
 
 impl Handler for FakeHandler {
-    fn handle(&self, method: Method, _params: Value) -> HandlerFuture {
+    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
         Box::pin(async move {
             match method {
                 Method::Status => Ok(json!({ "node": "fake" })),
                 Method::Down => Ok(json!({ "stopped": true })),
+                Method::DnsStatus => Ok(json!({
+                    "mode": "tun",
+                    "dns": "systemd-resolved",
+                    "dns_address": "100.127.255.1",
+                    "hosts_file": "/etc/hosts",
+                    "local_block": "100.127.0.0/16",
+                    "search_domains": ["net.internal"],
+                    "routed_domains": ["net.internal"]
+                })),
+                Method::DnsQuery => Ok(json!({
+                    "name": params["name"].as_str().unwrap_or(""),
+                    "qtype": params["type"].as_str().unwrap_or("A"),
+                    "rcode": "NOERROR",
+                    "ttl": 60,
+                    "answers": ["100.127.0.2"],
+                    "source": "node"
+                })),
+                Method::Whois => Ok(json!({
+                    "query": params["address"].as_str().unwrap_or(""),
+                    "ip": "100.127.0.2",
+                    "matched_by": "tun_pinned",
+                    "is_self": false,
+                    "key": "02020202",
+                    "name": "db",
+                    "fqdn": "db.net.internal",
+                    "online": true,
+                    "tags": ["database"],
+                    "services": [{ "proto": "tcp", "port": 5432 }]
+                })),
                 other => Err(ErrorObject::new(
                     ErrorCode::Unsupported,
                     format!("the fake handler has no {other:?}"),
@@ -272,5 +301,61 @@ async fn the_socket_file_is_owner_only() {
     let metadata = std::fs::metadata(&socket).expect("the socket exists");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    serve.abort();
+}
+
+#[tokio::test]
+async fn dns_and_whois_methods_decode_views_over_the_socket() {
+    use latchet_cli::daemon::protocol::call_typed_once;
+    use latchet_cli::daemon::view::{DnsQueryView, DnsStatusView, WhoisView};
+
+    let directory = support::TempDir::new("dns-whois");
+    let (_shutdown, serve) = start_server(directory.path()).await;
+
+    let dns_status: DnsStatusView = call_typed_once(directory.path(), Method::DnsStatus, json!({}))
+        .await
+        .expect("dns_status succeeds");
+    assert_eq!(dns_status.dns, "systemd-resolved");
+    assert_eq!(dns_status.dns_address.as_deref(), Some("100.127.255.1"));
+    assert_eq!(dns_status.routed_domains, vec!["net.internal"]);
+
+    let dns_query: DnsQueryView = call_typed_once(
+        directory.path(),
+        Method::DnsQuery,
+        json!({ "name": "db.net.internal", "type": "A" }),
+    )
+    .await
+    .expect("dns_query succeeds");
+    assert_eq!(dns_query.name, "db.net.internal");
+    assert_eq!(dns_query.qtype, "A");
+    assert_eq!(dns_query.rcode, "NOERROR");
+    assert_eq!(dns_query.answers, vec!["100.127.0.2"]);
+
+    let whois: WhoisView = call_typed_once(
+        directory.path(),
+        Method::Whois,
+        json!({ "address": "100.127.0.2" }),
+    )
+    .await
+    .expect("whois succeeds");
+    assert_eq!(whois.matched_by, "tun_pinned");
+    assert_eq!(whois.name.as_deref(), Some("db"));
+    assert_eq!(whois.tags, vec!["database"]);
+
+    // Previous protocol version is refused with a clear restart hint.
+    let old_version = send_raw(
+        directory.path(),
+        &json!({
+            "v": LOCAL_PROTOCOL_VERSION - 1,
+            "id": 1,
+            "method": "dns_status",
+            "params": {}
+        }),
+    )
+    .await
+    .expect_err("previous protocol version must be refused");
+    assert_eq!(old_version.code, ErrorCode::VersionUnsupported);
+    assert!(old_version.hint.contains("systemctl restart latchet"));
+
     serve.abort();
 }

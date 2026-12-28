@@ -90,6 +90,11 @@ impl Bridge {
         Arc::clone(&self.attachment().names)
     }
 
+    /// The live DNS responder and dynamic mapping table of the bridge.
+    pub fn responder(&self) -> Arc<Mutex<Responder>> {
+        Arc::clone(&self.attachment().responder)
+    }
+
     /// Stops the bridge and waits for its cleanup.
     pub async fn shutdown(self) {
         match self {
@@ -103,13 +108,19 @@ impl Bridge {
 pub struct Attachment {
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
+    responder: Arc<Mutex<Responder>>,
 }
 
 impl Attachment {
-    fn new(guard: &Arc<TunGuard>, names: &Arc<LocalNames>) -> Self {
+    fn new(
+        guard: &Arc<TunGuard>,
+        names: &Arc<LocalNames>,
+        responder: &Arc<Mutex<Responder>>,
+    ) -> Self {
         Self {
             guard: Arc::clone(guard),
             names: Arc::clone(names),
+            responder: Arc::clone(responder),
         }
     }
 }

@@ -247,6 +247,8 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
 pub struct LocalNames {
     block: LocalBlock,
     pinned: Mutex<PinnedNames>,
+    /// Latest search and routed domains computed for the active [NameSet].
+    domains: Mutex<Domains>,
     /// Whether the device carries IPv6; off for the rest of the run once the
     /// guard found the overlay leaking.
     ip6: std::sync::atomic::AtomicBool,
@@ -262,6 +264,7 @@ impl LocalNames {
         Self {
             block,
             pinned: Mutex::new(restore_pinned(location, block, seed)),
+            domains: Mutex::new(Domains::default()),
             ip6: std::sync::atomic::AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
         }
@@ -270,6 +273,14 @@ impl LocalNames {
     /// The block the addresses are in.
     pub fn block(&self) -> LocalBlock {
         self.block
+    }
+
+    /// The latest search and routed domains from the last applied [NameSet].
+    pub fn domains(&self) -> Domains {
+        self.domains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Stops giving IPv6 addresses to names from the next [apply](Self::apply).
@@ -307,6 +318,10 @@ impl LocalNames {
         let records = if ip6 { records } else { records.without_v6() };
         let plan = hosts_plan(map, self.block, &pinned, ip6);
         let domains = records.domains();
+        *self
+            .domains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = domains.clone();
         let own_name = match domains.search.first() {
             Some(suffix) => map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
             None => String::new(),

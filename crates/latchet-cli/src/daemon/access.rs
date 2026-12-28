@@ -48,6 +48,7 @@ struct AccessNow {
     tun: Option<TunView>,
     checks: Option<SharedChecks>,
     names: Option<Arc<LocalNames>>,
+    responder: Option<Arc<Mutex<latchet_tun::Responder>>>,
     moves: Vec<String>,
     view: AccessView,
     local_proxy: LocalProxyView,
@@ -100,6 +101,11 @@ impl Access {
     /// The peer names and their local addresses, while the bridge runs.
     pub fn names(&self) -> Option<Arc<LocalNames>> {
         self.now().names.clone()
+    }
+
+    /// The live DNS responder and mapping table, while the TUN bridge runs.
+    pub fn responder(&self) -> Option<Arc<Mutex<latchet_tun::Responder>>> {
+        self.now().responder.clone()
     }
 
     /// How applications reach the network now.
@@ -296,6 +302,7 @@ impl Runner {
             now.tun = Some(view);
             now.checks = Some(bridge.checks());
             now.names = Some(bridge.names());
+            now.responder = Some(bridge.responder());
         }
         if let Some(moved) = moved {
             self.announce_move(&moved);
@@ -344,6 +351,7 @@ impl Runner {
             now.tun = None;
             now.checks = None;
             now.names = None;
+            now.responder = None;
         }
         bridge.shutdown().await;
         Some(block)

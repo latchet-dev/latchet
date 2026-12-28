@@ -1306,6 +1306,402 @@ fn allow_list(list: &latchet_proto::policy::AllowList) -> Vec<String> {
         .collect()
 }
 
+/// Active DNS resolver wiring, addresses, checks, and routed domains.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsStatusView {
+    /// Active access mode: "tun", "local-proxy", or "none".
+    pub mode: String,
+    /// How the DNS answerer is connected: "off", "hosts", "local-proxy", or the
+    /// name of the system resolver connection (for example "systemd-resolved").
+    pub dns: String,
+    /// The address of the DNS answerer in the local block (or local-proxy UDP address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_address: Option<String>,
+    /// Extra address the answerer listens on, for containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_listen: Option<String>,
+    /// File that carries the managed hosts block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts_file: Option<String>,
+    /// Local address block names resolve into, in CIDR form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_block: Option<String>,
+    /// IPv6 /48 prefix of the network in CIDR form, when active on the TUN device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6_prefix: Option<String>,
+    /// Search domains configured for single-label name lookup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_domains: Vec<String>,
+    /// Domains routed to the local DNS answerer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_domains: Vec<String>,
+    /// Resolver checks, conflicts, and libc warnings from the active TUN bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<TunChecks>,
+    /// Local-proxy DNS responder details when running in local-proxy mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_dns: Option<LocalDnsView>,
+}
+
+/// Result of a live DNS query evaluated against the daemon's answerer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsQueryView {
+    /// Normalized query name (or reverse `*.arpa` name for PTR).
+    pub name: String,
+    /// Record type queried (`A`, `AAAA`, or `PTR`).
+    pub qtype: String,
+    /// DNS response code (`NOERROR`, `NXDOMAIN`, `REFUSED`, or `SERVFAIL`).
+    pub rcode: String,
+    /// Cache TTL in seconds (`0` when no answers are returned).
+    pub ttl: u32,
+    /// Matching record values.
+    pub answers: Vec<String>,
+    /// Resolution source (`node`, `custom`, `route`, `mapping`, `placeholder`,
+    /// `suffix`, `reverse`, `reserved`, or `none`).
+    pub source: String,
+}
+
+/// Identity and metadata resolved for an overlay or TUN IP address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhoisView {
+    /// Original query string passed to `whois`.
+    pub query: String,
+    /// Parsed IP address.
+    pub ip: String,
+    /// Optional port parsed from `ip:port` or `[ipv6]:port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// How the IP was matched: "overlay_ip6", "tun_self", "tun_pinned", or "tun_mapped".
+    pub matched_by: String,
+    /// True when the IP belongs to this local node.
+    #[serde(default)]
+    pub is_self: bool,
+    /// NodeId hex of the matching node, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Short name of the matching node, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Fully qualified domain name of the matching node, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fqdn: Option<String>,
+    /// Overlay IPv6 address of the matching node, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<String>,
+    /// Pinned or local TUN IPv4 address of the matching node, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_addr: Option<String>,
+    /// Tags granted to the matching node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// True for a node shared from another network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Whether the node currently holds a control connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    /// Whether the peer is paused in silent power mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Active session path, when established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Smoothed round trip time in milliseconds, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Published services on the matching node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceView>,
+    /// Custom name or routed hostname when matched through the dynamic TUN mapping table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_name: Option<String>,
+    /// Route name when matched through a routed hostname mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// Builds the [DnsStatusView] from the active TUN view, access state, and domains.
+pub fn dns_status_view(
+    access: &AccessView,
+    tun: Option<&TunView>,
+    local_dns: Option<LocalDnsView>,
+    domains: latchet_tun::dns::Domains,
+) -> DnsStatusView {
+    if let Some(tun) = tun {
+        return DnsStatusView {
+            mode: access.mode.clone(),
+            dns: tun.dns.clone(),
+            dns_address: Some(tun.dns_address.clone()),
+            dns_listen: tun.dns_listen.clone(),
+            hosts_file: (!tun.hosts_file.is_empty()).then(|| tun.hosts_file.clone()),
+            local_block: Some(tun.local_block.clone()),
+            ip6_prefix: tun.ip6_prefix.clone(),
+            search_domains: domains.search,
+            routed_domains: domains.route,
+            checks: Some(tun.checks.clone()),
+            local_dns,
+        };
+    }
+    let dns = if local_dns.is_some() {
+        String::from("local-proxy")
+    } else {
+        String::from("off")
+    };
+    let dns_address = local_dns.as_ref().map(|entry| entry.address.clone());
+    DnsStatusView {
+        mode: access.mode.clone(),
+        dns,
+        dns_address,
+        dns_listen: None,
+        hosts_file: None,
+        local_block: None,
+        ip6_prefix: None,
+        search_domains: domains.search,
+        routed_domains: domains.route,
+        checks: None,
+        local_dns,
+    }
+}
+
+/// Resolves an IP address against a network map, local TUN names, and dynamic
+/// TUN mapping table.
+#[allow(clippy::too_many_arguments)]
+pub fn whois_lookup(
+    query: &str,
+    ip: std::net::IpAddr,
+    port: Option<u16>,
+    map: &latchet_proto::netmap::Netmap,
+    control: &ControlView,
+    self_services: &[ServiceView],
+    peer_views: &[PeerView],
+    names: Option<&crate::tun_names::LocalNames>,
+    mapping: Option<&latchet_tun::mapping::MappingTable>,
+    now_ms: u64,
+) -> Result<WhoisView, ErrorObject> {
+    let suffix = map.network.suffix.as_str();
+    let self_fqdn = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
+    let self_tun = names.map(|n| n.block().self_addr().to_string());
+    let self_tags: Vec<String> = map
+        .self_node
+        .tags
+        .iter()
+        .map(|tag| tag.as_str().to_owned())
+        .collect();
+
+    let build_self =
+        |matched_by: &str, mapped_name: Option<String>, route: Option<String>| WhoisView {
+            query: query.to_owned(),
+            ip: ip.to_string(),
+            port,
+            matched_by: matched_by.to_owned(),
+            is_self: true,
+            key: Some(map.self_node.key.to_hex()),
+            name: Some(map.self_node.name.as_str().to_owned()),
+            fqdn: Some(self_fqdn.clone()),
+            ip6: Some(map.self_node.ip6.to_string()),
+            tun_addr: self_tun.clone(),
+            tags: self_tags.clone(),
+            shared: false,
+            online: Some(control.is_registered()),
+            paused: control.state == "paused",
+            path: None,
+            rtt_ms: None,
+            services: self_services.to_vec(),
+            mapped_name,
+            route,
+        };
+
+    let build_peer =
+        |peer: &PeerView, matched_by: &str, mapped_name: Option<String>, route: Option<String>| {
+            let fqdn = if suffix.is_empty() {
+                peer.name.clone()
+            } else {
+                format!("{}.{suffix}", peer.name.to_ascii_lowercase())
+            };
+            WhoisView {
+                query: query.to_owned(),
+                ip: ip.to_string(),
+                port,
+                matched_by: matched_by.to_owned(),
+                is_self: false,
+                key: Some(peer.key.clone()),
+                name: Some(peer.name.clone()),
+                fqdn: Some(fqdn),
+                ip6: Some(peer.ip6.clone()),
+                tun_addr: peer.tun_addr.clone(),
+                tags: peer.tags.clone(),
+                shared: peer.shared,
+                online: Some(peer.online),
+                paused: peer.paused,
+                path: peer.path.clone(),
+                rtt_ms: peer.rtt_ms,
+                services: peer.services.clone(),
+                mapped_name,
+                route,
+            }
+        };
+
+    match ip {
+        std::net::IpAddr::V6(v6) => {
+            if v6 == map.self_node.ip6 {
+                return Ok(build_self("overlay_ip6", None, None));
+            }
+            let ip6_str = v6.to_string();
+            if let Some(peer) = peer_views.iter().find(|peer| peer.ip6 == ip6_str) {
+                return Ok(build_peer(peer, "overlay_ip6", None, None));
+            }
+        }
+        std::net::IpAddr::V4(v4) => {
+            if let Some(names) = names {
+                if v4 == names.block().self_addr() {
+                    return Ok(build_self("tun_self", None, None));
+                }
+                if let Some(fqdn) = names.name_of(v4) {
+                    if let Some(peer) = peer_views.iter().find(|peer| {
+                        format!("{}.{suffix}", peer.name.to_ascii_lowercase())
+                            .eq_ignore_ascii_case(&fqdn)
+                    }) {
+                        return Ok(build_peer(peer, "tun_pinned", None, None));
+                    }
+                }
+            }
+            let v4_str = v4.to_string();
+            if let Some(peer) = peer_views
+                .iter()
+                .find(|peer| peer.tun_addr.as_deref() == Some(v4_str.as_str()))
+            {
+                return Ok(build_peer(peer, "tun_pinned", None, None));
+            }
+        }
+    }
+
+    // Dynamic TUN mapping lookup (IPv4 or IPv6 host mapping range).
+    if let Some(mapped_name) = mapping.and_then(|table| table.lookup_ip(ip, now_ms)) {
+        if let Some(custom) = map.names.as_deref() {
+            if let Some(entry) = latchet_proto::names::lookup_name(custom, &mapped_name) {
+                let mut best_peer: Option<&PeerView> = None;
+                for target in &entry.targets {
+                    let key = target.node();
+                    if key == map.self_node.key {
+                        return Ok(build_self("tun_mapped", Some(mapped_name), None));
+                    }
+                    let hex = key.to_hex();
+                    if let Some(peer) = peer_views.iter().find(|peer| peer.key == hex) {
+                        if peer.online {
+                            return Ok(build_peer(peer, "tun_mapped", Some(mapped_name), None));
+                        }
+                        if best_peer.is_none() {
+                            best_peer = Some(peer);
+                        }
+                    }
+                }
+                if let Some(peer) = best_peer {
+                    return Ok(build_peer(peer, "tun_mapped", Some(mapped_name), None));
+                }
+            }
+        }
+        if let Some(routes) = map.self_node.routes_out.as_deref() {
+            if let Some(route) = routes.iter().find(|route| {
+                route.targets.iter().any(|target| match target {
+                    latchet_proto::routes::RouteTarget::Host(pattern) => {
+                        pattern.matches(&mapped_name)
+                    }
+                    _ => false,
+                })
+            }) {
+                let router_key = route.via.to_hex();
+                if route.via == map.self_node.key {
+                    return Ok(build_self(
+                        "tun_mapped",
+                        Some(mapped_name),
+                        Some(route.name.clone()),
+                    ));
+                }
+                if let Some(peer) = peer_views.iter().find(|peer| peer.key == router_key) {
+                    return Ok(build_peer(
+                        peer,
+                        "tun_mapped",
+                        Some(mapped_name),
+                        Some(route.name.clone()),
+                    ));
+                }
+                return Ok(WhoisView {
+                    query: query.to_owned(),
+                    ip: ip.to_string(),
+                    port,
+                    matched_by: String::from("tun_mapped"),
+                    is_self: false,
+                    key: Some(router_key),
+                    name: None,
+                    fqdn: None,
+                    ip6: None,
+                    tun_addr: None,
+                    tags: Vec::new(),
+                    shared: false,
+                    online: None,
+                    paused: false,
+                    path: None,
+                    rtt_ms: None,
+                    services: Vec::new(),
+                    mapped_name: Some(mapped_name),
+                    route: Some(route.name.clone()),
+                });
+            }
+        }
+        return Ok(WhoisView {
+            query: query.to_owned(),
+            ip: ip.to_string(),
+            port,
+            matched_by: String::from("tun_mapped"),
+            is_self: false,
+            key: None,
+            name: None,
+            fqdn: None,
+            ip6: None,
+            tun_addr: None,
+            tags: Vec::new(),
+            shared: false,
+            online: None,
+            paused: false,
+            path: None,
+            rtt_ms: None,
+            services: Vec::new(),
+            mapped_name: Some(mapped_name),
+            route: None,
+        });
+    }
+
+    let in_known_range = match ip {
+        std::net::IpAddr::V6(v6) => {
+            v6.octets()[..6] == latchet_proto::names::network_prefix(&map.network.id)
+                || latchet_tun::mapping::is_host_mapping_v6(v6)
+        }
+        std::net::IpAddr::V4(v4) => {
+            names.is_some_and(|n| n.block().cidr().contains(v4))
+                || mapping.is_some_and(|table| table.range().contains(v4))
+        }
+    };
+    if in_known_range {
+        Err(ErrorObject::new(
+            latchet_proto::errors::ErrorCode::NotFound,
+            format!("No node or active TUN mapping matches {ip}."),
+        )
+        .with_hint(
+            "Run latchet peers to list visible nodes, or check that the TUN mapping has not expired.",
+        ))
+    } else {
+        Err(ErrorObject::new(
+            latchet_proto::errors::ErrorCode::NotFound,
+            format!(
+                "Address {ip} is outside this network's overlay and local TUN address ranges."
+            ),
+        )
+        .with_hint(
+            "Run latchet peers or latchet dns status to see this node's overlay and TUN address ranges.",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod dns_tests {
     use super::*;
@@ -1536,5 +1932,252 @@ mod tests {
         });
         assert_eq!(proxy.http_url, "http://127.0.0.1:42119");
         assert_eq!(proxy.socks5_url, "socks5h://127.0.0.1:42119");
+    }
+
+    #[test]
+    fn dns_status_view_reports_tun_and_non_tun_modes() {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let tun = TunView {
+            device: String::from("latchet0"),
+            local_block: block.to_string(),
+            dns_address: block.dns().to_string(),
+            ip6_prefix: Some(String::from("fd12:3456:789a::/48")),
+            hosts_file: String::from("/etc/hosts"),
+            mode: String::from("system-stack"),
+            dns: String::from("systemd-resolved"),
+            dns_listen: Some(String::from("172.17.0.1:53")),
+            checks: Default::default(),
+            moves: Vec::new(),
+        };
+        let domains = latchet_tun::dns::Domains {
+            search: vec![String::from("latchet.internal")],
+            route: vec![
+                String::from("latchet.internal"),
+                String::from("api.example.com"),
+            ],
+        };
+        let view = dns_status_view(&access("tun", "tun"), Some(&tun), None, domains.clone());
+        assert_eq!(view.mode, "tun");
+        assert_eq!(view.dns, "systemd-resolved");
+        assert_eq!(view.dns_address.as_deref(), Some(tun.dns_address.as_str()));
+        assert_eq!(view.dns_listen.as_deref(), Some("172.17.0.1:53"));
+        assert_eq!(view.hosts_file.as_deref(), Some("/etc/hosts"));
+        assert_eq!(view.local_block.as_deref(), Some(tun.local_block.as_str()));
+        assert_eq!(view.ip6_prefix.as_deref(), Some("fd12:3456:789a::/48"));
+        assert_eq!(view.search_domains, domains.search);
+        assert_eq!(view.routed_domains, domains.route);
+
+        let local_dns = LocalDnsView {
+            address: String::from("127.0.0.1:7378"),
+            answers: String::from("placeholder"),
+            placeholder: Some(String::from("100.127.255.254")),
+        };
+        let proxy_view = dns_status_view(
+            &access("local-proxy", "local-proxy"),
+            None,
+            Some(local_dns.clone()),
+            latchet_tun::dns::Domains::default(),
+        );
+        assert_eq!(proxy_view.dns, "local-proxy");
+        assert_eq!(proxy_view.dns_address.as_deref(), Some("127.0.0.1:7378"));
+        assert_eq!(proxy_view.local_dns, Some(local_dns));
+    }
+
+    #[test]
+    fn whois_lookup_resolves_self_peer_pinned_mapped_and_rejects_unknown() {
+        let (block, _pinned, mut map) = latchet_tun::dns::block_fixture();
+        if let Some(routes) = map.self_node.routes_out.as_mut() {
+            routes[0].via = map.peers[0].key;
+        }
+        let location = latchet_core::state::StateLocation::memory();
+        let local_names = crate::tun_names::LocalNames::new(block, [3; 16], &location, true);
+        let (_records, _set) = local_names.apply(&map);
+
+        let control = ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        };
+        let self_services = vec![ServiceView::new(Proto::Tcp, 22)];
+        let db = &map.peers[0];
+        let web = &map.peers[1];
+        let db_tun = local_names
+            .address_of("db.latchet.internal")
+            .expect("pinned db");
+        let web_tun = local_names
+            .address_of("web.latchet.internal")
+            .expect("pinned web");
+        let peers = vec![
+            PeerView {
+                key: db.key.to_hex(),
+                name: String::from("db"),
+                ip6: db.ip6.to_string(),
+                tun_addr: Some(db_tun.to_string()),
+                tags: vec![String::from("database")],
+                shared: false,
+                online: true,
+                paused: false,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(12),
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: vec![ServiceView::new(Proto::Tcp, 5432)],
+            },
+            PeerView {
+                key: web.key.to_hex(),
+                name: String::from("web"),
+                ip6: web.ip6.to_string(),
+                tun_addr: Some(web_tun.to_string()),
+                tags: vec![String::from("frontend")],
+                shared: false,
+                online: true,
+                paused: false,
+                path: None,
+                rtt_ms: None,
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: vec![ServiceView::new(Proto::Tcp, 443)],
+            },
+        ];
+
+        let table = latchet_tun::mapping::MappingTable::new(block.dynamic(), 16, 60_000);
+        let mapped_custom = table.bind("api.example.com", 1_000).expect("mapped custom");
+        let mapped_route = table
+            .bind("app.corp.internal", 1_000)
+            .expect("mapped route");
+
+        // Self overlay IPv6.
+        let self_v6 = whois_lookup(
+            &map.self_node.ip6.to_string(),
+            std::net::IpAddr::V6(map.self_node.ip6),
+            None,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("self v6");
+        assert!(self_v6.is_self);
+        assert_eq!(self_v6.matched_by, "overlay_ip6");
+        assert_eq!(self_v6.name.as_deref(), Some("me"));
+        assert_eq!(self_v6.services, self_services);
+
+        // Self TUN IPv4.
+        let self_v4 = whois_lookup(
+            &block.self_addr().to_string(),
+            std::net::IpAddr::V4(block.self_addr()),
+            Some(22),
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("self v4");
+        assert!(self_v4.is_self);
+        assert_eq!(self_v4.matched_by, "tun_self");
+        assert_eq!(self_v4.port, Some(22));
+
+        // Peer overlay IPv6.
+        let peer_v6 = whois_lookup(
+            &db.ip6.to_string(),
+            std::net::IpAddr::V6(db.ip6),
+            Some(5432),
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("peer v6");
+        assert!(!peer_v6.is_self);
+        assert_eq!(peer_v6.matched_by, "overlay_ip6");
+        assert_eq!(peer_v6.name.as_deref(), Some("db"));
+        assert_eq!(peer_v6.tags, vec!["database"]);
+
+        // Peer pinned TUN IPv4.
+        let peer_v4 = whois_lookup(
+            &db_tun.to_string(),
+            std::net::IpAddr::V4(db_tun),
+            None,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("peer tun");
+        assert_eq!(peer_v4.matched_by, "tun_pinned");
+        assert_eq!(peer_v4.name.as_deref(), Some("db"));
+
+        // Dynamic mapped custom name -> resolves to target node `db`.
+        let custom_res = whois_lookup(
+            &mapped_custom.to_string(),
+            std::net::IpAddr::V4(mapped_custom),
+            None,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("mapped custom");
+        assert_eq!(custom_res.matched_by, "tun_mapped");
+        assert_eq!(custom_res.mapped_name.as_deref(), Some("api.example.com"));
+        assert_eq!(custom_res.name.as_deref(), Some("db"));
+
+        // Dynamic mapped routed host -> resolves to route `crm` via `db`.
+        let route_res = whois_lookup(
+            &mapped_route.to_string(),
+            std::net::IpAddr::V4(mapped_route),
+            None,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect("mapped route");
+        assert_eq!(route_res.matched_by, "tun_mapped");
+        assert_eq!(route_res.mapped_name.as_deref(), Some("app.corp.internal"));
+        assert_eq!(route_res.route.as_deref(), Some("crm"));
+        assert_eq!(route_res.name.as_deref(), Some("db"));
+
+        // External IP -> NotFound with outside-range message and hint.
+        let outside = whois_lookup(
+            "192.0.2.1",
+            "192.0.2.1".parse().unwrap(),
+            None,
+            &map,
+            &control,
+            &self_services,
+            &peers,
+            Some(&local_names),
+            Some(&table),
+            1_000,
+        )
+        .expect_err("external ip");
+        assert_eq!(outside.code, latchet_proto::errors::ErrorCode::NotFound);
+        assert!(outside.message.contains("outside"));
+        assert!(!outside.hint.is_empty());
     }
 }
