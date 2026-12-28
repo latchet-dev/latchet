@@ -120,17 +120,18 @@ fi
 lab_compose exec -T node_a rm -f /tmp/tlg-go /tmp/tlg-late >/dev/null 2>&1
 lab_exec_detached node_a sh -c "python3 -u /lab/open_connections.py late 10.77.1.7 /tmp/tlg-go >/tmp/tlg-late 2>&1"
 
+gone=""
 if lab_wait_for_text node_a /tmp/tlg-late "open" 20 \
     && echo '{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [], "routes": []}' | apply_policy; then
     for _ in $(seq 1 40); do
-        lab_compose exec -T node_a ip route get 10.77.1.7 | grep -q "dev latchet" || break
+        lab_compose exec -T node_a ip route get 10.77.1.7 | grep -q "dev latchet" || { gone="gone "; break; }
         sleep 0.5
     done
     lab_compose exec -T node_a touch /tmp/tlg-go
     lab_wait_for_text node_a /tmp/tlg-late "clear=" 20
 fi
-late="$(lab_compose exec -T node_a cat /tmp/tlg-late | tr -d '\r' | tail -1)"
-if [ "$late" = "clear=0" ]; then pass_step "withdrawn"; else fail_step "withdrawn" "$late"; fi
+late="$gone$(lab_compose exec -T node_a cat /tmp/tlg-late | tr -d '\r' | tail -1)"
+if [ "$late" = "gone clear=0" ]; then pass_step "withdrawn"; else fail_step "withdrawn" "$late"; fi
 
 address="$(tl_wait_addr node_a "b.$SUFFIX")"
 block="$(tl_block node_a "$STATE_A")"

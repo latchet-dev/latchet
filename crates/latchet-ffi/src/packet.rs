@@ -2557,12 +2557,12 @@ async fn bridge_tcp(
                 stream.reset();
                 flow.abort();
             }
-            _ = tokio::io::copy_bidirectional(&mut flow, &mut stream) => {
+            _ = flow.bridge(&mut stream) => {
                 let _ = stream.shutdown().await;
             }
         }
     } else {
-        let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
+        let _ = flow.bridge(&mut stream).await;
         let _ = stream.shutdown().await;
     }
 }

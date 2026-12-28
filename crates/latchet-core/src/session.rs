@@ -5529,7 +5529,7 @@ impl AsyncWrite for TcpStream {
                     "the peer stopped accepting bytes on this stream"
                 );
                 // Unless the peer withdrew its permission, the connection is
-                // still good, and what it sent before can still be delivered.
+                // still good: this stream ended, it was not lost.
                 let withdrawn = u64::from(STREAM_ERROR_NOT_ALLOWED);
                 let stopped = this.shared.failure().is_none()
                     && matches!(error, quinn::WriteError::Stopped(code) if code.into_inner() != withdrawn);

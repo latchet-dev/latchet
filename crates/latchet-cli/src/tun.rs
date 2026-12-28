@@ -3138,12 +3138,8 @@ async fn run_tcp_flow(
             return;
         }
     };
-    let reset = flow.aborter();
-    if let Err(error) = tokio::io::copy_bidirectional(&mut flow, &mut stream).await {
+    if let Err(error) = flow.bridge(&mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
-        if latchet_tun::is_lost(&error) {
-            reset();
-        }
     }
 }
 

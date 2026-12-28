@@ -130,6 +130,21 @@ impl TcpFlow {
             wake.mark(handle);
         }
     }
+
+    /// Copies both ways between the application and `stream` until both ends
+    /// are done. A stream that was [lost](crate::is_lost) resets the
+    /// application's connection. Drop the flow after the call.
+    pub async fn bridge<S>(&mut self, stream: &mut S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let reset = self.aborter();
+        let copied = tokio::io::copy_bidirectional(self, stream).await;
+        if copied.as_ref().is_err_and(crate::is_lost) {
+            reset();
+        }
+        copied.map(drop)
+    }
 }
 
 impl std::fmt::Debug for TcpFlow {
