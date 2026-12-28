@@ -90,6 +90,8 @@ pub struct IcmpSupport {
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]
+pub(crate) use unix::leads_to_guests;
+#[cfg(all(unix, feature = "daemon"))]
 pub(crate) use unix::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
 #[cfg(unix)]
 pub use unix::{
@@ -116,6 +118,12 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 mod windows;
 #[cfg(all(windows, feature = "daemon"))]
 pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
+/// Whether an interface leads only to containers and virtual machines of this
+/// host. The exit node, which this is for, is not available on Windows.
+#[cfg(all(windows, feature = "daemon"))]
+pub(crate) fn leads_to_guests(_name: &str) -> bool {
+    false
+}
 #[cfg(all(windows, feature = "daemon"))]
 pub use windows::{
     create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,

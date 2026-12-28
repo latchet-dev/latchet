@@ -1915,6 +1915,113 @@ fn one_interface_carries_several_networks() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The host sends everything here while the user has an exit node on. When the
+/// network stops offering one, no other network gets that traffic.
+#[test]
+fn the_traffic_of_a_withdrawn_exit_reaches_no_other_network() {
+    unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) -> i32 {
+        0
+    }
+    let none: *mut *mut c_char = std::ptr::null_mut();
+    let rt = runtime().expect("ffi runtime");
+    let root = std::env::temp_dir().join(format!("latchet-withdrawn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let start = |id: &str, suffix: &str, name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.block_on(PacketTestEnv::start_at(id, suffix, Some(&dir)))
+    };
+    let first = start("u7Ql2mYb9Xe4Tz1pRc3aBw", "alpha.internal", "1");
+    let second = start("v8Rm3nZc1Yf5Ua2qSd4bCw", "beta.internal", "2");
+    let route = |env: &PacketTestEnv, targets: &str| -> RouteOut {
+        let key = env.primary.key.to_hex();
+        let text =
+            format!(r#"{{"name":"r","via":"{key}","targets":[{targets}],"ports":["udp:53"]}}"#);
+        latchet_proto::json::from_slice(text.as_bytes()).expect("route")
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let register = |env: &PacketTestEnv| registry().insert(Entry::Node(Arc::clone(&env.node)));
+    let handles = [register(&first), register(&second)];
+    let [a, b] = handles.map(LatchetNode::from_raw);
+    let mut packet = LatchetPacket::from_raw(0);
+    let dir = first.node.runtime_unstable().state_dir().unwrap();
+    let dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    // SAFETY: every pointer is null where that is allowed or points at a local.
+    unsafe {
+        let opened = latchet_packet_open(
+            std::ptr::null(),
+            Some(discard),
+            none.cast(),
+            &mut packet,
+            none,
+        );
+        assert_eq!(opened, 0);
+        assert_eq!(latchet_packet_add(packet, a, none), 0);
+        assert_eq!(latchet_packet_add(packet, b, none), 0);
+        let chosen = latchet_packet_choose_exit(packet, dir.as_ptr(), std::ptr::null(), none);
+        assert_eq!(chosen, 0);
+    }
+    let public = Ipv4Addr::new(8, 8, 8, 8);
+    let view = || {
+        let state = registry().packet(packet.raw()).unwrap();
+        let device = Arc::clone(state.device().unwrap());
+        device.refresh(false)
+    };
+    let state = registry().packet(packet.raw()).unwrap();
+    let app = state.addresses().unwrap().block.self_addr();
+    drop(state);
+    let send = |port: u16| {
+        let bytes = udp_packet(app, port, public, 53, b"dns");
+        // SAFETY: the packet is readable for its length.
+        let sent = unsafe { latchet_packet_input(packet, bytes.as_ptr(), bytes.len(), none) };
+        assert_eq!(sent, 0);
+    };
+    let dialed = |env: &PacketTestEnv| {
+        let dials = env.dials.lock().unwrap();
+        dials.iter().filter(|dial| dial.target == "8.8.8.8").count()
+    };
+
+    let wide = r#""8.0.0.0/7","128.0.0.0/1""#;
+    second.handler.set_routes(vec![route(&second, wide)]);
+    let has_wide = || {
+        let map = second.node.runtime_unstable().netmap().unwrap();
+        let routes = serde_json::to_string(&map.self_node.routes_out).unwrap();
+        routes.contains("8.0.0.0/7")
+    };
+    until("the second network has its routes", &has_wide);
+    send(47001);
+    until("the exit node carries it", &|| dialed(&first) == 1);
+
+    let inner = r#""10.9.0.0/16""#;
+    first.handler.set_routes(vec![route(&first, inner)]);
+    until("the exit is withdrawn", &|| !view().exit_offered());
+    assert_eq!(view().ownership().network_of_ipv4(public), None);
+    send(47002);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((dialed(&first), dialed(&second)), (1, 0));
+
+    // Switched off, the routes of the second network are in force again.
+    // SAFETY: null stands for no exit node.
+    let off =
+        unsafe { latchet_packet_choose_exit(packet, std::ptr::null(), std::ptr::null(), none) };
+    assert_eq!(off, 0);
+    assert_eq!(view().ownership().network_of_ipv4(public), Some(1));
+    // SAFETY: the handle is open.
+    assert_eq!(unsafe { latchet_packet_detach(packet, none) }, 0);
+    for handle in handles {
+        drop(registry().take_node(handle));
+    }
+    rt.block_on(first.shutdown());
+    rt.block_on(second.shutdown());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A network that is reserved keeps its names, routes and place while its node
 /// is not there, whichever node comes up first.
 #[test]

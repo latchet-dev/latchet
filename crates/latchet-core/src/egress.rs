@@ -555,6 +555,27 @@ pub fn is_proxy_local() -> bool {
     }
     let own = if_addrs::get_if_addrs().unwrap_or_default();
     own.iter().any(|own| addresses.contains(&own.ip()))
+        // So does one in a container or a virtual machine of this host.
+        || own.iter().any(|own| {
+            addresses.iter().any(|address| is_attached(own, *address))
+                && crate::sys::leads_to_guests(&own.name)
+        })
+}
+
+/// Whether an address is in the subnet of an interface.
+#[cfg(feature = "daemon")]
+fn is_attached(interface: &if_addrs::Interface, address: IpAddr) -> bool {
+    match (&interface.addr, address) {
+        (if_addrs::IfAddr::V4(own), IpAddr::V4(address)) => {
+            let mask = u32::from(own.netmask);
+            mask != 0 && u32::from(own.ip) & mask == u32::from(address) & mask
+        }
+        (if_addrs::IfAddr::V6(own), IpAddr::V6(address)) => {
+            let mask = u128::from(own.netmask);
+            mask != 0 && u128::from(own.ip) & mask == u128::from(address) & mask
+        }
+        _ => false,
+    }
 }
 
 /// Whether an address is this machine or on a network it is attached to.
@@ -564,13 +585,8 @@ pub fn is_local(ip: Ipv4Addr) -> bool {
         return true;
     }
     let own = if_addrs::get_if_addrs().unwrap_or_default();
-    own.iter().any(|interface| match &interface.addr {
-        if_addrs::IfAddr::V4(own) => {
-            let mask = u32::from(own.netmask);
-            mask != 0 && u32::from(own.ip) & mask == u32::from(ip) & mask
-        }
-        if_addrs::IfAddr::V6(_) => false,
-    })
+    own.iter()
+        .any(|interface| is_attached(interface, IpAddr::V4(ip)))
 }
 
 /// Opens a TCP connection to the outbound proxy that leads to a control

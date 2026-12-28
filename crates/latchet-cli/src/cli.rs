@@ -2538,7 +2538,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     })
                     .await;
                     // The daemon is gone; the saved identity can still log out.
-                    let outcome = if state_dir.join(naming::NETWORKS_FILE).exists()
+                    let outcome = if state_dir.join(naming::STATE_FILE).exists()
+                        || state_dir.join(naming::NETWORKS_FILE).exists()
                         || !latchet_tun::joined::further_dirs(&state_dir).is_empty()
                     {
                         if daemon::log_out_offline(&state_dir).await? {
@@ -3314,7 +3315,11 @@ async fn leave_network(
             "Start it to leave one network, or add --force to leave without telling the server.",
         ),
         ErrorCode::NotFound | ErrorCode::InvalidArgument => error,
-        _ if !force => {
+        // Only what telling the server ran into. After a timeout it may still
+        // be told.
+        ErrorCode::ControlUnavailable | ErrorCode::ServerKeyChanged | ErrorCode::TlsInvalid
+            if !force && !error.hint.contains("--force") =>
+        {
             let hint = format!(
                 "{} To leave without telling the server, add --force.",
                 error.hint
@@ -3695,7 +3700,10 @@ async fn collect_doctor(
                 && (sys::state_dir::removal_reason(state_dir).is_some()
                     || (system_dir.as_deref() == Some(state_dir)
                         && (sys::state_dir::has_saved_state(state_dir)
-                            || sys::state_dir::system_service_installed())))
+                            || sys::state_dir::system_service_installed()))
+                    // Without the first network there is no node to try with.
+                    || (!state_dir.join(naming::STATE_FILE).exists()
+                        && state_dir.join(naming::NETWORKS_FILE).exists()))
             {
                 return Err(protocol::not_running_error(
                     state_dir,

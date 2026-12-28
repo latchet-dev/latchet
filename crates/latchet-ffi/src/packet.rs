@@ -121,7 +121,7 @@ use latchet_tun::dns::Records;
 use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::names::{LocalNames, Pace};
-use latchet_tun::networks::{Member, Networks, View};
+use latchet_tun::networks::{ExitUse, Member, Networks, View};
 use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
 use latchet_tun::{
@@ -807,7 +807,12 @@ impl Device {
         }
         *current = Some(exit);
         self.networks.set_exit(Some(exit.unwrap_or(NOBODY)));
-        self.networks.set_exit_on(exit.is_some());
+        // The host sends everything here while the user has an exit node on,
+        // whether the network still offers one or not.
+        self.networks.set_exit_use(match exit {
+            Some(_) => ExitUse::Always,
+            None => ExitUse::Off,
+        });
         self.refresh(true);
         true
     }

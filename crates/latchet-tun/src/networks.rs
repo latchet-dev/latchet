@@ -100,13 +100,27 @@ pub struct Networks {
     saving: Mutex<()>,
 }
 
+/// Whether the exit node of a network carries this machine's traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExitUse {
+    /// No exit node is in use.
+    #[default]
+    Off,
+    /// It does while the network offers one. The device takes its routing back
+    /// when the network stops.
+    Offered,
+    /// Everything enters the interface until the user says otherwise. What the
+    /// network does not carry must not reach another one.
+    Always,
+}
+
 #[derive(Default)]
 struct Current {
     members: Vec<Member>,
     /// The network whose exit nodes may carry this machine's traffic.
     exit: Option<NetworkId>,
     /// Whether that exit node is in use.
-    exit_on: bool,
+    exit_on: ExitUse,
     /// What the device goes by.
     view: Arc<View>,
     /// What was decided last, in force or not yet.
@@ -236,8 +250,13 @@ impl Networks {
     /// Says whether an exit node carries this machine's traffic. While one
     /// does, no other network gets a route to public addresses.
     pub fn set_exit_on(&self, on: bool) {
-        let before = std::mem::replace(&mut self.write().exit_on, on);
-        if before != on {
+        self.set_exit_use(if on { ExitUse::Offered } else { ExitUse::Off });
+    }
+
+    /// Says how the exit node carries this machine's traffic.
+    pub fn set_exit_use(&self, exit_on: ExitUse) {
+        let before = std::mem::replace(&mut self.write().exit_on, exit_on);
+        if before != exit_on {
             self.changed();
         }
     }
@@ -438,7 +457,7 @@ pub struct View {
 }
 
 impl View {
-    fn new(entries: Vec<Entry>, exit: Option<NetworkId>, exit_on: bool) -> Self {
+    fn new(entries: Vec<Entry>, exit: Option<NetworkId>, exit_on: ExitUse) -> Self {
         let claims: Vec<Claims> = entries.iter().map(Entry::claims).collect();
         // A network that is not there any more offers no exit, so the traffic
         // is not handed to another one.
@@ -452,7 +471,11 @@ impl View {
         // When the network offers no exit node, nothing carries the public
         // addresses the others would have to leave to it. One that is gone is
         // something else: the choice stands until the user makes another one.
-        let used = exit_on && claims.get(exit).is_none_or(|claims| claims.exit);
+        let used = match exit_on {
+            ExitUse::Off => false,
+            ExitUse::Offered => claims.get(exit).is_none_or(|claims| claims.exit),
+            ExitUse::Always => true,
+        };
         Self {
             exit,
             entries,
@@ -497,7 +520,7 @@ impl View {
                 })
                 .collect(),
             None,
-            false,
+            ExitUse::Off,
         )
     }
 
@@ -673,7 +696,7 @@ impl View {
         entry.is_some_and(|entry| entry.map.is_none())
     }
 
-    /// The names in force of each network that is away: a suffix as
+    /// The names in force of each network that is away: a suffix as itself and
     /// `*.suffix`, the others as they were claimed.
     ///
     /// A name above the host of a control plane is left out. The system would
@@ -685,10 +708,11 @@ impl View {
             .map(|(network, claims)| {
                 let suffix = ownership
                     .holds_suffix(network)
-                    .then(|| format!("*.{}", claims.suffix.to_ascii_lowercase()));
+                    .then(|| claims.suffix.to_ascii_lowercase());
+                let suffix = suffix.map(|suffix| [format!("*.{suffix}"), suffix]);
                 let names = claims.names.iter();
                 let names = names.filter(move |name| ownership.has_name(network, name));
-                let names = suffix.into_iter().chain(names.cloned());
+                let names = suffix.into_iter().flatten().chain(names.cloned());
                 names
                     .filter(|name| {
                         let base = name.strip_prefix("*.").unwrap_or(name);

@@ -774,7 +774,10 @@ impl TunGuard {
         RoundInputs {
             device: self.device_name(),
             resolv_conf: self.spec.resolv_conf.clone(),
-            control_hosts: hosts_to_find(view),
+            control_hosts: match direct {
+                true => hosts_to_find(view),
+                false => Vec::new(),
+            },
             block: self.block,
             probes: egress_probes(self.block, &active),
             ipv6: view.ipv6().collect(),

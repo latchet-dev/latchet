@@ -1515,6 +1515,13 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Kubernetes operator: with a hosted network, every proxy it starts joins with a
   key of its own.
 
+### Changed
+
+- On macOS with an exit node on, traffic of other programs to the addresses of
+  the server, the relays and other nodes goes through the exit node too.
+- A node whose server has another key than before keeps trying and says so in
+  `latchet status`.
+
 ### Fixed
 
 - A self-hosted server whose disk fails in the middle of a save no longer answers

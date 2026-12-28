@@ -33,7 +33,7 @@ fn view(networks: &[(&Fixture, bool)], exit: Option<NetworkId>) -> View {
             map: reached.then(|| Arc::new(network.map.clone())),
         })
         .collect();
-    View::new(entries, exit, false)
+    View::new(entries, exit, ExitUse::Off)
 }
 
 #[test]
@@ -159,11 +159,22 @@ fn names_and_routes_of_a_network_that_is_away_stay_on_the_device() {
         let answer = answer.unwrap();
         (answer[3] & 15, answer[7])
     };
-    for name in ["nas.home.example", "db.corp.example", "x.apps.example"] {
+    for name in [
+        "home.example",
+        "nas.home.example",
+        "db.corp.example",
+        "x.apps.example",
+    ] {
         // Any error code would send a resolver to the next server.
         assert_eq!(code_and_count(name), (0, 0), "{name}");
     }
-    for name in ["corp.example", "control.wide.example", "example.com"] {
+    // A wildcard does not have the name it is under.
+    for name in [
+        "corp.example",
+        "apps.example",
+        "control.wide.example",
+        "example.com",
+    ] {
         assert_eq!(code_and_count(name), (5, 0), "{name}");
     }
     for name in ["nas.home.example", "db.corp.example", "x.apps.example"] {
@@ -246,7 +257,7 @@ fn an_exit_node_that_is_not_offered_takes_no_routes() {
     let (public, exit) = (route("shop", "203.0.113.0/24"), route("exit", "0.0.0.0/0"));
     second.map.self_node.routes_out = Some(vec![public]);
     let mut first = fixture(1, "home.example", None);
-    let targets = |first: &Fixture| {
+    let count = |first: &Fixture, exit_on| {
         let networks = [(first, true), (&second, true)];
         let entries = networks
             .iter()
@@ -256,9 +267,12 @@ fn an_exit_node_that_is_not_offered_takes_no_routes() {
                 map: Some(Arc::new(network.map.clone())),
             })
             .collect();
-        View::new(entries, None, true).targets().len()
+        View::new(entries, None, exit_on).targets().len()
     };
+    let targets = |first: &Fixture| count(first, ExitUse::Offered);
     assert_eq!(targets(&first), 1);
+    // Where everything enters the interface all the same, they stay out.
+    assert_eq!(count(&first, ExitUse::Always), 0);
     first.map.self_node.routes_out = Some(vec![exit]);
     assert_eq!(targets(&first), 0);
 }

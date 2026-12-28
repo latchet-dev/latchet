@@ -217,11 +217,12 @@ impl ExitNode {
     ) {
         let wanted = self.switch.wanted();
         let settled = wanted == self.switch.outcome().wanted;
+        let active = view.exit_offered() || held(view, &reachable);
         let due = wanted
-            && if self.rules.installed() {
+            && if active && self.rules.installed() {
                 self.rules.moved(runner).is_some() || self.rules.stale(runner)
             } else {
-                view.exit_offered() || held(view, &reachable)
+                active != self.rules.installed()
             };
         if !settled || due {
             self.apply(view, reachable, runner);
@@ -302,6 +303,11 @@ fn held(view: &View, reachable: impl Fn(&str) -> bool) -> bool {
 
 /// Why the traffic is not kept here meanwhile.
 const LOCAL_PROXY: &str = "its network is not connected. The outbound proxy runs on this machine and needs the ordinary way out to connect it, so public addresses go that way until then";
+
+/// Why nothing leaves after a connection was lost that only a proxy on this
+/// machine can bring back. Its traffic is not told from that of other programs,
+/// so letting it out would let everything out.
+pub const PROXY_BEHIND_EXIT: &str = "its network lost the connection. The outbound proxy runs on this machine, so what it sends to connect again goes to the exit node as well. If this lasts, run latchet set exit-node off, and switch it on again once the network is connected";
 
 /// Why nothing leaves while the network of the exit node is away.
 const AWAY: &str = "its network is not connected, and public addresses stay unreachable until it is. Latchet keeps trying. To go without the exit node, run latchet set exit-node off";
@@ -2427,7 +2433,10 @@ mod tests {
             exit: false,
             ..offered
         };
-        exit.apply(&away(none), |_| true, &recorder);
+        // Also between two maps.
+        exit.apply(&View::of(&map), |_| true, &recorder);
+        assert!(exit.switch.outcome().installed);
+        exit.check(&away(none), |_| true, &recorder);
         assert!(!exit.switch.outcome().installed);
     }
 

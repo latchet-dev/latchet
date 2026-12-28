@@ -186,7 +186,21 @@ impl Machine {
     /// at any time. `through` is the network whose exit nodes are used.
     pub(super) async fn exit_node_view(&self, through: Option<&DaemonState>) -> ExitNodeView {
         let wanted = self.exit.wanted();
-        let outcome = self.exit.outcome();
+        let mut outcome = self.exit.outcome();
+        let is_lost = |unit: &DaemonState| {
+            let state = unit.inner.node.status().state;
+            matches!(
+                state,
+                latchet_core::node::ConnectionState::Reconnecting { .. }
+            )
+        };
+        if outcome.installed
+            && outcome.problem.is_none()
+            && through.is_some_and(is_lost)
+            && latchet_core::egress::is_proxy_local()
+        {
+            outcome.problem = Some(String::from(tun_bridge::exit::PROXY_BEHIND_EXIT));
+        }
         let tun = self.access.tun_view();
         let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
         let device = tun

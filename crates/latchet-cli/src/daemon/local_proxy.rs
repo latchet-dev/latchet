@@ -150,7 +150,7 @@ impl PrivateNames {
                 names
                     .suffixes
                     .into_iter()
-                    .filter(|name| ownership.network_of_name(name) == Some(network)),
+                    .filter(|_| ownership.holds_suffix(network)),
             );
             all.exact.extend(names.exact.into_iter().filter(owned));
             all.wildcards.extend(

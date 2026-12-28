@@ -511,7 +511,17 @@ impl Host {
             })
             .transpose()?;
         let _changing = self.inner.changing.lock().await;
-        // The key is meant to join that network again, not to add one.
+        // The key is meant to join that network again, not to add one. A full
+        // key says which server it is for.
+        let leads_to = |place: &Place| match &credential {
+            JoinCredential::Token(token) => {
+                let host = joined::control_host(&place.path);
+                let mut hosts =
+                    std::iter::once(token.endpoint()).chain(token.additional_endpoints());
+                host.is_none_or(|host| hosts.any(|other| other.host() == host))
+            }
+            JoinCredential::Short(_) => true,
+        };
         let other_key = self.entries().iter().find_map(|entry| {
             let state = entry
                 .unit
@@ -523,7 +533,8 @@ impl Host {
                 Some(_) => None,
                 None => entry.error.as_ref().map(|error| error.code),
             };
-            (code == Some(ErrorCode::ServerKeyChanged)).then(|| entry.place.clone())
+            (code == Some(ErrorCode::ServerKeyChanged) && leads_to(&entry.place))
+                .then(|| entry.place.clone())
         });
         if let Some(place) = other_key {
             let network = self.label(&place);
@@ -532,7 +543,7 @@ impl Host {
                 format!("This device is still in {network}, whose server has another key now."),
             )
             .with_hint(format!(
-                "Leave it with latchet logout --network {network} --force first, then join again."
+                "If the server was set up again, leave it with latchet logout --network {network} --force, then join again. A Wi-Fi or company network that inspects connections causes this too: try another one first."
             )));
         }
         let root = self.inner.machine.state_dir.clone();
@@ -917,7 +928,11 @@ impl Host {
         if let ([place], Some(unit)) = (places.as_slice(), self.first_unit()) {
             if place.root {
                 let told = unit.inner.node.logout().await;
-                return told.map_err(|error| still_in(error, &self.label(place)));
+                // The files may hold another node than an ephemeral one.
+                return told.map_err(|error| match self.inner.machine.persist {
+                    true => still_in(error, &self.label(place)),
+                    false => error,
+                });
             }
         }
         let mut leaving = JoinSet::new();
@@ -1605,6 +1620,11 @@ pub(crate) fn forget_offline(state_dir: &Path, network: &str) -> Result<bool, Er
     if !place.root {
         unlist(state_dir, place)?;
     }
+    if last {
+        for dir in cut_short(state_dir)? {
+            joined::remove_dir(&dir)?;
+        }
+    }
     if place.root || last {
         clear_device(state_dir)?;
     }
@@ -1767,7 +1787,11 @@ mod tests {
         let error = log_out_offline(&root).await.unwrap_err();
         assert!(error.hint.contains(&format!("--network {id} --force")));
         assert!(forget_offline(&root, "other").is_err() && dir.exists());
-        assert!(forget_offline(&root, &id).unwrap());
+        // The key of a join that was cut short goes with the last network.
+        let cut = root.join("networks/9");
+        std::fs::create_dir_all(&cut).unwrap();
+        std::fs::write(cut.join(naming::STATE_FILE), "{}").unwrap();
+        assert!(forget_offline(&root, &id).unwrap() && !cut.exists());
         assert!(!dir.exists() && !root.join(naming::NETWORKS_FILE).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }

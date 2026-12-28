@@ -182,15 +182,25 @@ the one joined first has it:
 When a server has another key than before, `latchet status` says so and the node
 keeps trying. If its administrator set up a new server, run
 `latchet logout --network NAME --force`, then join again with a new key. This
-also works while the node is stopped.
+also works while the node is stopped. A Wi-Fi or company network that inspects
+connections causes the same message: try another network before you leave.
 
 `latchet status` and `latchet doctor` list what does not work and which network
 has it. A network whose server is away keeps what it has. If its exit node was in
 use, public addresses stay unreachable until the network is back or you run
-`latchet set exit-node off`. After a restart with the outbound proxy on this
-machine, they go the ordinary way until then: the proxy needs it to connect. When you leave the network of the exit node, no
+`latchet set exit-node off`. When you leave the network of the exit node, no
 other exit node takes over until you choose one. To change the order,
 leave a network and join it again.
+
+With the outbound proxy on this machine, also in a container or a virtual
+machine, the exit node carries what the proxy sends:
+
+- After a restart, public addresses go the ordinary way until the network of the
+  exit node is connected. The proxy needs that to connect.
+- When the connection is lost later, public addresses stay unreachable, and the
+  proxy may not get through either. If `latchet status` says so for more than a
+  minute, run `latchet set exit-node off`, wait until the network is connected,
+  then run `latchet set exit-node on`.
 
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators

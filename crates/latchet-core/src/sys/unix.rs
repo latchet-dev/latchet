@@ -664,6 +664,86 @@ mod icmp_tests {
     }
 }
 
+/// Whether an interface leads only to containers and virtual machines of this
+/// host. What they send follows the routes of this host.
+#[cfg(feature = "daemon")]
+pub(crate) fn leads_to_guests(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        // bridge0 joins the Thunderbolt ports. The system numbers those of
+        // virtual machines and Internet Sharing from 100.
+        let number = name.strip_prefix("bridge");
+        let number = number.and_then(|number| number.parse::<u32>().ok());
+        return number.is_some_and(|number| number >= 100);
+    }
+    is_guest_bridge(Path::new("/sys/class/net"), name)
+}
+
+/// Whether an interface is a Linux bridge without a port to the outside. A
+/// physical card is not below `virtual`, and one that stands on another card,
+/// a VLAN or a bond, has a `lower_` link.
+#[cfg(feature = "daemon")]
+fn is_guest_bridge(net: &Path, name: &str) -> bool {
+    let Ok(ports) = fs::read_dir(net.join(name).join("brif")) else {
+        return false;
+    };
+    ports.flatten().all(|port| {
+        let Ok(device) = fs::canonicalize(net.join(port.file_name())) else {
+            return false;
+        };
+        let is_virtual = device
+            .components()
+            .any(|part| part.as_os_str() == "virtual");
+        let on_a_card = fs::read_dir(&device).map_or(true, |entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))
+        });
+        is_virtual && !on_a_card
+    })
+}
+
+#[cfg(all(test, feature = "daemon"))]
+mod guest_bridge_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_bridge_leads_to_guests_when_no_port_leads_outside() {
+        let root = std::env::temp_dir().join(format!("latchet-bridges-{}", std::process::id()));
+        let net = root.join("class");
+        fs::create_dir_all(&net).unwrap();
+        let device = |name: &str, place: &str| {
+            let dir = root.join("devices").join(place).join(name);
+            fs::create_dir_all(&dir).unwrap();
+            symlink(&dir, net.join(name)).unwrap();
+            dir
+        };
+        device("eth0", "pci0");
+        device("veth1", "virtual");
+        device("wg0", "virtual");
+        let vlan = device("eth0.5", "virtual");
+        fs::create_dir(vlan.join("lower_eth0")).unwrap();
+        for (bridge, ports) in [
+            ("docker0", vec!["veth1"]),
+            ("virbr0", vec![]),
+            ("br0", vec!["veth1", "eth0"]),
+            ("br5", vec!["eth0.5"]),
+        ] {
+            let ports_dir = device(bridge, "virtual").join("brif");
+            fs::create_dir(&ports_dir).unwrap();
+            for port in ports {
+                fs::create_dir(ports_dir.join(port)).unwrap();
+            }
+        }
+        let guests = |name: &str| is_guest_bridge(&net, name);
+        assert!(guests("docker0") && guests("virbr0"));
+        for name in ["br0", "br5", "eth0", "wg0"] {
+            assert!(!guests(name), "{name}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod private_write_tests {
     use super::*;

@@ -572,7 +572,9 @@ impl Ownership {
             return owner.or_else(|| self.wildcard_above(&name));
         };
         if let Some(owner) = self.suffix_owner(&name) {
-            return Some(owner);
+            // A suffix of one label is also what a machine of the local network
+            // may be called. Only the first network has names without a dot.
+            return (owner == 0 || name.contains('.')).then_some(owner);
         }
         if self.is_control_host(&name) {
             return None;
@@ -745,6 +747,7 @@ mod tests {
         let earlier = network("alpha-fox", &["db.beta-owl", "*.beta-owl", "beta-owl"], &[]);
         let table = Ownership::resolve(&[earlier, later]);
         assert_eq!(table.network_of_name("db.beta-owl"), Some(1));
+        assert_eq!(table.network_of_name("beta-owl"), None);
         assert_eq!(table.refused().len(), 3);
     }
 

@@ -1087,14 +1087,16 @@ impl Responder {
     /// True for a name of a network that is not connected.
     fn is_away(&self, name: &str) -> bool {
         !self.is_outside(name)
-            && self.records.away.iter().any(|away| {
-                let base = away.strip_prefix("*.");
-                name == base.unwrap_or(away)
-                    || base.is_some_and(|base| {
-                        name.strip_suffix(base)
-                            .is_some_and(|rest| rest.ends_with('.'))
-                    })
-            })
+            && self
+                .records
+                .away
+                .iter()
+                .any(|away| match away.strip_prefix("*.") {
+                    Some(base) => name
+                        .strip_suffix(base)
+                        .is_some_and(|rest| rest.ends_with('.')),
+                    None => name == away,
+                })
     }
 
     /// True for the host of a control plane, which the system has to find

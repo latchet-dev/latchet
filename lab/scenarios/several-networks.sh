@@ -34,10 +34,13 @@
 #                      up the second network
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
+#   exit-withdrawn     when the first network stops offering the exit node, the
+#                      routes of the second are back until it offers it again
 #   exit-away          with the first server down, a restarted device keeps what
 #                      the exit node carried, and the second network works
 #   exit-proxy         with the exit node on and the outbound proxy on the device
-#                      itself, a restarted device connects again
+#                      itself, a restarted device connects again; when the proxy
+#                      is lost later, public traffic stays on the device
 #   exit-second        the exit node of the second network is not in the
 #                      settings, where an older release would look for it
 #   leave-first        leaving the first network gives its subnet to the second
@@ -550,6 +553,15 @@ problems+="$(wait_for "[['198.51.101.0/24', 'exit']]" 20 given_up
 check exit "$problems"
 
 public_way() { run_on node_a ip route get 192.0.2.77 2>/dev/null | grep -o 'dev latchet'; }
+problems="$(wait_for "dev latchet" 10 public_way)"
+routes_policy admin1 "$SHARED" || problems+=" policy of the first"
+problems+="$(wait_for "" 20 public_way
+    wait_for "[]" 20 given_up)"
+routes_policy admin1 "$SHARED, $EVERYTHING" || problems+=" policy of the first"
+problems+="$(wait_for "dev latchet" 20 public_way
+    wait_for "[['198.51.101.0/24', 'exit']]" 20 given_up)"
+check exit-withdrawn "$problems"
+
 exit_state() {
     both --json status --network "$SUFFIX2" 2>/dev/null | python3 -c '
 import json, sys
@@ -574,12 +586,30 @@ check exit-away "$problems"
 # may hold them back before a network is connected.
 problems=""
 routes_policy admin1 "$SHARED, ${EVERYTHING/tcp:9/*}" || problems+=" policy of the first"
-lab_exec_detached node_a sh -c "exec env PROXY_BASIC_AUTH=latchet:s3cret PROXY_SOCKS_AUTH=latchet:s3cret python3 /lab/proxy.py >/tmp/sev-proxy.log 2>&1"
+local_proxy() {
+    lab_exec_detached node_a sh -c "exec env PROXY_BASIC_AUTH=latchet:s3cret PROXY_SOCKS_AUTH=latchet:s3cret python3 /lab/proxy.py >/tmp/sev-proxy.log 2>&1"
+}
+local_proxy
 both set exit-node on >/dev/null 2>&1 || problems+=" the exit node could not be set"
 PROXY_NAME=127.0.0.1
 restart_behind_proxy
 problems+="$(wait_for "one registered two registered " 60 states
     wait_for "dev latchet" 20 public_way)"
+# Lost later, the traffic stays here, and status says what to do.
+run_on node_a sh -c 'pkill -f "[/]lab/proxy.py"; true' >/dev/null 2>&1
+behind_exit() {
+    both --json status --network "$SUFFIX2" 2>/dev/null | python3 -c '
+import json, sys
+exit = json.load(sys.stdin)["exit_node"]
+print(exit["state"], "proxy runs on this machine" in (exit.get("reason") or ""))' 2>/dev/null
+}
+problems+="$(wait_for "not_working True" 60 behind_exit)"
+[ "$(public_way)" = "dev latchet" ] || problems+=" the traffic left another way"
+both set exit-node off >/dev/null 2>&1
+local_proxy
+problems+="$(wait_for "one registered two registered " 90 states)"
+both set exit-node on >/dev/null 2>&1
+problems+="$(wait_for "active False" 30 behind_exit)"
 both set exit-node off >/dev/null 2>&1
 run_on node_a sh -c 'pkill -f "[/]lab/proxy.py"; true' >/dev/null 2>&1
 restart_both
