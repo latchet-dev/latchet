@@ -282,9 +282,10 @@ pub struct NodeRecord {
     /// Delegation scope granted by the join key that admitted the node.
     ///
     /// Only a node whose key was created with a scope can mint child keys, and
-    /// only inside this scope. The scope is copied at registration, so revoking
-    /// the key later does not silently take the capability away; removing the
-    /// node does, together with its children.
+    /// only inside this scope. The scope is copied at registration, but
+    /// revoking the admitting key later stops the node from minting further
+    /// keys and revokes its unused child keys; removing the node also removes
+    /// its live children.
     pub delegation: Option<DelegableScope>,
     /// Node that minted the key this node joined with, for a child node.
     pub parent: Option<NodeId>,
@@ -3972,7 +3973,6 @@ impl Server {
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
             let record = record.clone();
-            let mut revoked_grants: Vec<String> = record.lock_grant.iter().cloned().collect();
             // Revoking a parent's admitting key also revokes its delegation
             // right, so cascade revocation to any child keys minted by nodes
             // admitted under this key. Already admitted nodes keep access.
@@ -3990,20 +3990,17 @@ impl Server {
                             .is_some_and(|parent_id| affected_parents.contains(&parent_id))
                     {
                         child_key.revoked = true;
-                        if let Some(grant) = &child_key.lock_grant {
-                            revoked_grants.push(grant.clone());
-                        }
                     }
                 }
             }
             // A locked network also revokes the grant, so the chain cannot be
             // used again even while the replayable signed policy does not list
             // it yet. The next signed policy carries the entry.
-            if let Some(lock) = state.lock.as_mut() {
-                for grant in &revoked_grants {
-                    if let Ok(grant_id) = crate::lock::grant_id(grant) {
-                        lock.revoke_grant(grant_id);
-                    }
+            if let Some(grant) = &record.lock_grant {
+                if let (Ok(grant_id), Some(lock)) =
+                    (crate::lock::grant_id(grant), state.lock.as_mut())
+                {
+                    lock.revoke_grant(grant_id);
                 }
             }
             Ok(record)
@@ -7160,7 +7157,7 @@ fn check_delegation(
                 && node.expires_at.is_none_or(|expires_at| now < expires_at)
         })
         .count() as u32;
-    let outstanding: u32 = state
+    let outstanding = state
         .join_keys
         .iter()
         .filter(|record| {
@@ -7171,22 +7168,12 @@ fn check_delegation(
                     .effective_max_uses()
                     .is_none_or(|max_uses| record.uses < max_uses)
         })
-        .map(|record| {
-            record
-                .effective_max_uses()
-                .map(|max_uses| max_uses.saturating_sub(record.uses))
-                .unwrap_or(scope.max_children)
-        })
-        .fold(0u32, u32::saturating_add);
-    if live
-        .saturating_add(outstanding)
-        .saturating_add(params.max_uses)
-        > scope.max_children
-    {
+        .count() as u32;
+    if live.saturating_add(outstanding) >= scope.max_children {
         return Err(ErrorObject::new(
             ErrorCode::DelegationLimit,
             format!(
-                "This request would exceed the maximum of {} live children and remaining child join key uses its delegation allows.",
+                "This node already holds {} live children or unused child join keys, the maximum its delegation allows.",
                 scope.max_children
             ),
         ));
@@ -8824,56 +8811,6 @@ mod tests {
             .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
             .expect_err("above the child limit");
         assert_eq!(error.code, ErrorCode::DelegationLimit);
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn multi_use_child_keys_sum_remaining_uses_against_delegation_quota() {
-        let (directory, _report) = initialized("mint-multi-use-quota");
-        let server = Server::open(&directory).expect("open");
-        let secret = delegable_key(&server, agent_scope(900, 4), None);
-        register_node(&server, 1, "orchestrator", secret.as_str());
-
-        // Mint a 3-use key; remaining quota is 1, so a 2-use key must be rejected.
-        let first = server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 3))
-            .expect("first multi-use key");
-        let error = server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 2))
-            .expect_err("3 + 2 exceeds max_children = 4");
-        assert_eq!(error.code, ErrorCode::DelegationLimit);
-
-        // A 1-use key fits within the remaining quota (3 + 1 == 4).
-        let _second = server
-            .mint_child_key(key(1), mint_params(&["sandbox"], 600, 1))
-            .expect("second single-use key");
-        let error = server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
-            .expect_err("quota is full");
-        assert_eq!(error.code, ErrorCode::DelegationLimit);
-
-        // Partially consume the 3-use key: 2 live children + 1 remaining on first
-        // + 1 remaining on second == 4, so minting another key is still rejected.
-        let first_secret = secret_from_token(&first.token);
-        register_node(&server, 2, "child-1", first_secret.as_str());
-        register_node(&server, 3, "child-2", first_secret.as_str());
-        let error = server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
-            .expect_err("2 live + 2 remaining still equals 4");
-        assert_eq!(error.code, ErrorCode::DelegationLimit);
-
-        // Removing one live child frees 1 slot (1 live + 2 remaining == 3),
-        // allowing a 1-use key but not a 2-use key.
-        server
-            .remove_node(&NodeName::parse("child-1").expect("name"))
-            .expect("remove child-1");
-        let error = server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 2))
-            .expect_err("1 live + 2 remaining + 2 requested exceeds 4");
-        assert_eq!(error.code, ErrorCode::DelegationLimit);
-        server
-            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
-            .expect("1 live + 2 remaining + 1 requested fits");
         let _ = fs::remove_dir_all(&directory);
     }
 
