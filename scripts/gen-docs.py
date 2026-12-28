@@ -184,6 +184,9 @@ EXTRA_PAGES = [
     ("docs/troubleshooting.md", "troubleshooting.md", "Troubleshooting",
      "What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.",
      "Reference"),
+    ("docs/reference/firewall-ports.md", "reference/firewall-ports.md", "Firewall ports and NAT traversal",
+     "Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.",
+     "Reference"),
 ]
 
 # The specification's error code table is the single source of the codes; the

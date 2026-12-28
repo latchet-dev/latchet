@@ -2383,8 +2383,9 @@ mint further tokens, never outlives the orchestrator, and is automatically
 revoked along with any unused child join keys when the orchestrator is removed,
 logs out, or expires. To stop an orchestrator from minting further keys and
 drop its children, remove the orchestrator itself: a single-use join key that
-has already been used cannot be revoked, and revoking a reusable key does not
-remove an already-joined orchestrator. See
+has already been used cannot be revoked, and revoking the orchestrator's key
+stops further minting and ends its unused child keys, but does not remove an
+already-joined orchestrator or its live children. See
 [Guardrails](reference/guardrails.md).
 ## Hand the key to the child without leaking it
 
