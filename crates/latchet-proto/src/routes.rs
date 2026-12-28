@@ -465,6 +465,7 @@ pub struct RouteOut {
     /// Node that routes the connection, the most preferred router.
     pub via: NodeId,
     /// Targets this route covers, sorted and unique.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_ROUTE_TARGETS>")]
     pub targets: Vec<RouteTarget>,
     /// Ports this route allows, canonical and merged.
     pub ports: AllowList,
@@ -472,7 +473,11 @@ pub struct RouteOut {
     ///
     /// Only a node that asked for them receives them: a release that does not
     /// know the member rejects a map carrying it, and keeps using `via` alone.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::bounded::list::<_, _, MAX_ROUTE_ROUTERS>",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub standby: Vec<NodeId>,
 }
 
@@ -519,8 +524,10 @@ pub struct RouteIn {
     /// Route name, unique in the network.
     pub name: String,
     /// Source nodes this route admits, sorted and unique.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_ROUTE_SOURCE_NODES>")]
     pub src: Vec<NodeId>,
     /// Targets this route covers, sorted and unique.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_ROUTE_TARGETS>")]
     pub targets: Vec<RouteTarget>,
     /// Ports this route allows, canonical and merged.
     pub ports: AllowList,

@@ -1064,6 +1064,9 @@ impl RewriteTerminator {
         };
         let is_exit = target.is_exit();
         let reset = header.tcp_reset(tcp, 0);
+        // The host picks the node here and not in the task: by then the name
+        // behind the address can belong to another network.
+        let dial = host.dial_tcp(target, port);
         runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
@@ -1087,7 +1090,7 @@ impl RewriteTerminator {
             let dialed = tokio::select! {
                 dialed = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    host.dial_tcp(target, port),
+                    dial,
                 ) => dialed,
                 _ = abort_rx.recv() => return,
             };
@@ -1191,9 +1194,14 @@ impl RewriteTerminator {
             };
             // Either the copy finishes or the engine aborts the flow; in both
             // cases the accepted socket is dropped at the end of the task, which
-            // closes the kernel side with a FIN.
+            // closes the kernel side with a FIN unless the node is gone.
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {}
+                copied = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {
+                    if copied.is_err_and(|error| crate::is_lost(&error)) {
+                        // The drop then resets the connection.
+                        let _ = kernel.set_zero_linger();
+                    }
+                }
                 _ = abort_rx.recv() => {}
             }
             send_control(
@@ -1273,9 +1281,11 @@ impl RewriteTerminator {
         let host = Arc::clone(&self.host);
         let port = dst.port();
         let (to_network, mut from_app) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
+        // Picks the node now, as for TCP.
+        let open = host.open_udp(target, port);
         runtime.spawn(async move {
             let association = tokio::select! {
-                opened = host.open_udp(target, port) => opened,
+                opened = open => opened,
                 _ = abort_rx.recv() => return,
             };
             let mut association = match association {

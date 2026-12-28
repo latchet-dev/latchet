@@ -24,6 +24,8 @@ fn sample_state() -> NodeState {
         control: "control.example:7000".to_owned(),
         control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
         control_primary: Some("198.51.100.7:7000".to_owned()),
+        control_reached: None,
+        control_address: None,
         server_key: key(2),
         network: Network {
             id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
@@ -634,6 +636,125 @@ fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preference
     assert!(!path.join(NODE_KEY_FILE).exists());
     assert!(path.join(NODE_CONFIG_FILE).exists());
     let _ = fs::remove_dir_all(&path);
+}
+
+#[cfg(feature = "daemon")]
+#[test]
+fn only_the_same_network_gets_what_the_former_one_left() {
+    let path = directory("former-network");
+    let location = StateLocation::directory(&path);
+    let ports = path.join(latchet_proto::naming::PUBLISHED_FILE);
+    let former = path.join(latchet_proto::naming::FORMER_FILE);
+    let machine = NodePreferences {
+        tun: true,
+        relay: Some(false),
+        ..NodePreferences::default()
+    };
+    let given = NodePreferences {
+        router: true,
+        gateway: true,
+        exit_node: true,
+        ..machine
+    };
+    let next_key = NodeId::from_bytes([0xA1; 32]);
+    // Joins with a new node key, after the server removed the old one.
+    let join = |change: &dyn Fn(&mut NodeState)| {
+        let identity = load_or_create_identity(&location).unwrap();
+        let mut state = sample_state();
+        state.node_id = NodeId::from_bytes(identity.node_key());
+        change(&mut state);
+        save(&location, &state).unwrap();
+        state.node_id
+    };
+    let removed = |node| {
+        save_preferences(&location, &given).unwrap();
+        fs::write(&ports, "x").unwrap();
+        assert!(!settle_former_network(&location).unwrap());
+        let record = ServerKeyNextRecord {
+            key: next_key,
+            at: 1,
+        };
+        save_server_key_next(&location, &record).unwrap();
+        assert!(clear_identity_if_matches(&location, node).unwrap());
+        assert!(!settle_former_network(&location).unwrap(), "in none yet");
+    };
+    let preferences = || load_preferences(&location).unwrap();
+
+    removed(join(&|_| {}));
+    note_chosen(&location, "router").unwrap();
+    let node = join(&|state| state.server_key = next_key);
+    assert!(!settle_former_network(&location).unwrap(), "the same one");
+    assert!(preferences() == given && ports.exists() && !former.exists());
+
+    // What was chosen for that one is not chosen for the next.
+    removed(node);
+    let node = join(&|state| state.network.id = NetworkId::from_bytes([9; 16]));
+    assert!(settle_former_network(&location).unwrap());
+    assert!(preferences() == machine && !ports.exists() && !former.exists());
+
+    removed(node);
+    note_chosen(&location, "router").unwrap();
+    // Another server that says it is the same network.
+    let node = join(&|state| {
+        state.network.id = NetworkId::from_bytes([9; 16]);
+        state.server_key = NodeId::from_bytes([0xA2; 32]);
+    });
+    assert!(settle_former_network(&location).unwrap());
+    let router = NodePreferences {
+        router: true,
+        ..machine
+    };
+    assert!(preferences() == router && !ports.exists());
+
+    // A file that cannot be read gives nothing away.
+    removed(node);
+    fs::write(&former, "{").unwrap();
+    join(&|_| {});
+    assert!(settle_former_network(&location).unwrap());
+    assert_eq!(preferences(), machine);
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_logout_keeps_the_machine_settings_while_other_networks_are_left() {
+    let path = directory("logout-one-of-several");
+    let location = StateLocation::directory(&path);
+    let machine_files = [NODE_CONFIG_FILE, LOCAL_NAMES_FILE];
+    for others in [true, false] {
+        fs::create_dir_all(&path).unwrap();
+        for name in NETWORK_FILES.into_iter().chain([LOCAL_NAMES_FILE]) {
+            fs::write(path.join(name), "x").unwrap();
+        }
+        let saved = NodePreferences {
+            router: true,
+            gateway: true,
+            tun: true,
+            exit_node: true,
+            relay: Some(false),
+            ..NodePreferences::default()
+        };
+        save_preferences(&location, &saved).unwrap();
+        if others {
+            fs::write(path.join(latchet_proto::naming::NETWORKS_FILE), "{}").unwrap();
+        }
+        clear_registration(&location).unwrap();
+        for name in NETWORK_FILES {
+            assert!(!path.join(name).exists(), "{name}");
+        }
+        for name in machine_files {
+            assert_eq!(path.join(name).exists(), others, "{name}");
+        }
+        if others {
+            let kept = load_preferences(&location).unwrap();
+            let expected = NodePreferences {
+                router: false,
+                gateway: false,
+                ..saved
+            };
+            assert_eq!(kept, expected);
+        }
+        fs::remove_dir_all(&path).unwrap();
+    }
 }
 
 #[cfg(feature = "daemon")]

@@ -14,7 +14,13 @@
 //! # Lifetime and capacity
 //!
 //! One node can have at most one packet interface attached: two stacks writing
-//! the same node's connections would race. Attaching reserves a bounded inbound
+//! the same node's connections would race. One interface can carry several
+//! networks, each with its own node: [latchet_packet_open] starts it without
+//! any, [latchet_packet_add] and [latchet_packet_remove] change them while it
+//! runs. [latchet_packet_reserve] keeps the place of a network whose node is
+//! not running, and [latchet_packet_release] gives it up.
+//! [latchet_packet_attach] opens an interface with one node on it.
+//! Attaching reserves a bounded inbound
 //! queue ([PACKET_QUEUE] packets), a bounded event queue between the stack and
 //! the flow tasks, and the stack's own configured limits. Input that arrives
 //! while the queue is full is refused with a status code instead of being
@@ -92,17 +98,19 @@
 //! be at most [MTU] bytes; a longer one is refused instead of truncated.
 
 use std::ffi::{c_char, c_void};
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use latchet::{Error, ErrorCode, Node, NodeEvent};
-use latchet_core::node::Target as CoreTarget;
+use latchet::{Error, ErrorCode, Node};
+use latchet_core::node::{Node as CoreNode, Target as CoreTarget};
+use latchet_core::pace::Pace;
 use latchet_core::session::TcpStream as CoreTcpStream;
-use latchet_core::state::{self, LocalNamesWriter, StateLocation};
+use latchet_core::state::{self, StateLocation};
 use latchet_core::udp::UdpSocket as CoreUdpSocket;
 use latchet_proto::errors::ErrorObject;
-use latchet_proto::identity::NodeId as ProtoNodeId;
+use latchet_proto::identity::{NetworkId, NodeId as ProtoNodeId};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
@@ -112,12 +120,15 @@ use latchet_proto::routes::{
 };
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
+use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
-use latchet_tun::pinned::PinnedNames;
+use latchet_tun::names::LocalNames;
+use latchet_tun::networks::{ExitUse, Member, Networks, View};
+use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
 use latchet_tun::{
     lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Responder, Stack,
-    StackUpdate, TcpFlow, UdpFlow,
+    StackUpdate, TcpFlow, UdpFlow, LOCAL_DEVICE_IPV6,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -182,14 +193,13 @@ fn overlay_v6_network(address: Ipv6Addr) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(octets))
 }
 
-/// Builds the packet stack configuration for the chosen local block and
-/// initial network map.
-fn stack_config(block: LocalBlock, map: Option<&Netmap>) -> StackConfig {
+/// Builds the packet stack configuration for the chosen local block.
+fn stack_config(block: LocalBlock) -> StackConfig {
     let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
-    config.overlay_v6 = map
-        .and_then(|map| overlay_v6_network(map.self_node.ip6))
-        .map(|network| (network, OVERLAY_V6_PREFIX));
+    // The stack takes the overlay addresses of every network; the host routes
+    // only those of the networks that have one.
+    config.overlay_v6 = Some((LOCAL_DEVICE_IPV6, 128));
     // Keep room for QUIC, the network map and the system extension itself.
     #[cfg(feature = "packet-extension")]
     {
@@ -228,9 +238,9 @@ enum Phase {
 pub(crate) struct PacketState {
     /// Inbound packets on their way to the stack.
     inbound: mpsc::Sender<Vec<u8>>,
-    /// The node handle this interface was attached to, so a second attach can be
-    /// refused.
-    node_handle: u64,
+    /// The networks the interface carries. A node is held here, so it keeps
+    /// working even when the caller releases its handle first.
+    slots: Mutex<Vec<Slot>>,
     /// The phase, and the signal every waiting detach listens to.
     phase: Mutex<Phase>,
     phase_changed: Condvar,
@@ -241,41 +251,73 @@ pub(crate) struct PacketState {
     /// new choice: the stack, the answerer and the pinned names stay on it
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
-    dns: OnceLock<Arc<Mutex<LiveDns>>>,
+    device: OnceLock<Arc<Device>>,
     /// Optional node key of the user-chosen exit router for default-route
     /// (`0.0.0.0/0`) traffic. `None` means automatic router selection.
     pinned_exit: watch::Sender<Option<ProtoNodeId>>,
-    /// The node is held so the interface keeps working even when the caller
-    /// releases the node handle first.
-    _node: Option<Arc<Node>>,
+}
+
+/// The node of one network on an interface.
+#[derive(Clone)]
+struct Slot {
+    handle: u64,
+    /// None in a test and until the network is known.
+    network: Option<NetworkId>,
+    node: Option<Arc<Node>>,
+    /// Closed when the network is taken off, which ends its flows.
+    on: watch::Receiver<()>,
+    _on: Arc<watch::Sender<()>>,
+}
+
+impl Slot {
+    fn new(handle: u64, network: Option<NetworkId>, node: Option<Arc<Node>>) -> Self {
+        let (sender, on) = watch::channel(());
+        Self {
+            handle,
+            network,
+            node,
+            on,
+            _on: Arc::new(sender),
+        }
+    }
 }
 
 impl PacketState {
     /// A reserved interface: the slot is taken, nothing runs yet.
-    fn reserved(inbound: mpsc::Sender<Vec<u8>>, node_handle: u64, node: Option<Arc<Node>>) -> Self {
+    fn reserved(inbound: mpsc::Sender<Vec<u8>>, slots: Vec<Slot>) -> Self {
         let (pinned_exit, _) = watch::channel(None);
         Self {
             inbound,
-            node_handle,
+            slots: Mutex::new(slots),
             phase: Mutex::new(Phase::Reserved),
             phase_changed: Condvar::new(),
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
-            dns: OnceLock::new(),
+            device: OnceLock::new(),
             pinned_exit,
-            _node: node,
         }
     }
 
-    fn set_pinned_exit(&self, router: Option<ProtoNodeId>) -> Result<(), FfiError> {
+    /// Chooses the exit router. `exit` also says which network the default
+    /// route belongs to while an exit node is on, or that none is on; without
+    /// it that stays as it is.
+    fn set_pinned_exit(
+        &self,
+        exit: Option<Option<NetworkId>>,
+        router: Option<ProtoNodeId>,
+    ) -> Result<(), FfiError> {
         if self.pinned_exit.is_closed() {
             return Err(FfiError::protocol(Error::new(
                 ErrorCode::Cancelled,
                 "The packet interface is no longer running.",
             )));
         }
+        let moved = match (exit, self.device.get()) {
+            (Some(exit), Some(device)) => device.set_exit(exit),
+            _ => false,
+        };
         self.pinned_exit.send_if_modified(|current| {
-            if *current != router {
+            if moved || *current != router {
                 *current = router;
                 true
             } else {
@@ -290,9 +332,22 @@ impl PacketState {
         *self.pinned_exit.borrow()
     }
 
-    /// The node handle this interface was attached to.
-    pub(crate) fn node_handle(&self) -> u64 {
-        self.node_handle
+    fn slots(&self) -> std::sync::MutexGuard<'_, Vec<Slot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// True when the interface carries the network of this node.
+    pub(crate) fn carries(&self, node_handle: u64) -> bool {
+        self.slots().iter().any(|slot| slot.handle == node_handle)
+    }
+
+    fn device(&self) -> Result<&Arc<Device>, FfiError> {
+        if !self.accepts_input() {
+            return Err(unknown_packet());
+        }
+        self.device.get().ok_or_else(unknown_packet)
     }
 
     /// The block and seed the interface runs on, once it has them.
@@ -421,6 +476,16 @@ struct WriteHandle {
 }
 
 impl WriteHandle {
+    fn new(
+        function: unsafe extern "C" fn(context: *mut c_void, packet: *const u8, len: usize) -> i32,
+        context: *mut c_void,
+    ) -> Self {
+        Self {
+            function,
+            context: context as usize,
+        }
+    }
+
     fn write(&self, packet: &[u8]) -> bool {
         let context = self.context as *mut c_void;
         // SAFETY: the caller supplied the function and the context pointer and
@@ -576,31 +641,36 @@ fn pick_block(stored: Option<Ipv4Addr>, facts: &HostFacts) -> Result<LocalBlock,
     })
 }
 
-/// Chooses the block for this node and returns it with the node's address
-/// seed, remembering both in the state directory when there is one.
+/// Chooses the block for the state in `location` and returns it with the
+/// address seed, remembering both there when it is a directory.
 ///
 /// The seed is the same random one the desktop daemon keeps, so the slots the
 /// names land on cannot be worked out from anything public.
-fn local_addresses(node: &Node) -> Result<LocalAddresses, FfiError> {
-    let location = node
-        .runtime_unstable()
-        .state_dir()
-        .map(StateLocation::directory)
-        .unwrap_or(StateLocation::Memory);
+fn local_addresses(
+    location: &StateLocation,
+    routes: &[(Ipv4Addr, u8)],
+) -> Result<LocalAddresses, FfiError> {
     // A damaged preferences file is the daemon's to report; here it only means
     // nothing was stored, and nothing is written over it.
-    let preferences = state::load_preferences(&location).unwrap_or_default();
-    let routes = ipv4_route_targets(&node.runtime_unstable().routes());
-    let facts = host_facts(&interface_addresses(), &routes);
+    let preferences = state::load_preferences(location).unwrap_or_default();
+    let facts = host_facts(&interface_addresses(), routes);
     let block = pick_block(preferences.local_block, &facts)?;
     // The choice is a cache: when it cannot be written the next attach
     // chooses again, so a failure to keep it is not an error here.
-    let kept = state::keep_local_block(&location, block.network())
+    let kept = state::keep_local_block(location, block.network())
         .map_err(|error| FfiError::internal(error.message))?;
     Ok(LocalAddresses {
         block,
         seed: kept.seed,
     })
+}
+
+/// Where a node keeps its state, as the interface's own state directory.
+fn location_of(node: &Node) -> StateLocation {
+    node.runtime_unstable()
+        .state_dir()
+        .map(StateLocation::directory)
+        .unwrap_or(StateLocation::Memory)
 }
 
 /// The block the host configures: the running interface's when one is
@@ -619,58 +689,144 @@ fn config_block(
     }
 }
 
-/// The full names of the node's peers in a network map, as the pinned table
-/// keys them.
-fn peer_names(map: &latchet_proto::netmap::Netmap) -> Vec<String> {
-    map.named_peers()
-        .map(|peer| {
-            format!(
-                "{}.{}",
-                peer.name.as_str().to_ascii_lowercase(),
-                map.network.suffix
-            )
-        })
-        .collect()
-}
-
-/// Builds the name records from the node's current view, pinning every peer
-/// name to its local address first and saving the table when it changed.
-fn dns_records(map: &Netmap, names: &Names) -> Records {
-    let mut pinned = names
-        .pinned
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let peers = peer_names(map);
-    pinned.sync(peers.iter().map(String::as_str));
-    if let Some(writer) = &names.writer {
-        if let Some(bytes) = pinned.take_unsaved() {
-            writer.save(bytes);
-        }
-    }
-    Records::from_block(map, names.block, &pinned).without_v6()
-}
-
-// Both the map watcher and configuration reader take this lock before
-// sampling the map. An older queued update cannot overwrite newer records.
-struct LiveDns {
+/// The networks of one interface and the names and addresses they have on it.
+struct Device {
+    networks: Arc<Networks>,
     responder: Arc<Mutex<Responder>>,
     names: Names,
-    version: u64,
+    /// The maps the names were made from. Both the map watcher and the reader
+    /// of the configuration hold this lock while they look at the maps, so an
+    /// older update that waited cannot overwrite newer names.
+    applied: Mutex<Vec<(NetworkId, u64)>>,
+    /// Counts the changes of the maps, for a host that waits for the next one.
+    revision: Mutex<(u64, Vec<(NetworkId, u64)>)>,
+    /// The networks that keep their place without a node, and the state
+    /// directory of each. Held while the networks on the interface change, so
+    /// a network never loses its place between two of those changes.
+    reserved: Mutex<Vec<(NetworkId, PathBuf)>>,
+    /// The network whose exit node is on, or none, as the host last said.
+    exit: Mutex<Option<Option<NetworkId>>>,
 }
 
-impl LiveDns {
-    fn apply(&mut self, map: &Netmap) {
-        if self.version != map.version {
-            let records = dns_records(map, &self.names);
-            lock_responder(&self.responder).set_records(records);
-            self.version = map.version;
+impl Device {
+    fn new(networks: Arc<Networks>, responder: Arc<Mutex<Responder>>, names: Names) -> Self {
+        Self {
+            networks,
+            responder,
+            names,
+            applied: Mutex::default(),
+            revision: Mutex::default(),
+            reserved: Mutex::default(),
+            exit: Mutex::default(),
         }
     }
 
-    fn refresh(&mut self, node: &Node) {
-        if let Some(map) = node.runtime_unstable().netmap() {
-            self.apply(&map);
+    fn reserved(&self) -> std::sync::MutexGuard<'_, Vec<(NetworkId, PathBuf)>> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Puts the current maps in force, when they changed or `force` is set,
+    /// and returns what is in force.
+    fn refresh(&self, force: bool) -> Arc<View> {
+        let mut applied = self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let versions = self.networks.map_versions();
+        if force || *applied != versions {
+            self.publish(&self.networks.refresh());
+            *applied = versions;
         }
+        self.networks.view()
+    }
+
+    /// Has the answerer give the names of these maps from now on.
+    fn publish(&self, view: &Arc<View>) {
+        let table = &self.names.table;
+        let (records, ()) = table.apply(view, |_, _, _| ());
+        table.switch(&self.networks, view, &self.responder, records);
+    }
+
+    /// Whether no network has `name`, neither in the names in force nor in the
+    /// maps that came since. Those are not waited for: a network that sends one
+    /// after the other would keep the names of the whole device from resolving.
+    fn may_forward(&self, name: &str) -> bool {
+        let applied = self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let latest = self.networks.current();
+        // Nothing says whose name it is before a network sent its first map.
+        // One that was connected before left word of its names.
+        (latest.is_ready() || latest.is_known_whole())
+            // Only the names in force tell a short name.
+            && (name.trim_end_matches('.').contains('.')
+                || *applied == self.networks.map_versions())
+            && !lock_responder(&self.responder).owns(name)
+            // A network that is away has no records yet, but its names stay
+            // its own.
+            && latest.ownership().network_of_name(name).is_none()
+    }
+
+    /// The number of the current state of the networks. It changes whenever
+    /// one of them applied another map, was added or was taken off.
+    fn revision(&self) -> u64 {
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let versions = self.networks.map_versions();
+        if revision.1 != versions {
+            *revision = (revision.0 + 1, versions);
+        }
+        revision.0
+    }
+
+    fn add(&self, node: &Node, network: NetworkId) {
+        let core = node.runtime_unstable();
+        self.join(Some(core.clone()), network, core.state_dir());
+    }
+
+    /// Puts a network on the interface, or its node in the place it has.
+    fn join(&self, node: Option<CoreNode>, network: NetworkId, dir: Option<&Path>) {
+        let host = dir.and_then(joined::control_host);
+        self.networks
+            .add(Member::new(node, network, host.as_deref(), dir));
+        self.refresh(true);
+    }
+
+    /// Gives the default route to a network, or says that no exit node is on;
+    /// true when that is a change.
+    fn set_exit(&self, exit: Option<NetworkId>) -> bool {
+        let mut current = self
+            .exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == Some(exit) {
+            return false;
+        }
+        *current = Some(exit);
+        self.networks.set_exit(Some(exit.unwrap_or(NOBODY)));
+        // The host sends everything here while the user has an exit node on,
+        // whether the network still offers one or not.
+        self.networks.set_exit_use(match exit {
+            Some(_) => ExitUse::Always,
+            None => ExitUse::Off,
+        });
+        self.refresh(true);
+        true
+    }
+
+    /// Takes a network off. When it had the default route, no other network
+    /// gets that route until one is chosen.
+    fn remove(&self, network: NetworkId) {
+        if self.networks.view().exit_network() == Some(network) {
+            self.networks.set_exit(Some(network));
+        }
+        self.networks.remove(network);
+        self.refresh(true);
     }
 }
 
@@ -690,11 +846,7 @@ enum Destination {
 struct Names {
     block: LocalBlock,
     mapping: Arc<MappingTable>,
-    pinned: Arc<Mutex<PinnedNames>>,
-    /// Saves the pinned table after a change, when the node has a state
-    /// directory; dropped with the last copy, which leaves the latest table
-    /// on disk.
-    writer: Option<Arc<LocalNamesWriter>>,
+    table: Arc<LocalNames>,
 }
 
 impl Names {
@@ -710,12 +862,8 @@ impl Names {
         if !self.block.contains(address) {
             return Ok(Destination::Outside);
         }
-        let pinned = self
-            .pinned
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match pinned.name_of(address) {
-            Some(name) => Ok(Destination::Node(name.to_owned())),
+        match self.table.name_of(address) {
+            Some(name) => Ok(Destination::Node(name)),
             None => Err(Error::new(
                 ErrorCode::NotFound,
                 format!("{address} is not the address of any name this device resolved."),
@@ -799,23 +947,35 @@ pub unsafe extern "C" fn latchet_packet_attach(
         // goes on, and the other never starts a packet loop whose callback
         // could fire after its attach had already failed.
         let (inbound, inbound_queue) = mpsc::channel(PACKET_QUEUE);
-        let state = Arc::new(PacketState::reserved(
-            inbound,
-            node_handle,
-            Some(node.clone()),
-        ));
+        let network = network_of(&node)?;
+        let slot = Slot::new(node_handle, Some(network), Some(node.clone()));
+        let state = Arc::new(PacketState::reserved(inbound, vec![slot]));
         let identifier = {
             let mut registry = registry();
             if registry.packet_for(node_handle).is_some() {
-                return Err(FfiError::argument(
-                    "This node already has a packet interface attached.",
-                    "Detach the existing interface with latchet_packet_detach before attaching another.",
-                ));
+                return Err(already_attached());
             }
             registry.insert(Entry::Packet(Arc::clone(&state)))
         };
         // From here on a failure has to give the slot back.
-        let started = start_interface(&state, &node, function, context, inbound_queue);
+        let started = local_addresses(
+            &location_of(&node),
+            &ipv4_route_targets(&node.runtime_unstable().routes()),
+        )
+        .and_then(|addresses| {
+            let write = WriteHandle::new(function, context);
+            let location = location_of(&node);
+            start_interface(
+                &state,
+                &location,
+                addresses,
+                write,
+                inbound_queue,
+                |device| {
+                    device.add(&node, network);
+                },
+            )
+        });
         if let Err(error) = started {
             let taken = registry().take_packet(identifier);
             drop(taken);
@@ -827,61 +987,359 @@ pub unsafe extern "C" fn latchet_packet_attach(
     })
 }
 
-/// Builds the packet stack of a reserved interface and starts its tasks.
-fn start_interface(
-    state: &PacketState,
-    node: &Arc<Node>,
-    function: unsafe extern "C" fn(context: *mut c_void, packet: *const u8, len: usize) -> i32,
+fn already_attached() -> FfiError {
+    FfiError::argument(
+        "This node already has a packet interface attached.",
+        "Detach the existing interface with latchet_packet_detach, or take the node off it with latchet_packet_remove, before attaching another.",
+    )
+}
+
+/// The network a node is in. A node that was started again knows it from its
+/// state before it reaches the control server.
+fn network_of(node: &Node) -> Result<NetworkId, FfiError> {
+    let core = node.runtime_unstable();
+    let known = core.network().map(|network| network.id);
+    known
+        .or_else(|| {
+            let saved = state::load(&location_of(node)).ok().flatten()?;
+            Some(saved.network.id)
+        })
+        .ok_or_else(|| {
+            FfiError::argument(
+                "This node has not joined a network yet.",
+                "Wait until the node is connected once, then add it.",
+            )
+        })
+}
+
+/// Opens a packet interface that carries no network yet.
+///
+/// One interface can carry several networks: add the node of each with
+/// `latchet_packet_add`. The callback and `context` are those of
+/// `latchet_packet_attach`, and the interface is released with
+/// `latchet_packet_detach`.
+///
+/// `state_dir` is where the interface keeps its local address block and the
+/// addresses of the peer names, or null to keep nothing. Give the state
+/// directory of the network the device joined first: the addresses then stay
+/// what they were while that was the only network. The block is chosen here and
+/// stays until detach.
+///
+/// # Safety
+///
+/// `state_dir` must be null or a readable, NUL-terminated UTF-8 string of at
+/// most `64 KiB`, `out_handle` must be writable for one handle,
+/// `write_function` must not be null, and `context` must stay valid until the
+/// handle is detached.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_open(
+    state_dir: *const c_char,
+    write_function: LatchetPacketWrite,
     context: *mut c_void,
+    out_handle: *mut LatchetPacket,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let Some(function) = write_function else {
+            return Err(FfiError::argument(
+                "write_function must not be null.",
+                "Pass a C function that takes one outbound IP packet.",
+            ));
+        };
+        require_out(out_handle, "out_handle")?;
+        // SAFETY: the caller guarantees `state_dir` is null or a readable
+        // NUL-terminated UTF-8 string within the cap.
+        let dir = unsafe { optional_string_in(state_dir, "state_dir") }?;
+        let location = match dir.filter(|dir| !dir.is_empty()) {
+            Some(dir) => StateLocation::directory(PathBuf::from(dir)),
+            None => StateLocation::Memory,
+        };
+        let addresses = local_addresses(&location, &[])?;
+        let (inbound, inbound_queue) = mpsc::channel(PACKET_QUEUE);
+        let state = Arc::new(PacketState::reserved(inbound, Vec::new()));
+        let write = WriteHandle::new(function, context);
+        start_interface(&state, &location, addresses, write, inbound_queue, |_| ())?;
+        let identifier = registry().insert(Entry::Packet(state));
+        // SAFETY: the out parameter was checked against null above.
+        unsafe { write_out(out_handle, LatchetPacket(identifier), "out_handle")? };
+        Ok(())
+    })
+}
+
+/// Adds the network of a node to an interface.
+///
+/// The networks already on it keep their connections. The node only has to
+/// have joined: one whose control server cannot be reached is added too, and
+/// takes part once it has its first map. When two networks ask for the same
+/// name or address, the one added or reserved first has it: reserve them with
+/// `latchet_packet_reserve` in the order the device joined them, and the order
+/// in which their nodes come up does not matter. Read the configuration again
+/// afterwards.
+///
+/// # Safety
+///
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_add(
+    handle: LatchetPacket,
+    node: LatchetNode,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let node_handle = node.raw();
+        let node = node_of(node)?;
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        let network = network_of(&node)?;
+        let reserved = device.reserved();
+        {
+            let registry = registry();
+            if registry.packet_for(node_handle).is_some() {
+                return Err(already_attached());
+            }
+            let mut slots = state.slots();
+            let dir = node.runtime_unstable().state_dir();
+            let place = reserved.iter().find(|(id, _)| *id == network);
+            if slots.iter().any(|slot| slot.network == Some(network))
+                || place.is_some_and(|(_, own)| !dir.is_some_and(|dir| same_dir(dir, own)))
+            {
+                return Err(same_network());
+            }
+            if place.is_none() {
+                check_room(&slots, &reserved)?;
+            }
+            slots.push(Slot::new(node_handle, Some(network), Some(node.clone())));
+        }
+        let _runtime = runtime()?.enter();
+        device.add(&node, network);
+        Ok(())
+    })
+}
+
+/// Takes the network of a node off an interface.
+///
+/// Its connections through the interface end; the other networks keep theirs.
+/// The interface stays open, also without any network. A network that is
+/// reserved waits in its place for the next node. The node keeps running:
+/// close it yourself, or add it again later. A node that is not on the
+/// interface is not an error.
+///
+/// # Safety
+///
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_remove(
+    handle: LatchetPacket,
+    node: LatchetNode,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        let reserved = device.reserved();
+        let taken = {
+            let mut slots = state.slots();
+            let place = slots.iter().position(|slot| slot.handle == node.raw());
+            place.map(|place| slots.remove(place))
+        };
+        if let Some(network) = taken.and_then(|slot| slot.network) {
+            match reserved.iter().find(|(id, _)| *id == network) {
+                Some((_, dir)) => device.join(None, network, Some(dir)),
+                None => device.remove(network),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn same_network() -> FfiError {
+    FfiError::argument(
+        "Another node on this interface is in the same network.",
+        "Use one node per network.",
+    )
+}
+
+/// Whether two paths name the same directory, also when one goes through a link.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path);
+    a == b || matches!((real(a), real(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Refuses one more network than an interface can carry.
+fn check_room(slots: &[Slot], reserved: &[(NetworkId, PathBuf)]) -> Result<(), FfiError> {
+    let is_reserved = |slot: &&Slot| {
+        reserved
+            .iter()
+            .any(|(network, _)| slot.network == Some(*network))
+    };
+    let count = reserved.len() + slots.iter().filter(|slot| !is_reserved(slot)).count();
+    if count < MAX_NETWORKS {
+        return Ok(());
+    }
+    Err(FfiError::unsupported(
+        format!("An interface can carry {MAX_NETWORKS} networks."),
+        "Take another network off first.",
+    ))
+}
+
+/// Keeps the place of a saved network on an interface.
+///
+/// `state_dir` is the state directory of a node that joined the network. The
+/// node does not have to run. The network has the names and routes it had when
+/// it last sent a map, so no other network gets them, and traffic for them
+/// fails until its node is added. `latchet_packet_add` then puts the node in
+/// this place, and after `latchet_packet_remove` the network waits in it again.
+///
+/// Reserve every network the device is in before you start the first node, in
+/// the order the device joined them, and each new one once it is saved. The
+/// call does nothing for a directory that is reserved already. It fails when
+/// the directory holds no joined network.
+///
+/// # Safety
+///
+/// `state_dir` must be a readable, NUL-terminated UTF-8 string of at most
+/// `64 KiB`, and `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reserve(
+    handle: LatchetPacket,
+    state_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        // SAFETY: the caller guarantees the same contract.
+        let dir = unsafe { state_dir_in(state_dir) }?;
+        let saved = state::load(&StateLocation::directory(&dir))
+            .map_err(|error| FfiError::protocol(Error::new(error.code, error.message)))?
+            .ok_or_else(|| {
+                FfiError::argument(
+                    "state_dir holds no network this device joined.",
+                    "Pass the state directory of a node that was connected once.",
+                )
+            })?;
+        let network = saved.network.id;
+        let mut reserved = device.reserved();
+        if let Some((_, own)) = reserved.iter().find(|(id, _)| *id == network) {
+            return if same_dir(own, &dir) {
+                Ok(())
+            } else {
+                Err(same_network())
+            };
+        }
+        let running = {
+            let slots = state.slots();
+            let running = slots.iter().any(|slot| slot.network == Some(network));
+            if !running {
+                check_room(&slots, &reserved)?;
+            }
+            running
+        };
+        reserved.push((network, dir.clone()));
+        if !running {
+            let _runtime = runtime()?.enter();
+            device.join(None, network, Some(&dir));
+        }
+        Ok(())
+    })
+}
+
+/// Gives up the place `latchet_packet_reserve` kept for a network.
+///
+/// Call it when the user leaves the network or its server ended the
+/// membership, not when the network cannot be reached. Pass the `state_dir`
+/// given to `latchet_packet_reserve`; the directory may be gone already. What
+/// the network had is then free for the others. A node of it that is still on
+/// the interface stays until `latchet_packet_remove`. A directory that is not
+/// reserved is not an error.
+///
+/// # Safety
+///
+/// `state_dir` must be a readable, NUL-terminated UTF-8 string of at most
+/// `64 KiB`, and `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_release(
+    handle: LatchetPacket,
+    state_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        // SAFETY: the caller guarantees the same contract.
+        let dir = unsafe { state_dir_in(state_dir) }?;
+        let mut reserved = device.reserved();
+        let Some(place) = reserved.iter().position(|(_, own)| *own == dir) else {
+            return Ok(());
+        };
+        let (network, _) = reserved.remove(place);
+        let running = |slot: &Slot| slot.network == Some(network);
+        if !state.slots().iter().any(running) {
+            device.remove(network);
+        }
+        Ok(())
+    })
+}
+
+/// Reads a state directory that has to be given.
+///
+/// # Safety
+///
+/// `state_dir` must be null or a readable, NUL-terminated string.
+unsafe fn state_dir_in(state_dir: *const c_char) -> Result<PathBuf, FfiError> {
+    // SAFETY: the caller guarantees the same contract.
+    let dir = unsafe { optional_string_in(state_dir, "state_dir") }?;
+    dir.filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            FfiError::argument(
+                "state_dir must not be empty.",
+                "Pass the state directory of a joined network.",
+            )
+        })
+}
+
+/// Builds the packet stack of a reserved interface and starts its tasks.
+/// `fill` adds the first networks before anything runs.
+fn start_interface(
+    state: &Arc<PacketState>,
+    location: &StateLocation,
+    addresses: LocalAddresses,
+    write: WriteHandle,
     inbound_queue: mpsc::Receiver<Vec<u8>>,
+    fill: impl FnOnce(&Device),
 ) -> Result<(), FfiError> {
-    let addresses = local_addresses(node)?;
     let LocalAddresses { block, seed } = addresses;
-    let map = node.runtime_unstable().netmap();
-    let config = stack_config(block, map.as_deref());
-    let stack = Stack::new(config).map_err(|error| {
+    let mut stack = Stack::new(stack_config(block)).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
         ))
     })?;
-    let location = node
-        .runtime_unstable()
-        .state_dir()
-        .map(StateLocation::directory)
-        .unwrap_or(StateLocation::Memory);
-    let saved = state::load_local_names(&location).map_err(|error| error.message);
-    let pinned = Arc::new(Mutex::new(PinnedNames::restore(block, seed, saved)));
     let resolver = stack
         .responder()
         .ok_or_else(|| FfiError::internal("The packet stack did not create its DNS responder."))?;
     let mapping = lock_responder(&resolver).mapping().clone();
+    mapping.begin_anywhere();
+    let runtime = runtime()?;
+    let _runtime = runtime.enter();
     let names = Names {
         block,
         mapping,
-        pinned,
-        writer: LocalNamesWriter::start(&location).map(Arc::new),
+        table: Arc::new(LocalNames::new(block, seed, location, false)),
     };
-    let dns = Arc::new(Mutex::new(LiveDns {
-        responder: resolver.clone(),
-        names: names.clone(),
-        version: 0,
-    }));
-    dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(node);
-    let _ = state.dns.set(dns.clone());
+    let networks = Networks::new(Vec::new(), None);
+    let device = Arc::new(Device::new(networks, resolver, names));
+    fill(&device);
+    let _ = state.device.set(Arc::clone(&device));
     state.set_addresses(addresses);
 
-    let mut stack = stack;
     stack.set_defer_routed_icmp(true);
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(PING_LIMIT);
     let io = PacketIo {
         inbound: inbound_queue,
-        write: WriteHandle {
-            function,
-            context: context as usize,
-        },
+        write,
     };
-    let runtime = runtime()?;
     let started = state.start(|| {
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
@@ -892,9 +1350,8 @@ fn start_interface(
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
             updates,
-            node.clone(),
-            names,
-            resolver,
+            Arc::downgrade(state),
+            Arc::clone(&device),
             exit_watch,
         ));
         // The extension consumes map notifications itself. Only publish
@@ -902,7 +1359,7 @@ fn start_interface(
         if cfg!(feature = "packet-extension") {
             vec![packet_task, pump_task]
         } else {
-            let watch_task = runtime.spawn(watch_netmap(node.clone(), dns));
+            let watch_task = runtime.spawn(watch_netmaps(device));
             vec![packet_task, pump_task, watch_task]
         }
     });
@@ -1086,16 +1543,82 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
         let Some(state) = registry().packet_for(node.raw()) else {
             return Ok(());
         };
-        if let Some(dns) = state.dns.get() {
-            let live = dns.lock().unwrap_or_else(|e| e.into_inner());
-            let node = node_of(node)?;
-            allowed = node.runtime_unstable().netmap().is_some_and(|map| {
-                map.version == live.version && !lock_responder(&live.responder).owns(&query.name)
-            });
+        allowed = state
+            .device
+            .get()
+            .is_some_and(|device| device.may_forward(&query.name));
+        Ok(())
+    });
+    i32::from(allowed)
+}
+
+/// Returns 1 only if no network on the interface owns the name this DNS
+/// question asks for, so that it may be sent to the system resolver.
+///
+/// The names of a network that was added but cannot be reached count as its
+/// own too. Ask just before forwarding: a network may own the name by now.
+///
+/// # Safety
+///
+/// `bytes` must be readable for `len` bytes for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_may_forward(
+    handle: LatchetPacket,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    if bytes.is_null() || len == 0 || len > MTU {
+        return 0;
+    }
+    let mut allowed = false;
+    call(std::ptr::null_mut(), || {
+        // SAFETY: the caller supplies a readable buffer for this call.
+        let message = unsafe { std::slice::from_raw_parts(bytes, len) };
+        if let Ok(query) = latchet_tun::dns::parse_query(message) {
+            allowed = packet_of(handle)?.device()?.may_forward(&query.name);
         }
         Ok(())
     });
     i32::from(allowed)
+}
+
+/// Waits until the networks on an interface changed, for up to three seconds.
+///
+/// `version` holds the number of the state the host has seen, zero at first,
+/// and receives the current one. When it changed, read the configuration again
+/// with `latchet_packet_describe`. Call it on a worker thread. It returns a
+/// non-zero status once the interface was detached.
+///
+/// # Safety
+///
+/// `version` must be readable and writable for one number.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_changed(
+    handle: LatchetPacket,
+    version: *mut u64,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        require_out(version, "version")?;
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        drop(state);
+        // Subscribed before the comparison, so no change slips through.
+        let mut applied = device.networks.applied();
+        // SAFETY: checked against null above; the caller lets it be read.
+        let seen = unsafe { version.read_unaligned() };
+        if device.revision() == seen {
+            runtime()?.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                    while applied.changed().await.is_ok() && device.revision() == seen {}
+                })
+                .await;
+            });
+        }
+        packet_of(handle)?.device()?;
+        // SAFETY: the out parameter was checked against null above.
+        unsafe { write_out(version, device.revision(), "version") }
+    })
 }
 
 /// Sets or clears the chosen exit router for default-route traffic.
@@ -1129,20 +1652,89 @@ pub unsafe extern "C" fn latchet_packet_set_exit(
         }
         // SAFETY: the caller guarantees `router` is null or a readable
         // NUL-terminated UTF-8 string within the cap.
-        let raw = unsafe { optional_string_in(router, "router") }?.filter(|text| !text.is_empty());
-        let pinned = match raw {
-            Some(text) => Some(ProtoNodeId::from_hex(&text).map_err(|_| {
-                FfiError::argument(
-                    "router must be a 64-character lowercase hexadecimal node key.",
-                    "Pass the router's node key, or NULL to clear the chosen exit.",
-                )
-            })?),
-            None => None,
-        };
-        state.set_pinned_exit(pinned)?;
-        Ok(())
+        let router = unsafe { router_in(router) }?;
+        state.set_pinned_exit(None, router)
     })
 }
+
+/// Reads the node key of an exit router; null and an empty text choose none.
+///
+/// # Safety
+///
+/// `router` must be null or a readable, NUL-terminated string.
+unsafe fn router_in(router: *const c_char) -> Result<Option<ProtoNodeId>, FfiError> {
+    // SAFETY: the caller guarantees the same contract.
+    let text = unsafe { optional_string_in(router, "router") }?;
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    ProtoNodeId::from_hex(&text).map(Some).map_err(|_| {
+        FfiError::argument(
+            "router must be a 64-character lowercase hexadecimal node key.",
+            "Pass the router's node key, or NULL to clear the chosen exit.",
+        )
+    })
+}
+
+/// Says whether an exit node is on, of which network, and by which router.
+///
+/// `state_dir` is the state directory of the network, reserved or with its node
+/// on the interface; null means that no exit node is on, and nothing leaves
+/// through the default route. While one is on, no other network gets a route to
+/// public addresses. When the network is taken off, or `state_dir` is that of no
+/// network on the interface, nothing leaves through either until this is called
+/// again. That way the traffic of a host that lost its exit network is held and
+/// not handed to another one.
+///
+/// When the user switches the exit node off, the interface still has its
+/// default route for a moment. Pass a directory of no network first, and null
+/// once that route is gone, or another network with public routes gets what
+/// comes in meanwhile.
+///
+/// Until this is called the default route belongs to the network that was added
+/// first. `router` is the one of
+/// `latchet_packet_set_exit`: a node key, or null to let the library choose
+/// among the exit routers of that network. A change closes the existing
+/// default-route connections. Read the configuration again afterwards.
+///
+/// # Safety
+///
+/// `state_dir` and `router` must each be null or point to a readable,
+/// NUL-terminated UTF-8 string of at most `64 KiB`.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_choose_exit(
+    handle: LatchetPacket,
+    state_dir: *const c_char,
+    router: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = Arc::clone(state.device()?);
+        // SAFETY: the caller guarantees the same contract.
+        let router = unsafe { router_in(router) }?;
+        if state_dir.is_null() {
+            return state.set_pinned_exit(Some(None), router);
+        }
+        // SAFETY: the caller guarantees the same contract.
+        let dir = unsafe { state_dir_in(state_dir) }?;
+        let reserved = device.reserved();
+        let place = reserved.iter().find(|(_, own)| same_dir(own, &dir));
+        let network = place.map(|(network, _)| *network).or_else(|| {
+            let slots = state.slots();
+            let of_dir = |slot: &&Slot| {
+                let node = slot.node.as_ref();
+                node.and_then(|node| node.runtime_unstable().state_dir())
+                    .is_some_and(|own| same_dir(own, &dir))
+            };
+            slots.iter().find(of_dir).and_then(|slot| slot.network)
+        });
+        state.set_pinned_exit(Some(Some(network.unwrap_or(NOBODY))), router)
+    })
+}
+
+/// Stands for an exit network that is not on the interface.
+const NOBODY: NetworkId = NetworkId::NONE;
 
 /// Who carries the traffic when the host opts into an approved exit route.
 #[derive(Serialize)]
@@ -1170,35 +1762,110 @@ fn exit_document(map: &Netmap) -> Option<ExitDocument> {
     (!via.is_empty()).then_some(ExitDocument { via })
 }
 
-fn packet_config(
-    block: LocalBlock,
-    map: Option<&Netmap>,
-    live: Option<&mut LiveDns>,
-) -> Result<String, FfiError> {
-    let mut domains = None;
-    let mut suffix = String::new();
-    let mut targets = Vec::new();
-    let mut address_v6 = None;
-    let mut overlay_v6 = None;
-    if let Some(map) = map {
-        suffix = map.network.suffix.clone();
-        targets = ipv4_route_targets(map.self_node.routes_out.as_deref().unwrap_or_default());
-        if let Some(network) = overlay_v6_network(map.self_node.ip6) {
-            address_v6 = Some(map.self_node.ip6.to_string());
-            overlay_v6 = Some(format!("{network}/{OVERLAY_V6_PREFIX}"));
-        }
-        // Hosts that route all DNS compare the entire JSON to decide whether
-        // to rebuild the interface. Only split DNS needs per-zone changes.
-        if let Some(dns) = live {
-            dns.apply(map);
-            if cfg!(feature = "packet-extension") {
-                domains = Some(lock_responder(&dns.responder).records().domains().route);
-            }
-        } else if cfg!(feature = "packet-extension") {
-            domains = Some(Records::block_domains(map, block).route);
+/// The IPv6 address of a network on the interface and its range.
+#[derive(Serialize)]
+struct Ipv6Document {
+    /// None while the network is away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address_v6: Option<String>,
+    overlay_v6: String,
+}
+
+impl Ipv6Document {
+    fn of(map: &Netmap) -> Option<Self> {
+        let address = map.self_node.ip6;
+        let network = overlay_v6_network(address)?;
+        Some(Self {
+            address_v6: Some(address.to_string()),
+            overlay_v6: format!("{network}/{OVERLAY_V6_PREFIX}"),
+        })
+    }
+
+    /// The range of a network that is away. Routed to the interface, traffic
+    /// for it fails there instead of leaving in the clear.
+    fn away(network: NetworkId) -> Self {
+        let mut octets = [0u8; 16];
+        octets[..6].copy_from_slice(&latchet_proto::names::network_prefix(&network));
+        Self {
+            address_v6: None,
+            overlay_v6: format!("{}/{OVERLAY_V6_PREFIX}", Ipv6Addr::from(octets)),
         }
     }
-    let routes = config_routes(block, &targets);
+}
+
+/// Something a network asked for that is not in force on this device.
+#[derive(Serialize)]
+struct RefusedDocument {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    /// The network that has it, or null when it belongs to the device.
+    owner: Option<String>,
+    /// `exit` for a route to public addresses while the exit node of the owner
+    /// is on, `limit` for the routes beyond what one network gets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// One network on the interface.
+#[derive(Serialize)]
+struct NetworkDocument {
+    id: String,
+    /// Null until its first map arrived.
+    suffix: Option<String>,
+    exit: Option<ExitDocument>,
+    #[serde(flatten)]
+    ipv6: Option<Ipv6Document>,
+    refused: Vec<RefusedDocument>,
+}
+
+fn network_documents(view: &View) -> Vec<NetworkDocument> {
+    let ids: Vec<NetworkId> = view.networks().collect();
+    let ownership = view.ownership();
+    let document = |(index, id): (usize, &NetworkId)| {
+        let map = view.maps().find(|(at, _)| *at == index).map(|(_, map)| map);
+        let refused = ownership.refused().iter().filter(|it| it.network == index);
+        NetworkDocument {
+            id: id.to_string(),
+            suffix: map.map(|map| map.network.suffix.clone()),
+            exit: map.and_then(exit_document),
+            ipv6: ownership
+                .holds_ipv6(index)
+                .then(|| map.map_or_else(|| Some(Ipv6Document::away(*id)), Ipv6Document::of))
+                .flatten(),
+            refused: refused
+                .map(|refused| {
+                    let (kind, value) = match &refused.claim {
+                        Claim::Suffix(suffix) => ("suffix", Some(suffix.clone())),
+                        Claim::Name(name) => ("name", Some(name.clone())),
+                        Claim::Route(cidr) => ("route", Some(cidr.to_string())),
+                        Claim::Ipv6 => ("ipv6", None),
+                    };
+                    let owner = refused.owner.and_then(|owner| ids.get(owner));
+                    RefusedDocument {
+                        kind,
+                        value,
+                        owner: owner.map(ToString::to_string),
+                        reason: refused.why.map(|why| match why {
+                            Why::Exit => "exit",
+                            Why::Limit => "limit",
+                        }),
+                    }
+                })
+                .collect(),
+        }
+    };
+    ids.iter().enumerate().map(document).collect()
+}
+
+/// Encodes the configuration of an interface on `block`. `domains` are those
+/// the interface answers for; `networks` adds what is particular to each.
+fn packet_config(
+    block: LocalBlock,
+    view: &View,
+    domains: Option<Vec<String>>,
+    networks: bool,
+) -> Result<String, FfiError> {
     #[derive(Serialize)]
     struct PacketConfigDocument {
         address: String,
@@ -1213,28 +1880,88 @@ fn packet_config(
         exit: Option<ExitDocument>,
         #[serde(skip_serializing_if = "Option::is_none")]
         domains: Option<Vec<String>>,
+        #[serde(flatten)]
+        ipv6: Option<Ipv6Document>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        address_v6: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        overlay_v6: Option<String>,
+        networks: Option<Vec<NetworkDocument>>,
     }
+    let targets: Vec<(Ipv4Addr, u8)> = view
+        .targets()
+        .iter()
+        .map(|target| (target.cidr.network(), target.cidr.prefix()))
+        .collect();
+    let first = view.maps().next().map(|(_, map)| map);
+    let exit_network = view.exit_network();
+    let exit = view
+        .maps()
+        .find(|(_, map)| Some(map.network.id) == exit_network)
+        .and_then(|(_, map)| exit_document(map));
     let document = PacketConfigDocument {
         address: block.self_addr().to_string(),
         prefix_len: 32,
         mtu: MTU,
         dns: block.dns().to_string(),
         dns_port: latchet_tun::dns::PORT,
-        suffix,
+        suffix: first
+            .map(|map| map.network.suffix.clone())
+            .unwrap_or_default(),
         mapping: block.dynamic().to_string(),
         flow_identities: block.flow_identities().to_string(),
         domains,
-        routes,
-        exit: map.and_then(exit_document),
-        address_v6,
-        overlay_v6,
+        routes: config_routes(block, &targets),
+        exit,
+        ipv6: first.and_then(Ipv6Document::of),
+        networks: networks.then(|| network_documents(view)),
     };
     serde_json::to_string(&document)
         .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))
+}
+
+/// The domains the answerer has now. Hosts that route all DNS compare the
+/// entire JSON to decide whether to rebuild the interface, so only a host with
+/// split DNS gets them.
+fn live_domains(device: &Device) -> Option<Vec<String>> {
+    cfg!(feature = "packet-extension")
+        .then(|| lock_responder(&device.responder).records().domains().route)
+}
+
+/// Returns what the host has to configure for all networks on the interface.
+///
+/// The object is that of `latchet_packet_config_json` for the interface as a
+/// whole, with the routes and, in a system extension, the domains of every
+/// network, and with `networks`: one object per network in the order they were
+/// added, each with `id`, `suffix` (null until its first map arrived), `exit`,
+/// `address_v6` and `overlay_v6` as described there, and `refused`. The host
+/// configures the IPv6 address and range of every network that has them. A
+/// network that is away can have `overlay_v6` alone: route it to the interface
+/// all the same, or traffic for that network leaves outside of it.
+///
+/// `refused` lists what the network asked for and does not get because another
+/// one has it: `kind` is `suffix`, `name`, `route` or `ipv6`, `value` says
+/// which, and `owner` is the id of the network that has it, or null when it
+/// belongs to the device itself.
+///
+/// The string is owned by the caller and must be released with
+/// `latchet_string_free`.
+///
+/// # Safety
+///
+/// `out_json` must be writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_describe(
+    handle: LatchetPacket,
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = packet_of(handle)?;
+        let device = state.device()?;
+        let view = device.refresh(false);
+        let encoded = packet_config(device.names.block, &view, live_domains(device), true)?;
+        // SAFETY: the out parameter is checked against null by the helper.
+        unsafe { write_string_out(out_json, &encoded, "out_json")? };
+        Ok(())
+    })
 }
 
 /// Returns what the host has to configure on its virtual interface as JSON.
@@ -1276,65 +2003,136 @@ pub unsafe extern "C" fn latchet_packet_config_json(
     call(out_error, || {
         let node_handle = node.raw();
         let node = node_of(node)?;
-        let block = config_block(node_handle, || local_addresses(&node))?;
+        let core = node.runtime_unstable();
+        let block = config_block(node_handle, || {
+            local_addresses(&location_of(&node), &ipv4_route_targets(&core.routes()))
+        })?;
         let attached = registry().packet_for(node_handle);
-        let mut live = attached
-            .as_ref()
-            .and_then(|state| state.dns.get())
-            .map(|dns| dns.lock().unwrap_or_else(|e| e.into_inner()));
-        let map = node.runtime_unstable().netmap();
-        let encoded = packet_config(block, map.as_deref(), live.as_deref_mut())?;
+        let encoded = match attached.as_ref().and_then(|state| state.device.get()) {
+            Some(device) => {
+                let view = device.refresh(false);
+                packet_config(block, &view, live_domains(device), false)?
+            }
+            None => {
+                let map = core.netmap();
+                let domains = cfg!(feature = "packet-extension")
+                    .then(|| Some(Records::block_domains(map.as_deref()?, block).route))
+                    .flatten();
+                let view = map.as_deref().map(View::of).unwrap_or_default();
+                packet_config(block, &view, domains, false)?
+            }
+        };
         // SAFETY: the out parameter is checked against null by the helper.
         unsafe { write_string_out(out_json, &encoded, "out_json")? };
         Ok(())
     })
 }
 
+/// The network a flow goes to and what ends it.
+struct Way {
+    node: Arc<Node>,
+    on: watch::Receiver<()>,
+}
+
+/// Finds the network behind a destination address.
+fn way_to(state: &Weak<PacketState>, device: &Device, address: IpAddr) -> Option<Way> {
+    let view = device.networks.view();
+    let name = match address {
+        IpAddr::V4(address) => {
+            match device
+                .names
+                .destination(address, latchet_tun::now_ms())
+                .ok()?
+            {
+                Destination::Mapped(name) | Destination::Node(name) => Some(name),
+                Destination::Outside => None,
+            }
+        }
+        IpAddr::V6(_) => None,
+    };
+    let place = view.behind(address, name.as_deref())?;
+    let network = view.networks().nth(place)?;
+    let state = state.upgrade()?;
+    let slots = state.slots();
+    let slot = slots.iter().find(|slot| slot.network == Some(network))?;
+    Some(Way {
+        node: slot.node.clone()?,
+        on: slot.on.clone(),
+    })
+}
+
+/// Runs a flow until it ends or its network is taken off the interface, then
+/// calls `end` while the flow still exists.
+async fn while_on(
+    mut on: watch::Receiver<()>,
+    end: impl FnOnce(),
+    flow: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(flow);
+    tokio::select! {
+        _ = on.changed() => end(),
+        () = &mut flow => {}
+    }
+}
+
 /// Serves new flows until the event queue closes.
 async fn pump_flows(
     mut events: mpsc::Receiver<Event>,
     updates: mpsc::Sender<StackUpdate>,
-    node: Arc<Node>,
-    names: Names,
-    resolver: Arc<Mutex<Responder>>,
+    state: Weak<PacketState>,
+    device: Arc<Device>,
     exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(Semaphore::new(PING_LIMIT));
+    let names = &device.names;
+    let resolver = std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT));
     loop {
         tokio::select! {
-            event = events.recv() => match event {
-                Some(Event::Tcp(flow)) => {
-                    if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
-                        flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
-                    } else {
-                        flows.spawn(serve_tcp(flow, node.clone(), names.clone(), exit_watch.clone()));
+            event = events.recv() => {
+                // Marked as seen before the network is chosen: a flow that
+                // was given the old exit network is told of the new one.
+                let mut exit = exit_watch.clone();
+                exit.borrow_and_update();
+                match event {
+                    Some(Event::Tcp(flow)) if flow.remote_addr() == resolver => {
+                        flows.spawn(crate::sys::serve_dns(flow, device.responder.clone()));
                     }
-                }
-                Some(Event::Udp(flow)) => {
-                    flows.spawn(serve_udp(flow, node.clone(), names.clone(), exit_watch.clone()));
-                }
-                Some(Event::Icmp { destination: std::net::IpAddr::V4(destination), packet, .. }) => {
-                    if let Ok(permit) = pings.clone().try_acquire_owned() {
-                        let (node, names, updates, exit_watch) = (
-                            node.clone(),
-                            names.clone(),
-                            updates.clone(),
-                            exit_watch.clone(),
-                        );
-                        flows.spawn(async move {
-                            serve_ping(destination, packet, &node, &names, &updates, exit_watch).await;
-                            drop(permit);
-                        });
+                    Some(Event::Tcp(flow)) => match way_to(&state, &device, flow.remote_addr().ip()) {
+                        Some(way) => {
+                            // Without a reset a cut transfer looks complete.
+                            let end = flow.aborter();
+                            let serve = serve_tcp(flow, way.node, names.clone(), exit);
+                            flows.spawn(while_on(way.on, end, serve));
+                        }
+                        None => flow.abort(),
+                    },
+                    Some(Event::Udp(flow)) => {
+                        if let Some(way) = way_to(&state, &device, flow.remote_addr().ip()) {
+                            let serve = serve_udp(flow, way.node, names.clone(), exit);
+                            flows.spawn(while_on(way.on, || {}, serve));
+                        }
                     }
+                    Some(Event::Icmp { destination: IpAddr::V4(destination), packet, .. }) => {
+                        let Ok(permit) = pings.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        if let Some(way) = way_to(&state, &device, destination.into()) {
+                            let (names, updates) = (names.clone(), updates.clone());
+                            flows.spawn(while_on(way.on, || {}, async move {
+                                serve_ping(destination, packet, &way.node, &names, &updates, exit).await;
+                                drop(permit);
+                            }));
+                        }
+                    }
+                    Some(Event::TcpConnect { .. })
+                    | Some(Event::Icmp { .. })
+                    | Some(Event::Probe { .. }) => {
+                        // Packet-mode FFI does not run the deferred TUN stack, so
+                        // this path is explicit rather than a silent wildcard.
+                    }
+                    None => break,
                 }
-                Some(Event::TcpConnect { .. })
-                | Some(Event::Icmp { .. })
-                | Some(Event::Probe { .. }) => {
-                    // Packet-mode FFI does not run the deferred TUN stack, so
-                    // this path is explicit rather than a silent wildcard.
-                }
-                None => break,
             },
             Some(_finished) = flows.join_next(), if !flows.is_empty() => {}
         }
@@ -1519,7 +2317,7 @@ async fn serve_ping(
     updates: &mpsc::Sender<StackUpdate>,
     mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
-    let pinned = *exit_watch.borrow_and_update();
+    let pinned = *exit_watch.borrow();
     let Some(decision) = decide_flow(node, names, address, FlowKind::Icmp, pinned) else {
         return;
     };
@@ -1555,15 +2353,15 @@ async fn serve_ping(
 }
 
 /// Keeps the answerer's names current as network maps arrive.
-async fn watch_netmap(node: Arc<Node>, dns: Arc<Mutex<LiveDns>>) {
-    let mut events = node.events();
-    dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(&node);
-    while let Some(event) = events.recv().await {
-        if matches!(
-            event,
-            NodeEvent::NetmapApplied { .. } | NodeEvent::Lagged { .. }
-        ) {
-            dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(&node);
+async fn watch_netmaps(device: Arc<Device>) {
+    let mut applied = device.networks.applied();
+    let mut pace = Pace::default();
+    loop {
+        applied.mark_unchanged();
+        pace.run(|| device.refresh(false));
+        pace.wait().await;
+        if applied.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -1646,12 +2444,12 @@ async fn bridge_tcp(
                 stream.reset();
                 flow.abort();
             }
-            _ = tokio::io::copy_bidirectional(&mut flow, &mut stream) => {
+            _ = flow.bridge(&mut stream) => {
                 let _ = stream.shutdown().await;
             }
         }
     } else {
-        let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
+        let _ = flow.bridge(&mut stream).await;
         let _ = stream.shutdown().await;
     }
 }
@@ -1683,7 +2481,7 @@ async fn serve_tcp(
         flow.abort();
         return;
     };
-    let pinned = *exit_watch.borrow_and_update();
+    let pinned = *exit_watch.borrow();
     let Some(decision) = decide_flow(&node, &names, peer, FlowKind::Tcp(remote.port()), pinned)
     else {
         flow.abort();
@@ -1759,7 +2557,7 @@ async fn serve_udp(
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         return;
     };
-    let pinned = *exit_watch.borrow_and_update();
+    let pinned = *exit_watch.borrow();
     let Some(decision) = decide_flow(&node, &names, peer, FlowKind::Udp(remote.port()), pinned)
     else {
         return;

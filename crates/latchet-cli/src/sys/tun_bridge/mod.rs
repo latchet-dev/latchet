@@ -25,8 +25,8 @@ use tokio::sync::watch;
 use crate::daemon::view::TunView;
 use crate::tun_guard::{BlockMove, TunGuard};
 use crate::tun_names::LocalNames;
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::networks::Networks;
 use latchet_tun::{Blocked, LocalBlock, Responder};
 
 /// A running TUN bridge of either termination mode.
@@ -282,20 +282,20 @@ pub fn system_stack_available() -> bool {
 /// Every address TUN mode hands out comes from the local block, so the bridge
 /// needs nothing from the node but its names.
 pub async fn start(
-    node: Node,
+    networks: Arc<Networks>,
     settings: &TunSettings,
     given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
     first_block_that_starts(given_up, |given_up| {
-        let node = node.clone();
+        let networks = Arc::clone(&networks);
         let settings = settings.clone();
         async move {
             if settings.system_stack && system_stack_available() {
-                system::start_system(node, settings, &given_up)
+                system::start_system(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::System(Box::new(bridge)))
             } else {
-                userspace::start(node, settings, &given_up)
+                userspace::start(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::Userspace(Box::new(bridge)))
             }
@@ -342,8 +342,6 @@ pub struct TunSettings {
     pub dns: DnsSettings,
     /// The rewrite mode instead of the userspace stack, where available.
     pub system_stack: bool,
-    /// Control plane host name or address.
-    pub control_host: Option<String>,
     /// Whether this machine's traffic goes through an exit node; it can change
     /// while the bridge runs.
     pub exit: Arc<exit::ExitSwitch>,

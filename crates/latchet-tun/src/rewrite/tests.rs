@@ -1702,3 +1702,37 @@ async fn close_exit_flows_drops_only_default_route_flows() {
         "subnet and direct peer flows must remain active"
     );
 }
+
+/// The host picks the network of a flow while the engine takes the packet in.
+/// Later the name behind the address can belong to another network.
+#[tokio::test]
+async fn a_flow_goes_to_the_network_that_had_the_address_when_it_began() {
+    struct CountingHost(std::sync::atomic::AtomicUsize);
+    impl RewriteHost for CountingHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            Some(RewriteTarget::Address(address))
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+    let host = Arc::new(CountingHost(Default::default()));
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::clone(&host) as Arc<dyn RewriteHost>,
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+    let picked = || host.0.load(std::sync::atomic::Ordering::SeqCst);
+    engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, &[]), 1_000);
+    assert_eq!(picked(), 1);
+    engine.ingest(&ipv4_udp(app(), remote(), b"x"), 1_000);
+    assert_eq!(picked(), 2);
+}

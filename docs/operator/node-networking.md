@@ -129,6 +129,10 @@ If the machine also has an IPv6 prefix that clashes, Latchet removes the IPv6
 address from the TUN device and the names answer with IPv4 only. `latchet status`
 says so.
 
+On Linux, the IPv6 addresses of the nodes stay unreachable after the daemon has
+stopped, so that programs with open connections do not send to them through
+another interface. `latchet uninstall` or a restart of the machine ends that.
+
 ### When TUN mode cannot run
 
 If no block is free, the process may not create a TUN device, or the device
