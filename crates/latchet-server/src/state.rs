@@ -10,7 +10,7 @@
 //! next to the server key. Admissions and policy activations publish their
 //! state and network maps after the atomic state-file replacement succeeds.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -4305,10 +4305,39 @@ impl Server {
     ) -> Result<(), ErrorObject> {
         let source = NodeId::from_bytes(key);
         let now = unix_now();
+        let mut unknown_peers: HashSet<NodeId> = params
+            .events
+            .iter()
+            .filter(|event| {
+                event.dir == EventDirection::Inbound
+                    && event.peer != source
+                    && event.ts.saturating_add(EVENT_RETENTION_SECS) >= now
+                    && event.ts <= now.saturating_add(60)
+            })
+            .map(|event| event.peer)
+            .collect();
         self.update(false, false, |state| {
-            if !state.nodes.iter().any(|node| node.id == source) {
+            let mut source_known = false;
+            for node in &state.nodes {
+                if node.id == source {
+                    source_known = true;
+                } else if !unknown_peers.is_empty() {
+                    unknown_peers.remove(&node.id);
+                }
+                if source_known && unknown_peers.is_empty() {
+                    break;
+                }
+            }
+            if !source_known {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             }
+            if params.events.is_empty() {
+                return Ok(());
+            }
+            let mut event_index = self
+                .event_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in &params.events {
                 if event.ts.saturating_add(EVENT_RETENTION_SECS) < now
                     || event.ts > now.saturating_add(60)
@@ -4318,15 +4347,11 @@ impl Server {
                     continue;
                 }
                 if event.dir == EventDirection::Inbound
-                    && (event.peer == source
-                        || !state.nodes.iter().any(|node| node.id == event.peer))
+                    && (event.peer == source || unknown_peers.contains(&event.peer))
                 {
                     continue;
                 }
-                self.event_index
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .note(&mut state.events, source, event, now);
+                event_index.note(&mut state.events, source, event, now);
             }
             Ok(())
         })
@@ -7990,6 +8015,158 @@ mod tests {
             assert!(value.get(field).is_some(), "missing field {field}");
         }
         assert_eq!(value["count"].as_u64(), Some(3));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn report_events_validates_membership_and_batch_filtering() {
+        let (directory, report) = initialized("events-membership");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let make_inbound = |peer: [u8; 32], port: u16, ts: u64| ConnectionEvent {
+            peer: NodeId::from_bytes(peer),
+            dir: EventDirection::Inbound,
+            proto: latchet_proto::policy::Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+            ts,
+        };
+
+        // Unknown reporter is rejected with Unauthorized.
+        let err = server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect_err("unknown reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+
+        // Register nodes a and b.
+        server
+            .register(
+                key(30),
+                registration(Some("a"), Some(secret.as_str()), "host-a"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join a");
+        server
+            .register(
+                key(31),
+                registration(Some("b"), Some(secret.as_str()), "host-b"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join b");
+
+        // Empty batch from an authorized node succeeds.
+        server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect("empty batch");
+        assert!(server.event_summaries().is_empty());
+
+        // Valid inbound event is recorded; self, unknown peer, stale, and
+        // far-future events are silently dropped.
+        let now = unix_now();
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(30), 8080, now),
+                        make_inbound(key(31), 8081, now),
+                        make_inbound(key(99), 8082, now),
+                        make_inbound(key(30), 8083, now.saturating_sub(EVENT_RETENTION_SECS + 60)),
+                        make_inbound(key(30), 8084, now.saturating_add(120)),
+                    ],
+                },
+            )
+            .expect("mixed batch");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].source, NodeId::from_bytes(key(30)));
+        assert_eq!(summaries[0].destination, NodeId::from_bytes(key(31)));
+        assert_eq!(summaries[0].port, 8080);
+
+        // Newly registered node is immediately recognized as reporter and peer.
+        let (_, ephemeral_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: Vec::new(),
+                ephemeral: true,
+                reusable: true,
+                max_uses: None,
+                ttl_secs: Some(3600),
+                delegable: None,
+            })
+            .expect("ephemeral join key");
+        server
+            .register(
+                key(32),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join c");
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(32), 8085, now)],
+                },
+            )
+            .expect("inbound from c");
+        assert_eq!(server.event_summaries().len(), 2);
+
+        // Replacing node c with a new key immediately rejects the replaced key
+        // and accepts the new key.
+        server
+            .register(
+                key(33),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("replace c");
+        let err = server
+            .report_events(
+                key(32),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8086, now)],
+                },
+            )
+            .expect_err("replaced reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(32), 8087, now),
+                        make_inbound(key(33), 8088, now),
+                    ],
+                },
+            )
+            .expect("post-replace inbound");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.port != 8087));
+        assert!(summaries.iter().any(|s| s.port == 8088));
+
+        // Removing node a immediately rejects a as both reporter and inbound peer.
+        let name_a = NodeName::parse("a").expect("name a");
+        server.remove_node(&name_a).expect("remove a");
+        let err = server
+            .report_events(
+                key(30),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8089, now)],
+                },
+            )
+            .expect_err("removed reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(30), 8090, now)],
+                },
+            )
+            .expect("inbound from removed a");
+        assert_eq!(server.event_summaries().len(), 3);
+
         let _ = fs::remove_dir_all(&directory);
     }
 
