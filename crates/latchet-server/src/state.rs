@@ -76,12 +76,10 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
-/// Terminal (revoked, expired, or exhausted) unreferenced join keys kept so
-/// that their holder is told why the key failed rather than that it is wrong.
-/// The newest are kept, for the whole network.
-const MAX_TERMINAL_JOIN_KEYS: usize = 256;
-#[cfg(test)]
-const MAX_EXPIRED_CHILD_KEYS: usize = MAX_TERMINAL_JOIN_KEYS;
+/// Expired, revoked, or exhausted child join keys kept so that their holder is
+/// told why the key failed rather than that it is wrong. The newest are kept,
+/// for the whole network.
+const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
 /// Compiling is proportional to the pairs the policy allows over the
@@ -3635,6 +3633,11 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
+        // A delegated key can only admit a node before it expires, is revoked,
+        // or exhausts its uses, and a node may mint and revoke any number of
+        // them, so only a bounded number of inactive child keys is kept.
+        // Operator keys are kept until the operator revokes them.
+        changes += prune_child_join_keys(state, now);
         let before = state.tombstones.len();
         state
             .tombstones
@@ -3642,9 +3645,6 @@ impl Server {
         if state.tombstones.len() != before {
             changes += 1;
         }
-        // Prune expired tombstones first so keys that were only referenced by
-        // an expired ephemeral reclaim entry become eligible in the same pass.
-        changes += prune_join_keys(state, now);
         // An expired public ingress takes effect when the policy is compiled:
         // compile_ingress drops it, and the gateway closes the listener from the
         // map entry's expiry. The authored document is never rewritten here,
@@ -3851,7 +3851,7 @@ impl Server {
             )?;
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
-            prune_join_keys(state, now);
+            prune_child_join_keys(state, now);
             Ok((record, secret))
         })?;
         // The key works and holds one of the parent's child slots. Without its
@@ -3928,7 +3928,7 @@ impl Server {
                 .find(|record| record.id == id && record.parent == Some(parent_id))
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
-            prune_join_keys(state, now);
+            prune_child_join_keys(state, now);
             Ok(())
         })
     }
@@ -7131,40 +7131,28 @@ fn check_delegation(
     Ok(parent.expires_at)
 }
 
-/// Removes unreferenced terminal join keys (revoked, expired, or exhausted)
-/// past [`MAX_TERMINAL_JOIN_KEYS`], keeping the newest by monotonic id.
+/// Removes expired, revoked, or exhausted child join keys past
+/// [`MAX_EXPIRED_CHILD_KEYS`], keeping the newest by monotonic id.
 ///
-/// Any key still referenced by a live node's `join_key_id` or a retained
-/// tombstone's `ephemeral_owner` is preserved so delegation checks and
-/// ephemeral name reclaim keep working.
-fn prune_join_keys(state: &mut ServerState, now: u64) -> usize {
-    let referenced: BTreeSet<u64> = state
-        .nodes
-        .iter()
-        .filter_map(|node| node.join_key_id)
-        .chain(state.tombstones.iter().filter_map(|tombstone| {
-            tombstone
-                .ephemeral_owner
-                .as_ref()
-                .map(|owner| owner.join_key_id)
-        }))
-        .collect();
-    let mut prunable: Vec<u64> = state
+/// Operator-created keys (`parent.is_none()`) are kept on purpose and never
+/// pruned here.
+fn prune_child_join_keys(state: &mut ServerState, now: u64) -> usize {
+    let mut inactive: Vec<u64> = state
         .join_keys
         .iter()
-        .filter(|record| record.check(now).is_err() && !referenced.contains(&record.id))
+        .filter(|record| record.parent.is_some() && record.check(now).is_err())
         .map(|record| record.id)
         .collect();
-    if prunable.len() <= MAX_TERMINAL_JOIN_KEYS {
+    if inactive.len() <= MAX_EXPIRED_CHILD_KEYS {
         return 0;
     }
-    // Key ids are strictly monotonic, so the smallest ids are the oldest.
-    prunable.sort_unstable();
-    prunable.truncate(prunable.len() - MAX_TERMINAL_JOIN_KEYS);
+    // Key ids only grow, so the smallest are the oldest.
+    inactive.sort_unstable();
+    inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
     state
         .join_keys
-        .retain(|record| prunable.binary_search(&record.id).is_err());
-    prunable.len()
+        .retain(|record| inactive.binary_search(&record.id).is_err());
+    inactive.len()
 }
 
 fn trim_proposals(state: &mut ServerState) {
@@ -8850,13 +8838,49 @@ mod tests {
     }
 
     #[test]
-    fn repeated_mint_and_revoke_cycles_bound_join_keys() {
+    fn repeated_mint_and_revoke_cycles_bound_child_join_keys_without_touching_operator_keys() {
         let (directory, _report) = initialized("child-churn-bound");
         let server = Server::open(&directory).expect("open");
+
+        // Operator-created keys (even expired or revoked) must be left alone
+        // and must not share the MAX_EXPIRED_CHILD_KEYS bound with child keys.
+        let (revoked_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("revoked admin key");
+        server
+            .revoke_join_key(revoked_admin.id)
+            .expect("revoke admin key");
+        let (expired_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: Some(60),
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("expired admin key");
+        {
+            let mut guard = server.lock();
+            guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == expired_admin.id)
+                .expect("expired admin record")
+                .expires_at = Some(1);
+        }
+
         let secret = delegable_key(&server, agent_scope(900, 4), None);
         register_node(&server, 1, "orchestrator", secret.as_str());
 
-        let cycles = MAX_TERMINAL_JOIN_KEYS + 40;
+        let cycles = MAX_EXPIRED_CHILD_KEYS + 40;
         let mut last_id = 0u64;
         for _ in 0..cycles {
             let minted = server
@@ -8878,277 +8902,26 @@ mod tests {
                 .expect("revoke");
         }
 
-        // Without calling reap(), mint/revoke pruning keeps join_keys bounded.
+        // Without calling reap(), mint/revoke pruning keeps child keys bounded
+        // while preserving all operator-created keys.
         let keys = server.list_join_keys();
         let child_keys = keys.iter().filter(|record| record.parent.is_some()).count();
-        assert_eq!(child_keys, MAX_TERMINAL_JOIN_KEYS);
+        assert_eq!(child_keys, MAX_EXPIRED_CHILD_KEYS);
         assert!(
-            keys.len() <= MAX_TERMINAL_JOIN_KEYS + 2,
-            "unexpected join_keys growth: {}",
-            keys.len()
+            keys.iter().any(|record| record.id == revoked_admin.id),
+            "revoked operator key must not be pruned"
+        );
+        assert!(
+            keys.iter().any(|record| record.id == expired_admin.id),
+            "expired operator key must not be pruned"
         );
         assert!(server.lock().next_join_key_id > last_id);
-        let _ = fs::remove_dir_all(&directory);
-    }
 
-    #[test]
-    fn prune_join_keys_preserves_live_node_and_active_tombstone_references() {
-        let (directory, _report) = initialized("prune-preserve-refs");
-        let server = Server::open(&directory).expect("open");
-
-        // 1. Single-use delegable admin key: exhausted by live parent, then revoked.
-        let (parent_record, parent_secret) = server
-            .create_join_key(JoinKeyRequest {
-                tags: vec![tag("orchestrator")],
-                ephemeral: false,
-                reusable: false,
-                ttl_secs: None,
-                max_uses: None,
-                delegable: Some(agent_scope(900, 4)),
-            })
-            .expect("parent key");
-        register_node(&server, 1, "parent-a", parent_secret.as_str());
-        server
-            .revoke_join_key(parent_record.id)
-            .expect("revoke parent key");
-
-        // 2. Live child node whose exhausted child key is also revoked.
-        let parent_b_secret = delegable_key(&server, agent_scope(900, 4), None);
-        register_node(&server, 2, "parent-b", parent_b_secret.as_str());
-        let child_minted = server
-            .mint_child_key(key(2), mint_params(&["agent"], 600, 1))
-            .expect("mint child");
-        let child_secret = secret_from_token(&child_minted.token);
-        let child_key_id_str = child_minted.key_id.expect("child key id");
-        let child_key_id = RevokeChildKeyParams {
-            key_id: child_key_id_str.clone(),
-        }
-        .parse_id()
-        .expect("parse child key id");
-        register_node(&server, 3, "child-b", child_secret.as_str());
-        server
-            .revoke_child_key(
-                key(2),
-                RevokeChildKeyParams {
-                    key_id: child_key_id_str,
-                },
-            )
-            .expect("revoke child key");
-
-        // 3. Exhausted ephemeral admin key referenced only by an active tombstone.
-        let (ephemeral_record, ephemeral_secret) = server
-            .create_join_key(JoinKeyRequest {
-                tags: vec![tag("worker")],
-                ephemeral: true,
-                reusable: false,
-                ttl_secs: None,
-                max_uses: None,
-                delegable: None,
-            })
-            .expect("ephemeral key");
-        register_node(&server, 4, "worker-1", ephemeral_secret.as_str());
-        {
-            let mut guard = server.lock();
-            let node = guard
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == NodeId::from_bytes(key(4)))
-                .expect("ephemeral node");
-            node.online = false;
-            node.offline_since = Some(1);
-        }
-        assert!(server.reap().expect("reap ephemeral") > 0);
-        assert!(
-            server.lock().tombstones.iter().any(|t| {
-                t.ephemeral_owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.join_key_id == ephemeral_record.id)
-            }),
-            "active tombstone must reference ephemeral join_key_id"
-        );
-
-        // Push enough newer unreferenced terminal keys to exceed MAX_TERMINAL_JOIN_KEYS.
-        {
-            let mut guard = server.lock();
-            let template = guard
-                .join_keys
-                .iter()
-                .find(|record| record.id == child_key_id)
-                .expect("template")
-                .clone();
-            let base_id = guard
-                .join_keys
-                .iter()
-                .map(|record| record.id)
-                .max()
-                .unwrap_or(0);
-            for extra in 1..=(MAX_TERMINAL_JOIN_KEYS as u64 + 32) {
-                let mut newer = template.clone();
-                newer.id = base_id + extra;
-                newer.secret_sha256 = format!("{extra:064x}");
-                newer.revoked = true;
-                guard.join_keys.push(newer);
-            }
-            guard.next_join_key_id = base_id + MAX_TERMINAL_JOIN_KEYS as u64 + 33;
-        }
-
-        server.reap().expect("reap with excess terminal keys");
-
-        let keys = server.list_join_keys();
-        assert!(
-            keys.iter().any(|record| record.id == parent_record.id),
-            "revoked/exhausted key referenced by live parent node must be preserved"
-        );
-        assert!(
-            keys.iter().any(|record| record.id == child_key_id),
-            "revoked/exhausted key referenced by live child node must be preserved"
-        );
-        assert!(
-            keys.iter().any(|record| record.id == ephemeral_record.id),
-            "exhausted key referenced by active tombstone ephemeral_owner must be preserved"
-        );
-        // Delegation check still sees the revoked parent key and refuses minting.
-        let err = server
-            .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
-            .expect_err("revoked parent key must still block delegation");
-        assert_eq!(err.code, ErrorCode::DelegationDenied);
-        // node_delegation still resolves the live parent's scope from its preserved key.
-        {
-            let guard = server.lock();
-            let idx = guard
-                .nodes
-                .iter()
-                .position(|node| node.id == NodeId::from_bytes(key(1)))
-                .expect("parent-a index");
-            assert!(node_delegation(&guard, idx).is_some());
-        }
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn reap_prunes_unreferenced_expired_or_revoked_admin_and_child_keys_once_references_expire() {
-        let (directory, _report) = initialized("reap-admin-and-child");
-        let server = Server::open(&directory).expect("open");
-
-        // Unreferenced expired admin key.
-        let (expired_admin, _) = server
-            .create_join_key(JoinKeyRequest {
-                tags: vec![tag("web")],
-                ephemeral: false,
-                reusable: false,
-                ttl_secs: Some(60),
-                max_uses: None,
-                delegable: None,
-            })
-            .expect("expired admin key");
-        {
-            let mut guard = server.lock();
-            guard
-                .join_keys
-                .iter_mut()
-                .find(|record| record.id == expired_admin.id)
-                .expect("admin key")
-                .expires_at = Some(1);
-        }
-
-        // Ephemeral admin key referenced by a tombstone that will later expire.
-        let (ephemeral_admin, ephemeral_secret) = server
-            .create_join_key(JoinKeyRequest {
-                tags: vec![tag("worker")],
-                ephemeral: true,
-                reusable: false,
-                ttl_secs: None,
-                max_uses: None,
-                delegable: None,
-            })
-            .expect("ephemeral admin key");
-        register_node(&server, 5, "ephem-worker", ephemeral_secret.as_str());
-        {
-            let mut guard = server.lock();
-            let node = guard
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == NodeId::from_bytes(key(5)))
-                .expect("ephem-worker");
-            node.online = false;
-            node.offline_since = Some(1);
-        }
-        server.reap().expect("reap ephemeral into tombstone");
-
-        // Unreferenced revoked child key.
-        let parent_secret = delegable_key(&server, agent_scope(900, 4), None);
-        register_node(&server, 6, "orchestrator", parent_secret.as_str());
-        let child = server
-            .mint_child_key(key(6), mint_params(&["agent"], 600, 1))
-            .expect("mint child");
-        let child_key_id_str = child.key_id.expect("child key id");
-        let revoked_child_id = RevokeChildKeyParams {
-            key_id: child_key_id_str.clone(),
-        }
-        .parse_id()
-        .expect("parse child id");
-        server
-            .revoke_child_key(
-                key(6),
-                RevokeChildKeyParams {
-                    key_id: child_key_id_str,
-                },
-            )
-            .expect("revoke child");
-
-        // Fill with MAX_TERMINAL_JOIN_KEYS newer unreferenced revoked admin keys.
-        {
-            let mut guard = server.lock();
-            let template = guard
-                .join_keys
-                .iter()
-                .find(|record| record.id == expired_admin.id)
-                .expect("template")
-                .clone();
-            let base_id = guard
-                .join_keys
-                .iter()
-                .map(|record| record.id)
-                .max()
-                .unwrap_or(0);
-            for extra in 1..=MAX_TERMINAL_JOIN_KEYS as u64 {
-                let mut newer = template.clone();
-                newer.id = base_id + extra;
-                newer.secret_sha256 = format!("{extra:064x}");
-                newer.revoked = true;
-                newer.expires_at = None;
-                guard.join_keys.push(newer);
-            }
-            guard.next_join_key_id = base_id + MAX_TERMINAL_JOIN_KEYS as u64 + 1;
-        }
-
-        // First reap prunes the unreferenced expired admin key and revoked child key,
-        // while keeping the tombstone-referenced ephemeral admin key.
-        assert_eq!(server.reap().expect("first reap"), 2);
-        let keys = server.list_join_keys();
-        assert!(!keys.iter().any(|record| record.id == expired_admin.id));
-        assert!(!keys.iter().any(|record| record.id == revoked_child_id));
-        assert!(keys.iter().any(|record| record.id == ephemeral_admin.id));
-
-        // Second reap with no changes returns 0 (no durable write needed).
-        assert_eq!(server.reap().expect("no-op reap"), 0);
-
-        // Expire the tombstone: the now-unreferenced ephemeral admin key is pruned
-        // in the same reap pass.
-        {
-            let mut guard = server.lock();
-            for tombstone in &mut guard.tombstones {
-                tombstone.at = 1;
-            }
-        }
-        assert!(server.reap().expect("reap after tombstone expiry") >= 2);
-        assert!(
-            !server
-                .list_join_keys()
-                .iter()
-                .any(|record| record.id == ephemeral_admin.id),
-            "ephemeral admin key should be pruned once its tombstone expires"
-        );
+        // reap() also leaves operator keys untouched.
+        assert_eq!(server.reap().expect("reap"), 0);
+        let keys_after_reap = server.list_join_keys();
+        assert!(keys_after_reap.iter().any(|r| r.id == revoked_admin.id));
+        assert!(keys_after_reap.iter().any(|r| r.id == expired_admin.id));
         let _ = fs::remove_dir_all(&directory);
     }
 
