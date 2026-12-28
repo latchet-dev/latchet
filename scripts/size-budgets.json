@@ -96,18 +96,18 @@
       "x86_64-unknown-linux-musl": 8390000,
       "aarch64-unknown-linux-musl": 6610000,
       "x86_64-pc-windows-msvc": 7750000,
-      "aarch64-pc-windows-msvc": 7000000
+      "aarch64-pc-windows-msvc": 7350000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 3850000,
-      "latchet-linux-arm64.tar.gz": 3510000,
-      "latchet-linux-riscv64.tar.gz": 3600000,
-      "latchet-linux-amd64-musl.tar.gz": 3820000,
-      "latchet-linux-arm64-musl.tar.gz": 3540000,
-      "latchet-darwin-amd64.tar.gz": 3800000,
-      "latchet-darwin-arm64.tar.gz": 3450000,
-      "latchet-windows-amd64.zip": 3700000,
-      "latchet-windows-arm64.zip": 3600000,
+      "latchet-linux-amd64.tar.gz": 4150000,
+      "latchet-linux-arm64.tar.gz": 3810000,
+      "latchet-linux-riscv64.tar.gz": 3900000,
+      "latchet-linux-amd64-musl.tar.gz": 4120000,
+      "latchet-linux-arm64-musl.tar.gz": 3840000,
+      "latchet-darwin-amd64.tar.gz": 4100000,
+      "latchet-darwin-arm64.tar.gz": 3750000,
+      "latchet-windows-amd64.zip": 4000000,
+      "latchet-windows-arm64.zip": 3900000,
       "latchet-skill.tar.gz": 110000
     }
   },
@@ -115,7 +115,7 @@
     "network_sizes": {
       "10": {
         "rust": { "max_idle_increment_kb": 7500 },
-        "cli": { "max_idle_increment_kb": 10800 },
+        "cli": { "max_idle_increment_kb": 11600 },
         "python": { "max_idle_increment_kb": 13800 },
         "node": { "max_idle_increment_kb": 19800 },
         "go": { "max_idle_increment_kb": 9100 },
@@ -125,7 +125,7 @@
       },
       "200": {
         "rust": { "max_idle_increment_kb": 8800 },
-        "cli": { "max_idle_increment_kb": 11500 },
+        "cli": { "max_idle_increment_kb": 12600 },
         "python": { "max_idle_increment_kb": 15000 },
         "node": { "max_idle_increment_kb": 20500 },
         "go": { "max_idle_increment_kb": 10200 },

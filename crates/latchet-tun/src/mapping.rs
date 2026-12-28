@@ -92,6 +92,12 @@ pub const RELAY_ROUTE_IPV6_NET: Ipv6Addr =
 /// Prefix length of [RELAY_ROUTE_IPV6_NET].
 pub const RELAY_ROUTE_IPV6_PREFIX: u8 = 64;
 
+/// The IPv6 address the TUN device always has, where the local kernel listens.
+///
+/// The address of a network comes and goes with the network; connections of
+/// the others must not depend on it.
+pub const LOCAL_DEVICE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd81, 0xa0f3, 0x8d5a, 4, 0, 0, 0, 1);
+
 /// True when `address` lies inside [HOST_MAPPING_IPV6_NET]/[HOST_MAPPING_IPV6_PREFIX].
 pub const fn is_host_mapping_v6(address: Ipv6Addr) -> bool {
     let octets = address.octets();
@@ -217,6 +223,19 @@ impl MappingTable {
         }
     }
 
+    /// Has the table begin somewhere in its range, not at the first address.
+    ///
+    /// Nothing is kept of it across a restart. An application that kept an
+    /// address would otherwise likely meet the name of another network there.
+    pub fn begin_anywhere(&self) {
+        use ring::rand::SecureRandom;
+        let mut random = [0; 4];
+        if ring::rand::SystemRandom::new().fill(&mut random).is_ok() {
+            let offset = u32::from_ne_bytes(random) % (usable_addresses(self.range) as u32).max(1);
+            self.lock().cursor = u32::from(self.range.network()).saturating_add(1 + offset);
+        }
+    }
+
     /// The address range mapped names come from.
     pub fn range(&self) -> Ipv4Cidr {
         self.range
@@ -311,6 +330,24 @@ impl MappingTable {
             IpAddr::V4(v4) => self.lookup(v4, now_ms),
             IpAddr::V6(v6) => self.lookup_v6(v6, now_ms),
         }
+    }
+
+    /// Drops the mappings of the names `keep` refuses.
+    ///
+    /// The allocator goes on from where it was, so a dropped address is given
+    /// to another name only once the whole range has been used.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let Inner {
+            entries, by_name, ..
+        } = &mut *inner;
+        entries.retain(|_, entry| {
+            let kept = keep(&entry.name);
+            if !kept {
+                by_name.remove(&entry.name);
+            }
+            kept
+        });
     }
 
     /// Drops every mapping that has expired.
@@ -456,6 +493,21 @@ fn usable_addresses(range: Ipv4Cidr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An application may keep an address longer than this table lives.
+    #[test]
+    fn a_new_table_does_not_give_out_the_addresses_of_the_last_one_again() {
+        let first = || {
+            let table = MappingTable::new(HOST_MAPPING_CIDR, 8, 60_000);
+            table.begin_anywhere();
+            table.bind("db.example", 0).unwrap()
+        };
+        let found: std::collections::HashSet<_> = (0..20).map(|_| first()).collect();
+        assert!(found.len() > 10);
+        assert!(found
+            .iter()
+            .all(|address| HOST_MAPPING_CIDR.contains(*address)));
+    }
 
     const NAME: &str = "db.corp.internal";
 

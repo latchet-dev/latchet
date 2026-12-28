@@ -1089,6 +1089,10 @@ impl ControlClient {
         self.endpoints = deduped;
     }
 
+    fn node_id(&self) -> NodeId {
+        NodeId::from_bytes(self.config.identity.node_key())
+    }
+
     fn transport_params(&self) -> TransportParams {
         TransportParams {
             server_keys: Arc::clone(&self.config.server_keys),
@@ -1220,17 +1224,11 @@ impl ControlClient {
                         BackoffOutcome::Stopped => return ControlEnd::Stopped,
                     }
                 }
-                Err(ConnectionError::ServerKeyChanged) => {
+                Err(ConnectionError::ServerKeyChanged) if self.key_change_is_final() => {
                     // Retrying cannot help: the server's identity changed and
                     // this node only has the old key. The node reports the
                     // error and stops instead of looping forever.
-                    let error = ErrorObject::new(
-                        ErrorCode::ServerKeyChanged,
-                        "The server presented a key this node does not trust, so the network has rotated its server key.",
-                    )
-                    .with_hint(
-                        "Ask the network administrator for a new join key that carries the current server key.",
-                    );
+                    let error = server_key_changed();
                     outbox.push(ControlEvent::State(ControlState::Failed(error.clone())));
                     let _ = outbox.flush(&events);
                     return ControlEnd::Failed(error);
@@ -1273,6 +1271,16 @@ impl ControlClient {
                 }
             }
         }
+    }
+
+    /// Whether a server with another key ends this client.
+    ///
+    /// In several networks, another one can have a hand in where a name or an
+    /// address leads, also of a server this node never reached before. It would
+    /// end the membership here with it, so the node goes on trying and says why
+    /// it is not connected. A node that is only joining has nothing to lose.
+    fn key_change_is_final(&self) -> bool {
+        self.config.join_secret.is_some() || !crate::egress::several_networks()
     }
 
     /// Reports the reconnect delay and waits it out.
@@ -1324,6 +1332,7 @@ impl ControlClient {
                 Some(staged.previous),
             ),
             None => {
+                crate::egress::set_connected_control(self.node_id(), None);
                 // Connect to the first address that answers. Every address is dialed
                 // and authenticated on its own attempt: its name is resolved again
                 // here (a domain may point somewhere else than it did last time),
@@ -1376,6 +1385,12 @@ impl ControlClient {
             }
         };
         debug!(endpoint = %active_endpoint, "control connection established");
+        // Through a proxy, the address of the server is not known.
+        let proxy = self.config.proxy.as_ref();
+        if !proxy.is_some_and(|proxy| proxy.leads_to(&active_endpoint)) {
+            let address = crate::egress::proven_control(self.node_id(), active_endpoint.host());
+            crate::egress::set_connected_control(self.node_id(), address);
+        }
         outbox.push(ControlEvent::KeyExchange(tls::kx_group_name(
             tls.get_ref().1.negotiated_key_exchange_group(),
         )));
@@ -1679,6 +1694,12 @@ impl ControlClient {
                                                     view.on_verification_failed().needs_resync();
                                             }
                                         }
+                                    }
+                                    // Asking again would bring the same map.
+                                    ViewOutcome::Reject(error)
+                                        if error.code == ErrorCode::NetmapTooLarge =>
+                                    {
+                                        return Ok(Attempt::Permanent(error));
                                     }
                                     ViewOutcome::Reject(error) => {
                                         outbox.push(ControlEvent::NetmapRejected(error));
@@ -2306,6 +2327,17 @@ fn removed_on_server(code: ErrorCode) -> bool {
 
 type TransportResult =
     Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError>;
+/// What a node reports when its server has another key.
+pub(crate) fn server_key_changed() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ServerKeyChanged,
+        "The server presented a key this node does not trust, so the network has rotated its server key.",
+    )
+    .with_hint(
+        "Ask the network administrator for a new join key that carries the current server key.",
+    )
+}
+
 type TransportFuture = Pin<Box<dyn Future<Output = TransportResult> + Send>>;
 
 // Keep the TCP and TLS state machines out of both select loops.
@@ -2323,36 +2355,150 @@ async fn connect_transport_with(
     params: TransportParams,
     endpoint: ControlEndpoint,
 ) -> TransportResult {
-    // An IPv6 control endpoint is an address literal, which a socket address
-    // string has to write in brackets.
     let host = endpoint.host();
-    let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{}", endpoint.port())
-    } else {
-        format!("{host}:{}", endpoint.port())
-    };
-    let stream = match &params.proxy {
-        Some(proxy) => {
-            let target = TargetAddr::new(host, endpoint.port())
-                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
-            proxy
-                .connect(&target, CONNECT_TIMEOUT)
-                .await
-                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
-        }
-        None => tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_tcp(&address))
+    let proxy = params.proxy.as_ref();
+    if let Some(proxy) = proxy.filter(|proxy| proxy.leads_to(&endpoint)) {
+        let target = TargetAddr::new(host, endpoint.port())
+            .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+        let stream = proxy
+            .connect(&target, CONNECT_TIMEOUT)
             .await
-            .map_err(|_| {
-                ConnectionError::Io(io::Error::new(
+            .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+        return authenticate(&params, &endpoint, stream).await;
+    }
+    let node = NodeId::from_bytes(params.identity.node_key());
+    let before = crate::egress::exit_in_use();
+    let lookup = crate::egress::control_addresses(Some(node), host, endpoint.port());
+    let addresses = tokio::time::timeout(CONNECT_TIMEOUT, lookup)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .map_err(ConnectionError::Io)?;
+    let lookup = if before || crate::egress::exit_in_use() {
+        Lookup::Doubtful
+    } else if crate::egress::several_networks() {
+        Lookup::Shared
+    } else {
+        Lookup::Own
+    };
+    if let (true, Some(found)) = (addresses.answered, addresses.parts.first()) {
+        if lookup != Lookup::Doubtful {
+            crate::egress::try_control(node, found);
+        }
+    }
+    connect_parts(&params, &endpoint, addresses, lookup).await
+}
+
+/// Who can have a hand in the lookup of a control server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// The device is in no other network.
+    Own,
+    /// Another network may have left something in a cache.
+    Shared,
+    /// An exit node may have answered it.
+    Doubtful,
+}
+
+/// Most servers one attempt speaks to before it fails.
+const MAX_SPOKEN: usize = 6;
+
+/// Tries the addresses of a control endpoint, one part after the other. What
+/// answers without the key of the network does not count, and the others get
+/// their turn after the later parts.
+///
+/// A server with a new key ends the connection for good, and what only looks
+/// like one must not. So the lookup has to work without an exit node and, when
+/// other networks may have a hand in it, the address that had the key before
+/// has to have another one as well. Otherwise it has to be where the name leads
+/// now: somebody else can have an earlier address of the server.
+async fn connect_parts(
+    params: &TransportParams,
+    endpoint: &ControlEndpoint,
+    addresses: crate::egress::ControlAddresses,
+    lookup: Lookup,
+) -> TransportResult {
+    let crate::egress::ControlAddresses {
+        proven,
+        answered,
+        parts,
+    } = addresses;
+    let named = parts.first().filter(|_| answered).cloned();
+    let named = named.unwrap_or_default();
+    let mut parts = std::collections::VecDeque::from(parts);
+    let mut last = ConnectionError::Io(io::Error::from(io::ErrorKind::NotFound));
+    let mut other_key = false;
+    let mut other_key_named = false;
+    let mut proven_holds = proven.is_some();
+    let mut spoken = 0;
+    // An address in two parts is not worth waiting for twice.
+    let mut tried: Vec<std::net::SocketAddr> = Vec::new();
+    while let Some(mut addresses) = parts.pop_front() {
+        addresses.retain(|address| !tried.contains(address));
+        if addresses.is_empty() {
+            continue;
+        }
+        let connect = crate::egress::connect_relay(addresses.clone());
+        let (stream, address) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+            Ok(Ok(connected)) => connected,
+            Ok(Err(error)) => {
+                tried.extend(addresses);
+                last = ConnectionError::Io(error);
+                continue;
+            }
+            Err(_) => {
+                tried.extend(addresses);
+                last = ConnectionError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "the control endpoint {endpoint} did not accept a connection within {} seconds",
                         CONNECT_TIMEOUT.as_secs()
                     ),
-                ))
-            })?
-            .map_err(ConnectionError::Io)?,
+                ));
+                continue;
+            }
+        };
+        match authenticate(params, endpoint, stream).await {
+            Ok(done) => {
+                let node = NodeId::from_bytes(params.identity.node_key());
+                crate::egress::prove_control(node, endpoint.host(), address.ip());
+                return Ok(done);
+            }
+            Err(ConnectionError::ServerKeyChanged) => {
+                other_key = true;
+                other_key_named |= named.contains(&address);
+                proven_holds &= Some(address) != proven;
+                last = ConnectionError::Io(io::Error::other(format!(
+                    "what answers at {address} does not have the key of the network"
+                )));
+            }
+            Err(error) => last = error,
+        }
+        spoken += 1;
+        if spoken == MAX_SPOKEN {
+            break;
+        }
+        tried.push(address);
+        if !addresses.is_empty() {
+            parts.push_back(addresses);
+        }
+    }
+    let certain = match lookup {
+        Lookup::Own => other_key_named,
+        Lookup::Shared => !proven_holds,
+        Lookup::Doubtful => false,
     };
+    if other_key && answered && certain {
+        return Err(ConnectionError::ServerKeyChanged);
+    }
+    Err(last)
+}
+
+/// Speaks TLS on a connection to a control endpoint and checks the server key.
+async fn authenticate(
+    params: &TransportParams,
+    endpoint: &ControlEndpoint,
+    stream: TcpStream,
+) -> TransportResult {
     stream.set_nodelay(true).ok();
 
     // While a rotation is in flight more than one server key is accepted, and
@@ -2371,7 +2517,7 @@ async fn connect_transport_with(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     let tls = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        connector.connect(ControlConfig::server_name_for(&endpoint), stream),
+        connector.connect(ControlConfig::server_name_for(endpoint), stream),
     )
     .await
     .map_err(|_| ConnectionError::HandshakeTimeout)?

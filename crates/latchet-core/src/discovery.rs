@@ -250,7 +250,7 @@ async fn connect(domain: &str, proxy: Option<&ProxySettings>) -> Result<TcpStrea
                 .await
                 .map_err(|error| unreachable(domain, &error.to_string()))
         }
-        None => crate::egress::connect_tcp((domain, HTTPS_PORT))
+        None => crate::egress::connect_control(domain, HTTPS_PORT)
             .await
             .map_err(|error| unreachable(domain, &error.to_string())),
     }

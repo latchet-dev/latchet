@@ -11,7 +11,7 @@
 //! bridge. Windows does not start this mode (see `sys::tun::SYSTEM_STACK`).
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,10 +21,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use latchet_core::node::{EventStream, Node, NodeEvent};
+use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::names::network_prefix;
-use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_tun::dns::Responder;
 use latchet_tun::mapping::{
@@ -32,11 +31,11 @@ use latchet_tun::mapping::{
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
 use latchet_tun::rewrite::PeerStream;
-use latchet_tun::LocalBlock;
 use latchet_tun::{
     lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
     UdpAssociation,
 };
+use latchet_tun::{LocalBlock, LOCAL_DEVICE_IPV6};
 
 use super::exit::{ExitClock, ExitNode};
 use super::{Attachment, StartFailure, TunSettings};
@@ -47,7 +46,8 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{lock_files, LocalNames, NameFiles, NameSync};
+use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync, Pace};
+use latchet_tun::networks::{Networks, View};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
 const POLL_TICK_MS: u64 = 5;
@@ -131,43 +131,56 @@ struct RouteState {
     routes: Vec<RoutePlan>,
     /// Routes that follow the network map: the route targets.
     map_routes: Vec<RoutePlan>,
+    /// This node's IPv6 address in each network.
+    overlay_v6: tun::OverlayAddresses,
     exit: ExitNode,
     runner: Arc<dyn CommandRunner>,
     device: String,
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
+    networks: Arc<Networks>,
 }
 
 impl RouteState {
-    fn apply_map(&mut self, map: &Netmap) {
-        let targets = crate::tun_guard::route_targets(map);
-        let allowed = self.guard.allow_routes(&targets, map);
-        let desired: Vec<RoutePlan> = allowed
+    fn apply_view(&mut self, view: &View) {
+        if self.names.has_ipv6() {
+            let own = view.own_ipv6();
+            self.overlay_v6
+                .sync(self.runner.as_ref(), &self.device, &own);
+            latchet_core::routes::set_own_ipv6(own);
+        }
+        let allowed = self.guard.allow_routes(view);
+        let mut desired: Vec<RoutePlan> = allowed
             .into_iter()
             .filter_map(|(address, prefix)| {
                 RoutePlan::new(address, prefix, self.device.clone()).ok()
             })
             .filter(|plan| !self.routes.contains(plan))
             .collect();
+        if self.names.has_ipv6() {
+            desired.extend(tun::away_ipv6_routes(view, &self.device));
+        }
         tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
         self.exit
-            .apply(map, || guard.transport_addresses(map), self.runner.as_ref());
+            .apply(view, |host| guard.knows_control(host), self.runner.as_ref());
+        self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
         self.guard.set_active(self.names.active());
         self.guard.recheck();
     }
 
-    fn check_exit(&mut self, map: &Netmap) {
+    fn check_exit(&mut self, view: &View) {
         let guard = &self.guard;
         self.exit
-            .check(map, || guard.transport_addresses(map), self.runner.as_ref());
+            .check(view, |host| guard.knows_control(host), self.runner.as_ref());
+        self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
 
-    fn withdraw_ipv6(&mut self, address: Option<Ipv6Addr>, map: Option<&Netmap>) {
+    fn withdraw_ipv6(&mut self, view: &View) {
         self.routes.retain(|plan| {
             if plan.is_v6() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -178,17 +191,15 @@ impl RouteState {
                 true
             }
         });
-        if let Some(address) = address {
-            tun::remove_ipv6_address(
-                self.runner.as_ref(),
-                &self.device,
-                address,
-                tun::OVERLAY_V6_PREFIX,
-            );
-        }
-        if let Some(map) = map {
-            self.apply_map(map);
-        }
+        self.overlay_v6
+            .sync(self.runner.as_ref(), &self.device, &[]);
+        tun::remove_ipv6_address(
+            self.runner.as_ref(),
+            &self.device,
+            LOCAL_DEVICE_IPV6,
+            tun::DEVICE_V6_PREFIX,
+        );
+        self.apply_view(view);
     }
 
     fn cleanup(&mut self) {
@@ -204,9 +215,9 @@ impl RouteState {
 /// Work queued while a blocking route or exit pass is already running.
 #[derive(Default)]
 struct PendingWork {
-    map: Option<Arc<Netmap>>,
+    view: Option<Arc<View>>,
     exit_check: bool,
-    withdraw_v6: Option<Option<Ipv6Addr>>,
+    withdraw_v6: bool,
 }
 
 /// Route and exit-node reconciliation runs off the packet loop, one pass at a time.
@@ -217,37 +228,32 @@ enum RouteWork {
 }
 
 impl RouteWork {
-    fn maybe_start(
-        self,
-        pending: &mut PendingWork,
-        current_map: impl FnOnce() -> Option<Arc<Netmap>>,
-    ) -> Self {
+    fn maybe_start(self, pending: &mut PendingWork, current: impl FnOnce() -> Arc<View>) -> Self {
         let Self::Idle(mut state) = self else {
             return self;
         };
-        if let Some(address) = pending.withdraw_v6.take() {
-            let map = pending.map.take().or_else(current_map);
+        if std::mem::take(&mut pending.withdraw_v6) {
+            let view = pending.view.take().unwrap_or_else(current);
             pending.exit_check = false;
             return Self::Running(tokio::task::spawn_blocking(move || {
-                state.withdraw_ipv6(address, map.as_deref());
+                state.withdraw_ipv6(&view);
                 state
             }));
         }
-        if let Some(map) = pending.map.take() {
+        if let Some(view) = pending.view.take() {
             pending.exit_check = false;
             return Self::Running(tokio::task::spawn_blocking(move || {
-                state.apply_map(&map);
+                state.apply_view(&view);
                 state
             }));
         }
         if pending.exit_check {
             pending.exit_check = false;
-            if let Some(map) = current_map() {
-                return Self::Running(tokio::task::spawn_blocking(move || {
-                    state.check_exit(&map);
-                    state
-                }));
-            }
+            let view = current();
+            return Self::Running(tokio::task::spawn_blocking(move || {
+                state.check_exit(&view);
+                state
+            }));
         }
         Self::Idle(state)
     }
@@ -284,13 +290,12 @@ impl RouteWork {
 /// addresses for custom names and route host names; the engine answers those
 /// datagrams in this process, so this mode needs no userspace TCP stack at all.
 pub async fn start_system(
-    node: Node,
+    networks: Arc<Networks>,
     tun_settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
 ) -> Result<SystemBridge, StartFailure> {
     let TunSettings {
         dns: settings,
-        control_host,
         exit,
         state_dir,
         ..
@@ -300,11 +305,10 @@ pub async fn start_system(
         crate::sys::resolver::note_settings(state_dir);
     }
     let guard = TunGuard::preflight(
-        &node,
+        &networks.current(),
         GuardSpec {
             device: String::from(tun::DEVICE_NAME),
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
-            control_host,
             dns,
             state_dir: state_dir.clone(),
         },
@@ -353,65 +357,41 @@ pub async fn start_system(
     routes.push(block_route);
     // Subscribe before reading the first map so an update that arrives during
     // startup is queued rather than missed.
-    let events = node.events();
-    let map = node.netmap();
-    let mut address_v6 = None;
-    let mut overlay6_cidr = None;
-    let owner = tun::reserved_ipv6_owner(&device_name);
-    if let Some(owner) = &owner {
-        warn!(
-            device = %device_name,
-            %owner,
-            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
-        );
-    }
-    if let Some(map) = map.as_ref().filter(|_| owner.is_none()) {
-        {
-            let v6 = map.self_node.ip6;
-            let prefix_bytes = network_prefix(&map.network.id);
-            let net6 = tun::overlay_v6_network(prefix_bytes);
-            match tun::configure_ipv6_address(
-                runner.as_ref(),
-                &device_name,
-                v6,
-                tun::OVERLAY_V6_PREFIX,
-            ) {
-                Ok(()) => {
-                    guard.set_ipv6(true);
-                    address_v6 = Some(v6);
-                    overlay6_cidr = Some(format!("{net6}/48"));
-                    for (range6, prefix6) in [
-                        (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
-                        (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
-                    ] {
-                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
-                            .map(RoutePlan::with_bypass_rule)
-                            .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
-                        {
-                            match plan.add(runner.as_ref()) {
-                                Ok(()) => routes.push(plan),
-                                Err(error) => {
-                                    warn!(route = %plan.cidr(), %error, "a reserved IPv6 range route could not be added")
-                                }
-                            }
-                        }
+    let applied = networks.applied();
+    let view = networks.refresh();
+    let overlay6_cidr = view.first().map(|id| {
+        let net6 = tun::overlay_v6_network(network_prefix(&id));
+        format!("{net6}/48")
+    });
+    let ipv6 = tun::give_device_ipv6(
+        runner.as_ref(),
+        &device_name,
+        tun::reserved_ipv6_owner(&device_name),
+    );
+    if ipv6 {
+        for (range6, prefix6) in [
+            (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
+            (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
+        ] {
+            if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
+                .map(RoutePlan::with_bypass_rule)
+                .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
+            {
+                match plan.add(runner.as_ref()) {
+                    Ok(()) => routes.push(plan),
+                    Err(error) => {
+                        warn!(route = %plan.cidr(), %error, "a reserved IPv6 range route could not be added")
                     }
-                }
-                Err(error) => {
-                    warn!(
-                        device = %device_name,
-                        %error,
-                        "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
-                    );
                 }
             }
         }
     }
+    guard.set_ipv6(ipv6);
     let names = Arc::new(LocalNames::new(
         block,
         guard.seed(),
         &guard.state_location(),
-        address_v6.is_some(),
+        ipv6,
     ));
     let responder = Arc::new(Mutex::new(Responder::for_block(
         block,
@@ -439,15 +419,17 @@ pub async fn start_system(
     if let Err(error) = hosts.write(&[]) {
         warn!(%error, "the managed hosts block could not be written");
     }
+    lock_responder(&responder).mapping().begin_anywhere();
     let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
-    let initial = match &map {
-        Some(map) => {
-            let (records, set) = names.apply(map);
-            lock_responder(&responder).set_records(records);
-            set
-        }
-        None => Default::default(),
+    names.adopt(&view);
+    let initial = if view.is_known() {
+        let (records, set) = tun_names::apply(&names, &view);
+        names.switch(&networks, &view, &responder, records);
+        set
+    } else {
+        networks.put_in_force(&view);
+        Default::default()
     };
     let dns_connection = lock_files(&files).resolver_kind();
     if let Some(connection) = dns_connection {
@@ -475,13 +457,14 @@ pub async fn start_system(
     };
     let mut config = RewriteConfig::new(block.self_addr());
     config.mtu = options.mtu;
+    let address_v6 = ipv6.then_some(LOCAL_DEVICE_IPV6);
     config.nic_address_v6 = address_v6;
     config.listen_address_v6 = address_v6;
     config.flow_identity_base = block.flow_identities().network();
     config.flow_identity_prefix = block.flow_identities().prefix();
     config.relay_hop_block = Some(block);
     let host = Arc::new(NodeRewriteHost {
-        node: node.clone(),
+        networks: Arc::clone(&networks),
         responder: Arc::clone(&responder),
         names: Arc::clone(&names),
     });
@@ -506,7 +489,7 @@ pub async fn start_system(
         device: device_name.clone(),
         local_block: block.to_string(),
         dns_address: block.dns().to_string(),
-        ip6_prefix: overlay6_cidr,
+        ip6_prefix: overlay6_cidr.filter(|_| ipv6),
         hosts_file: options.hosts_path.display().to_string(),
         mode: String::from("system-stack"),
         dns: match (dns, dns_connection) {
@@ -523,7 +506,7 @@ pub async fn start_system(
     };
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
-    let monitor = guard.spawn_monitor(node.clone());
+    let monitor = guard.spawn_monitor(Arc::clone(&networks));
     let exit = ExitNode::new(exit, &device_name, runner.as_ref());
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
@@ -531,16 +514,19 @@ pub async fn start_system(
     let mut route_state = RouteState {
         routes,
         map_routes: Vec::new(),
+        overlay_v6: Default::default(),
         exit,
         runner: Arc::clone(&runner),
         device: device_name.clone(),
         guard: Arc::clone(&guard),
         names: Arc::clone(&names),
+        networks: Arc::clone(&networks),
     };
     // The route targets are routed before the bridge counts as started.
-    if let Some(map) = node.netmap() {
-        apply_names(&map, &responder, &names, &name_sync);
-        route_state.apply_map(&map);
+    let now = networks.refresh();
+    if now.is_known() {
+        apply_names(&networks, &now, &responder, &names, &name_sync);
+        route_state.apply_view(&now);
     }
     guard.keep_block();
     let resources = Resources {
@@ -556,8 +542,8 @@ pub async fn start_system(
     let (ended_tx, ended) = watch::channel(false);
     let task = tokio::spawn(async move {
         run(
-            node,
-            events,
+            networks,
+            applied,
             device,
             engine,
             responder,
@@ -588,8 +574,8 @@ fn resources_cleanup(routes: &[RoutePlan], runner: &dyn CommandRunner) {
 /// The packet loop: device in, engine, device out; map updates on the side.
 #[allow(clippy::too_many_arguments)]
 async fn run(
-    node: Node,
-    mut events: EventStream,
+    networks: Arc<Networks>,
+    mut applied: watch::Receiver<u64>,
     device: TunDevice,
     mut engine: RewriteTerminator,
     responder: Arc<Mutex<Responder>>,
@@ -602,6 +588,7 @@ async fn run(
     let mut lost6 = resources.guard.lost6();
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
+    let mut pace = Pace::default();
     let mut buffer = vec![0u8; engine.mtu() + 4];
     let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
@@ -629,35 +616,35 @@ async fn run(
             }
             done = route_work.finish() => match done {
                 Ok(()) => {
-                    route_work = route_work.maybe_start(&mut pending, || node.netmap());
+                    route_work = route_work.maybe_start(&mut pending, || networks.view());
                 }
                 Err(error) => {
                     warn!(%error, "route reconciliation task failed");
                     break;
                 }
             },
-            event = events.recv() => match event {
-                Some(NodeEvent::NetmapApplied { .. }) => {
-                    if let Some(map) = node.netmap() {
-                        apply_names(&map, &responder, &resources.names, &resources.name_sync);
-                        pending.map = Some(map);
-                        route_work = route_work.maybe_start(&mut pending, || node.netmap());
-                    }
-                    pump(&mut engine, &mut writer).await;
+            changed = pace.changed(&mut applied) => {
+                if changed.is_err() {
+                    break;
                 }
-                Some(_) => {}
-                None => break,
-            },
+                pending.view = Some(pace.update(|| {
+                    let view = networks.refresh();
+                    apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
+                    view
+                }));
+                route_work = route_work.maybe_start(&mut pending, || networks.view());
+                pump(&mut engine, &mut writer).await;
+            }
             () = exit_clock.due() => {
                 pending.exit_check = true;
-                route_work = route_work.maybe_start(&mut pending, || node.netmap());
+                route_work = route_work.maybe_start(&mut pending, || networks.view());
             }
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();
                     if let Some(reason) = reason {
-                        withdraw_ipv6_names(&node, &responder, &resources, &reason, &mut pending);
-                        route_work = route_work.maybe_start(&mut pending, || node.netmap());
+                        withdraw_ipv6_names(&networks, &responder, &resources, &reason, &mut pending);
+                        route_work = route_work.maybe_start(&mut pending, || networks.view());
                         pump(&mut engine, &mut writer).await;
                     }
                 }
@@ -690,7 +677,7 @@ async fn run(
 /// Drops IPv6 from the in-memory names and files immediately and queues the OS
 /// route/address removal for the blocking pass.
 fn withdraw_ipv6_names(
-    node: &Node,
+    networks: &Networks,
     responder: &Arc<Mutex<Responder>>,
     resources: &Resources,
     reason: &str,
@@ -698,23 +685,29 @@ fn withdraw_ipv6_names(
 ) {
     resources.names.withdraw_ipv6();
     lock_files(&resources.files).withdraw_ipv6(reason);
-    let map = node.netmap();
-    pending.withdraw_v6 = Some(map.as_ref().map(|map| map.self_node.ip6));
-    if let Some(map) = map {
-        apply_names(&map, responder, &resources.names, &resources.name_sync);
-        pending.map = Some(map);
-    }
+    let view = networks.view();
+    pending.withdraw_v6 = true;
+    apply_names(
+        networks,
+        &view,
+        responder,
+        &resources.names,
+        &resources.name_sync,
+    );
+    pending.view = Some(view);
 }
 
-/// Updates the pinned table, DNS answerer and name files from a network map.
+/// Updates the pinned table, DNS answerer and name files from the network maps
+/// and puts the maps in force.
 fn apply_names(
-    map: &Netmap,
+    networks: &Networks,
+    view: &Arc<View>,
     responder: &Arc<Mutex<Responder>>,
     names: &LocalNames,
     name_sync: &NameSync,
 ) {
-    let (records, set) = names.apply(map);
-    lock_responder(responder).set_records(records);
+    let (records, set) = tun_names::apply(names, view);
+    names.switch(networks, view, responder, records);
     name_sync.update(set);
 }
 
@@ -735,7 +728,7 @@ async fn pump(engine: &mut RewriteTerminator, writer: &mut (impl AsyncWriteExt +
 /// The node side of the engine: dials peers by name and routed targets and
 /// answers the block's DNS address from the shared responder.
 struct NodeRewriteHost {
-    node: Node,
+    networks: Arc<Networks>,
     responder: Arc<Mutex<Responder>>,
     names: Arc<LocalNames>,
 }
@@ -747,6 +740,38 @@ impl NodeRewriteHost {
             .mapping()
             .lookup_ip(address, latchet_tun::now_ms())
     }
+
+    /// The node that serves an address of the device, see [node_at].
+    fn node_at(&self, address: IpAddr, mapped: Option<&str>) -> Option<Node> {
+        node_at(&self.networks, Some(&self.names), address, mapped)
+    }
+
+    /// The node that dials a target this host resolved.
+    fn node_for(&self, target: &RewriteTarget) -> io::Result<Node> {
+        match target {
+            RewriteTarget::Address(address) => self.networks.node_of_address(*address),
+            RewriteTarget::Name(name) | RewriteTarget::Via { target: name, .. } => {
+                self.networks.node_of_name(name)
+            }
+        }
+        .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))
+    }
+}
+
+/// The node that serves an address of the device: that of the mapped name or
+/// of the pinned peer it stands for, or else that of the route it is in.
+pub(super) fn node_at(
+    networks: &Networks,
+    names: Option<&LocalNames>,
+    address: IpAddr,
+    mapped: Option<&str>,
+) -> Option<Node> {
+    let view = networks.view();
+    let pinned = match (mapped, names, address) {
+        (None, Some(names), IpAddr::V4(address)) => names.name_of(address),
+        _ => None,
+    };
+    view.node(view.behind(address, mapped.or(pinned.as_deref()))?)
 }
 
 /// What a destination address stands for in the local block.
@@ -844,7 +869,8 @@ impl RewriteHost for NodeRewriteHost {
         // that stands for a custom name or routed host name.
         if let Some(name) = self.mapped_name(address) {
             // A custom name picks its target when the connection is made.
-            let custom = self.node.netmap().is_some_and(|map| {
+            let node = self.networks.node_of_name(&name)?;
+            let custom = node.netmap().is_some_and(|map| {
                 map.names
                     .as_deref()
                     .is_some_and(|names| latchet_proto::names::lookup_name(names, &name).is_some())
@@ -852,7 +878,7 @@ impl RewriteHost for NodeRewriteHost {
             if custom {
                 return Some(RewriteTarget::Name(name));
             }
-            let routes = self.node.routes();
+            let routes = node.routes();
             return latchet_tun::mapping::route_for_hostname(&routes, &name, proto, port).map(
                 |route| RewriteTarget::Via {
                     router: route.via,
@@ -869,8 +895,9 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn dial_tcp(&self, target: RewriteTarget, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
-        let node = self.node.clone();
+        let node = self.node_for(&target);
         Box::pin(async move {
+            let node = node?;
             let stream = match target {
                 RewriteTarget::Address(address) => node.dial_tcp_to_ip(address, port).await,
                 RewriteTarget::Via { router, target } => {
@@ -887,8 +914,9 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn open_udp(&self, target: RewriteTarget, port: u16) -> PeerFuture<UdpAssociation> {
-        let node = self.node.clone();
+        let node = self.node_for(&target);
         Box::pin(async move {
+            let node = node?;
             let socket = match target {
                 RewriteTarget::Address(address) => node.dial_udp_to_ip(address, port).await,
                 RewriteTarget::Via { router, target } => {
@@ -933,11 +961,11 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn peer_route(&self, address: IpAddr) -> Option<latchet_tun::PeerRoute> {
-        peer_route_for(&self.node, &self.names, address)
+        peer_route_for(&self.node_at(address, None)?, &self.names, address)
     }
 
     fn ping(&self, address: IpAddr) -> Option<PeerFuture<()>> {
-        ping_for(&self.node, &self.names, address)
+        ping_for(&self.node_at(address, None)?, &self.names, address)
     }
 
     fn ping_routed(
@@ -948,13 +976,14 @@ impl RewriteHost for NodeRewriteHost {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
         let (router, target_text) = pick_icmp_router(
-            &self.node,
+            &node,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
         )?;
-        let node = self.node.clone();
+        let node = node.clone();
         Some(Box::pin(async move {
             let outcome = node
                 .icmp_echo_via(router, &target_text, id, seq, payload)
@@ -966,13 +995,14 @@ impl RewriteHost for NodeRewriteHost {
 
     fn routed_icmp_path(&self, destination: Ipv4Addr) -> Option<latchet_tun::RoutedIcmpPath> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
-        routed_icmp_path_for(&self.node, &self.names, destination, mapped_name.as_deref())
+        let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
+        routed_icmp_path_for(&node, &self.names, destination, mapped_name.as_deref())
     }
 
     fn ping_exit(&self, destination: Ipv4Addr) -> Option<PeerFuture<()>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         ping_exit_for(
-            &self.node,
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
@@ -989,7 +1019,7 @@ impl RewriteHost for NodeRewriteHost {
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         probe_routed_for(
-            &self.node,
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
@@ -1329,17 +1359,19 @@ mod tests {
             RouteState {
                 routes: Vec::new(),
                 map_routes: Vec::new(),
+                overlay_v6: Default::default(),
                 exit,
                 runner,
                 device: String::from("latchet0"),
                 guard,
                 names,
+                networks: Networks::new(Vec::new(), None),
             },
             record,
         )
     }
 
-    fn map_with_route(cidr: &str) -> Arc<Netmap> {
+    fn view_with_route(cidr: &str) -> Arc<View> {
         let mut map = latchet_tun::dns::block_fixture().2;
         map.self_node.routes_out = Some(vec![latchet_proto::routes::RouteOut {
             name: String::from("corp"),
@@ -1348,7 +1380,7 @@ mod tests {
             ports: latchet_proto::policy::AllowList::canonicalise(Vec::new()),
             standby: Vec::new(),
         }]);
-        Arc::new(map)
+        Arc::new(View::of(&map))
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1363,10 +1395,10 @@ mod tests {
         let (state, record) = test_route_state(runner.clone(), "coalesce");
         let mut work = RouteWork::Idle(Box::new(state));
         let mut pending = PendingWork {
-            map: Some(map_with_route("10.200.1.0/24")),
+            view: Some(view_with_route("10.200.1.0/24")),
             ..PendingWork::default()
         };
-        work = work.maybe_start(&mut pending, || None);
+        work = work.maybe_start(&mut pending, Arc::default);
         tokio::time::timeout(TEST_TIMEOUT, entered_rx)
             .await
             .expect("blocking pass did not start off the loop")
@@ -1381,15 +1413,15 @@ mod tests {
         assert!(other_arm_ran);
 
         // Two newer maps arrive while running; only the latest is kept.
-        pending.map = Some(map_with_route("10.200.2.0/24"));
-        pending.map = Some(map_with_route("10.200.3.0/24"));
+        pending.view = Some(view_with_route("10.200.2.0/24"));
+        pending.view = Some(view_with_route("10.200.3.0/24"));
 
         release_tx.send(()).unwrap();
         tokio::time::timeout(TEST_TIMEOUT, work.finish())
             .await
             .expect("blocking pass did not finish in time")
             .unwrap();
-        work = work.maybe_start(&mut pending, || None);
+        work = work.maybe_start(&mut pending, Arc::default);
         let mut state = tokio::time::timeout(TEST_TIMEOUT, work.into_state())
             .await
             .expect("shutdown wait did not finish in time")
@@ -1408,10 +1440,10 @@ mod tests {
         let (state, record) = test_route_state(Arc::new(PanickingRunner), "failed");
         let mut work = RouteWork::Idle(Box::new(state));
         let mut pending = PendingWork {
-            map: Some(map_with_route("10.200.1.0/24")),
+            view: Some(view_with_route("10.200.1.0/24")),
             ..PendingWork::default()
         };
-        work = work.maybe_start(&mut pending, || None);
+        work = work.maybe_start(&mut pending, Arc::default);
 
         let error = tokio::time::timeout(TEST_TIMEOUT, work.finish())
             .await

@@ -14,6 +14,7 @@ pub mod doctor;
 pub mod k8s_secret;
 pub mod local_proxy;
 pub mod login;
+mod network_report;
 pub mod peer_relay;
 pub mod policy;
 pub mod release;

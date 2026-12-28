@@ -182,6 +182,14 @@ pub const PUBLISHED_FILE: &str = "published.json";
 /// File that holds the port and token of the token protected proxy
 /// (`latchet proxy`), so its address survives a restart.
 pub const PROXY_FILE: &str = "proxy.json";
+/// File that lists the networks a machine is in besides the first one, whose
+/// files are in the state directory itself. It exists only while there are any.
+pub const NETWORKS_FILE: &str = "networks.json";
+/// Directory with one directory for each network in [`NETWORKS_FILE`].
+pub const NETWORKS_DIR: &str = "networks";
+/// File that keeps which names and addresses a network last had on this
+/// machine, so that no other network takes them while it is away.
+pub const CLAIMS_FILE: &str = "claims.json";
 /// Server policy file name.
 pub const POLICY_FILE: &str = "policy.json";
 /// Server admin socket file name.

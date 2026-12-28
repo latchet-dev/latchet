@@ -445,4 +445,39 @@ if [ "$bad_kind_rc" -ne 0 ] && case $bad_kind_out in *'computer'*'server'*) true
 else
     echo "FAIL --kind unknown: rc=$bad_kind_rc out=$bad_kind_out"; failures=$((failures + 1))
 fi
+# A device in several networks: a node_removed in the status is not taken for
+# the first network's, and no identity is deleted.
+rs=$(grep -n '^# In several networks the daemon handles a removal' "$here/get.sh" | cut -d: -f1)
+re=$(grep -n '^\[ -s "\$work/status" \] || report_connect_failure' "$here/get.sh" | cut -d: -f1)
+[ -n "$rs" ] && [ -n "$re" ]
+sed -n "${rs},$((re - 1))p" "$here/get.sh" > "$work/rejoin.sh"
+rejoin_check() { # LABEL WANT
+    printf '{"code":"node_removed"}' > "$work/failed"; : > "$work/status"; : > "$work/rejoined"
+    env work="$work" sh -c 'set -eu; state_run() { "$@"; }; state_dir=$work/state; registered=true; had_initial_join_key=false; ephemeral=false; binary=x; para() { :; }; is_joined() { true; }; stop_service_for_login() { :; }; start_service() { :; }; run_wait_for_status() { :; }; run_device_login() { echo yes > "$work/rejoined"; }; . "$work/rejoin.sh"'
+    got=kept
+    [ ! -s "$work/rejoined" ] && [ -f "$work/state/node.key" ] || got=rejoined
+    if [ "$got" = "$2" ]; then echo "PASS rejoin: $1"; else echo "FAIL rejoin: $1: $got"; failures=$((failures + 1)); fi
+}
+: > "$work/state/node.key"
+: > "$work/state/networks.json"
+rejoin_check 'several networks keep the first identity' kept
+rm "$work/state/networks.json"
+rejoin_check 'one removed network signs in again' rejoined
+
+# What a machine that is a node already is told when given a key.
+hs=$(grep -n '^latchet_word() {' "$here/get.sh" | cut -d: -f1)
+he=$(grep -n '^# On a fresh system install, default to TUN' "$here/get.sh" | cut -d: -f1)
+[ -n "$hs" ] && [ -n "$he" ]
+sed -n "${hs},$((he - 1))p" "$here/get.sh" > "$work/already.sh"
+already() {
+    env work="$work" sh -c 'set -eu; state_run() { "$@"; }; quoted() { printf "%s" "$1"; }; fail() { printf "%s\n" "$@"; exit 1; }; state_dir=$work/state; join_key=SECRET; ephemeral=false; user_mode=true; root=false; bin_dir=/b; system_bin=/usr/local/bin/latchet; tun=false local_proxy=false router=false gateway=false; . "$work/already.sh"' 2>&1 || true
+}
+: > "$work/state/state.json"
+out=$(already)
+case $out in *'/b/latchet login --join -'*) ;; *) out=bad ;; esac
+case $out in bad|*SECRET*|*LATCHET_JOIN=*|*--all*) echo "FAIL already a node: $out"; failures=$((failures + 1)) ;; *) echo 'PASS already a node: the key is not put on a command line' ;; esac
+: > "$work/state/networks.json"
+case $(already) in *"logout --state-dir $work/state --all"*) echo 'PASS already a node: several networks use logout --all' ;; *) echo 'FAIL already a node: logout without --all'; failures=$((failures + 1)) ;; esac
+rm -f "$work/state/state.json" "$work/state/networks.json" "$work/state/node.key"
+
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'

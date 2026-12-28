@@ -58,6 +58,8 @@ pub struct HostFacts {
     pub nameservers: Vec<Ipv4Addr>,
     /// Addresses of the control plane host.
     pub control: Vec<Ipv4Addr>,
+    /// The same by host name.
+    pub control_of: std::collections::HashMap<String, Vec<Ipv4Addr>>,
     /// What shows Tailscale on this Linux host, when it does. Its firewall drops
     /// every packet from 100.64.0.0/10 that does not arrive through its own
     /// interface, which includes the replies a Latchet device receives, so no
@@ -179,7 +181,7 @@ pub struct TunChecks {
 /// The checks one bridge keeps current for status and doctor.
 pub type SharedChecks = std::sync::Arc<std::sync::Mutex<TunChecks>>;
 
-fn overlaps(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+pub(crate) fn overlaps(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
     a.contains(b.network()) || b.contains(a.network())
 }
 

@@ -20,7 +20,6 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use latchet_core::local_proxy::LocalProxy;
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_tun::Blocked;
 
@@ -31,6 +30,7 @@ use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
 use crate::tun_guard::BlockMove;
 use crate::tun_names::LocalNames;
+use latchet_tun::networks::Networks;
 
 /// Where the local proxy listens when TUN mode falls back and none was
 /// configured.
@@ -117,6 +117,12 @@ impl Access {
         self.now().view.wanted == "tun"
     }
 
+    /// True when TUN mode was asked for and could not run.
+    pub fn fell_back(&self) -> bool {
+        let now = self.now();
+        now.view.wanted == "tun" && now.view.reason_code.is_some()
+    }
+
     /// Restores any system proxy setting Latchet applied for this run.
     ///
     /// Idempotent: once called (for example before `latchet down` replies),
@@ -153,7 +159,7 @@ impl AccessTask {
 
 /// Owns the bridge and the proxy.
 struct Runner {
-    node: Node,
+    networks: Arc<Networks>,
     tun: Option<TunSettings>,
     shared: Arc<Access>,
     bus: Arc<EventBus>,
@@ -174,7 +180,7 @@ struct Runner {
 /// Fails only when the configured local proxy cannot start; TUN mode that
 /// cannot start falls back to the local proxy instead.
 pub async fn start(
-    node: &Node,
+    networks: Arc<Networks>,
     tun: Option<TunSettings>,
     proxy_address: Option<SocketAddr>,
     state_dir: Option<std::path::PathBuf>,
@@ -193,7 +199,7 @@ pub async fn start(
         now.state_dir = state_dir.clone();
     }
     let mut runner = Runner {
-        node: node.clone(),
+        networks,
         tun,
         shared: Arc::clone(&shared),
         bus,
@@ -207,7 +213,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
-        match tun_bridge::start(node.clone(), &settings, &[]).await {
+        match tun_bridge::start(Arc::clone(&runner.networks), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
                 runner.attach(bridge, moved);
@@ -332,6 +338,7 @@ impl Runner {
             ingress: None,
             source: None,
             message: Some(message.to_owned()),
+            network: None,
         });
     }
 
@@ -378,7 +385,7 @@ impl Runner {
         let Some(settings) = self.tun.clone() else {
             return;
         };
-        match tun_bridge::start(self.node.clone(), &settings, &self.given_up).await {
+        match tun_bridge::start(Arc::clone(&self.networks), &settings, &self.given_up).await {
             Ok(bridge) => {
                 // Built here, not read from the new bridge: what it knows of
                 // the old block comes from the saved preferences, which are
@@ -393,6 +400,10 @@ impl Runner {
 
     /// TUN mode cannot run: the local proxy carries the applications.
     async fn fall_back(&mut self, error: &StartError) {
+        // Without the device no address is behind it, and no exit node carries
+        // the traffic that the routes of other networks may then have.
+        latchet_core::routes::set_own_block(None);
+        self.networks.set_exit_on(false);
         let fallback = error.fallback();
         let reason = fallback_reason(error);
         let blocked = match error {
@@ -414,16 +425,17 @@ impl Runner {
         );
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
-            let started = match crate::sys::local_dns::start(self.node.clone(), listen).await {
-                Ok(dns) => {
-                    self.proxy_dns = dns;
-                    self.proxy_dns.is_some()
-                }
-                Err(error) => {
-                    warn!(error = %error.message, "the local proxy's DNS could not be started");
-                    false
-                }
-            };
+            let started =
+                match crate::sys::local_dns::start(Arc::clone(&self.networks), listen).await {
+                    Ok(dns) => {
+                        self.proxy_dns = dns;
+                        self.proxy_dns.is_some()
+                    }
+                    Err(error) => {
+                        warn!(error = %error.message, "the local proxy's DNS could not be started");
+                        false
+                    }
+                };
             self.shared.now().local_proxy.dns = dns_after_bridge(listen, started);
         }
         if self.proxy.is_none() {
@@ -487,7 +499,7 @@ impl Runner {
         dns_on_bridge: Option<SocketAddrV4>,
     ) -> Result<(), ErrorObject> {
         let (proxy, dns, mut view) =
-            super::start_local_proxy(&self.node, address, dns_on_bridge.is_some()).await?;
+            super::start_local_proxy(&self.networks, address, dns_on_bridge.is_some()).await?;
         let pac_url = view
             .endpoints
             .get("pac")

@@ -93,7 +93,11 @@ impl TcpLink {
                     .await
                     .map_err(io::Error::other)?
             }
-            None => within(timeout, crate::egress::connect_tcp(addr)).await?,
+            None => {
+                within(timeout, crate::egress::connect_relay(vec![addr]))
+                    .await?
+                    .0
+            }
         };
         Self::from_stream(relay_key, stream, timeout, shutdown).await
     }
@@ -112,12 +116,9 @@ impl TcpLink {
         timeout: Duration,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(Self, SocketAddr), (Option<SocketAddr>, io::Error)> {
-        let (stream, peer) = within(
-            timeout,
-            crate::egress::connect_tcp_addrs_with_peer(addrs.iter().copied()),
-        )
-        .await
-        .map_err(|error| (None, error))?;
+        let (stream, peer) = within(timeout, crate::egress::connect_relay(addrs.to_vec()))
+            .await
+            .map_err(|error| (None, error))?;
         match Self::from_stream(relay_key, stream, timeout, shutdown).await {
             Ok(link) => Ok((link, peer)),
             Err(error) => Err((Some(peer), error)),

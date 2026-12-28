@@ -73,8 +73,8 @@ TOPOLOGIES = [
         "tun-avoid-routes tun-avoid-runtime-dns-listen tun-avoid-runtime tun-avoid-tailscale "
         "tun-conflicts tun-device-lost tun-fallback-proxy tun-ipv6-leak tun-leak-guard tun-no-dns "
         "tun-refused tun-resolver-fails tun-stale-rule tun-tailscale tun"),
-    ("ab", "node_a2", "lock-members tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
-    ("ab", "node_a2 proxy", "local-proxy"),
+    ("ab", "node_a2", "lock-members release-upgrade tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
+    ("ab", "node_a2 proxy", "local-proxy several-networks"),
     ("ab", "node_b2", "daemon-cli"),
     ("ab", "proxy", "local-proxy-pac"),
     ("abc", "", "dns-conflict-hosts go-sdk node-sdk packet-abi sandbox-delegation tun-fakeip-restart"),
@@ -92,6 +92,7 @@ TOPOLOGIES = [
     ("abd", "node_a2", "udp-datagrams"),
     ("abde", "node_a2", "shutdown-delivery"),
     ("abde", "node_b2 proxy", "sdk-services"),
+    ("ab", "node_standby", "control-moves"),
     ("abde", "node_standby", "relay-multihop"),
     ("abe", "node_a2", "interactive-under-load"),
     ("abe", "node_a2 node_b2", "ambiguous-route"),

@@ -123,6 +123,8 @@ const KNOWN_STATE_FILES: &[&str] = &[
     naming::SERVER_KEY_NEXT_FILE,
     latchet_core::lock::LOCK_STATE_FILE,
     "cross-org-state.json",
+    naming::NETWORKS_FILE,
+    naming::CLAIMS_FILE,
     naming::DAEMON_SOCKET_FILE,
     "system-proxy.json",
     crate::tun::RULE_RECORD_FILE,
@@ -2360,6 +2362,15 @@ pub fn purge_state_dir(
         return Ok(false);
     }
 
+    for dir in latchet_tun::joined::further_dirs(state_dir) {
+        purge_state_dir(&dir, expected_uid, false, None, removed, skipped, warnings)?;
+    }
+    // Stays, and is reported below, when something else is in it.
+    let networks = state_dir.join(naming::NETWORKS_DIR);
+    if !is_symlink_or_reparse(&networks) && std::fs::remove_dir(&networks).is_ok() {
+        removed.push(networks.display().to_string());
+    }
+
     let entries = std::fs::read_dir(state_dir).map_err(|err| {
         ErrorObject::new(
             ErrorCode::IoError,
@@ -3268,6 +3279,39 @@ mod tests {
         .unwrap();
         assert!(rules.exists() && resolver.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn purge_removes_the_identity_in_every_network() {
+        let root = temp_dir("purge-networks");
+        let state_dir = root.join("latchet-state");
+        let networks = state_dir.join(naming::NETWORKS_DIR);
+        for dir in [&state_dir, &networks.join("2"), &networks.join("other")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(naming::NODE_KEY_FILE), "key").unwrap();
+        }
+        std::fs::write(state_dir.join(naming::NETWORKS_FILE), "{}").unwrap();
+        let purge = || {
+            let mut warnings = Vec::new();
+            let gone = purge_state_dir(
+                &state_dir,
+                current_uid(),
+                false,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut warnings,
+            )
+            .unwrap();
+            (gone, warnings.is_empty())
+        };
+        assert_eq!(purge(), (false, false));
+        assert!(!networks.join("2").exists());
+        assert!(networks.join("other").join(naming::NODE_KEY_FILE).exists());
+
+        std::fs::remove_dir_all(networks.join("other")).unwrap();
+        assert_eq!(purge(), (true, true));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1218,6 +1218,38 @@ async fn an_address_with_another_server_key_is_skipped() {
     );
 }
 
+/// Another network can claim the name of a backup server this node never
+/// reached, and answer there while the primary one is down.
+#[tokio::test]
+async fn in_several_networks_another_key_does_not_end_a_joined_node() {
+    let other = spawn_server_seeded(Arc::new(Behaviour::default()), &[9u8; 32]).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = test_config(closed.local_addr().unwrap());
+    drop(closed);
+    config.join_secret = None;
+    config
+        .additional_endpoints
+        .push(ControlEndpoint::parse(&other.to_string()).unwrap());
+    crate::egress::set_several_networks();
+    let (events, mut received) = mpsc::channel(8);
+    let (handle, task) = ControlClient::new(config).start(events);
+    let task = tokio::spawn(task);
+    let mut retries = 0;
+    while retries < 2 {
+        match next_event(&mut received).await {
+            ControlEvent::State(ControlState::Reconnecting { code, .. }) => {
+                // It still says why.
+                assert_eq!(code, Some(ErrorCode::ServerKeyChanged));
+                retries += 1;
+            }
+            ControlEvent::State(ControlState::Failed(error)) => panic!("it ended: {error}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
 #[tokio::test]
 async fn a_changed_server_key_is_a_permanent_failure() {
     // The server presents the key of seed 9; the join key pins the key of
@@ -1257,6 +1289,74 @@ async fn a_changed_server_key_is_a_permanent_failure() {
         other => panic!("unexpected end: {other:?}"),
     }
     let _ = handle;
+}
+
+/// The lookup of a control server can go through the exit node of another
+/// network. A wrong answer must neither count as a new server key nor keep the
+/// node from the address that is known to work.
+#[tokio::test]
+async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
+    let behaviour = Arc::new(Behaviour::default());
+    let wrong = spawn_server_seeded(Arc::clone(&behaviour), &[9u8; 32]).await;
+    let right = spawn_server_seeded(Arc::clone(&behaviour), &[7u8; 32]).await;
+    let config = test_config(right);
+    let endpoint = config.endpoint.clone();
+    let params = ControlClient::new(config).transport_params();
+    let connect_when = |proven, parts, answered, lookup| {
+        let addresses = crate::egress::ControlAddresses {
+            proven,
+            answered,
+            parts,
+        };
+        connect_parts(&params, &endpoint, addresses, lookup)
+    };
+    let connect = |proven, parts, lookup| connect_when(proven, parts, true, lookup);
+    let known = Some(right);
+    assert!(
+        connect(known, vec![vec![wrong], vec![right]], Lookup::Doubtful)
+            .await
+            .is_ok()
+    );
+    // The right one is in the same answer, where the wrong one can be faster.
+    assert!(connect(None, vec![vec![wrong, right]], Lookup::Doubtful)
+        .await
+        .is_ok());
+    assert!(matches!(
+        connect(None, vec![vec![wrong]], Lookup::Shared).await,
+        Err(ConnectionError::ServerKeyChanged)
+    ));
+    assert!(matches!(
+        connect(None, vec![vec![wrong]], Lookup::Doubtful).await,
+        Err(ConnectionError::Io(_))
+    ));
+    // The server that had the key has another one now.
+    assert!(matches!(
+        connect(Some(wrong), vec![vec![wrong]], Lookup::Shared).await,
+        Err(ConnectionError::ServerKeyChanged)
+    ));
+    // Without a lookup, somebody else may have the old address by now.
+    assert!(matches!(
+        connect_when(Some(wrong), vec![vec![wrong]], false, Lookup::Own).await,
+        Err(ConnectionError::Io(_))
+    ));
+    // The right one only does not answer now.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = silent.local_addr().unwrap();
+    drop(silent);
+    assert!(matches!(
+        connect(Some(gone), vec![vec![wrong], vec![gone]], Lookup::Shared).await,
+        Err(ConnectionError::Io(_))
+    ));
+    // Nobody else is there who could have answered.
+    assert!(matches!(
+        connect(Some(gone), vec![vec![wrong], vec![gone]], Lookup::Own).await,
+        Err(ConnectionError::ServerKeyChanged)
+    ));
+    // Somebody else has an earlier address of a server that is down now.
+    assert!(matches!(
+        connect(None, vec![vec![gone], vec![wrong]], Lookup::Own).await,
+        Err(ConnectionError::Io(_))
+    ));
 }
 
 #[tokio::test]
@@ -1719,4 +1819,19 @@ async fn access_request_update_interrupting_netmap_part_triggers_resync_and_flus
 
     handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// An answer that also has the known address must not take away its own turn.
+#[cfg(feature = "daemon")]
+#[tokio::test]
+async fn the_proven_address_of_a_control_server_has_its_own_turn() {
+    let here = std::net::IpAddr::from([127, 0, 0, 1]);
+    let node = NodeId::from_bytes([91; 32]);
+    crate::egress::prove_control(node, "localhost", here);
+    let found = crate::egress::control_addresses(Some(node), "localhost", 9)
+        .await
+        .unwrap();
+    assert_eq!(found.proven, Some((here, 9).into()));
+    assert_eq!(found.parts.len(), 2);
+    assert_eq!(found.parts[1], [(here, 9).into()]);
 }

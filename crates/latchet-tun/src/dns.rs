@@ -23,7 +23,7 @@
 //! ignored. The encoder only ever produces an answer built from the question and
 //! one address, so its output is bounded by construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -34,6 +34,7 @@ use latchet_proto::routes::{RouteOut, RouteTarget};
 
 use crate::block::LocalBlock;
 use crate::mapping::{self, MappingTable};
+use crate::ownership::Ownership;
 use crate::pinned::PinnedNames;
 
 /// Largest DNS message the answerer accepts or produces.
@@ -349,8 +350,10 @@ fn format_error(message: &[u8]) -> Option<Vec<u8>> {
 /// The names this node answers and the routes a mapped name may use.
 #[derive(Debug, Clone, Default)]
 pub struct Records {
-    /// Network suffix, lower-cased.
-    suffix: String,
+    /// The suffixes of the networks, lower-cased.
+    suffixes: Vec<String>,
+    /// The suffix that is also searched for a single label.
+    search: Option<String>,
     /// Fully qualified node names and their IPv4 addresses. A name without an
     /// IPv4 address still exists: it answers AAAA, and A with no record.
     names: HashMap<String, Option<Ipv4Addr>>,
@@ -366,12 +369,36 @@ pub struct Records {
     reverse_v6: HashMap<Ipv6Addr, String>,
     /// The IPv4 overlay range whose reverse lookups this answerer owns.
     overlay: Option<Ipv4Cidr>,
-    /// The IPv6 overlay /48 prefix whose reverse lookups and mapped AAAA records
-    /// this answerer owns.
-    overlay_v6: Option<[u8; 6]>,
+    /// The IPv6 overlay /48 prefixes whose reverse lookups and mapped AAAA
+    /// records this answerer owns.
+    overlay_v6: Vec<[u8; 6]>,
+    /// Names no pattern here may answer: the hosts of the control planes.
+    outside: Vec<String>,
+    /// Names of networks that are not connected, exact or `*.base`. They are
+    /// answered with a failure, so no other server is asked for them.
+    away: Vec<String>,
+    /// The forward domains of each network, when there are several.
+    parts: Vec<Vec<String>>,
     /// The local block the IPv4 answers come from. When set, the whole block
     /// is the owned reverse zone and replaces the overlay and mapped ranges.
     block: Option<LocalBlock>,
+}
+
+/// A name claim without its wildcard.
+fn base_of(name: &str) -> &str {
+    name.strip_prefix("*.").unwrap_or(name)
+}
+
+/// The domains of one network whose queries go to the answerer.
+fn forward_domains(
+    suffixes: &[String],
+    custom: &[NameEntry],
+    hosts: &[latchet_proto::routes::HostPattern],
+) -> Vec<String> {
+    let custom = custom.iter().map(|entry| entry.name.as_str());
+    let hosts = hosts.iter().map(|pattern| pattern.as_str());
+    let names = custom.chain(hosts).map(|name| base_of(name).to_owned());
+    suffixes.iter().cloned().chain(names).collect()
 }
 
 /// The domains the system resolver has to send to the answerer.
@@ -396,7 +423,7 @@ impl Records {
     pub fn from_netmap_names(map: &Netmap) -> Self {
         let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
         let mut records = Self::from_parts(&map.network.suffix, &[], routes);
-        if records.suffix.is_empty() {
+        if records.suffixes.is_empty() {
             return records;
         }
         let own = std::iter::once(map.self_node.name.as_str());
@@ -405,7 +432,7 @@ impl Records {
             if short != "localhost" && mapping::normalize(&short).is_some() {
                 records.names.insert(short.clone(), None);
             }
-            let fqdn = format!("{short}.{}", records.suffix);
+            let fqdn = format!("{short}.{}", records.suffix());
             if mapping::normalize(&fqdn).is_some() {
                 records.names.insert(fqdn, None);
             }
@@ -423,7 +450,7 @@ impl Records {
     /// the whole block.
     pub fn from_block(map: &Netmap, block: LocalBlock, pinned: &PinnedNames) -> Self {
         let mut records = Self::block_zones(map, block);
-        if records.suffix.is_empty() {
+        if records.suffixes.is_empty() {
             return records;
         }
         let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
@@ -431,7 +458,7 @@ impl Records {
             .named_peers()
             .map(|peer| (peer.name.as_str(), peer.ip6, false));
         for (name, ip6, is_self) in std::iter::once(own).chain(peers) {
-            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix);
+            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix());
             // Names are unique in a network; should a peer still carry this
             // node's name, the node's own records win.
             if mapping::normalize(&fqdn).is_none() || records.names.contains_key(&fqdn) {
@@ -462,13 +489,13 @@ impl Records {
     fn block_zones(map: &Netmap, block: LocalBlock) -> Self {
         let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
         let mut records = Self::from_parts(&map.network.suffix, &[], routes);
-        if records.suffix.is_empty() {
+        if records.suffixes.is_empty() {
             return records;
         }
         records.block = Some(block);
         records.overlay = Some(block.cidr());
         records.custom = map.names.clone().unwrap_or_default();
-        records.overlay_v6 = Some(network_prefix(&map.network.id));
+        records.overlay_v6 = vec![network_prefix(&map.network.id)];
         records
     }
 
@@ -482,25 +509,112 @@ impl Records {
     pub fn without_v6(mut self) -> Self {
         self.names_v6.clear();
         self.reverse_v6.clear();
-        self.overlay_v6 = None;
+        self.overlay_v6.clear();
         self
     }
 
     /// Sets the IPv6 overlay /48 prefix whose reverse lookups and mapped AAAA
     /// answers are active.
     pub fn with_overlay_v6(mut self, prefix: [u8; 6]) -> Self {
-        self.overlay_v6 = Some(prefix);
+        self.overlay_v6 = vec![prefix];
         self
     }
 
     /// Adds an IPv6 overlay address for one node under the suffix.
     pub fn with_node_v6(mut self, name: &str, address: Ipv6Addr) -> Self {
-        if !self.suffix.is_empty() {
-            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), self.suffix);
+        if !self.suffixes.is_empty() {
+            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), self.suffix());
             if mapping::normalize(&fqdn).is_some() {
                 self.names_v6.insert(fqdn.clone(), address);
                 self.reverse_v6.insert(address, fqdn);
             }
+        }
+        self
+    }
+
+    /// Joins the records of several networks into one answerer.
+    ///
+    /// Every part comes with the place of its network in the table, and keeps
+    /// only what that network owns, so no name or address has two answers. Only the suffix
+    /// of the first network is searched: the system tries the search domains
+    /// itself, so a second one could answer one half of a name's addresses.
+    pub fn join(parts: Vec<(usize, Self)>, ownership: &Ownership) -> Self {
+        let mut joined = Self {
+            outside: ownership.outside_hosts().map(str::to_owned).collect(),
+            ..Self::default()
+        };
+        let several = parts.len() > 1;
+        for (index, part) in parts {
+            let before = (
+                joined.suffixes.len(),
+                joined.custom.len(),
+                joined.hosts.len(),
+            );
+            joined.block = joined.block.or(part.block);
+            joined.overlay = joined.overlay.or(part.overlay);
+            if ownership.holds_ipv6(index) {
+                joined.overlay_v6.extend(part.overlay_v6);
+            }
+            if ownership.holds_suffix(index) {
+                if index == 0 {
+                    joined.search = part.search;
+                }
+                joined.suffixes.extend(part.suffixes);
+                joined.names.extend(
+                    part.names
+                        .into_iter()
+                        .filter(|(name, _)| index == 0 || name.contains('.')),
+                );
+                // The address of this device itself is in every part.
+                for (address, name) in part.reverse {
+                    joined.reverse.entry(address).or_insert(name);
+                }
+                if ownership.holds_ipv6(index) {
+                    joined.names_v6.extend(part.names_v6);
+                    joined.reverse_v6.extend(part.reverse_v6);
+                }
+            }
+            joined.hosts.extend(
+                part.hosts
+                    .into_iter()
+                    .filter(|pattern| ownership.has_name(index, pattern.as_str())),
+            );
+            joined.custom.extend(
+                part.custom
+                    .into_iter()
+                    .filter(|entry| ownership.has_name(index, &entry.name)),
+            );
+            if several {
+                let (suffixes, custom, hosts) = before;
+                joined.parts.push(forward_domains(
+                    &joined.suffixes[suffixes..],
+                    &joined.custom[custom..],
+                    &joined.hosts[hosts..],
+                ));
+            }
+        }
+        joined
+    }
+
+    /// Adds the names of each network that is not connected.
+    pub fn with_away(mut self, names: Vec<Vec<String>>) -> Self {
+        if !names.is_empty() && self.parts.is_empty() {
+            self.parts
+                .push(forward_domains(&self.suffixes, &self.custom, &self.hosts));
+        }
+        self.parts.extend(names.iter().map(|names| {
+            let bases = names.iter().map(|name| base_of(name).to_owned());
+            bases.collect()
+        }));
+        self.away = names.into_iter().flatten().collect();
+        self
+    }
+
+    /// Adds the short names of the first network while it is not connected.
+    /// They exist, but have no address now.
+    pub fn with_away_short(mut self, names: &[&str]) -> Self {
+        for name in names.iter().filter_map(|name| mapping::normalize(name)) {
+            self.names.entry(name).or_insert(None);
         }
         self
     }
@@ -519,26 +633,34 @@ impl Records {
     /// <address>` finds the name.
     pub fn domains(&self) -> Domains {
         let mut domains = Domains::default();
-        if self.suffix.is_empty() {
+        if self.suffixes.is_empty()
+            && self.custom.is_empty()
+            && self.hosts.is_empty()
+            && self.away.is_empty()
+        {
             return domains;
         }
-        fn add(domains: &mut Domains, domain: String) {
-            if !domains.route.contains(&domain) {
+        let mut seen = HashSet::new();
+        let mut add = |domains: &mut Domains, domain: String| {
+            if seen.insert(domain.clone()) {
                 domains.route.push(domain);
             }
+        };
+        domains.search.extend(self.search.clone());
+        if self.parts.is_empty() {
+            for domain in forward_domains(&self.suffixes, &self.custom, &self.hosts) {
+                add(&mut domains, domain);
+            }
         }
-        domains.search.push(self.suffix.clone());
-        add(&mut domains, self.suffix.clone());
-        for entry in &self.custom {
-            let name = entry.name.strip_prefix("*.").unwrap_or(&entry.name);
-            add(&mut domains, name.to_owned());
-        }
-        for pattern in &self.hosts {
-            let name = pattern
-                .as_str()
-                .strip_prefix("*.")
-                .unwrap_or(pattern.as_str());
-            add(&mut domains, name.to_owned());
+        // In turn from each network: where the system takes only so many, one
+        // with many names does not push out those of the others.
+        let most = self.parts.iter().map(Vec::len).max().unwrap_or(0);
+        for place in 0..most {
+            for part in &self.parts {
+                if let Some(domain) = part.get(place) {
+                    add(&mut domains, domain.clone());
+                }
+            }
         }
         if let Some(overlay) = self.overlay {
             for domain in reverse_domains(overlay) {
@@ -551,8 +673,10 @@ impl Records {
                 add(&mut domains, domain);
             }
         }
-        if let Some(prefix) = self.overlay_v6 {
-            add(&mut domains, reverse_domain_v6_48(prefix));
+        for prefix in &self.overlay_v6 {
+            add(&mut domains, reverse_domain_v6_48(*prefix));
+        }
+        if !self.overlay_v6.is_empty() {
             add(
                 &mut domains,
                 reverse_domain_v6_64(mapping::HOST_MAPPING_IPV6_NET),
@@ -580,17 +704,19 @@ impl Records {
             }
         }
         let mut hosts = Vec::new();
+        let mut seen = HashSet::new();
         for route in routes {
             for target in &route.targets {
                 if let RouteTarget::Host(pattern) = target {
-                    if !hosts.contains(pattern) {
+                    if seen.insert(pattern) {
                         hosts.push(pattern.clone());
                     }
                 }
             }
         }
         Self {
-            suffix,
+            search: Some(suffix.clone()),
+            suffixes: vec![suffix],
             names,
             names_v6: HashMap::new(),
             hosts,
@@ -598,14 +724,17 @@ impl Records {
             reverse: HashMap::new(),
             reverse_v6: HashMap::new(),
             overlay: None,
-            overlay_v6: None,
+            overlay_v6: Vec::new(),
+            outside: Vec::new(),
+            away: Vec::new(),
+            parts: Vec::new(),
             block: None,
         }
     }
 
-    /// The network suffix these records answer for.
+    /// The suffix of the first network these records answer for.
     pub fn suffix(&self) -> &str {
-        &self.suffix
+        self.suffixes.first().map_or("", String::as_str)
     }
 
     /// The number of node names that answer with an address.
@@ -767,12 +896,17 @@ impl Responder {
                     None => encode(&query, RCODE_SERVFAIL, Answer::None),
                 };
             }
-            if query.qtype == TYPE_AAAA && self.records.overlay_v6.is_some() {
+            if query.qtype == TYPE_AAAA && !self.records.overlay_v6.is_empty() {
                 return match self.mapping.bind_v6(host, now_ms) {
                     Some(address) => encode(&query, RCODE_NOERROR, Answer::Aaaa(address, TTL_SECS)),
                     None => encode(&query, RCODE_SERVFAIL, Answer::None),
                 };
             }
+            return encode(&query, RCODE_NOERROR, Answer::None);
+        }
+        // The name has no address now. A server failure would say so too, but a
+        // resolver with further servers in its list then asks those.
+        if self.is_away(&query.name) {
             return encode(&query, RCODE_NOERROR, Answer::None);
         }
         // Under the network suffix nobody else knows the name either: say it
@@ -798,6 +932,9 @@ impl Responder {
             }
             // The name exists; any other type gets an empty successful answer,
             // so no IPv6 address ever leads around the proxy.
+            return encode(query, RCODE_NOERROR, Answer::None);
+        }
+        if self.is_away(&query.name) {
             return encode(query, RCODE_NOERROR, Answer::None);
         }
         if self.under_suffix(&query.name) {
@@ -861,9 +998,10 @@ impl Responder {
         let owned_overlay = self
             .records
             .overlay_v6
-            .is_some_and(|prefix| address.octets()[..6] == prefix);
+            .iter()
+            .any(|prefix| address.octets()[..6] == *prefix);
         let owned_mapped =
-            self.records.overlay_v6.is_some() && mapping::is_host_mapping_v6(address);
+            !self.records.overlay_v6.is_empty() && mapping::is_host_mapping_v6(address);
         if !owned_overlay && !owned_mapped {
             return self.reverse_miss(query);
         }
@@ -891,6 +1029,7 @@ impl Responder {
             || self.records.names.contains_key(name)
             || self.custom_name(name).is_some()
             || self.covers_host(name)
+            || self.is_away(name)
         {
             return true;
         }
@@ -910,8 +1049,10 @@ impl Responder {
         if self.records.block.is_none() {
             zones.extend(reverse_domains(mapping::MAPPED_RANGES_CIDR));
         }
-        if let Some(prefix) = self.records.overlay_v6 {
-            zones.push(reverse_domain_v6_48(prefix));
+        for prefix in &self.records.overlay_v6 {
+            zones.push(reverse_domain_v6_48(*prefix));
+        }
+        if !self.records.overlay_v6.is_empty() {
             zones.push(reverse_domain_v6_64(mapping::HOST_MAPPING_IPV6_NET));
         }
         // A reverse name above a served zone (a partial name) is also kept
@@ -929,32 +1070,57 @@ impl Responder {
 
     // Both forms of a service name must share one mapped address.
     fn custom_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.is_outside(name) {
+            return None;
+        }
         if name.contains('.') {
             return lookup_name(&self.records.custom, name).map(|_| name);
         }
+        let search = self.records.search.as_deref()?;
         self.records
             .custom
             .iter()
-            .find(|entry| entry.name.split_once('.') == Some((name, self.records.suffix.as_str())))
+            .find(|entry| entry.name.split_once('.') == Some((name, search)))
             .map(|entry| entry.name.as_str())
     }
 
-    /// True when the name is the network suffix or lies below it.
+    /// True for a name of a network that is not connected.
+    fn is_away(&self, name: &str) -> bool {
+        !self.is_outside(name)
+            && self
+                .records
+                .away
+                .iter()
+                .any(|away| match away.strip_prefix("*.") {
+                    Some(base) => name
+                        .strip_suffix(base)
+                        .is_some_and(|rest| rest.ends_with('.')),
+                    None => name == away,
+                })
+    }
+
+    /// True for the host of a control plane, which the system has to find
+    /// without the network.
+    fn is_outside(&self, name: &str) -> bool {
+        self.records.outside.iter().any(|host| host == name)
+    }
+
+    /// True when the name is the suffix of a network or lies below it.
     fn under_suffix(&self, name: &str) -> bool {
-        let suffix = &self.records.suffix;
-        !suffix.is_empty()
-            && (name == suffix
-                || (name.len() > suffix.len()
-                    && name.ends_with(suffix.as_str())
-                    && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'))
+        self.records.suffixes.iter().any(|suffix| {
+            name.strip_suffix(suffix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
     }
 
     /// True when a route target list covers the name.
     fn covers_host(&self, name: &str) -> bool {
-        self.records
-            .hosts
-            .iter()
-            .any(|pattern| pattern.matches(name))
+        !self.is_outside(name)
+            && self
+                .records
+                .hosts
+                .iter()
+                .any(|pattern| pattern.matches(name))
     }
 }
 
@@ -1192,4 +1358,4 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
