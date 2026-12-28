@@ -43,6 +43,7 @@ var (
 	count    = flag.Int("count", 20, "datagrams of each size")
 	sizes    = flag.String("sizes", "64", "datagram payload sizes, separated by commas")
 	timeout  = flag.Duration("timeout", 60*time.Second, "limit for one operation")
+	delay    = flag.Duration("delay", 0, "wait after joining before dialling")
 	seconds  = flag.Int("seconds", 1200, "how long to run in serve, hold and via mode")
 	every    = flag.Duration("every", 200*time.Millisecond, "pause between rounds in hold and via mode")
 )
@@ -98,6 +99,19 @@ func run(mode string) error {
 	}
 	assigned, _ := node.Name()
 	emit("up", row{"name": assigned, "version": latchet.Version(), "up_ms": time.Since(begin).Milliseconds()})
+	if evCh, evErr := node.Events(ctx); evErr == nil {
+		go func() {
+			for ev := range evCh {
+				if ev.Kind == "netmap_rejected" {
+					code := ""
+					if ev.Code != nil {
+						code = *ev.Code
+					}
+					emit("netmap_rejected", row{"code": code, "error": ev.Message})
+				}
+			}
+		}()
+	}
 	switch mode {
 	case "serve":
 		err = serve(ctx, node)
@@ -231,6 +245,15 @@ func pathTo(node *latchet.Node, member string) string {
 }
 
 func dial(ctx context.Context, node *latchet.Node) error {
+	if *delay > 0 {
+		timer := time.NewTimer(*delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 	if *wantPath != "" {
 		// A path is only tried while something is using it.
 		warm, err := open(ctx, node)

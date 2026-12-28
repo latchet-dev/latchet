@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"latchet.dev/latchet/internal/control"
 	"latchet.dev/latchet/internal/egress"
 	"latchet.dev/latchet/internal/identity"
+	"latchet.dev/latchet/internal/lock"
 	"latchet.dev/latchet/internal/path"
 	"latchet.dev/latchet/internal/session"
 	"latchet.dev/latchet/internal/statedir"
@@ -74,8 +76,11 @@ type Node struct {
 	secret string
 	join   bool
 	// known says that the node registered before.
-	known    bool
-	session  *session.Session
+	known     bool
+	joined    *wire.NetworkID
+	lock      *lock.NetworkLock
+	admission *session.Admission
+	session   *session.Session
 	path     *path.Layer
 	gateway  *gateway
 	services services
@@ -98,6 +103,7 @@ type Node struct {
 	endpoints    []wire.Endpoint
 	active       *wire.Endpoint
 	netmap       *wire.Netmap
+	lockNames    *lockNameView
 	client       *control.Client
 	silent       bool
 	published    map[service]bool
@@ -164,10 +170,30 @@ func credentials(ctx context.Context, config Config, saved *statedir.State, prox
 			return nil, unreadable
 		}
 	}
-	if token.Locked {
-		return nil, asError(statedir.LockUnsupported(), wire.CodeUnsupported)
-	}
 	return &token, nil
+}
+
+// lockedNameFromHostname derives a valid DNS node label from the machine's
+// hostname when joining a locked network without an explicit Name.
+func lockedNameFromHostname(hostname string) string {
+	first, _, _ := strings.Cut(hostname, ".")
+	var b strings.Builder
+	for i := 0; i < len(first) && b.Len() < wire.MaxNodeName; i++ {
+		c := first[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		} else if c == '-' || c == '_' {
+			b.WriteByte('-')
+		}
+	}
+	trimmed := strings.Trim(b.String(), "-")
+	if trimmed != "" && wire.ValidLabel(trimmed) {
+		return trimmed
+	}
+	return "node"
 }
 
 // Start joins the network and returns once the node is registered and has a
@@ -245,8 +271,56 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		stopped:   make(chan struct{}),
 	}
 	n.known = saved != nil
-	if saved != nil && saved.NodeID != n.identity.ID.String() {
-		return nil, wire.Errorf(wire.CodeStateCorrupt, "The saved node identity belongs to a different node key.")
+	if saved != nil {
+		if saved.NodeID != n.identity.ID.String() {
+			return nil, wire.Errorf(wire.CodeStateCorrupt, "The saved node identity belongs to a different node key.")
+		}
+		if netID, err := wire.ParseNetworkID(saved.Network.ID); err == nil {
+			n.joined = &netID
+		}
+	}
+	hasLock, err := dir.HasLock()
+	if err != nil {
+		return nil, asError(err, wire.CodeIoError)
+	}
+	if saved != nil && saved.LockRequired && !hasLock {
+		return nil, wire.Errorf(wire.CodeStateCorrupt, "The saved node identity requires a network lock, but its lock file is missing.").
+			WithHint("Restore the lock file or join with a new state directory.")
+	}
+	if token != nil && token.Lock == nil && hasLock {
+		return nil, wire.Errorf(wire.CodeStateCorrupt, "The state directory belongs to a locked network, but the join key carries no lock material.").
+			WithHint("Use the join key for this locked network, or remove the state directory and join again.")
+	}
+	var networkLock *lock.NetworkLock
+	if token != nil && token.Lock != nil {
+		lockedName := config.Name
+		if lockedName == "" {
+			host, _ := os.Hostname()
+			lockedName = lockedNameFromHostname(host)
+		}
+		var werr *wire.Error
+		networkLock, werr = lock.FromToken(token, self.ID, lockedName, control.Now())
+		// Drop the admission key immediately once the member declaration is signed.
+		token.Lock = nil
+		if werr != nil {
+			return nil, werr
+		}
+		if config.StateDir != "" {
+			if werr = networkLock.WithStateDir(dir); werr != nil {
+				return nil, werr
+			}
+		}
+		n.config.Name = lockedName
+	} else if token == nil {
+		var werr *wire.Error
+		networkLock, werr = lock.FromStateDir(dir, self.ID)
+		if werr != nil {
+			return nil, werr
+		}
+	}
+	if networkLock != nil {
+		n.lock = networkLock
+		n.admission = session.NewAdmission()
 	}
 	var pinned wire.NodeID
 	if token != nil {
@@ -397,6 +471,9 @@ func (n *Node) startNetwork() *wire.Error {
 	n.applying.Lock()
 	defer n.applying.Unlock()
 	sessions := session.New(n.identity, n.record)
+	if n.admission != nil {
+		sessions.SetAdmission(n.admission)
+	}
 	sessions.SetOnDrop(func(reason session.Drop, peer *wire.NodeID, port *uint16) {
 		n.emitUdpDropEvent(reason, peer, port, control.Now())
 	})
@@ -459,6 +536,11 @@ func (n *Node) supervise() {
 			secret = n.secret
 		}
 		refused := make(chan refusal, 1)
+		var lockProof *wire.PeerLock
+		if n.lock != nil {
+			p := n.lock.Proof()
+			lockProof = &p
+		}
 		n.mu.Lock()
 		client := control.Start(control.Config{
 			Endpoints: n.endpoints,
@@ -470,6 +552,7 @@ func (n *Node) supervise() {
 			Name:      n.config.Name,
 			Ephemeral: n.config.StateDir == "",
 			Version:   n.config.Version,
+			Lock:      lockProof,
 			Handle:    func(event control.Event) { n.handle(event, refused) },
 		})
 		client.SetPaused(n.silent)
@@ -522,7 +605,13 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 	case control.Failed:
 		n.refuse(refused, refusal{err: e.Err, ended: e.Ended})
 	case control.Registered:
-		n.registered(e)
+		if err := n.registered(e); err != nil {
+			if n.admission != nil {
+				n.admission.Pause()
+			}
+			n.emitNetmapRejectedEvent(err)
+			n.refuse(refused, refusal{err: err, ended: true})
+		}
 	case control.KeyAnnounced:
 		_ = n.dir.SaveNextKey(&e.Next)
 	case control.KeyPinned:
@@ -532,6 +621,9 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 		}
 		_ = n.dir.SaveNextKey(nil)
 	case control.MapRejected:
+		if n.admission != nil {
+			n.admission.Pause()
+		}
 		n.emitNetmapRejectedEvent(e.Err)
 	case *wire.Netmap:
 		n.apply(e)
@@ -547,7 +639,40 @@ func (n *Node) refuse(refused chan refusal, r refusal) {
 	refused <- r
 }
 
-func (n *Node) registered(e control.Registered) {
+func (n *Node) registered(e control.Registered) *wire.Error {
+	if e.Registration.Network == (wire.NetworkID{}) {
+		return wire.Errorf(wire.CodeNetmapInvalid, "The server sent a network ID that is not valid.")
+	}
+	n.mu.Lock()
+	var known *wire.NetworkID
+	if n.registration != nil {
+		id := n.registration.Network
+		known = &id
+	} else if n.joined != nil {
+		id := *n.joined
+		known = &id
+	}
+	n.mu.Unlock()
+	if known != nil && *known != e.Registration.Network {
+		return wire.Errorf(wire.CodeNetmapInvalid, "The server put this node in another network than the one it joined.")
+	}
+	state := &statedir.State{
+		NodeID:       n.identity.ID.String(),
+		Name:         e.Registration.Name,
+		ServerKey:    n.trust.Pinned().String(),
+		Network:      statedir.StateNetwork{ID: e.Registration.Network.String(), Suffix: e.Registration.Suffix},
+		LockRequired: n.lock != nil,
+	}
+	ordered := []wire.Endpoint{e.Active}
+	for _, endpoint := range e.Endpoints {
+		if endpoint != e.Active {
+			ordered = append(ordered, endpoint)
+		}
+	}
+	state.SetEndpoints(ordered, e.Endpoints[0])
+	if err := n.dir.Save(state); err != nil && n.lock != nil {
+		return asError(err, wire.CodeIoError)
+	}
 	n.mu.Lock()
 	n.registration, n.endpoints, n.active = e.Registration, e.Endpoints, &e.Active
 	n.keyExchange = e.KeyExchange
@@ -557,20 +682,21 @@ func (n *Node) registered(e control.Registered) {
 	n.wake()
 	n.mu.Unlock()
 	n.emitControlEvent(State{Name: Registered})
-	n.save()
 	n.nudge()
+	return nil
 }
 
 // save writes the registration. A node whose disk is full still works until it
-// is restarted, so a failure does not end it.
-func (n *Node) save() {
+// is restarted, so a failure does not end it on an unlocked network.
+func (n *Node) save() error {
 	n.mu.Lock()
 	r := n.registration
 	state := &statedir.State{
-		NodeID:    n.identity.ID.String(),
-		Name:      r.Name,
-		ServerKey: n.trust.Pinned().String(),
-		Network:   statedir.StateNetwork{ID: r.Network.String(), Suffix: r.Suffix},
+		NodeID:       n.identity.ID.String(),
+		Name:         r.Name,
+		ServerKey:    n.trust.Pinned().String(),
+		Network:      statedir.StateNetwork{ID: r.Network.String(), Suffix: r.Suffix},
+		LockRequired: n.lock != nil,
 	}
 	ordered := []wire.Endpoint{*n.active}
 	for _, endpoint := range n.endpoints {
@@ -580,7 +706,7 @@ func (n *Node) save() {
 	}
 	state.SetEndpoints(ordered, n.endpoints[0])
 	n.mu.Unlock()
-	_ = n.dir.Save(state)
+	return n.dir.Save(state)
 }
 
 // apply puts a newer network map in force.
@@ -589,6 +715,43 @@ func (n *Node) apply(netmap *wire.Netmap) {
 	defer n.applying.Unlock()
 	if current := n.Netmap(); current != nil && netmap.Version <= current.Version {
 		return
+	}
+	n.mu.Lock()
+	var known *wire.NetworkID
+	if n.registration != nil {
+		id := n.registration.Network
+		known = &id
+	} else if n.joined != nil {
+		id := *n.joined
+		known = &id
+	}
+	n.mu.Unlock()
+	if known != nil && *known != netmap.Network {
+		if n.admission != nil {
+			n.admission.Pause()
+		}
+		n.emitNetmapRejectedEvent(wire.Errorf(wire.CodeNetmapInvalid, "The network map is of another network than the one this node joined."))
+		return
+	}
+	var names *lockNameView
+	if n.lock != nil {
+		verified := netmap.Clone()
+		if err := n.lock.ApplyToMap(verified, control.Now()); err != nil {
+			n.admission.Pause()
+			n.emitNetmapRejectedEvent(err)
+			return
+		}
+		netmap = verified
+		dialNames := make(map[wire.NodeID]string, len(netmap.Peers))
+		for i := range netmap.Peers {
+			if name, ok := n.lock.DialName(netmap.Peers[i].Key); ok {
+				dialNames[netmap.Peers[i].Key] = name
+			}
+		}
+		names = &lockNameView{
+			ownAmbiguous: n.lock.OwnNameIsAmbiguous(),
+			dialNames:    dialNames,
+		}
 	}
 	n.mu.Lock()
 	sessions, gateway := n.session, n.gateway
@@ -607,11 +770,15 @@ func (n *Node) apply(netmap *wire.Netmap) {
 		n.registration = &updated
 	}
 	n.netmap = netmap
+	n.lockNames = names
 	n.wake()
 	n.mu.Unlock()
+	if n.lock != nil {
+		n.admission.ResumeAfter(netmap.Version, n.lock.PolicyNotAfter(), n.lock.OwnNotAfter(), n.lock.PeerSessionDeadlines())
+	}
 	n.emitNetmapEvent(netmap.Version)
 	if renamed {
-		n.save()
+		_ = n.save()
 	}
 }
 
