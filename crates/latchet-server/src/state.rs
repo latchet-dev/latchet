@@ -282,9 +282,10 @@ pub struct NodeRecord {
     /// Delegation scope granted by the join key that admitted the node.
     ///
     /// Only a node whose key was created with a scope can mint child keys, and
-    /// only inside this scope. The scope is copied at registration, so revoking
-    /// the key later does not silently take the capability away; removing the
-    /// node does, together with its children.
+    /// only inside this scope. The scope is copied at registration, but
+    /// revoking the admitting key later stops the node from minting further
+    /// keys and revokes its unused child keys; removing the node also removes
+    /// its live children.
     pub delegation: Option<DelegableScope>,
     /// Node that minted the key this node joined with, for a child node.
     pub parent: Option<NodeId>,
@@ -2962,7 +2963,8 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
         }
         // A child key is only usable while the parent that minted it is in
-        // the network, and only while that node is below its child limit.
+        // the network, its admitting key has not been revoked, and it is below
+        // its child limit.
         if let Some(parent_id) = join_key.parent {
             let parent = state
                 .nodes
@@ -2979,6 +2981,16 @@ impl Server {
                 .is_some_and(|expires_at| now >= expires_at)
             {
                 return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let parent_key_still_valid = parent
+                .join_key_id
+                .and_then(|id| state.join_keys.iter().find(|record| record.id == id))
+                .is_some_and(|record| !record.revoked);
+            if !parent_key_still_valid {
+                return Err(ErrorObject::new(
+                    ErrorCode::JoinSecretRevoked,
+                    "The join key that admitted the parent node was revoked, so its child keys can no longer be used.",
+                ));
             }
             let scope = parent.delegation.clone().ok_or_else(|| {
                 ErrorObject::new(
@@ -3961,6 +3973,26 @@ impl Server {
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
             let record = record.clone();
+            // Revoking a parent's admitting key also revokes its delegation
+            // right, so cascade revocation to any child keys minted by nodes
+            // admitted under this key. Already admitted nodes keep access.
+            let affected_parents: Vec<NodeId> = state
+                .nodes
+                .iter()
+                .filter(|node| node.join_key_id == Some(id))
+                .map(|node| node.id)
+                .collect();
+            if !affected_parents.is_empty() {
+                for child_key in &mut state.join_keys {
+                    if !child_key.revoked
+                        && child_key
+                            .parent
+                            .is_some_and(|parent_id| affected_parents.contains(&parent_id))
+                    {
+                        child_key.revoked = true;
+                    }
+                }
+            }
             // A locked network also revokes the grant, so the chain cannot be
             // used again even while the replayable signed policy does not list
             // it yet. The next signed policy carries the entry.
@@ -8956,6 +8988,107 @@ mod tests {
             .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
             .expect_err("above the child limit");
         assert_eq!(error.code, ErrorCode::DelegationLimit);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn revoking_parent_join_key_cascades_to_child_keys_and_blocks_join() {
+        let (directory, _report) = initialized("revoke-parent-key-cascade");
+        let server = Server::open(&directory).expect("open");
+        let (parent_key_record, parent_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("orchestrator")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: Some(agent_scope(900, 4)),
+            })
+            .expect("delegable key");
+        let parent_id = NodeId::from_bytes(key(1));
+        register_node(&server, 1, "orchestrator", parent_secret.as_str());
+
+        // Mint two child keys and admit one child before revoking the parent's key.
+        let used_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint used key");
+        let used_secret = secret_from_token(&used_minted.token);
+        register_node(&server, 2, "existing-child", used_secret.as_str());
+
+        let pre_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 2))
+            .expect("mint unused key");
+        let pre_minted_secret = secret_from_token(&pre_minted.token);
+        let pre_minted_id =
+            JoinKeyRecord::parse_id(pre_minted.key_id.as_deref().expect("child key id"))
+                .expect("parse child key id");
+
+        // Revoking the parent's admitting key cascades to its child keys,
+        // without disconnecting already admitted parent or child nodes.
+        server
+            .revoke_join_key(parent_key_record.id)
+            .expect("revoke parent key");
+
+        let nodes = server.snapshot().nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "orchestrator"),
+            "already admitted parent must remain in the network"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "existing-child"),
+            "already admitted child must remain in the network"
+        );
+
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
+            .iter()
+            .filter(|record| record.parent == Some(parent_id))
+            .collect();
+        assert!(!child_keys.is_empty());
+        assert!(
+            child_keys.iter().all(|record| record.revoked),
+            "all child keys of the affected parent must be reported as revoked"
+        );
+
+        // Attempting to join with the pre-minted child key must fail as revoked.
+        let error = server
+            .register(
+                key(3),
+                registration(Some("late-child"), Some(pre_minted_secret.as_str()), "host"),
+                "127.0.0.1:1001".parse().expect("address"),
+            )
+            .expect_err("pre-minted child key must be rejected");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
+        // Defense-in-depth: even if the child key record is unrevoked (e.g. from
+        // persisted state written before cascading existed), Server::join still
+        // rejects it because parent.join_key_id is revoked.
+        {
+            let mut guard = server.lock();
+            let child_record = guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == pre_minted_id)
+                .expect("child key record");
+            child_record.revoked = false;
+        }
+        let error = server
+            .register(
+                key(4),
+                registration(
+                    Some("bypass-child"),
+                    Some(pre_minted_secret.as_str()),
+                    "host",
+                ),
+                "127.0.0.1:1002".parse().expect("address"),
+            )
+            .expect_err("Server::join must check parent.join_key_id revocation");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
         let _ = fs::remove_dir_all(&directory);
     }
 
