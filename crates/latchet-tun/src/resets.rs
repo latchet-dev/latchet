@@ -27,7 +27,8 @@ pub struct Reset {
 
 /// Connects whoever takes routes away to the packet loop.
 pub fn channel() -> (Resets, mpsc::Receiver<Reset>) {
-    let (sender, requests) = mpsc::channel(1);
+    // More than one: routes, addresses and the exit can go at the same time.
+    let (sender, requests) = mpsc::channel(8);
     (Resets(sender), requests)
 }
 
