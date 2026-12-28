@@ -17,6 +17,8 @@ use tokio::net::TcpStream;
 
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::Ipv4Cidr;
+#[cfg(feature = "daemon")]
+use latchet_proto::limits::{MAX_DIRECT_PATH_PEERS, MAX_PATH_CANDIDATES};
 use latchet_proto::limits::{
     MAX_NETMAP_PEERS, MAX_VIA_CONCURRENT_RESOLUTIONS, MAX_VIA_CONNECTIONS_PER_SECOND,
     MAX_VIA_CONNECTIONS_PER_SOURCE, MAX_VIA_RESOLUTIONS_PER_SOURCE, MAX_VIA_RESOLVED_ADDRESSES,
@@ -77,6 +79,136 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
     })
 }
 
+/// How long a cached `enters_own_tunnel` lookup stays valid before re-checking
+/// the kernel routing table for changes made by external processes.
+#[cfg(feature = "daemon")]
+const OWN_TUNNEL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum cached IPv4 destinations in `enters_own_tunnel`: matches the worst
+/// case of probing every candidate of every direct peer.
+#[cfg(feature = "daemon")]
+const OWN_TUNNEL_CACHE_MAX_ENTRIES: usize = MAX_DIRECT_PATH_PEERS * MAX_PATH_CANDIDATES;
+
+/// Incremented when the transport observes a host network change so cached
+/// `enters_own_tunnel` decisions are discarded immediately.
+#[cfg(feature = "daemon")]
+static OWN_TUNNEL_CACHE_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TunnelRouteStamp {
+    routes_version: u32,
+    generation: u32,
+    block: Ipv4Cidr,
+    bypass_mark: Option<u32>,
+}
+
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, Copy)]
+struct TunnelRouteEntry {
+    enters: bool,
+    checked_at: Instant,
+}
+
+#[cfg(feature = "daemon")]
+#[derive(Default)]
+struct TunnelRouteCache {
+    stamp: Option<TunnelRouteStamp>,
+    entries: HashMap<Ipv4Addr, TunnelRouteEntry>,
+}
+
+#[cfg(feature = "daemon")]
+static OWN_TUNNEL_CACHE: LazyLock<Mutex<TunnelRouteCache>> =
+    LazyLock::new(|| Mutex::new(TunnelRouteCache::default()));
+
+/// Discards cached `enters_own_tunnel` decisions after a host network change.
+#[cfg(feature = "daemon")]
+pub(crate) fn invalidate_own_tunnel_cache() {
+    OWN_TUNNEL_CACHE_GENERATION.fetch_add(1, Ordering::Release);
+    let mut cache = OWN_TUNNEL_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.entries.clear();
+}
+
+#[cfg(feature = "daemon")]
+impl TunnelRouteStamp {
+    fn current(block: Ipv4Cidr) -> Self {
+        Self {
+            routes_version: own_routes_version(),
+            generation: OWN_TUNNEL_CACHE_GENERATION.load(Ordering::Acquire),
+            block,
+            bypass_mark: crate::egress::bypass_mark(),
+        }
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn enters_own_tunnel_with<B, S, F>(
+    cache: &Mutex<TunnelRouteCache>,
+    to: SocketAddr,
+    now: Instant,
+    read_block: B,
+    read_stamp: S,
+    lookup: F,
+) -> bool
+where
+    B: Fn() -> Option<Ipv4Cidr>,
+    S: Fn(Ipv4Cidr) -> TunnelRouteStamp,
+    F: FnOnce(Ipv4Addr, Ipv4Cidr) -> bool,
+{
+    let IpAddr::V4(ip) = to.ip().to_canonical() else {
+        return false;
+    };
+    let Some(block) = read_block() else {
+        return false;
+    };
+    if block.contains(ip) {
+        return true;
+    }
+
+    let stamp = read_stamp(block);
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.stamp != Some(stamp) {
+            guard.entries.clear();
+            guard.stamp = Some(stamp);
+        } else if let Some(&entry) = guard.entries.get(&ip) {
+            if now.saturating_duration_since(entry.checked_at) < OWN_TUNNEL_CACHE_TTL {
+                return entry.enters;
+            }
+        }
+    }
+
+    let enters = lookup(ip, block);
+
+    // Skip caching if routing state changed while the kernel lookup was running.
+    let Some(after_block) = read_block() else {
+        return enters;
+    };
+    if read_stamp(after_block) != stamp {
+        return enters;
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.stamp != Some(stamp) {
+        guard.entries.clear();
+        guard.stamp = Some(stamp);
+    }
+    if !guard.entries.contains_key(&ip) && guard.entries.len() >= OWN_TUNNEL_CACHE_MAX_ENTRIES {
+        guard.entries.clear();
+    }
+    guard.entries.insert(
+        ip,
+        TunnelRouteEntry {
+            enters,
+            checked_at: now,
+        },
+    );
+    enters
+}
+
 /// True when a datagram of the transport itself would go into this host's own
 /// TUN device.
 ///
@@ -86,7 +218,17 @@ pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
 /// itself.
 #[cfg(feature = "daemon")]
 pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
-    matches!(to.ip().to_canonical(), IpAddr::V4(ip) if enters_own_device(ip))
+    enters_own_tunnel_with(
+        &OWN_TUNNEL_CACHE,
+        to,
+        Instant::now(),
+        own_block,
+        TunnelRouteStamp::current,
+        |ip, block| {
+            crate::egress::route_source(SocketAddr::from((ip, 9)))
+                .is_some_and(|source| in_block(block, source))
+        },
+    )
 }
 
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
@@ -664,10 +806,16 @@ mod tests {
         assert_ne!(resolve(key(41), &host).await, Err(ResolveError::Busy));
     }
 
+    /// Serializes tests that mutate process-wide `OWN_BLOCK`.
+    static OWN_BLOCK_TESTS: Mutex<()> = Mutex::new(());
+
     /// A router that is on the network through a TUN device of its own must not
     /// dial into that device for a peer: the far end would see the router.
     #[test]
     fn no_route_reaches_the_routers_own_tun_block() {
+        let _alone = OWN_BLOCK_TESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let source = key(1);
         let own = Ipv4Addr::new(198, 19, 7, 7);
         let other = Ipv4Addr::new(198, 18, 7, 7);
@@ -766,5 +914,358 @@ mod tests {
             icmp_limiter.try_acquire(key(2)).is_some(),
             "other sources keep their own 20/s budget"
         );
+    }
+
+    #[cfg(feature = "daemon")]
+    struct ResetOwnBlock;
+
+    #[cfg(feature = "daemon")]
+    impl Drop for ResetOwnBlock {
+        fn drop(&mut self) {
+            set_own_block(None);
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_own_tunnel_cache_hits_and_fast_paths() {
+        let cache = Mutex::new(TunnelRouteCache::default());
+        let block_cell = RwLock::new(None);
+        let read_block = || *block_cell.read().unwrap();
+        let read_stamp = |block| TunnelRouteStamp {
+            routes_version: 1,
+            generation: 1,
+            block,
+            bypass_mark: None,
+        };
+        let now = Instant::now();
+        let target = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 40000));
+        let mapped_v6 = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped(), 40001));
+        let pure_v6 = SocketAddr::from((
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            443,
+        ));
+        let inside_block = SocketAddr::from((Ipv4Addr::new(198, 19, 1, 2), 40000));
+
+        // Disabled TUN mode skips the cache and lookup completely.
+        let mut lookups = 0usize;
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            target,
+            now,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert_eq!(lookups, 0);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        *block_cell.write().unwrap() = Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16));
+
+        // Pure IPv6 and addresses inside own_block bypass both lookup and cache.
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            pure_v6,
+            now,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert!(enters_own_tunnel_with(
+            &cache,
+            inside_block,
+            now,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert_eq!(lookups, 0);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // First lookup populates the cache; repeated IPv4 and IPv4-mapped IPv6
+        // lookups hit the cache without re-running the lookup closure.
+        assert!(enters_own_tunnel_with(
+            &cache,
+            target,
+            now,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert!(enters_own_tunnel_with(
+            &cache,
+            target,
+            now + Duration::from_secs(1),
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert!(enters_own_tunnel_with(
+            &cache,
+            mapped_v6,
+            now + Duration::from_secs(2),
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert_eq!(lookups, 1);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_own_tunnel_cache_invalidates_on_stamp_and_ttl_changes() {
+        let cache = Mutex::new(TunnelRouteCache::default());
+        let block_cell = RwLock::new(Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16)));
+        let routes_version = AtomicU32::new(1);
+        let generation = AtomicU32::new(1);
+        let mark = AtomicU32::new(0);
+        let read_block = || *block_cell.read().unwrap();
+        let read_stamp = |block| TunnelRouteStamp {
+            routes_version: routes_version.load(Ordering::Acquire),
+            generation: generation.load(Ordering::Acquire),
+            block,
+            bypass_mark: match mark.load(Ordering::Acquire) {
+                0 => None,
+                value => Some(value),
+            },
+        };
+        let t0 = Instant::now();
+        let target = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 20), 40000));
+        let mut lookups = 0usize;
+
+        // Seed cache.
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            target,
+            t0,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert_eq!(lookups, 1);
+
+        // Invalidation via routes_version change.
+        routes_version.fetch_add(1, Ordering::Release);
+        assert!(enters_own_tunnel_with(
+            &cache,
+            target,
+            t0,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert_eq!(lookups, 2);
+
+        // Invalidation via own_block change.
+        *block_cell.write().unwrap() = Some(Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 16));
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            target,
+            t0,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert_eq!(lookups, 3);
+
+        // Invalidation via bypass_mark change.
+        mark.store(0x55, Ordering::Release);
+        assert!(enters_own_tunnel_with(
+            &cache,
+            target,
+            t0,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert_eq!(lookups, 4);
+
+        // Invalidation via generation bump (announce_network_change).
+        generation.fetch_add(1, Ordering::Release);
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            target,
+            t0,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                false
+            }
+        ));
+        assert_eq!(lookups, 5);
+
+        // Still cached just before TTL expiry.
+        assert!(!enters_own_tunnel_with(
+            &cache,
+            target,
+            t0 + OWN_TUNNEL_CACHE_TTL - Duration::from_millis(1),
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert_eq!(lookups, 5);
+
+        // Refreshed at TTL expiry.
+        assert!(enters_own_tunnel_with(
+            &cache,
+            target,
+            t0 + OWN_TUNNEL_CACHE_TTL,
+            read_block,
+            read_stamp,
+            |_, _| {
+                lookups += 1;
+                true
+            }
+        ));
+        assert_eq!(lookups, 6);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_own_tunnel_cache_caps_capacity_and_skips_stale_inserts() {
+        let cache = Mutex::new(TunnelRouteCache::default());
+        let block = Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16);
+        let routes_version = AtomicU32::new(1);
+        let read_block = || Some(block);
+        let read_stamp = |block| TunnelRouteStamp {
+            routes_version: routes_version.load(Ordering::Acquire),
+            generation: 1,
+            block,
+            bypass_mark: None,
+        };
+        let now = Instant::now();
+
+        // Fill cache to capacity.
+        for i in 0..OWN_TUNNEL_CACHE_MAX_ENTRIES {
+            let ip = Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            assert!(!enters_own_tunnel_with(
+                &cache,
+                SocketAddr::from((ip, 40000)),
+                now,
+                read_block,
+                read_stamp,
+                |_, _| false,
+            ));
+        }
+        assert_eq!(
+            cache.lock().unwrap().entries.len(),
+            OWN_TUNNEL_CACHE_MAX_ENTRIES
+        );
+
+        // Inserting one more distinct IP clears the map before inserting.
+        let overflow_ip = Ipv4Addr::new(203, 0, 113, 99);
+        assert!(enters_own_tunnel_with(
+            &cache,
+            SocketAddr::from((overflow_ip, 40000)),
+            now,
+            read_block,
+            read_stamp,
+            |_, _| true,
+        ));
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        assert!(cache.lock().unwrap().entries.contains_key(&overflow_ip));
+
+        // If routing state changes while lookup is in flight, the stale result
+        // is returned for this call but not written into the cache.
+        let racing_ip = Ipv4Addr::new(203, 0, 113, 100);
+        assert!(enters_own_tunnel_with(
+            &cache,
+            SocketAddr::from((racing_ip, 40000)),
+            now,
+            read_block,
+            read_stamp,
+            |_, _| {
+                routes_version.fetch_add(1, Ordering::Release);
+                true
+            },
+        ));
+        assert!(!cache.lock().unwrap().entries.contains_key(&racing_ip));
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_own_tunnel_global_stamp_tracks_route_and_cache_invalidations() {
+        let _alone = OWN_BLOCK_TESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _reset = ResetOwnBlock;
+        let block_a = Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16);
+        let block_b = Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 16);
+
+        set_own_block(Some(block_a));
+        let s0 = TunnelRouteStamp::current(block_a);
+        own_routes_changed();
+        let s1 = TunnelRouteStamp::current(block_a);
+        assert_ne!(s0, s1);
+
+        invalidate_own_tunnel_cache();
+        let s2 = TunnelRouteStamp::current(block_a);
+        assert_ne!(s1, s2);
+
+        set_own_block(Some(block_b));
+        let s3 = TunnelRouteStamp::current(block_b);
+        assert_ne!(s2, s3);
+
+        // End-to-end check through the public enters_own_tunnel entry point.
+        assert!(enters_own_tunnel(SocketAddr::from((
+            Ipv4Addr::new(198, 18, 2, 3),
+            40000
+        ))));
+        assert!(!enters_own_tunnel(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            40000
+        ))));
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_own_tunnel_cached_4096_probes_match_uncached() {
+        let _alone = OWN_BLOCK_TESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _reset = ResetOwnBlock;
+        set_own_block(Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16)));
+        invalidate_own_tunnel_cache();
+
+        let ip = Ipv4Addr::LOCALHOST;
+        let addr = SocketAddr::from((ip, 40000));
+        let expected = enters_own_device(ip);
+        for _ in 0..OWN_TUNNEL_CACHE_MAX_ENTRIES {
+            assert_eq!(enters_own_tunnel(addr), expected);
+        }
     }
 }

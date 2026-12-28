@@ -2406,6 +2406,8 @@ impl PathLayer {
     /// before them can take seconds, and the CALLME schedule and the next
     /// candidate refresh count from when they actually went out.
     async fn announce_network_change(&self) -> std::time::Instant {
+        #[cfg(feature = "daemon")]
+        crate::routes::invalidate_own_tunnel_cache();
         self.announce_pending.store(false, Ordering::Release);
         self.refresh_candidates().await;
         let now = std::time::Instant::now();
