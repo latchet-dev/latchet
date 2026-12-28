@@ -34,6 +34,8 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
@@ -44,6 +46,8 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
     TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::{CheckTokenMembership, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -53,6 +57,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_DATA};
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -396,6 +402,47 @@ pub fn create_private_pipe(
     })
 }
 
+/// Whether the client of a pipe runs with administrator rights.
+///
+/// Call it after a request was read: the system only tells who the client is
+/// once it has sent something.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn pipe_client_is_administrator(pipe: &NamedPipeServer) -> io::Result<bool> {
+    let mut administrators = [0u32; SID_WORDS];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    // SAFETY: The buffer is aligned, writable and as large as `length` says.
+    unsafe {
+        check_bool(CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut length,
+        ))?;
+    }
+    // SAFETY: The pipe handle is live. No await point and no early return lie
+    // between taking the identity of the client on this thread and giving it
+    // back, and the check only reads the SID.
+    unsafe {
+        check_bool(ImpersonateNamedPipeClient(pipe.as_raw_handle()))?;
+        let mut member = 0;
+        // Without a token it checks the one this thread has now. An account
+        // that is an administrator but runs without those rights has the group
+        // for refusals only, which does not count.
+        let checked =
+            CheckTokenMembership(null_mut(), administrators.as_mut_ptr().cast(), &mut member);
+        let error = io::Error::last_os_error();
+        if RevertToSelf() == 0 {
+            // The thread would go on with the rights of the client.
+            std::process::abort();
+        }
+        if checked == 0 {
+            return Err(error);
+        }
+        Ok(member != 0)
+    }
+}
+
 /// Opens a daemon pipe as a client.
 ///
 /// The access asked for is read and write data only. GENERIC_WRITE would
@@ -419,7 +466,50 @@ fn open_pipe_handle(name: &str) -> io::Result<OwnedHandle> {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(OwnedHandle::from_raw_handle(handle))
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if !served_by_daemon(&handle)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "another account serves the pipe of this daemon",
+            ));
+        }
+        Ok(handle)
+    }
+}
+
+/// Whether SYSTEM, an administrator or this account created a pipe.
+///
+/// Any account can create a pipe of any name while no daemon has it, and would
+/// be sent join keys. Nobody can make an account the owner that is not theirs.
+#[cfg(feature = "daemon")]
+fn served_by_daemon(pipe: &OwnedHandle) -> io::Result<bool> {
+    let mut owner: PSID = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: The handle is live and was opened with READ_CONTROL, which
+    // GENERIC_READ has, and both out parameters are writable. On success owner
+    // points into the returned descriptor, which is read before LocalFree
+    // releases it.
+    unsafe {
+        let result = GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let trusted = with_private_sids(|user, _| {
+            Ok(IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(owner, user) != 0)
+        });
+        LocalFree(descriptor.cast());
+        trusted
     }
 }
 
@@ -502,6 +592,19 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
         io::ErrorKind::Unsupported,
         "socket marks are only supported on Linux",
     ))
+}
+
+/// Whether [bind_to_interface] works here.
+#[cfg(feature = "daemon")]
+pub(crate) const BINDS_TO_INTERFACE: bool = false;
+
+/// There is no exit routing on Windows that would need it.
+#[cfg(feature = "daemon")]
+pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
+    _socket: &S,
+    _index: u32,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Checks whether Windows unprivileged ICMP (`IcmpCreateFile`) is available.

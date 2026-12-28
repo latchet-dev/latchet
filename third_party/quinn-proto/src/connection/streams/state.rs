@@ -65,6 +65,12 @@ impl StreamRecv {
     }
 }
 
+/// Memory that received data may take however small the receive window is
+const BASE_RETAINED: usize = 96 * 1024;
+
+/// Bookkeeping that one more chunk may add, spare room in the heap included
+const MAX_CHUNK_BOOKKEEPING: usize = 224;
+
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
@@ -127,8 +133,12 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
-    /// Configured upper bound for how much unacked data the peer can send us per stream
+    /// Configured upper bound for how much unacked data the peer can send us on a new stream
     pub(super) stream_receive_window: u64,
+    /// The same for a stream that is being read
+    ///
+    /// Follows `receive_window`, see [`set_receive_window`](Self::set_receive_window).
+    pub(super) read_stream_receive_window: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -137,6 +147,8 @@ pub struct StreamsState {
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
+    /// Memory that data received since it was counted last may have added
+    retained_added: usize,
     /// Value of `max_data` for which a `DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -181,10 +193,12 @@ impl StreamsState {
             buffered_data: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
+            read_stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
+            retained_added: 0,
             data_blocked_limit: None,
         };
 
@@ -289,6 +303,10 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            self.retained_added += payload_len + MAX_CHUNK_BOOKKEEPING;
+            if self.retained_added > self.retained_limit() / 2 {
+                self.bound_retained()?;
+            }
             self.on_stream_frame(true, id);
             return Ok(ShouldTransmit(false));
         }
@@ -301,6 +319,52 @@ impl StreamsState {
 
         // We don't buffer data on stopped streams, so issue flow control credit immediately
         Ok(self.add_read_credits(new_bytes))
+    }
+
+    /// Memory that data received and not read may take, over all streams
+    ///
+    /// The window bounds the bytes, but a byte can hold on to a whole datagram, and each gap
+    /// costs bookkeeping. Data as an ordinary peer sends it stays below twice its size, also
+    /// with every other packet lost.
+    fn retained_limit(&self) -> usize {
+        let credit = self
+            .receive_window
+            .saturating_add(self.receive_window_shrink_debt);
+        usize::try_from(credit)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2)
+            .saturating_add(BASE_RETAINED)
+    }
+
+    /// Count the memory that received data takes; copy the data together if that is too much,
+    /// and fail if it still is
+    ///
+    /// Called once per half the limit received, which pays for looking at every stream.
+    fn bound_retained(&mut self) -> Result<(), TransportError> {
+        fn open(
+            recv: &mut FxHashMap<StreamId, Option<StreamRecv>>,
+        ) -> impl Iterator<Item = &mut Recv> {
+            recv.values_mut()
+                .filter_map(|recv| recv.as_mut()?.as_open_recv_mut())
+        }
+        let limit = self.retained_limit();
+        let mut retained: usize = open(&mut self.recv).map(|rs| rs.assembler.retained()).sum();
+        if retained > limit {
+            retained = open(&mut self.recv)
+                .map(|rs| {
+                    rs.assembler.compact();
+                    rs.assembler.retained()
+                })
+                .sum();
+        }
+        self.retained_added = 0;
+        if retained > limit {
+            debug!(retained, limit, "received data takes too much memory");
+            return Err(TransportError::INTERNAL_ERROR(
+                "received data takes too much memory",
+            ));
+        }
+        Ok(())
     }
 
     /// Process incoming RESET_STREAM frame
@@ -529,7 +593,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let (max, _) = rs.max_stream_data(self.read_stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -936,19 +1000,32 @@ impl StreamsState {
 
     /// Set the receive_window and returns whether the receive_window has been
     /// expanded or shrunk: true if expanded, false if shrunk.
+    ///
+    /// A stream that is being read gets up to half of it from then on, so that one stream which
+    /// is not read leaves room for the others.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
         let receive_window = receive_window.into();
         let mut expanded = false;
         if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
+            // Growth first pays off any debt from an earlier shrink, which
+            // could not take back credit that had already been granted.
+            // Only growth beyond the debt grants new credit.
+            let growth = receive_window - self.receive_window;
+            if growth > self.receive_window_shrink_debt {
+                self.local_max_data = self
+                    .local_max_data
+                    .saturating_add(growth - self.receive_window_shrink_debt);
+                self.receive_window_shrink_debt = 0;
+                expanded = true;
+            } else {
+                self.receive_window_shrink_debt -= growth;
+            }
         } else {
             let diff = self.receive_window - receive_window;
             self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
         }
         self.receive_window = receive_window;
+        self.read_stream_receive_window = self.stream_receive_window.max(receive_window / 2);
         expanded
     }
 
@@ -2153,6 +2230,127 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, expected_local_max_data);
         assert!(should_transmit.should_transmit());
+    }
+
+    #[test]
+    fn scattered_bytes_are_bounded_over_all_streams() {
+        const WINDOW: u32 = 32 * 1024;
+        let state = || {
+            StreamsState::new(
+                Side::Server,
+                0u32.into(),
+                1024u32.into(),
+                1024 * 1024,
+                WINDOW.into(),
+                (1024 * 1024u32).into(),
+            )
+        };
+        let receive = |server: &mut StreamsState, stream, offset, len: usize| {
+            let frame = frame::Stream {
+                id: StreamId::new(Side::Client, Dir::Bi, stream),
+                offset,
+                fin: false,
+                data: Bytes::from(vec![0; len]),
+            };
+            server.received(frame, 1472)
+        };
+        let retained = |server: &StreamsState| -> usize {
+            server
+                .recv
+                .values()
+                .filter_map(|recv| recv.as_ref()?.as_open_recv())
+                .map(|rs| rs.assembler.retained())
+                .sum()
+        };
+
+        // One byte and a gap each time, spread over streams so that none has many pieces.
+        let mut server = state();
+        let limit = server.retained_limit();
+        let mut most = 0;
+        let refused = (0..u64::from(WINDOW) / 2).any(|index| {
+            let refused = receive(&mut server, index % 128, index / 128 * 2, 1).is_err();
+            if !refused {
+                most = most.max(retained(&server));
+            }
+            refused
+        });
+        assert!(refused);
+        assert!(most <= limit * 2, "{most} of {limit}");
+
+        // A full window in ordinary packets, with every other one lost, is fine, and so is a
+        // full window of small messages in order.
+        let mut server = state();
+        for index in 0..u64::from(WINDOW) / 1200 / 2 {
+            let _ = receive(&mut server, 0, index * 2400 + 1200, 1200).unwrap();
+        }
+        let mut server = state();
+        for index in 0..u64::from(WINDOW) / 40 {
+            let _ = receive(&mut server, index % 8, index / 8 * 40, 40).unwrap();
+        }
+        assert!(retained(&server) <= limit * 2);
+    }
+
+    #[test]
+    fn a_read_stream_gets_half_the_receive_window() {
+        let mut server = make(Side::Server);
+        let initial = server.stream_receive_window;
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let frame = |offset: u64, len: usize| frame::Stream {
+            id,
+            offset,
+            fin: false,
+            data: Bytes::from(vec![0; len]),
+        };
+        let mut read = |server: &mut StreamsState| {
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: server,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+            let _ = chunks.finalize();
+            let update = pending.max_stream_data.contains(&id);
+            let recv = server.recv.get_mut(&id).unwrap().as_mut().unwrap();
+            let recv = recv.as_open_recv_mut().unwrap();
+            let (max, _) = recv.max_stream_data(server.read_stream_receive_window);
+            recv.record_sent_max_stream_data(max);
+            (update, max)
+        };
+
+        server.set_receive_window(((initial * 8) as u32).into());
+        assert_eq!(server.received(frame(0, 1), 1), Ok(ShouldTransmit(false)));
+        assert_eq!(read(&mut server), (true, 1 + initial * 4));
+        // Nothing is taken back, and nothing underflows
+        server.set_receive_window(((initial * 4) as u32).into());
+        assert_eq!(server.received(frame(1, 1), 1), Ok(ShouldTransmit(false)));
+        assert_eq!(read(&mut server), (false, 1 + initial * 4));
+        // A new stream starts with what the transport parameters say
+        assert_eq!(server.stream_receive_window, initial);
+    }
+
+    #[test]
+    fn shrink_then_expand_receive_window() {
+        let mut server = make(Side::Server);
+        let initial_window = server.receive_window;
+        let initial_max_data = server.local_max_data;
+
+        // Shrinking and then growing back to the original window, with nothing
+        // read in between, must not grant any extra credit.
+        for _ in 0..3 {
+            assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+            assert!(!server.set_receive_window(initial_window.try_into().unwrap()));
+            assert_eq!(server.receive_window, initial_window);
+            assert_eq!(server.local_max_data, initial_max_data);
+            assert_eq!(server.receive_window_shrink_debt, 0);
+        }
+
+        // Growing past the original window only grants the amount beyond it.
+        assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+        assert!(server.set_receive_window((initial_window * 2).try_into().unwrap()));
+        assert_eq!(server.local_max_data, initial_max_data + initial_window);
+        assert_eq!(server.receive_window_shrink_debt, 0);
     }
 
     #[test]

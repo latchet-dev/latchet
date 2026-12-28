@@ -55,6 +55,10 @@ const CONFLICT_MARKER: &str = "latchet-conflict";
 /// Most domains one rule lists; a map with more is cut at this many.
 const MAX_DOMAINS: usize = 256;
 
+/// Most names in one rule. Windows 10 takes hundreds, but others who write such
+/// rules report that some versions ignore one with more than this.
+const MAX_RULE_NAMES: usize = 50;
+
 /// The NRPT rule and the adapter suffix of one TUN adapter.
 pub struct NrptRules {
     device: String,
@@ -121,7 +125,7 @@ impl NrptRules {
         *self
             .conflicts
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = parse_conflicts(&output, domains);
+            .unwrap_or_else(|error| error.into_inner()) = parse_conflicts(&output);
         *written = Some((resolver, domains.clone()));
         Ok(true)
     }
@@ -205,19 +209,14 @@ fn stale_own_script(instance: &str) -> String {
 }
 
 /// What a write script reported about rules of other programs.
-fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
-    let suffix = domains
-        .search
-        .iter()
-        .find(|domain| crate::tun::valid_host_name(domain))
-        .map(String::as_str)
-        .unwrap_or("the network's domain");
+fn parse_conflicts(output: &str) -> Vec<ResolverConflict> {
     let mut found = Vec::new();
     for line in output.lines() {
         let Some(source) = line.trim().strip_prefix(CONFLICT_MARKER) else {
             continue;
         };
-        let (place, todo) = match source.trim() {
+        let (source, name) = source.trim().split_once(' ').unwrap_or((source.trim(), ""));
+        let (place, todo) = match source {
             "policy" => (
                 "a name rule from group policy",
                 String::from(
@@ -226,7 +225,7 @@ fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
             ),
             "local" => (
                 "a name rule in the local settings",
-                format!("Remove the rule for {suffix} from the local settings so that Latchet can use it."),
+                format!("Remove the rule for {name} from the local settings so that Latchet can use it."),
             ),
             _ => continue,
         };
@@ -345,8 +344,8 @@ pub fn write_script(device: &str, instance: &str, resolver: Ipv4Addr, domains: &
         .iter()
         .find(|domain| crate::tun::valid_host_name(domain));
     // Rules of other programs come first, read before ours is removed: one
-    // that already covers the network's namespace is left alone and ours is
-    // not added next to it, and so is a group policy, which makes the local
+    // that already covers one of our names is left alone and ours is not added
+    // next to it, and so is a group policy, which makes the local
     // rules count for nothing.
     let mut steps = vec![
         format!(
@@ -355,25 +354,27 @@ pub fn write_script(device: &str, instance: &str, resolver: Ipv4Addr, domains: &
         ),
         String::from("$policy = @(); try { $local = @(Get-DnsClientNrptRule | ForEach-Object { $_.Namespace }); $policy = @(Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace } | Where-Object { $local -notcontains $_ }) } catch { }"),
     ];
-    let own_namespaces = match suffix {
-        Some(suffix) => format!("@({},{})", quote(&format!(".{suffix}")), quote(suffix)),
-        None => String::from("@()"),
-    };
-    steps.push(format!(
-        "$taken = @({own_namespaces} | Where-Object {{ $foreign -contains $_ }})"
+    let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
+    steps.push(format!("$names = @({})", list.join(",")));
+    // Each name with the names below it: one that is taken does not take the
+    // others with it.
+    steps.push(String::from(
+        "$taken = @($names | Where-Object { $foreign -contains $_ } | ForEach-Object { $_.TrimStart('.') } | Sort-Object -Unique)",
+    ));
+    steps.push(String::from(
+        "$free = @($names | Where-Object { $taken -notcontains $_.TrimStart('.') })",
     ));
     steps.push(format!(
-        "if ($taken.Count -gt 0) {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} local') }}"
+        "$taken | ForEach-Object {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} local ' + $_) }}"
     ));
     steps.push(format!(
         "if ($policy.Count -gt 0) {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} policy') }}"
     ));
     steps.push(remove_rules(instance));
     if !names.is_empty() {
-        let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
         steps.push(format!(
-            "if ($taken.Count -eq 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {} }}",
-            list.join(","),
+            "for ($at = 0; $at -lt $free.Count; $at += {MAX_RULE_NAMES}) {{ if ($free.Count -gt 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace $free[$at..($at + {})] -NameServers {} -Comment {} }} }}",
+            MAX_RULE_NAMES - 1,
             quote(&resolver.to_string()),
             quote(&rule_comment(instance))
         ));
@@ -524,7 +525,7 @@ mod tests {
     fn the_rule_lists_each_domain_and_its_subdomains() {
         let script = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &domains());
         assert!(script.contains(
-            "Add-DnsClientNrptRule -Namespace @('.latchet.internal','latchet.internal','.64.100.in-addr.arpa','64.100.in-addr.arpa') -NameServers '100.127.255.53'"
+            "$names = @('.latchet.internal','latchet.internal','.64.100.in-addr.arpa','64.100.in-addr.arpa')"
         ));
         assert!(script.contains("-ConnectionSpecificSuffix 'latchet.internal'"));
         assert!(script.contains("-RegisterThisConnectionsAddress $false"));
@@ -755,9 +756,11 @@ mod tests {
         let removed = script.find("Remove-DnsClientNrptRule").expect("remove");
         let added = script.find("Add-DnsClientNrptRule").expect("add");
         assert!(foreign < removed && removed < added);
-        assert!(script.contains("@('.latchet.internal','latchet.internal')"));
-        assert!(script
-            .contains("if ($taken.Count -eq 0 -and $policy.Count -eq 0) { Add-DnsClientNrptRule"));
+        assert!(script.contains("$names = @('.latchet.internal','latchet.internal',"));
+        assert!(script.contains("$taken -notcontains $_.TrimStart('.')"));
+        assert!(script.contains(
+            "if ($free.Count -gt 0 -and $policy.Count -eq 0) { Add-DnsClientNrptRule -Namespace $free"
+        ));
         // The removal filter is the comment of our rule and nothing else.
         let removal = remove_rules("");
         assert!(removal.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
@@ -781,7 +784,7 @@ mod tests {
                 Ok(CommandOutput {
                     success: true,
                     stdout: format!(
-                        "latchet-conflict local\nlatchet-conflict policy\n{DONE_MARKER}\n"
+                        "latchet-conflict local latchet.internal\nlatchet-conflict policy\n{DONE_MARKER}\n"
                     ),
                     stderr: String::new(),
                 })

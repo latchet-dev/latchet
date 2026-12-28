@@ -384,3 +384,131 @@ fn a_node_with_no_map_serves_valid_empty_documents() {
         }
     }
 }
+
+/// Every name goes to the network that owns it, short names to the first one,
+/// and the rule documents list nothing that is not in force.
+#[test]
+fn a_second_network_is_reached_by_its_full_names() {
+    let first = map();
+    let mut second = map();
+    second.network.id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+    second.network.suffix = String::from("beta-owl");
+    second.names = None;
+    second.self_node.routes_out = Some(vec![route(
+        "lab",
+        &["*.apps.beta.example", "10.99.0.0/16", "lab.beta.example"],
+    )]);
+    let view = View::of_all(&[&first, &second]);
+    let peer = first.peers[0].name.as_str();
+    let of = |host: &str| private_network(&view, host);
+
+    assert_eq!(of(peer), Some(0), "a short name");
+    assert_eq!(of(&format!("{peer}.{}", first.network.suffix)), Some(0));
+    assert_eq!(of(&format!("{peer}.beta-owl")), Some(1));
+    // A name the second network does not have is still its own to refuse.
+    assert_eq!(of("nobody.beta-owl"), Some(1));
+    assert_eq!(of("lab.beta.example"), Some(1));
+    assert_eq!(of("my_app.apps.beta.example"), Some(1));
+    assert_eq!(of("10.99.1.2"), Some(1));
+    assert_eq!(of("www.example.net"), None);
+    assert_eq!(of("localhost"), None);
+
+    // What is this machine stays here, whatever the second network routes.
+    let mut greedy = second.clone();
+    greedy.self_node.routes_out = Some(vec![route("lab", &["127.0.0.0/8", "10.99.0.0/16"])]);
+    let view_greedy = View::of_all(&[&first, &greedy]);
+    assert_eq!(private_network(&view_greedy, "127.0.0.1"), None);
+    assert_eq!(private_network(&view_greedy, "10.99.1.2"), Some(1));
+
+    // The addresses of the first network's nodes on this device are in the
+    // local block, which a route of the second one covers.
+    let block = latchet_tun::LocalBlock::candidates()[0].cidr();
+    let local = std::net::Ipv4Addr::from(u32::from(block.network()) + 700);
+    let mut over = second.clone();
+    over.self_node.routes_out = Some(vec![route("lab", &[&block.to_string(), "10.99.0.0/16"])]);
+    let view_over = View::of_all(&[&first, &over]);
+    latchet_core::routes::set_own_block(Some(block));
+    let found = [&local.to_string(), "10.99.1.2"].map(|host| private_network(&view_over, host));
+    latchet_core::routes::set_own_block(None);
+    assert_eq!(found, [None, Some(1)]);
+
+    let one = PrivateNames::from_view(&View::of(&first));
+    assert_eq!(
+        one,
+        PrivateNames::from_netmap(&first),
+        "one network is unchanged"
+    );
+    let both = PrivateNames::from_view(&view);
+    assert!(both.suffixes.contains(&String::from("beta-owl")));
+    assert!(both.cidrs.contains(&String::from("10.99.0.0/16")));
+    assert!(both.exact.contains(&String::from("lab.beta.example")));
+
+    // The second network's copy of the first one's suffix is not in force.
+    second.network.suffix = first.network.suffix.clone();
+    let view = View::of_all(&[&first, &second]);
+    assert_eq!(
+        PrivateNames::from_view(&view).suffixes,
+        std::slice::from_ref(&first.network.suffix)
+    );
+}
+
+/// Before the server of a network answers, its names are not looked up in
+/// public.
+#[test]
+fn the_names_of_a_network_that_is_away_stay_private() {
+    use latchet_proto::identity::NetworkId;
+    use latchet_proto::ip::Ipv4Cidr;
+    use latchet_tun::ownership::Claims;
+
+    let mut second = latchet_tun::dns::block_fixture().2;
+    second.network.suffix = String::from("beta-owl");
+    let had = Claims {
+        suffix: String::from("alpha-fox"),
+        held_suffix: true,
+        names: vec![
+            String::from("wiki.corp.example"),
+            String::from("*.lab.example"),
+        ],
+        nodes: vec![String::from("db")],
+        routes: vec![Ipv4Cidr::parse("10.9.0.0/16").unwrap()],
+        ..Claims::default()
+    };
+    // Its own server has to be found, by a browser too.
+    let server = "vpn.lab.example";
+    let below = View::of_parts(&[(
+        NetworkId::from_bytes([1; 16]),
+        server,
+        None,
+        Some(Claims {
+            control_host: server.into(),
+            ..had.clone()
+        }),
+    )]);
+    assert_eq!(private_network(&below, server), None);
+    assert_eq!(private_network(&below, "a.lab.example"), Some(0));
+
+    let away = View::of_parts(&[
+        (NetworkId::from_bytes([1; 16]), "", None, Some(had)),
+        (NetworkId::from_bytes([2; 16]), "", Some(&second), None),
+    ]);
+    for host in [
+        "db",
+        "DB.",
+        "db.alpha-fox",
+        "wiki.corp.example",
+        "a.lab.example",
+        "my_app.lab.example",
+        "10.9.1.2",
+    ] {
+        assert_eq!(private_network(&away, host), Some(0), "{host}");
+    }
+    for host in ["www.example.net", "nas"] {
+        assert_eq!(private_network(&away, host), None, "{host}");
+    }
+    let names = PrivateNames::from_view(&away);
+    assert!(names.suffixes.contains(&String::from("alpha-fox")));
+    assert!(names.exact.contains(&String::from("wiki.corp.example")));
+    assert!(names.exact.contains(&String::from("db")));
+    assert!(names.wildcards.contains(&String::from("lab.example")));
+    assert!(names.cidrs.contains(&String::from("10.9.0.0/16")));
+}

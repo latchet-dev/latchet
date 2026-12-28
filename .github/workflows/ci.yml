@@ -139,6 +139,11 @@ jobs:
           CGO_ENABLED=1 go test -race -count=1 ./...
       - name: Go and Rust source archives stay within their size limits
         run: scripts/build-sdk-packages.sh --only go,rust --out "$RUNNER_TEMP/sdk-archives"
+      - name: The Go source archive builds on its own
+        run: |
+          mkdir "$RUNNER_TEMP/go-archive"
+          tar -xzf "$RUNNER_TEMP"/sdk-archives/latchet-go-*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/go-archive"
+          cargo check --manifest-path "$RUNNER_TEMP/go-archive/native/Cargo.toml" -p latchet-ffi --features packet
       - name: The agent skill archive stays within its size limit
         run: |
           INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill

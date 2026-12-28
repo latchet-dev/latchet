@@ -27,8 +27,13 @@
 
 pub mod block;
 pub mod dns;
+pub mod facts;
 mod flow;
+pub mod joined;
 pub mod mapping;
+pub mod names;
+pub mod networks;
+pub mod ownership;
 mod packet;
 pub mod pinned;
 mod probe;
@@ -41,10 +46,11 @@ pub use flow::{TcpFlow, UdpClosed, UdpFlow};
 pub use mapping::{
     ipv4_route_targets, is_host_mapping_v6, relay_representative_ipv6, route_for_hostname,
     MappingTable, FLOW_IDENTITY_CIDR, FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX,
-    HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, LOCAL_RESERVED_IPV6_NET,
-    LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES, MAPPED_RANGES_CIDR,
-    RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
+    HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
+    LOCAL_RESERVED_IPV6_NET, LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES,
+    MAPPED_RANGES_CIDR, RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
 };
+pub use ownership::Ownership;
 pub use packet::IpPacketIo;
 pub use pinned::PinnedNames;
 pub use probe::{
@@ -59,6 +65,19 @@ pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
+
+/// Whether a stream to a node ended because the connection or the permission is
+/// gone, for example because its network was left.
+///
+/// The application then needs a reset. One that saw only an end of file could go
+/// on sending, and in clear once the route is gone too.
+pub fn is_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::NotConnected
+    )
+}
 
 /// Milliseconds since this process loaded the library.
 ///

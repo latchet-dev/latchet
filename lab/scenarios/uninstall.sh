@@ -184,7 +184,7 @@ fi
 offline_purge() {
     lab_exec_detached systemd sh -c 'export LATCHET_JOIN="$(cat /lab-secrets/uninstall-join.token)"; exec "$1" up --state-dir /var/lib/latchet --name "$2"' sh "$1" "$3"
     for _ in {1..60}; do
-        if s "$LATCHET" --state-dir /var/lib/latchet --json status | grep -q '"registered"'; then break; fi
+        if s "$1" --state-dir /var/lib/latchet --json status | grep -q '"registered"'; then break; fi
         sleep 0.5
     done
     s "$LATCHET" --state-dir /var/lib/latchet down
@@ -192,7 +192,7 @@ offline_purge() {
     lab_exec systemd iptables -I OUTPUT -p tcp --dport 7300 -j DROP
     lab_exec_detached systemd "$1" up --state-dir /var/lib/latchet
     for _ in {1..30}; do
-        connecting=$(s "$LATCHET" --state-dir /var/lib/latchet --json status)
+        connecting=$(s "$1" --state-dir /var/lib/latchet --json status)
         if grep -q '"connecting"' <<<"$connecting"; then break; fi
         sleep 0.5
     done

@@ -137,7 +137,7 @@ impl Serialize for Offers {
 
 impl<'de> Deserialize<'de> for Offers {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let list = Self(Vec::<Offer>::deserialize(deserializer)?);
+        let list = Self(crate::bounded::list::<_, _, MAX_OFFERS>(deserializer)?);
         if !list.is_canonical() {
             return Err(de::Error::custom(
                 "offer lists must be sorted, unique and within the size limit",
@@ -257,17 +257,26 @@ pub struct SelfNode {
     /// key.
     pub ip6: Ipv6Addr,
     /// Tags granted at registration, sorted and unique.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_TAGS_PER_NODE>")]
     pub tags: Vec<Tag>,
     /// UNIX seconds when this node expires, or null.
     pub expires_at: Option<u64>,
     /// Routes this node may use to reach off-network targets; absent when no
     /// route applies to it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::bounded::optional_list::<_, _, { crate::limits::MAX_ROUTES_PER_NODE }>",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub routes_out: Option<Vec<RouteOut>>,
     /// Routes this node serves as a router, with the sources they accept.
     ///
     /// Present under the same rule as [`SelfNode::routes_out`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::bounded::optional_list::<_, _, { crate::limits::MAX_ROUTES_PER_NODE }>",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub routes_in: Option<Vec<RouteIn>>,
 }
 
@@ -283,14 +292,17 @@ pub struct Peer {
     /// key.
     pub ip6: Ipv6Addr,
     /// Peer tags, for display only.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_TAGS_PER_NODE>")]
     pub tags: Vec<Tag>,
     /// Whether the peer currently holds a control connection.
     pub online: bool,
     /// Reachability candidates, sorted by (kind, address).
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_ENDPOINTS_PER_PEER>")]
     pub endpoints: Vec<Endpoint>,
     /// Relay the peer chose, or null.
     pub home_relay: Option<RelayId>,
     /// Ports the peer published, sorted by (protocol, port).
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_SERVICES_PER_NODE>")]
     pub services: Vec<Service>,
     /// Ports this peer may reach on this node.
     pub allow_in: AllowList,
@@ -527,8 +539,10 @@ pub struct Relay {
     /// Relay ed25519 public key.
     pub key: NodeId,
     /// UDP addresses, at most two.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_RELAY_ADDRS_PER_TRANSPORT>")]
     pub udp: Vec<EndpointAddr>,
     /// TCP/TLS addresses, at most two.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_RELAY_ADDRS_PER_TRANSPORT>")]
     pub tcp: Vec<EndpointAddr>,
     /// Operator label.
     pub region: String,
@@ -853,6 +867,7 @@ pub struct IngressEndpoint {
     /// Port on the target node.
     pub port: PortSpec,
     /// Source networks allowed to connect.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_INGRESS_CIDRS>")]
     pub allow_cidrs: Vec<Ipv4Cidr>,
     /// UNIX seconds when the ingress expires, or null.
     pub expires_at: Option<u64>,
@@ -897,14 +912,6 @@ impl ServerKeyNext {
         let bytes: [u8; 64] = bytes.try_into().map_err(|_| NetmapError::ServerKeyNext)?;
         Ok(bytes)
     }
-}
-
-fn deserialize_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    // Missing keys omit the member; explicit JSON null is rejected so readers do
-    // not accept ambiguous nulled arrays.
-    T::deserialize(deserializer).map(Some)
 }
 
 mod wire_id_hex {
@@ -975,12 +982,15 @@ pub struct Netmap {
     #[serde(rename = "self")]
     pub self_node: SelfNode,
     /// Visible peers, sorted by name.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_NETMAP_PEERS>")]
     pub peers: Vec<Peer>,
     /// Relays, sorted by id.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_NETMAP_RELAYS>")]
     pub relays: Vec<Relay>,
     /// This node's relay ticket.
     pub relay_ticket: RelayTicket,
     /// Public ingress assigned to this node, empty unless it is a gateway.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_INGRESS_ENDPOINTS>")]
     pub endpoints: Vec<IngressEndpoint>,
     /// UNIX seconds when the server produced the map.
     pub server_time: u64,
@@ -999,13 +1009,17 @@ pub struct Netmap {
     pub lock_policy: Option<String>,
     /// The custom names this receiver can see, sorted by name; present only
     /// when it has any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::bounded::optional_list::<_, _, { crate::names::MAX_NAMES }>",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub names: Option<Vec<NameEntry>>,
     /// Eligible directed multihop offers sorted by `(entry, exit)`; present
     /// only when the network is entitled.
     #[serde(
         default,
-        deserialize_with = "deserialize_present",
+        deserialize_with = "crate::bounded::some_list::<_, _, { crate::limits::MAX_MULTIHOP_OFFERS }>",
         skip_serializing_if = "Option::is_none"
     )]
     pub multihop_offers: Option<Vec<MultihopOffer>>,
@@ -1391,8 +1405,10 @@ pub struct NetmapDelta {
     /// The version this delta produces.
     pub version: u64,
     /// Peer entries to insert or replace, sorted by name.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_NETMAP_DELTA_ENTRIES>")]
     pub upsert: Vec<Peer>,
     /// Keys of peers to drop, sorted and unique.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_NETMAP_DELTA_ENTRIES>")]
     pub remove: Vec<NodeId>,
 }
 
