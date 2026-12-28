@@ -1,4 +1,4 @@
-<!-- source-sha256: 548e01dd52e9081039746baaf8635b194f4f11177aa43041f1347568d704f476 -->
+<!-- source-sha256: 4f9b3ab5458603eff48c0c6923c6bbb4e5eaff769a7142d15a24fc3c95d06a63 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -12,9 +12,8 @@
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会询问是否用 `sudo` 重新运行。
-- SDK：路径事件里的 `fallbackReason`（Python 里是 `fallback_reason`）说明流量为什么走中继。
+- SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Rust 和 Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点。
-- Kubernetes operator：使用托管网络时，它启动的每个代理都用自己的加入密钥。
 
 ### 修复
 

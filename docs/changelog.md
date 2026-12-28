@@ -13,11 +13,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, ask to run again through
   `sudo` when a system install needs it.
-- SDKs: `fallbackReason` on a path event (`fallback_reason` in Python) says why
-  traffic goes through a relay.
+- SDKs: path events report why traffic goes through a relay (`fallbackReason` in
+  Node.js, Swift, and Kotlin; `fallback_reason` in Rust and Python;
+  `FallbackReason` in Go).
 - Packet mode: IPv6 between nodes, and a choice of exit node.
-- Kubernetes operator: with a hosted network, every proxy it starts joins with a
-  key of its own.
 
 ### Fixed
 
