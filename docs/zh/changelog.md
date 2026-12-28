@@ -1,4 +1,4 @@
-<!-- source-sha256: 548e01dd52e9081039746baaf8635b194f4f11177aa43041f1347568d704f476 -->
+<!-- source-sha256: e2554859dc61a390007c9a886f65394989346fd7c34ff5bfd991826249d9978f -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- 交互式终端下，`latchet status`、`peers`、`services`、`doctor`、`cross-org inspect` 和错误提示会按语义着色与加粗，并遵循 `NO_COLOR`、`CLICOLOR`、`CLICOLOR_FORCE` 和 `TERM=dumb`。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `latchet ping <节点> -c N` 连续 ping `N` 次。
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。

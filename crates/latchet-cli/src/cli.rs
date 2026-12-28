@@ -28,6 +28,7 @@ use crate::daemon::view::{
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
+use crate::style::Style;
 use crate::sys;
 
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
@@ -1372,12 +1373,27 @@ fn print_error(json: bool, error: &ErrorObject) {
         println!("{}", error_json(error));
         return;
     }
-    eprintln!("error: {}", error.message);
+    eprint!("{}", format_error(error, Style::stderr()));
+}
+
+fn format_error(error: &ErrorObject, style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{} {}", style.error("error:"), error.message);
     if !error.hint.is_empty() {
-        eprintln!("hint: {}", error.hint);
+        let _ = writeln!(out, "{} {}", style.info("hint:"), error.hint);
     }
-    eprintln!("code: {}", error.code);
-    eprintln!("docs: {}", crate::docs_link::url_for_code(error.code));
+    let _ = writeln!(out, "{}", style.dim(&format!("code: {}", error.code)));
+    let _ = writeln!(
+        out,
+        "{}",
+        style.dim(&format!(
+            "docs: {}",
+            crate::docs_link::url_for_code(error.code)
+        ))
+    );
+    out
 }
 
 /// The shared timeout hint speaks of a deadline, which the command line has
@@ -2660,35 +2676,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                                 .unwrap_or_else(|_| "{}".to_owned())
                             );
                         } else {
-                            println!("object: authorization ({})", info.state.as_str());
-                            println!("authorization id: {}", id);
-                            println!("version: {}", auth.version);
-                            println!("customer network: {}", auth.customer_network_id.to_text());
-                            println!("vendor network: {}", auth.vendor_network_id.to_text());
-                            println!("connector vendor key: {}", connector_key);
-                            println!("not before: {} ({})", not_before_utc, auth.not_before);
-                            println!("not after: {} ({})", not_after_utc, auth.not_after);
-                            println!(
-                                "limits: max_streams={}, max_new_streams_per_sec={}",
-                                auth.max_streams, auth.max_new_streams_per_sec
+                            print!(
+                                "{}",
+                                format_cross_org_inspect(
+                                    &report.object,
+                                    customer_key.is_some() || vendor_key.is_some(),
+                                    Style::stdout(),
+                                )
                             );
-                            println!("subjects ({}):", subjects.len());
-                            for subject in &subjects {
-                                println!("  - {}", subject);
-                            }
-                            println!("services ({}):", auth.services.len());
-                            for svc in &auth.services {
-                                match &svc.target {
-                                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
-                                        println!("  - tcp {}:{} (address)", ip, svc.port);
-                                    }
-                                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
-                                        println!("  - tcp {}:{} (host)", host, svc.port);
-                                    }
-                                }
-                            }
-                            println!("customer signature: {}", info.customer_status.as_str());
-                            println!("vendor signature: {}", info.vendor_status.as_str());
                         }
                     }
                     crate::cross_org::InspectedObject::Revocation(info) => {
@@ -2735,44 +2730,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                                 .unwrap_or_else(|_| "{}".to_owned())
                             );
                         } else {
-                            println!("object: revocation");
-                            println!("list version: {}", rev.list_version);
-                            println!("network id: {}", rev.network_id.to_text());
-                            println!("issued at: {} ({})", issued_at_utc, rev.issued_at);
-                            println!("entries ({}):", rev.entries.len());
-                            for entry in &rev.entries {
-                                match entry {
-                                    latchet_proto::cross_org::RevocationEntry::Authorization(
-                                        id,
-                                    ) => {
-                                        println!(
-                                            "  - kind 1 authorization {}",
-                                            crate::cross_org::hex_encode(id)
-                                        );
-                                    }
-                                    latchet_proto::cross_org::RevocationEntry::VendorSubject(
-                                        node,
-                                    ) => {
-                                        println!(
-                                            "  - kind 2 vendor_subject {}",
-                                            crate::cross_org::hex_encode(node.as_bytes())
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(role) = info.verified_by {
-                                println!("signature: valid (verified by {})", role.as_str());
-                            } else if !info.signature_present {
-                                println!("signature: empty");
-                            } else if customer_key.is_some() || vendor_key.is_some() {
-                                println!(
-                                    "signature: invalid (customer={}, vendor={})",
-                                    info.customer_check.as_str(),
-                                    info.vendor_check.as_str()
-                                );
-                            } else {
-                                println!("signature: present (unverified)");
-                            }
+                            print!(
+                                "{}",
+                                format_cross_org_inspect(
+                                    &report.object,
+                                    customer_key.is_some() || vendor_key.is_some(),
+                                    Style::stdout(),
+                                )
+                            );
                         }
                     }
                 }
@@ -3615,17 +3580,28 @@ fn emit_doctor_output(
     outcome: &DoctorOutcome,
 ) -> Result<(), ErrorObject> {
     let mut stdout = std::io::stdout().lock();
-    emit_doctor_output_to(json, report_path, outcome, &mut stdout)
+    emit_doctor_output_to_with_style(json, report_path, outcome, &mut stdout, Style::stdout())
 }
 
+#[cfg(test)]
 fn emit_doctor_output_to(
     json: bool,
     report_path: Option<&Path>,
     outcome: &DoctorOutcome,
     out: &mut impl std::io::Write,
 ) -> Result<(), ErrorObject> {
+    emit_doctor_output_to_with_style(json, report_path, outcome, out, Style::plain())
+}
+
+fn emit_doctor_output_to_with_style(
+    json: bool,
+    report_path: Option<&Path>,
+    outcome: &DoctorOutcome,
+    out: &mut impl std::io::Write,
+    style: Style,
+) -> Result<(), ErrorObject> {
     let Some(path) = report_path else {
-        write_report(json, &outcome.report, out);
+        write_report_with_style(json, &outcome.report, out, style);
         return Ok(());
     };
     let diagnostic =
@@ -3643,7 +3619,7 @@ fn emit_doctor_output_to(
     if !json {
         // Print the human summary before touching the filesystem so a failed
         // report write does not hide the diagnostic checks.
-        write_report(false, &outcome.report, out);
+        write_report_with_style(false, &outcome.report, out, style);
         let _ = out.flush();
     }
     if let Some(parent) = path.parent() {
@@ -3680,7 +3656,12 @@ fn emit_doctor_output_to(
             }),
         );
     } else {
-        let _ = writeln!(out, "report   saved to {}", path.display());
+        let _ = writeln!(
+            out,
+            "{}saved to {}",
+            style.pad_left("report", 9, Style::dim),
+            path.display()
+        );
     }
     Ok(())
 }
@@ -4517,63 +4498,93 @@ fn print_forward_line(forward: &ForwardView) {
     }
 }
 
+#[cfg(test)]
 fn status_lines(status: &StatusView) -> Vec<String> {
     status_lines_with_upgrade_command(status, crate::update::upgrade_command())
 }
 
+#[cfg(test)]
 fn status_lines_with_upgrade_command(
     status: &StatusView,
     upgrade_cmd: Option<&str>,
 ) -> Vec<String> {
+    status_lines_with_style(status, upgrade_cmd, Style::plain())
+}
+
+fn status_lines_with_style(
+    status: &StatusView,
+    upgrade_cmd: Option<&str>,
+    style: Style,
+) -> Vec<String> {
+    let label = |name: &str| style.pad_left(name, 9, Style::dim);
     let mut lines = Vec::new();
-    lines.push(format!("node     {}", status.node));
+    lines.push(format!("{}{}", label("node"), status.node));
     if let Some(name) = &status.name {
-        lines.push(format!("name     {name}"));
+        lines.push(format!("{}{name}", label("name")));
     }
     if let Some(network) = &status.network {
-        lines.push(format!("network  {} ({})", network.suffix, network.id));
+        lines.push(format!(
+            "{}{} ({})",
+            label("network"),
+            network.suffix,
+            network.id
+        ));
     }
     if let Some(ip6) = &status.ip6 {
-        lines.push(format!("ip6      {ip6}"));
+        lines.push(format!("{}{ip6}", label("ip6")));
     }
-    lines.push(format!("control  {}", control_text(&status.control)));
+    let control = control_text(&status.control);
+    let styled_control = match status.control.state.as_str() {
+        "registered" => style.ok(&control),
+        "connecting" | "reconnecting" => style.warn(&control),
+        "failed" => style.error(&control),
+        _ => control,
+    };
+    lines.push(format!("{}{styled_control}", label("control")));
     if status.control.state == "failed" {
         if let Some(error) = &status.control.error {
             let hint = error.hint.trim();
             if !hint.is_empty() {
-                lines.push(format!("control  {hint}"));
+                lines.push(format!("{}{hint}", label("control")));
             }
             lines.push(format!(
-                "control  docs: {}",
-                crate::docs_link::url_for_code(error.code)
+                "{}{}",
+                label("control"),
+                style.dim(&format!(
+                    "docs: {}",
+                    crate::docs_link::url_for_code(error.code)
+                ))
             ));
         }
     }
     if let Some(notice) = &status.notice {
-        lines.push(format!("notice   {notice}"));
+        lines.push(format!("{}{}", label("notice"), style.warn(notice)));
     }
     if let Some(version) = &status.update_available {
-        match upgrade_cmd {
-            Some(cmd) => lines.push(format!("update   {version} is available, run: {cmd}")),
-            None => lines.push(format!("update   {version} is available")),
-        }
+        let update_text = match upgrade_cmd {
+            Some(cmd) => format!("{version} is available, run: {cmd}"),
+            None => format!("{version} is available"),
+        };
+        lines.push(format!("{}{}", label("update"), style.info(&update_text)));
     }
-    lines.push(format!("map      version {}", status.map_version));
+    lines.push(format!("{}version {}", label("map"), status.map_version));
     match status.shared_peers {
-        0 => lines.push(format!("peers    {}", status.peers)),
+        0 => lines.push(format!("{}{}", label("peers"), status.peers)),
         shared => lines.push(format!(
-            "peers    {} ({shared} from other networks)",
+            "{}{} ({shared} from other networks)",
+            label("peers"),
             status.peers
         )),
     }
-    lines.push(format!("ports    {} published", status.published));
+    lines.push(format!("{}{} published", label("ports"), status.published));
     if status.all_tcp {
-        lines.push(format!("ports    {ALL_TCP_LINE}"));
+        lines.push(format!("{}{ALL_TCP_LINE}", label("ports")));
     }
     match &status.settings {
-        Some(settings) => lines.push(format!("settings {}", settings_text(settings))),
+        Some(settings) => lines.push(format!("{}{}", label("settings"), settings_text(settings))),
         None => lines.push(format!(
-            "router   {}",
+            "{}{}",
+            label("router"),
             if status.router { "on" } else { "off" }
         )),
     }
@@ -4582,37 +4593,55 @@ fn status_lines_with_upgrade_command(
             .settings
             .as_ref()
             .is_some_and(|settings| settings.declared.iter().any(|name| name == "relay"));
-        lines.push(format!("relay    {}", peer_relay_status_line(pr, declared)));
+        lines.push(format!(
+            "{}{}",
+            label("relay"),
+            peer_relay_status_line(pr, declared)
+        ));
     }
     for view in &status.saved.expose {
         lines.push(format!(
-            "saved    publishes {}:{} -> {}",
-            view.proto, view.overlay_port, view.local
+            "{}publishes {}:{} -> {}",
+            label("saved"),
+            view.proto,
+            view.overlay_port,
+            view.local
         ));
     }
     for view in &status.saved.forward {
         match &view.target {
             Some(target) => lines.push(format!(
-                "saved    forwards {} -> {} -> {}:{}",
-                view.local, view.node, target, view.port
+                "{}forwards {} -> {} -> {}:{}",
+                label("saved"),
+                view.local,
+                view.node,
+                target,
+                view.port
             )),
             None => lines.push(format!(
-                "saved    forwards {} -> {}:{}",
-                view.local, view.node, view.port
+                "{}forwards {} -> {}:{}",
+                label("saved"),
+                view.local,
+                view.node,
+                view.port
             )),
         }
     }
     for name in &status.routes_waiting {
-        lines.push(format!("route    {name}: router not enabled on the node"));
+        lines.push(format!(
+            "{}{}",
+            label("route"),
+            style.warn(&format!("{name}: router not enabled on the node"))
+        ));
     }
-    lines.push(format!("state    {}", status.state_dir));
+    lines.push(format!("{}{}", label("state"), status.state_dir));
     if !status.socket.is_empty() {
-        lines.push(format!("socket   {}", status.socket));
+        lines.push(format!("{}{}", label("socket"), status.socket));
     }
     if let Some(line) = status.access.fallback_line() {
-        lines.push(format!("tun      {line}"));
+        lines.push(format!("{}{line}", label("tun")));
         if let Some(hint) = &status.access.hint {
-            lines.push(format!("tun      {hint}"));
+            lines.push(format!("{}{hint}", label("tun")));
         }
     }
     if let Some(line) = status
@@ -4620,34 +4649,58 @@ fn status_lines_with_upgrade_command(
         .as_ref()
         .and_then(|exit| exit.status_line())
     {
-        lines.push(format!("exit     {line}"));
+        lines.push(format!("{}{line}", label("exit")));
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
             lines.push(format!(
-                "tun      {} for {}, {ip6_prefix}",
-                tun.device, tun.local_block
+                "{}{} for {}, {ip6_prefix}",
+                label("tun"),
+                tun.device,
+                tun.local_block
             ));
         } else {
-            lines.push(format!("tun      {} for {}", tun.device, tun.local_block));
+            lines.push(format!(
+                "{}{} for {}",
+                label("tun"),
+                tun.device,
+                tun.local_block
+            ));
         }
         for moved in &tun.moves {
-            lines.push(format!("tun      {moved}"));
+            lines.push(format!("{}{moved}", label("tun")));
         }
         for note in &tun.checks.notes {
-            lines.push(format!("tun      {}", note_text(note)));
+            let text = note_text(note);
+            let styled = match note.level {
+                crate::tun_names::NoteLevel::Error => style.error(&text),
+                crate::tun_names::NoteLevel::Hint => text,
+            };
+            lines.push(format!("{}{styled}", label("tun")));
         }
         for conflict in &tun.checks.conflicts {
-            lines.push(format!("tun      conflict: {}", conflict.text()));
+            lines.push(format!(
+                "{}{}",
+                label("tun"),
+                style.warn(&format!("conflict: {}", conflict.text()))
+            ));
         }
         for skipped in &tun.checks.skipped_routes {
-            lines.push(format!("tun      route skipped: {}", skipped.text()));
+            lines.push(format!(
+                "{}{}",
+                label("tun"),
+                style.warn(&format!("route skipped: {}", skipped.text()))
+            ));
         }
         if tun.checks.egress.state == crate::tun_check::EgressState::Error {
             for leak in &tun.checks.egress.leaks {
                 lines.push(format!(
-                    "tun      ERROR: traffic to {} leaves through {} instead of {}",
-                    leak.address, leak.device, tun.device
+                    "{}{}",
+                    label("tun"),
+                    style.error(&format!(
+                        "ERROR: traffic to {} leaves through {} instead of {}",
+                        leak.address, leak.device, tun.device
+                    ))
                 ));
             }
         }
@@ -4660,7 +4713,7 @@ fn print_status(json: bool, status: &StatusView) {
         print_json(status);
         return;
     }
-    for line in status_lines(status) {
+    for line in status_lines_with_style(status, crate::update::upgrade_command(), Style::stdout()) {
         println!("{line}");
     }
 }
@@ -4758,23 +4811,38 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         print_json(&json!({ "peers": peers }));
         return;
     }
+    print!("{}", format_peers(peers, Style::stdout()));
+}
+
+fn format_peers(peers: &[PeerView], style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     if peers.is_empty() {
-        println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
-        return;
+        let _ = writeln!(
+            out,
+            "no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)"
+        );
+        return out;
     }
     let name_width = peers
         .iter()
-        .map(|peer| peer.name.len())
+        .map(|peer| peer.name.chars().count())
         .max()
         .unwrap_or(4)
         .max(4);
-    println!(
-        "{:<name_width$}  {:<8}  {:<12}  {:>4}  PORTS",
-        "NAME", "ONLINE", "PATH", "RTT"
+    let _ = writeln!(
+        out,
+        "{}  {}  {}  {}  {}",
+        style.pad_left("NAME", name_width, Style::bold),
+        style.pad_left("ONLINE", 8, Style::bold),
+        style.pad_left("PATH", 12, Style::bold),
+        style.pad_right("RTT", 4, Style::bold),
+        style.bold("PORTS"),
     );
     for peer in peers {
         let ports = if peer.services.is_empty() {
-            String::from("-")
+            style.dim("-")
         } else {
             peer.services
                 .iter()
@@ -4782,28 +4850,43 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        println!(
-            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}{}",
-            peer.name,
-            if peer.paused {
-                "paused"
-            } else if peer.online {
-                "yes"
+        let online = if peer.paused {
+            style.pad_left("paused", 8, Style::warn)
+        } else if peer.online {
+            style.pad_left("yes", 8, Style::ok)
+        } else {
+            style.pad_left("no", 8, Style::red)
+        };
+        let path = style.pad_left(peer.path.as_deref().unwrap_or("-"), 12, |s, text| {
+            if text == "-" {
+                s.dim(text)
             } else {
-                "no"
-            },
-            peer.path.as_deref().unwrap_or("-"),
-            peer.rtt_ms
-                .map(|rtt| format!("{rtt}ms"))
-                .unwrap_or_else(|| String::from("-")),
-            ports,
-            if peer.shared {
-                "  (from another network)"
-            } else {
-                ""
+                text.to_owned()
             }
+        });
+        let rtt_raw = peer
+            .rtt_ms
+            .map(|rtt| format!("{rtt}ms"))
+            .unwrap_or_else(|| String::from("-"));
+        let rtt = style.pad_right(&rtt_raw, 4, |s, text| {
+            if text == "-" {
+                s.dim(text)
+            } else {
+                text.to_owned()
+            }
+        });
+        let shared = if peer.shared {
+            format!("  {}", style.dim("(from another network)"))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{:<name_width$}  {online}  {path}  {rtt}  {ports}{shared}",
+            peer.name,
         );
     }
+    out
 }
 
 fn print_services(json: bool, services: &ServicesView) {
@@ -4811,12 +4894,20 @@ fn print_services(json: bool, services: &ServicesView) {
         print_json(services);
         return;
     }
+    print!("{}", format_services(services, Style::stdout()));
+}
+
+fn format_services(services: &ServicesView, style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let label = |name: &str| style.pad_left(name, 11, Style::bold);
+    let mut out = String::new();
     if services.all_tcp {
-        println!("published  {ALL_TCP_LINE}");
+        let _ = writeln!(out, "{}{ALL_TCP_LINE}", label("published"));
     }
     if services.published.is_empty() {
         if !services.all_tcp {
-            println!("published  no ports");
+            let _ = writeln!(out, "{}{}", label("published"), style.dim("no ports"));
         }
     } else {
         for published in &services.published {
@@ -4828,7 +4919,12 @@ fn print_services(json: bool, services: &ServicesView) {
                 })
                 .map(|expose| expose.local.clone())
                 .unwrap_or_else(|| String::from("-"));
-            println!("published  {} -> {}", published.text(), target);
+            let _ = writeln!(
+                out,
+                "{}{} -> {target}",
+                label("published"),
+                published.text()
+            );
         }
     }
     for forward in &services.forward {
@@ -4840,18 +4936,35 @@ fn print_services(json: bool, services: &ServicesView) {
             forward.local.clone()
         };
         match (&forward.via, &forward.target) {
-            (Some(via), Some(target)) => println!(
-                "forward    {listener} -> {} -> {}:{}",
-                via, target, forward.port
-            ),
-            _ => println!("forward    {listener} -> {}:{}", forward.node, forward.port),
+            (Some(via), Some(target)) => {
+                let _ = writeln!(
+                    out,
+                    "{}{listener} -> {via} -> {target}:{}",
+                    label("forward"),
+                    forward.port
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "{}{listener} -> {}:{}",
+                    label("forward"),
+                    forward.node,
+                    forward.port
+                );
+            }
         }
     }
     if let Some(proxy) = &services.proxy {
-        println!("proxy      {}", proxy.http_url);
+        let _ = writeln!(out, "{}{}", label("proxy"), proxy.http_url);
     }
     if services.peers.is_empty() {
-        println!("peer ports none are published by a visible peer");
+        let _ = writeln!(
+            out,
+            "{}{}",
+            label("peer ports"),
+            style.dim("none are published by a visible peer")
+        );
     } else {
         for peer in &services.peers {
             let ports = peer
@@ -4860,9 +4973,201 @@ fn print_services(json: bool, services: &ServicesView) {
                 .map(ServiceView::text)
                 .collect::<Vec<_>>()
                 .join(",");
-            println!("peer       {}: {}", peer.name, ports);
+            let _ = writeln!(out, "{}{}: {ports}", label("peer"), peer.name);
         }
     }
+    out
+}
+
+fn format_cross_org_inspect(
+    object: &crate::cross_org::InspectedObject,
+    has_verify_key: bool,
+    style: Style,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match object {
+        crate::cross_org::InspectedObject::Authorization(info) => {
+            let auth = &info.authorization;
+            let id = crate::cross_org::hex_encode(&auth.id);
+            let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+            let not_before_utc =
+                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
+            let not_after_utc =
+                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
+            let subjects: Vec<String> = auth
+                .subjects
+                .iter()
+                .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+                .collect();
+            let state_text = match info.state {
+                crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.as_str()),
+                crate::cross_org::AuthorizationState::PartiallySigned => {
+                    style.warn(info.state.as_str())
+                }
+                crate::cross_org::AuthorizationState::BareBody
+                | crate::cross_org::AuthorizationState::UnsignedSlots => {
+                    style.dim(info.state.as_str())
+                }
+            };
+            let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
+                crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.as_str()),
+                crate::cross_org::SignatureSlotStatus::Invalid
+                | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.as_str()),
+                crate::cross_org::SignatureSlotStatus::Present => style.warn(status.as_str()),
+                crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.as_str()),
+            };
+            let _ = writeln!(
+                out,
+                "{} authorization ({state_text})",
+                style.bold("object:")
+            );
+            let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
+            let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("customer network:"),
+                auth.customer_network_id.to_text()
+            );
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("vendor network:"),
+                auth.vendor_network_id.to_text()
+            );
+            let _ = writeln!(
+                out,
+                "{} {connector_key}",
+                style.bold("connector vendor key:")
+            );
+            let _ = writeln!(
+                out,
+                "{} {not_before_utc} ({})",
+                style.bold("not before:"),
+                auth.not_before
+            );
+            let _ = writeln!(
+                out,
+                "{} {not_after_utc} ({})",
+                style.bold("not after:"),
+                auth.not_after
+            );
+            let _ = writeln!(
+                out,
+                "{} max_streams={}, max_new_streams_per_sec={}",
+                style.bold("limits:"),
+                auth.max_streams,
+                auth.max_new_streams_per_sec
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                style.bold(&format!("subjects ({}):", subjects.len()))
+            );
+            for subject in &subjects {
+                let _ = writeln!(out, "  - {subject}");
+            }
+            let _ = writeln!(
+                out,
+                "{}",
+                style.bold(&format!("services ({}):", auth.services.len()))
+            );
+            for svc in &auth.services {
+                match &svc.target {
+                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                        let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
+                    }
+                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                        let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("customer signature:"),
+                format_sig(info.customer_status)
+            );
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("vendor signature:"),
+                format_sig(info.vendor_status)
+            );
+        }
+        crate::cross_org::InspectedObject::Revocation(info) => {
+            let rev = &info.revocation;
+            let issued_at_utc =
+                latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
+            let _ = writeln!(out, "{} revocation", style.bold("object:"));
+            let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("network id:"),
+                rev.network_id.to_text()
+            );
+            let _ = writeln!(
+                out,
+                "{} {issued_at_utc} ({})",
+                style.bold("issued at:"),
+                rev.issued_at
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                style.bold(&format!("entries ({}):", rev.entries.len()))
+            );
+            for entry in &rev.entries {
+                match entry {
+                    latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
+                        let _ = writeln!(
+                            out,
+                            "  - kind 1 authorization {}",
+                            crate::cross_org::hex_encode(id)
+                        );
+                    }
+                    latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
+                        let _ = writeln!(
+                            out,
+                            "  - kind 2 vendor_subject {}",
+                            crate::cross_org::hex_encode(node.as_bytes())
+                        );
+                    }
+                }
+            }
+            if let Some(role) = info.verified_by {
+                let _ = writeln!(
+                    out,
+                    "{} {} (verified by {})",
+                    style.bold("signature:"),
+                    style.ok("valid"),
+                    role.as_str()
+                );
+            } else if !info.signature_present {
+                let _ = writeln!(out, "{} {}", style.bold("signature:"), style.dim("empty"));
+            } else if has_verify_key {
+                let _ = writeln!(
+                    out,
+                    "{} {} (customer={}, vendor={})",
+                    style.bold("signature:"),
+                    style.error("invalid"),
+                    info.customer_check.as_str(),
+                    info.vendor_check.as_str()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{} {} (unverified)",
+                    style.bold("signature:"),
+                    style.warn("present")
+                );
+            }
+        }
+    }
+    out
 }
 
 /// What an add command reports: the helper, and whether it was there before.
@@ -5500,25 +5805,35 @@ fn short_key(key: &str) -> String {
     key.chars().take(10).collect()
 }
 
-fn write_report(json: bool, report: &doctor::Report, out: &mut impl std::io::Write) {
+fn write_report_with_style(
+    json: bool,
+    report: &doctor::Report,
+    out: &mut impl std::io::Write,
+    style: Style,
+) {
     if json {
         write_json(out, report);
         return;
     }
-    let _ = write!(out, "{}", format_report(report));
+    let _ = write!(out, "{}", format_report_with_style(report, style));
 }
 
+#[cfg(test)]
 fn format_report(report: &doctor::Report) -> String {
+    format_report_with_style(report, Style::plain())
+}
+
+fn format_report_with_style(report: &doctor::Report, style: Style) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
     if let Some(notice) = &report.notice {
-        let _ = writeln!(out, "Note: {notice}");
+        let _ = writeln!(out, "{} {notice}", style.warn("Note:"));
     }
     let width = report
         .checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(10)
         .max(10);
@@ -5529,33 +5844,43 @@ fn format_report(report: &doctor::Report) -> String {
         let verdict = match check.verdict {
             Verdict::Ok => {
                 ok_count += 1;
-                "ok"
+                style.pad_left("ok", 4, Style::ok)
             }
             Verdict::Warn => {
                 warn_count += 1;
-                "warn"
+                style.pad_left("warn", 4, Style::warn)
             }
             Verdict::Fail => {
                 fail_count += 1;
-                "fail"
+                style.pad_left("fail", 4, Style::error)
             }
         };
-        let _ = writeln!(out, "{:<width$} {verdict:<4} {}", check.name, check.message);
+        let _ = writeln!(out, "{:<width$} {verdict} {}", check.name, check.message);
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
-            let _ = writeln!(out, "{:<width$}      fix: {}", "", check.hint);
+            let _ = writeln!(
+                out,
+                "{:<width$}      {}",
+                "",
+                style.dim(&format!("fix: {}", check.hint))
+            );
         }
         if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
-                let _ = writeln!(out, "{:<width$}      docs: {url}", "");
+                let _ = writeln!(
+                    out,
+                    "{:<width$}      {}",
+                    "",
+                    style.dim(&format!("docs: {url}"))
+                );
             }
         }
     }
     if !report.relays.is_empty() {
-        let _ = writeln!(out, "Relays:");
+        let _ = writeln!(out, "{}", style.bold("Relays:"));
         let id_width = report
             .relays
             .iter()
-            .map(|relay| relay.id.len())
+            .map(|relay| relay.id.chars().count())
             .max()
             .unwrap_or(8)
             .max(8);
@@ -5565,15 +5890,41 @@ fn format_report(report: &doctor::Report) -> String {
                     .rtt_ms
                     .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| String::from("-"));
-                let _ = writeln!(out, "  {:<id_width$} reachable    {rtt}", relay.id);
+                let _ = writeln!(
+                    out,
+                    "  {:<id_width$} {}    {rtt}",
+                    relay.id,
+                    style.ok("reachable")
+                );
             } else {
-                let _ = writeln!(out, "  {:<id_width$} unreachable", relay.id);
+                let _ = writeln!(
+                    out,
+                    "  {:<id_width$} {}",
+                    relay.id,
+                    style.error("unreachable")
+                );
             }
         }
     }
+    let ok_summary = if ok_count > 0 {
+        style.ok(&format!("{ok_count} ok"))
+    } else {
+        format!("{ok_count} ok")
+    };
+    let warn_summary = if warn_count > 0 {
+        style.warn(&format!("{warn_count} warn"))
+    } else {
+        format!("{warn_count} warn")
+    };
+    let fail_summary = if fail_count > 0 {
+        style.error(&format!("{fail_count} fail"))
+    } else {
+        format!("{fail_count} fail")
+    };
     let _ = writeln!(
         out,
-        "Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail."
+        "{} {ok_summary}, {warn_summary}, {fail_summary}.",
+        style.bold("Summary:")
     );
     out
 }
@@ -7753,5 +8104,273 @@ mod tests {
             Some(Path::new("latchet-doctor-report.json")),
         );
         assert_eq!(other_err.hint, "orig");
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn format_error_plain_and_styled() {
+        let err = ErrorObject::new(ErrorCode::NotRunning, "The daemon is not running.")
+            .with_hint("Run latchet up first.");
+        let plain = format_error(&err, Style::plain());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(plain.contains("error: The daemon is not running.\n"));
+        assert!(plain.contains("hint: Run latchet up first.\n"));
+        assert!(plain.contains("code: not_running\n"));
+        assert!(plain.contains("docs: "));
+
+        let styled = format_error(&err, Style::styled());
+        assert!(styled.contains("\x1b[1;31merror:\x1b[0m The daemon is not running.\n"));
+        assert!(styled.contains("\x1b[36mhint:\x1b[0m Run latchet up first.\n"));
+        assert!(styled.contains("\x1b[2mcode: not_running\x1b[0m\n"));
+        assert!(styled.contains("\x1b[2mdocs: "));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn status_plain_and_styled_highlight_failures_leaks_and_warnings() {
+        let error = ErrorObject::new(ErrorCode::NodeRemoved, "node was removed")
+            .with_hint("Join again with a new key.");
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: Some(error.code.as_str().to_owned()),
+            error: Some(error),
+        });
+        view.notice = Some(String::from("relay fallback active"));
+        view.tun = Some(crate::daemon::view::TunView {
+            device: String::from("latchet0"),
+            local_block: String::from("100.64.0.0/16"),
+            dns_address: String::from("100.64.0.1"),
+            ip6_prefix: None,
+            hosts_file: String::from("/etc/hosts"),
+            mode: String::from("system-stack"),
+            dns: String::from("hosts"),
+            dns_listen: None,
+            checks: crate::tun_check::TunChecks {
+                conflicts: vec![crate::tun_check::Conflict {
+                    range: String::from("100.64.0.0/16"),
+                    with: String::from("eth1"),
+                }],
+                skipped_routes: vec![crate::tun_check::Conflict {
+                    range: String::from("route 10.0.0.0/8"),
+                    with: String::from("interface eth0"),
+                }],
+                egress: crate::tun_check::Egress {
+                    state: crate::tun_check::EgressState::Error,
+                    checked: 1,
+                    total: 1,
+                    leaks: vec![crate::tun_check::EgressLeak {
+                        address: String::from("100.64.0.5"),
+                        device: String::from("eth0"),
+                    }],
+                },
+                ..Default::default()
+            },
+            moves: Vec::new(),
+        });
+
+        let plain = status_lines_with_style(&view, None, Style::plain()).join("\n");
+        let styled = status_lines_with_style(&view, None, Style::styled()).join("\n");
+
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[2mcontrol\x1b[0m  \x1b[1;31mfailed: node was removed\x1b[0m"));
+        assert!(styled.contains("\x1b[2mnotice\x1b[0m   \x1b[33mrelay fallback active\x1b[0m"));
+        assert!(styled.contains("\x1b[33mconflict: 100.64.0.0/16 overlaps eth1\x1b[0m"));
+        assert!(styled.contains("\x1b[33mroute skipped: "));
+        assert!(styled.contains(
+            "\x1b[1;31mERROR: traffic to 100.64.0.5 leaves through eth0 instead of latchet0\x1b[0m"
+        ));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn doctor_report_plain_and_styled_preserve_alignment() {
+        let report = doctor::Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: Some(String::from("daemon check")),
+            access: None,
+            relays: vec![
+                doctor::RelayProbeResult {
+                    id: String::from("us-east"),
+                    reachable: true,
+                    rtt_ms: Some(12),
+                },
+                doctor::RelayProbeResult {
+                    id: String::from("sa-east"),
+                    reachable: false,
+                    rtt_ms: None,
+                },
+            ],
+            checks: vec![
+                doctor::Check::ok("daemon", String::from("running")),
+                doctor::Check::warn(
+                    "udp",
+                    String::from("direct UDP blocked"),
+                    String::from("open UDP 41641"),
+                ),
+                doctor::Check {
+                    name: String::from("control"),
+                    verdict: Verdict::Fail,
+                    code: Some(ErrorCode::NotRunning.as_str().to_owned()),
+                    message: String::from("connection refused"),
+                    hint: String::from("check network access"),
+                    fallback_reasons: Vec::new(),
+                },
+            ],
+        };
+
+        let plain = format_report_with_style(&report, Style::plain());
+        let styled = format_report_with_style(&report, Style::styled());
+
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[32mok\x1b[0m   running"));
+        assert!(styled.contains("\x1b[33mwarn\x1b[0m direct UDP blocked"));
+        assert!(styled.contains("\x1b[1;31mfail\x1b[0m connection refused"));
+        assert!(styled.contains("\x1b[2mfix: open UDP 41641\x1b[0m"));
+        assert!(styled.contains("\x1b[1mRelays:\x1b[0m\n"));
+        assert!(styled.contains("\x1b[32mreachable\x1b[0m    12 ms"));
+        assert!(styled.contains("\x1b[1;31munreachable\x1b[0m\n"));
+        assert!(styled.contains("\x1b[1mSummary:\x1b[0m "));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn peers_and_services_plain_and_styled_preserve_alignment() {
+        let peers = vec![
+            PeerView {
+                key: String::from("k1"),
+                name: String::from("api-server"),
+                ip6: String::from("fd00::1"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: false,
+                online: true,
+                paused: false,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(8),
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: vec![ServiceView {
+                    proto: String::from("tcp"),
+                    port: 8080,
+                }],
+            },
+            PeerView {
+                key: String::from("k2"),
+                name: String::from("db"),
+                ip6: String::from("fd00::2"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: true,
+                online: false,
+                paused: true,
+                path: None,
+                rtt_ms: None,
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            },
+            PeerView {
+                key: String::from("k3"),
+                name: String::from("worker"),
+                ip6: String::from("fd00::3"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: false,
+                online: false,
+                paused: false,
+                path: None,
+                rtt_ms: None,
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            },
+        ];
+
+        let plain_peers = format_peers(&peers, Style::plain());
+        let styled_peers = format_peers(&peers, Style::styled());
+        assert!(!plain_peers.contains("\x1b["), "{plain_peers}");
+        assert!(styled_peers.contains("\x1b[1mNAME\x1b[0m"));
+        assert!(styled_peers.contains("\x1b[32myes\x1b[0m     "));
+        assert!(styled_peers.contains("\x1b[33mpaused\x1b[0m  "));
+        assert!(styled_peers.contains("\x1b[31mno\x1b[0m      "));
+        assert_eq!(strip_ansi(&styled_peers), plain_peers);
+
+        let services = ServicesView {
+            published: Vec::new(),
+            expose: Vec::new(),
+            all_tcp: false,
+            forward: Vec::new(),
+            proxy: None,
+            peers: Vec::new(),
+        };
+        let plain_services = format_services(&services, Style::plain());
+        let styled_services = format_services(&services, Style::styled());
+        assert!(!plain_services.contains("\x1b["), "{plain_services}");
+        assert!(styled_services.contains("\x1b[1mpublished\x1b[0m  \x1b[2mno ports\x1b[0m"));
+        assert!(styled_services.contains("\x1b[1mpeer ports\x1b[0m "));
+        assert_eq!(strip_ansi(&styled_services), plain_services);
+    }
+
+    #[test]
+    fn cross_org_inspect_plain_and_styled() {
+        let auth = latchet_proto::cross_org::CrossOrgAuthorization {
+            version: 1,
+            id: [0x11; 16],
+            customer_network_id: latchet_proto::identity::NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: latchet_proto::identity::NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: latchet_proto::identity::NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 64,
+            max_new_streams_per_sec: 50,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+        let object = crate::cross_org::InspectedObject::Authorization(
+            crate::cross_org::InspectedAuthorization {
+                authorization: auth,
+                state: crate::cross_org::AuthorizationState::FullySigned,
+                customer_present: true,
+                vendor_present: true,
+                customer_status: crate::cross_org::SignatureSlotStatus::Valid,
+                vendor_status: crate::cross_org::SignatureSlotStatus::Invalid,
+            },
+        );
+        let plain = format_cross_org_inspect(&object, true, Style::plain());
+        let styled = format_cross_org_inspect(&object, true, Style::styled());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(
+            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully_signed\x1b[0m)")
+        );
+        assert!(styled.contains("\x1b[1mcustomer signature:\x1b[0m \x1b[32mvalid\x1b[0m"));
+        assert!(styled.contains("\x1b[1mvendor signature:\x1b[0m \x1b[1;31minvalid\x1b[0m"));
+        assert_eq!(strip_ansi(&styled), plain);
     }
 }

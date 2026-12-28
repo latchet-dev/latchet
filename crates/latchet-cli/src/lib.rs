@@ -17,6 +17,7 @@ pub mod login;
 pub mod peer_relay;
 pub mod policy;
 pub mod release;
+pub(crate) mod style;
 pub mod sys;
 mod tls_probe;
 pub mod tun;

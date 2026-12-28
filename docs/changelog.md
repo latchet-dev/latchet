@@ -6,6 +6,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- Interactive terminal output for `latchet status`, `peers`, `services`,
+  `doctor`, `cross-org inspect`, and error messages now uses semantic color and
+  weight, and honors `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM=dumb`.
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for
   your shell.
 - `latchet ping <node> -c N` repeats the ping `N` times.
