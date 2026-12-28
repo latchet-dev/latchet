@@ -538,6 +538,54 @@ async fn a_reconnecting_node_keeps_its_identity_without_a_secret() {
     harness.stop().await;
 }
 
+/// The connection is replaced when the way to the server changes. What a node
+/// publishes at that moment must not fail for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_is_published_although_its_connection_is_replaced() {
+    let harness = Harness::start("replaced-connection").await;
+    let between = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let token = JoinToken::parse(harness.token()).expect("token");
+    let token = JoinToken::new(
+        latchet_proto::identity::ControlEndpoint::parse(
+            &between.local_addr().expect("address").to_string(),
+        )
+        .expect("endpoint"),
+        harness.server_key,
+        token.secret().clone(),
+    );
+    // Once told to, ends a connection as soon as the node sends something on it.
+    let (cut, cutting) = watch::channel(false);
+    let server = harness.address;
+    let forwarding = tokio::spawn(async move {
+        while let Ok((mut near, _)) = between.accept().await {
+            let mut cutting = cutting.clone();
+            let first = !*cutting.borrow();
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(server)
+                    .await
+                    .expect("server");
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                    _ = cutting.wait_for(|cut| first && *cut) => {}
+                }
+                let _ = near.readable().await;
+            });
+        }
+    });
+    let mut config =
+        latchet_core::node::NodeConfig::new(latchet_core::state::StateLocation::Memory);
+    config.token = Some(token);
+    let node = latchet_core::node::Node::start(config).await.expect("node");
+    cut.send_replace(true);
+    let _listener = tokio::time::timeout(Duration::from_secs(10), node.listen_tcp(8080))
+        .await
+        .expect("in time")
+        .expect("published on the next connection");
+    let _ = node.shutdown().await;
+    forwarding.abort();
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_applied_policy_changes_the_maps_and_minimises_them() {
     let harness = Harness::start("policy").await;

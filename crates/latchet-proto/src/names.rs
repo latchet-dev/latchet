@@ -228,6 +228,7 @@ pub struct NameEntry {
     /// A DNS name, or a name with a leading `*.`; lower case.
     pub name: String,
     /// The visible targets, sorted by key, unique, 1..8 entries.
+    #[serde(deserialize_with = "crate::bounded::list::<_, _, MAX_NAME_TARGETS>")]
     pub targets: Vec<NameTarget>,
 }
 

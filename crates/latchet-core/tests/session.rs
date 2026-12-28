@@ -414,6 +414,183 @@ async fn acceptor_and_raw_listed(plan: NodePlan, listed: bool) -> AcceptorAndRaw
     }
 }
 
+/// One session layer that serves many raw peers on one UDP socket.
+async fn acceptor_and_many_raw(plan: NodePlan, count: usize) -> (Node, Vec<RawPeer>) {
+    let identity = Arc::new(Identity::generate().expect("identity acceptor"));
+    let key = identity.node_key();
+    let raw_plan = NodePlan::new("raw");
+    let mut map = build_empty_map(1, key, &plan);
+    let (udp, address) = bind_udp().await;
+    let mut addresses = std::collections::HashMap::new();
+    let mut raws = Vec::new();
+    for number in 0..count {
+        let raw_identity = Arc::new(Identity::generate().expect("identity raw"));
+        let raw_key = raw_identity.node_key();
+        let mut peer = build_map(1, key, &plan, raw_key, &raw_plan).peers.remove(0);
+        peer.name = NodeName::parse(&format!("raw-{number:04}")).expect("name");
+        map.peers.push(peer);
+        let (raw_udp, raw_address) = bind_udp().await;
+        addresses.insert(raw_address, raw_key);
+        let (socket, reader) = wire(raw_udp, raw_address, address, key);
+        let allowed: Arc<dyn PeerFilter> = Arc::new(OnlyKey::new(key));
+        let transport = Transport::new(raw_identity.clone(), socket, allowed).expect("transport");
+        raws.push(RawPeer {
+            identity: raw_identity,
+            transport: Arc::new(transport),
+            _readers: vec![reader],
+        });
+    }
+    map.validate().expect("map validates");
+
+    #[derive(Debug)]
+    struct ToMany(
+        Arc<tokio::net::UdpSocket>,
+        std::collections::HashMap<PeerKey, SocketAddr>,
+    );
+    impl Sender for ToMany {
+        fn send(&self, peer: PeerKey, datagram: &[u8]) {
+            let _ = self.0.try_send_to(datagram, self.1[&peer]);
+        }
+    }
+    let by_key = addresses.iter().map(|(at, key)| (*key, *at)).collect();
+    let socket = PeerSocket::new(
+        address,
+        Arc::new(ToMany(udp.clone(), by_key)),
+        Config::default(),
+    );
+    for key in addresses.values() {
+        socket.register_peer(*key).expect("register peer");
+    }
+    let to_layer = socket.clone();
+    let reader = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 65_535];
+        while let Ok((len, from)) = udp.recv_from(&mut buffer).await {
+            to_layer.deliver(addresses[&from], &buffer[..len]);
+        }
+    });
+    let (netmap, rx) = watch::channel(Arc::new(map));
+    let layer = SessionLayer::new(identity.clone(), socket, rx).expect("session layer");
+    let node = Node {
+        identity,
+        layer,
+        netmap,
+        _readers: vec![reader],
+    };
+    (node, raws)
+}
+
+/// Writes until the other side gives no more room, and says how much went in.
+async fn fill(send: &mut SendStream) -> usize {
+    let block = vec![0u8; 16 * 1024];
+    let mut total = 0;
+    while let Ok(Ok(written)) = timeout(Duration::from_secs(1), send.write(&block)).await {
+        total += written;
+    }
+    total
+}
+
+/// A peer can open streams and never finish a header. They must not hold their
+/// places for ever, or take more than a little memory meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_streams_end_and_free_their_places() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9400)]), 2).await;
+    let echo = spawn_echo(node.layer.clone(), 9400);
+    let hostile = raws[0].connect(node.id()).await;
+    let mut held = Vec::new();
+    for _ in 0..1024 {
+        let (mut send, recv) = hostile.connection().open_bi().await.expect("open");
+        send.write_all(&[STREAM_TCP_CONNECT]).await.expect("write");
+        held.push((send, recv));
+    }
+    // More peers than places: a stream of another peer waits, but gets through.
+    let (mut send, mut recv) = raws[1]
+        .connect(node.id())
+        .await
+        .connection()
+        .open_bi()
+        .await
+        .expect("open");
+    let header = [STREAM_TCP_CONNECT, 0x24, 0xb8];
+    send.write_all(&header).await.expect("write");
+    assert_eq!(
+        timeout(STEP, read_status(&mut recv))
+            .await
+            .expect("in time"),
+        0
+    );
+    let (_, first) = &mut held[0];
+    let mut byte = [0u8; 1];
+    let ended = timeout(STEP, first.read(&mut byte)).await.expect("in time");
+    assert!(
+        matches!(ended, Err(quinn::ReadError::Reset(_))),
+        "{ended:?}"
+    );
+    echo.abort();
+}
+
+/// What peers send and nobody reads stays in memory, so together they must not
+/// get the full window each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_data_of_many_peers_has_one_bound() {
+    const PEERS: usize = 32;
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9401)]), PEERS).await;
+    let mut listener = node.layer.listen_tcp(9401).expect("listen");
+    let mut accepted = async |conn: &PeerConn| {
+        let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+        let header = [STREAM_TCP_CONNECT, 0x24, 0xb9];
+        send.write_all(&header).await.expect("write");
+        assert_eq!(read_status(&mut recv).await, 0);
+        let (stream, _) = listener.accept().await.expect("accept");
+        (send, recv, stream)
+    };
+    // Each has a stream that ends before the next peer comes. The room it got
+    // for that one stays with it.
+    let mut conns = Vec::new();
+    for raw in &raws {
+        let conn = raw.connect(node.id()).await;
+        let (mut send, _recv, stream) = accepted(&conn).await;
+        let _ = send.finish();
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        conns.push(conn);
+    }
+    let mut open = Vec::new();
+    let mut streams = Vec::new();
+    for conn in &conns {
+        let (send, recv, stream) = accepted(conn).await;
+        open.push((recv, stream));
+        streams.push(send);
+    }
+    let filled = streams.iter_mut().map(fill);
+    let total: usize = futures_join(filled).await.into_iter().sum();
+    // Every one got room, all of them far less than 16 MiB each.
+    assert!(total >= PEERS * 1024 * 1024, "{total}");
+    assert!(total <= 64 * 1024 * 1024 * 5 / 2, "{total}");
+}
+
+async fn futures_join<F: std::future::Future>(all: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut all: Vec<_> = all.map(Box::pin).map(Some).collect();
+    let mut done: Vec<Option<F::Output>> = all.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        for (future, done) in all.iter_mut().zip(&mut done) {
+            if let Some(running) = future {
+                if let std::task::Poll::Ready(output) = running.as_mut().poll(cx) {
+                    *done = Some(output);
+                    *future = None;
+                }
+            }
+        }
+        match all.iter().all(Option::is_none) {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}
+
 /// Publish a port and echo every accepted connection until both directions end.
 fn spawn_echo(layer: Arc<SessionLayer>, port: u16) -> JoinHandle<()> {
     let mut listener = layer.listen_tcp(port).expect("listen");

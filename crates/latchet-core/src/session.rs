@@ -119,6 +119,17 @@ const UDP_QUEUE: usize = 256;
 const STREAM_RATE: f64 = 256.0;
 /// Burst of the stream open limiter.
 const STREAM_BURST: f64 = 256.0;
+/// Most streams of one node that are being opened: whose header is still on the
+/// way, or that wait for their answer. The next ones stay with QUIC, which
+/// holds them to the window of their connection.
+const MAX_OPENING_STREAMS: usize = 1024;
+/// How long a peer has for the header of a stream it opened, and to take the
+/// answer. A stream it leaves unfinished must not hold its place for long.
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most routed ICMP echo requests of one node that wait for an answer. Each has
+/// a thread, and the nodes of a process share those.
+#[cfg(feature = "daemon")]
+const MAX_ICMP_ECHOES: usize = 32;
 /// Most datagrams a connection may have queued for one association.
 const MAX_QUEUED_DATAGRAMS: usize = 64;
 const MAX_QUEUED_UDP_BYTES: usize = 256 * 1024;
@@ -951,7 +962,7 @@ impl StreamRegistry {
     ) -> Arc<StreamShared> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (cancel, _) = watch::channel(false);
-        connection.active_streams.fetch_add(1, Ordering::Relaxed);
+        connection.active_streams.fetch_add(1, Ordering::SeqCst);
         let stream = Arc::new(StreamShared {
             id,
             peer,
@@ -1069,6 +1080,8 @@ struct UdpFlow {
 /// Per connection state shared by the connection task and its stream tasks.
 pub(crate) struct ConnectionState {
     stale: AtomicBool,
+    /// Whether the connection has a share of what the node may send.
+    wide: AtomicBool,
     active_streams: AtomicUsize,
     pending_dials: AtomicUsize,
     idle_since: Mutex<Instant>,
@@ -1125,6 +1138,7 @@ impl ConnectionState {
     ) -> Self {
         Self {
             stale: AtomicBool::new(false),
+            wide: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
             pending_dials: AtomicUsize::new(0),
             idle_since: Mutex::new(Instant::now()),
@@ -1313,6 +1327,9 @@ impl fmt::Debug for ConnectionState {
 #[derive(Debug)]
 struct ConnEntry {
     conn: PeerConn,
+    /// The shares of the node's windows it was given last, if any.
+    receive_window: Option<u64>,
+    send_window: Option<u64>,
     direction: Direction,
     state: Arc<ConnectionState>,
     task: JoinHandle<()>,
@@ -1620,7 +1637,7 @@ type AcceptViaHandler = fn(
     Proto,
     u16,
     ViaTarget,
-    (SendStream, RecvStream),
+    OpeningStream,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[cfg(feature = "router")]
@@ -1631,7 +1648,7 @@ fn accept_via_boxed(
     proto: Proto,
     port: u16,
     target: ViaTarget,
-    streams: (SendStream, RecvStream),
+    streams: OpeningStream,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         inner
@@ -1639,6 +1656,13 @@ fn accept_via_boxed(
             .await;
     })
 }
+
+/// A stream that was just accepted.
+type NewStream = (SendStream, RecvStream, DialGuard);
+/// The wait for a place among [MAX_OPENING_STREAMS], see [Inner::stream_place].
+type StreamPlace = Pin<Box<dyn Future<Output = Option<OwnedSemaphorePermit>> + Send>>;
+/// A stream a peer opened, with its place among [MAX_OPENING_STREAMS].
+type OpeningStream = (SendStream, RecvStream, OwnedSemaphorePermit);
 
 struct Inner {
     self_key: NodeKey,
@@ -1652,6 +1676,13 @@ struct Inner {
     streams: Arc<StreamRegistry>,
     /// See [limit_local_sockets].
     local_sockets: Arc<Semaphore>,
+    /// See [limit_connections].
+    max_connections: usize,
+    /// See [MAX_OPENING_STREAMS].
+    opening_streams: Arc<Semaphore>,
+    /// See [MAX_ICMP_ECHOES].
+    #[cfg(feature = "daemon")]
+    icmp_echoes: Arc<Semaphore>,
     events: Arc<EventSink>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     opened_connections: AtomicU64,
@@ -1910,6 +1941,10 @@ impl SessionLayer {
                 connections: Mutex::new(HashMap::new()),
                 dial_rounds: Mutex::new(HashMap::new()),
                 local_sockets: Arc::new(Semaphore::new(LOCAL_SOCKETS.load(Ordering::Relaxed))),
+                max_connections: CONNECTIONS.load(Ordering::Relaxed),
+                opening_streams: Arc::new(Semaphore::new(MAX_OPENING_STREAMS)),
+                #[cfg(feature = "daemon")]
+                icmp_echoes: Arc::new(Semaphore::new(MAX_ICMP_ECHOES)),
                 streams: Arc::new(StreamRegistry::default()),
                 events,
                 udp_drop_reporter: Arc::default(),
@@ -2890,6 +2925,27 @@ impl Inner {
             }
         }
         let replaced = connections.remove(&peer);
+        if direction == Direction::Accepted
+            && replaced.is_none()
+            && connections.len() >= self.max_connections
+        {
+            let idle = connections
+                .iter()
+                .filter_map(|(key, entry)| Some((entry.state.idle_elapsed()?, *key)))
+                .max();
+            let Some((_, idle)) = idle else {
+                drop(connections);
+                debug!(peer = %ShortPeer(&peer), "the node has as many connections as it keeps open");
+                conn.close(CLOSE_NO_ERROR, b"");
+                return Ok(());
+            };
+            if let Some(entry) = connections.remove(&idle) {
+                entry.state.closed.store(true, Ordering::Release);
+                entry.conn.close(CLOSE_NO_ERROR, b"");
+                entry.task.abort();
+                entry.keepalive.abort();
+            }
+        }
         let (udp_flush, flushes) = mpsc::channel(1);
         let state = Arc::new(ConnectionState::with_udp_reporter(
             Some(NodeId::from_bytes(peer)),
@@ -2902,6 +2958,8 @@ impl Inner {
             peer,
             ConnEntry {
                 conn: conn.clone(),
+                receive_window: None,
+                send_window: None,
                 direction,
                 state,
                 task,
@@ -2969,6 +3027,8 @@ impl Inner {
         let datagrams = conn.max_datagram_size().is_some();
         let mut deadline = None;
         let mut flush = None;
+        // The stream accepted last, until there is a place for it.
+        let mut waiting: Option<(NewStream, StreamPlace)> = None;
         loop {
             if self.refuses_new_work() || state.closed.load(Ordering::Acquire) {
                 break;
@@ -2978,8 +3038,19 @@ impl Inner {
                 _ = async { tokio::time::sleep_until(deadline.expect("enabled with a deadline")).await }, if deadline.is_some() => {
                     deadline = state.expire_udp(Instant::now());
                 }
-                accepted = conn.accept_bi() => match accepted {
-                    Ok((send, recv)) => self.spawn_stream_task(conn.clone(), state.clone(), send, recv),
+                place = async { waiting.as_mut().expect("enabled with a stream").1.as_mut().await }, if waiting.is_some() => {
+                    if let (Some((stream, _)), Some(place)) = (waiting.take(), place) {
+                        self.spawn_stream_task(conn.clone(), state.clone(), stream, place);
+                    }
+                }
+                accepted = conn.accept_bi(), if waiting.is_none() => match accepted {
+                    Ok((send, recv)) => {
+                        // Held from here on, so that the idle reaper cannot
+                        // close the connection before the stream is registered.
+                        let guard = DialGuard::new(state.clone());
+                        let place: StreamPlace = Box::pin(self.clone().stream_place(conn.clone(), state.clone()));
+                        waiting = Some(((send, recv, guard), place));
+                    }
                     Err(error) => {
                         debug!(peer = %ShortPeer(&peer), %error, "the peer session ended");
                         break;
@@ -3019,6 +3090,9 @@ impl Inner {
             // waits up to one interval; close the connection first so it exits.
             if let Some(entry) = connections.remove(&peer) {
                 entry.keepalive.abort();
+                if entry.receive_window.is_some() {
+                    share_windows(&mut connections);
+                }
             }
             crate::shrink_map_if_sparse(&mut connections, 16);
         }
@@ -3043,16 +3117,56 @@ impl Inner {
         self: &Arc<Self>,
         conn: PeerConn,
         state: Arc<ConnectionState>,
-        send: SendStream,
-        recv: RecvStream,
+        (send, recv, guard): NewStream,
+        place: OwnedSemaphorePermit,
     ) {
         let inner = self.clone();
-        // Acquire before spawning so the idle reaper cannot close an idle
-        // connection between accept_bi() and stream registration.
-        let guard = DialGuard::new(state.clone());
-        self.spawn_on_plane(
-            async move { inner.handle_stream(conn, state, send, recv, guard).await },
-        );
+        self.spawn_on_plane(async move {
+            inner
+                .handle_stream(conn, state, (send, recv, place), guard)
+                .await
+        });
+    }
+
+    /// Waits until the node can take one more stream of this connection, or
+    /// answers `None` once the connection has ended.
+    ///
+    /// The wait is here and not in a task of the stream, so a peer that opens
+    /// many streams, or a network with many such peers, does not make this node
+    /// hold a task for each.
+    async fn stream_place(
+        self: Arc<Self>,
+        conn: PeerConn,
+        state: Arc<ConnectionState>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let place = async {
+            // A peer may open at most 256 streams per second on one connection;
+            // the excess waits instead of being dropped.
+            StreamLimiter::acquire(&state.limiter).await;
+            Arc::clone(&self.opening_streams).acquire_owned().await.ok()
+        };
+        tokio::select! {
+            biased;
+            place = place => place,
+            _ = conn.connection().closed() => None,
+        }
+    }
+
+    /// Gives a connection with a stream its share of the node's windows, see
+    /// [share_windows]. Called after the stream is registered.
+    fn widen(&self, state: &Arc<ConnectionState>) {
+        if state.wide.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(peer) = state.peer else { return };
+        let mut connections = lock(&self.connections);
+        // A connection that was replaced meanwhile is about to close.
+        if connections
+            .get(peer.as_bytes())
+            .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
+        {
+            share_windows(&mut connections);
+        }
     }
 
     /// Keeps an active connection alive with the session PING the protocol
@@ -3866,6 +3980,7 @@ impl Inner {
         let shared =
             self.streams
                 .register_via(via, Proto::Tcp, port, Direction::Dialed, target, state);
+        self.widen(&shared.connection);
         Ok(TcpStream::new(shared, send, recv, self.spawner()))
     }
 
@@ -3979,6 +4094,7 @@ impl Inner {
             target,
             state.clone(),
         );
+        self.widen(&shared.connection);
         let spawn = self.spawner();
         let lifetime = spawn_udp_lifetime(
             send,
@@ -4040,6 +4156,7 @@ impl Inner {
         let shared = self
             .streams
             .register(key, Proto::Tcp, port, Direction::Dialed, state);
+        self.widen(&shared.connection);
         Ok(TcpStream::new(shared, send, recv, self.spawner()))
     }
 
@@ -4094,6 +4211,7 @@ impl Inner {
         let shared = self
             .streams
             .register(key, Proto::Udp, port, Direction::Dialed, state.clone());
+        self.widen(&shared.connection);
         let spawn = self.spawner();
         let lifetime = spawn_udp_lifetime(
             send,
@@ -4259,84 +4377,16 @@ impl Inner {
         self: Arc<Self>,
         conn: PeerConn,
         state: Arc<ConnectionState>,
-        mut send: SendStream,
-        mut recv: RecvStream,
+        (mut send, mut recv, place): OpeningStream,
         _dial_guard: DialGuard,
     ) {
-        // A peer may open at most 256 streams per second on one connection; the
-        // excess waits here instead of being dropped.
-        StreamLimiter::acquire(&state.limiter).await;
-
-        let mut header = [0u8; MAX_STREAM_HEADER_LEN];
-        if recv.read_exact(&mut header[..1]).await.is_err() {
-            // Nothing arrived at all, so there is no header to answer.
-            return;
-        }
-        // The routed headers carry a variable length target after the port, so
-        // the header is read in two steps instead of one fixed size.
-        let used = match header[0] {
-            STREAM_TCP_CONNECT | STREAM_UDP_ASSOC => {
-                if recv.read_exact(&mut header[1..3]).await.is_err() {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
+        let header = tokio::time::timeout(STREAM_OPEN_TIMEOUT, read_header(&mut recv)).await;
+        let header = match header.unwrap_or(Err(Some(STREAM_ERROR_MALFORMED_HEADER))) {
+            Ok(header) => header,
+            Err(code) => {
+                if let Some(code) = code {
+                    let _ = send.reset(VarInt::from_u32(code));
                 }
-                3
-            }
-            STREAM_TCP_CONNECT_VIA | STREAM_UDP_ASSOC_VIA => {
-                if recv.read_exact(&mut header[1..4]).await.is_err() {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                let length = header[3] as usize;
-                if length == 0 {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                if recv.read_exact(&mut header[4..4 + length]).await.is_err() {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                4 + length
-            }
-            latchet_proto::session::STREAM_ICMP_ECHO_VIA => {
-                if recv.read_exact(&mut header[1..2]).await.is_err() {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                let length = header[1] as usize;
-                if length == 0 {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                if recv.read_exact(&mut header[2..2 + length]).await.is_err() {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                2 + length
-            }
-            PING_TYPE => {
-                if recv
-                    .read_exact(&mut header[1..PING_HEADER_LEN])
-                    .await
-                    .is_err()
-                {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-                    return;
-                }
-                PING_HEADER_LEN
-            }
-            STREAM_RESERVED_L3 => 1,
-            _ => {
-                let _ = send.reset(VarInt::from_u32(
-                    latchet_proto::session::STREAM_ERROR_UNKNOWN_STREAM_TYPE,
-                ));
-                return;
-            }
-        };
-        let header = match StreamHeader::decode(&header[..used]) {
-            Ok((header, _)) => header,
-            Err(_) => {
-                let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
                 return;
             }
         };
@@ -4348,11 +4398,11 @@ impl Inner {
                 self.accept_udp(conn, state, port, send, recv).await;
             }
             StreamHeader::TcpConnectVia { port, target } => {
-                self.dispatch_via(conn, state, Proto::Tcp, port, target, (send, recv))
+                self.dispatch_via(conn, state, Proto::Tcp, port, target, (send, recv, place))
                     .await;
             }
             StreamHeader::UdpAssocVia { port, target } => {
-                self.dispatch_via(conn, state, Proto::Udp, port, target, (send, recv))
+                self.dispatch_via(conn, state, Proto::Udp, port, target, (send, recv, place))
                     .await;
             }
             StreamHeader::IcmpEchoVia { target } => {
@@ -4371,7 +4421,7 @@ impl Inner {
                     let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
                     return;
                 }
-                if send.write_all(&nonce).await.is_ok() {
+                if answer(&mut send, &nonce).await {
                     let _ = send.finish();
                 }
             }
@@ -4444,6 +4494,7 @@ impl Inner {
             Direction::Accepted,
             state,
         );
+        self.widen(&shared.connection);
         // Register before rechecking so a concurrent map change either
         // denies the open here or finds the stream in its enforcement pass.
         if !self
@@ -4556,6 +4607,7 @@ impl Inner {
         let shared =
             self.streams
                 .register(peer, Proto::Udp, port, Direction::Accepted, state.clone());
+        self.widen(&shared.connection);
         // Register before rechecking, and before the answer that may have to
         // wait for the peer, so a concurrent map change either denies the open
         // here or finds the association in its enforcement pass.
@@ -4576,7 +4628,7 @@ impl Inner {
                 return;
             }
         };
-        if send.write_all(&reply).await.is_err() {
+        if !answer(&mut send, &reply).await {
             state.remove_flow(false, flow_id);
             return;
         }
@@ -4623,7 +4675,7 @@ impl Inner {
         proto: Proto,
         port: u16,
         target: ViaTarget,
-        (mut send, recv): (SendStream, RecvStream),
+        (mut send, recv, place): OpeningStream,
     ) {
         #[cfg(feature = "router")]
         {
@@ -4637,7 +4689,7 @@ impl Inner {
                         proto,
                         port,
                         target,
-                        (send, recv),
+                        (send, recv, place),
                     )
                     .await;
                     return;
@@ -4647,6 +4699,7 @@ impl Inner {
         #[cfg(not(feature = "router"))]
         let _ = (conn, state, proto, port, target, recv);
         answer_status(&mut send, StreamStatus::PortNotPublished).await;
+        drop(place);
     }
 
     /// A refusal is answered with a status byte and recorded as a denied
@@ -4660,7 +4713,7 @@ impl Inner {
         proto: Proto,
         port: u16,
         target: ViaTarget,
-        (mut send, recv): (SendStream, RecvStream),
+        (mut send, recv, place): OpeningStream,
     ) {
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
@@ -4698,6 +4751,8 @@ impl Inner {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
+        // It counts as a routed request from here on.
+        drop(place);
         // The ordinary routing policy also has to allow the request.
         #[cfg(feature = "cross-org")]
         let mut cross_org_grant = None;
@@ -4777,6 +4832,7 @@ impl Inner {
             target.clone(),
             state,
         );
+        self.widen(&shared.connection);
         // The gate tracks the stream it admitted, so a revocation or an
         // expiry closes it within the specification's five second budget.
         #[cfg(feature = "cross-org")]
@@ -4807,27 +4863,8 @@ impl Inner {
         target: ViaTarget,
         (mut send, mut recv): (SendStream, RecvStream),
     ) {
-        let mut prefix = [0u8; 7];
-        if recv.read_exact(&mut prefix).await.is_err() {
-            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-            return;
-        }
-        let payload_len = u16::from_be_bytes([prefix[5], prefix[6]]) as usize;
-        if payload_len > latchet_proto::limits::MAX_ICMP_ECHO_PAYLOAD {
-            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-            return;
-        }
-        let mut raw = vec![0u8; 7 + payload_len];
-        raw[..7].copy_from_slice(&prefix);
-        if payload_len > 0 && recv.read_exact(&mut raw[7..]).await.is_err() {
-            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-            return;
-        }
-        if has_buffered_byte(&mut recv).await {
-            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
-            return;
-        }
-        let Ok(request) = latchet_proto::session::IcmpEchoRequest::decode(&raw) else {
+        let request = tokio::time::timeout(STREAM_OPEN_TIMEOUT, read_icmp_request(&mut recv)).await;
+        let Ok(Some(request)) = request else {
             let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
             return;
         };
@@ -4854,8 +4891,12 @@ impl Inner {
                 latchet_proto::limits::MAX_ICMP_ECHO_PER_SOURCE_PER_SEC,
             ))
         });
-        let Some(_permit) = limiter.try_acquire(peer_id) else {
-            debug!(peer = %ShortPeer(&peer), "routed ICMP echo exceeded per-source rate limit");
+        let permit = limiter
+            .try_acquire(peer_id)
+            .zip(Arc::clone(&self.icmp_echoes).try_acquire_owned().ok())
+            .zip(self.local_socket());
+        let Some(permit) = permit else {
+            debug!(peer = %ShortPeer(&peer), "a routed ICMP echo exceeded the limit of its source or of this node");
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
@@ -4903,6 +4944,9 @@ impl Inner {
         let ttl = request.ttl;
         let payload = request.payload;
         let result = tokio::task::spawn_blocking(move || {
+            // The thread and its socket stay until the probe ends, also when
+            // the request is gone.
+            let _permit = permit;
             crate::sys::send_icmp_probe(ip, id, seq, ttl, &payload, Duration::from_secs(1))
         })
         .await;
@@ -4928,7 +4972,7 @@ impl Inner {
             },
         };
         if let Ok(encoded) = reply.encode() {
-            if send.write_all(&encoded).await.is_ok() {
+            if answer(&mut send, &encoded).await {
                 let _ = send.finish();
             }
         }
@@ -5011,6 +5055,7 @@ impl Inner {
             target.clone(),
             state.clone(),
         );
+        self.widen(&shared.connection);
         // As for a routed TCP stream: registered first, then checked again.
         if !self.still_routed(peer_id, Proto::Udp, port, &target) {
             state.remove_flow(false, flow_id);
@@ -5026,7 +5071,7 @@ impl Inner {
                 return;
             }
         };
-        if send.write_all(&reply).await.is_err() {
+        if !answer(&mut send, &reply).await {
             state.remove_flow(false, flow_id);
             return;
         }
@@ -5113,6 +5158,19 @@ static LOCAL_SOCKETS: AtomicUsize = AtomicUsize::new(Semaphore::MAX_PERMITS);
 /// be able to take those the others need.
 pub fn limit_local_sockets(count: usize) {
     LOCAL_SOCKETS.store(count.clamp(1, Semaphore::MAX_PERMITS), Ordering::Relaxed);
+}
+
+/// How many connections with peers one node keeps open.
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Limits, for nodes started later, how many connections with peers one node
+/// keeps open. Beyond it, a new peer takes the place of one that is not in use,
+/// or is turned away.
+///
+/// Each connection takes memory, which the nodes of a process share, and a
+/// network can have thousands of peers.
+pub fn limit_connections(count: usize) {
+    CONNECTIONS.store(count.max(1), Ordering::Relaxed);
 }
 
 /// The place of one local socket that is open for a peer.
@@ -5968,9 +6026,140 @@ fn io_error(error: SessionError) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, error)
 }
 
+/// Reads the header of a stream. The error is the code to reset the stream with,
+/// or `None` when nothing arrived at all, so that there is nothing to answer.
+async fn read_header(recv: &mut RecvStream) -> Result<StreamHeader, Option<u32>> {
+    let mut header = [0u8; MAX_STREAM_HEADER_LEN];
+    if recv.read_exact(&mut header[..1]).await.is_err() {
+        return Err(None);
+    }
+    // The routed headers carry a variable length target after the port, so
+    // the header is read in two steps instead of one fixed size.
+    let used = match header[0] {
+        STREAM_TCP_CONNECT | STREAM_UDP_ASSOC => {
+            if recv.read_exact(&mut header[1..3]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            3
+        }
+        STREAM_TCP_CONNECT_VIA | STREAM_UDP_ASSOC_VIA => {
+            if recv.read_exact(&mut header[1..4]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            let length = header[3] as usize;
+            if length == 0 {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            if recv.read_exact(&mut header[4..4 + length]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            4 + length
+        }
+        latchet_proto::session::STREAM_ICMP_ECHO_VIA => {
+            if recv.read_exact(&mut header[1..2]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            let length = header[1] as usize;
+            if length == 0 {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            if recv.read_exact(&mut header[2..2 + length]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            2 + length
+        }
+        PING_TYPE => {
+            if recv
+                .read_exact(&mut header[1..PING_HEADER_LEN])
+                .await
+                .is_err()
+            {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            PING_HEADER_LEN
+        }
+        STREAM_RESERVED_L3 => 1,
+        _ => {
+            return Err(Some(
+                latchet_proto::session::STREAM_ERROR_UNKNOWN_STREAM_TYPE,
+            ));
+        }
+    };
+    StreamHeader::decode(&header[..used])
+        .map(|(header, _)| header)
+        .map_err(|_| Some(STREAM_ERROR_MALFORMED_HEADER))
+}
+
+/// Reads the rest of an ICMP echo stream; `None` when it is malformed.
+#[cfg(feature = "daemon")]
+async fn read_icmp_request(
+    recv: &mut RecvStream,
+) -> Option<latchet_proto::session::IcmpEchoRequest> {
+    let mut raw = vec![0u8; 7];
+    recv.read_exact(&mut raw).await.ok()?;
+    let payload_len = u16::from_be_bytes([raw[5], raw[6]]) as usize;
+    if payload_len > latchet_proto::limits::MAX_ICMP_ECHO_PAYLOAD {
+        return None;
+    }
+    raw.resize(7 + payload_len, 0);
+    recv.read_exact(&mut raw[7..]).await.ok()?;
+    if has_buffered_byte(recv).await {
+        return None;
+    }
+    latchet_proto::session::IcmpEchoRequest::decode(&raw).ok()
+}
+
+/// Writes an answer. A peer can withhold the room for it, so it does not wait
+/// for ever.
+async fn answer(send: &mut SendStream, bytes: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(STREAM_OPEN_TIMEOUT, send.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Divides the windows of a node between its connections.
+///
+/// What a stream sends and the application does not read stays in memory up to
+/// the window, so the windows of all peers together have to have a bound too.
+/// What a peer may send cannot be taken back once it was told, so a connection
+/// that carried a stream counts until it ends. What this side sends can, so only
+/// those with a stream now share that.
+fn share_windows(connections: &mut HashMap<NodeKey, ConnEntry>) {
+    let (mut receivers, mut senders) = (0, 0);
+    for entry in connections.values_mut() {
+        if !entry.state.wide.load(Ordering::SeqCst) {
+            receivers += usize::from(entry.receive_window.is_some());
+            continue;
+        }
+        receivers += 1;
+        // Withdrawn before looking: a stream that is registered meanwhile
+        // either shows here or finds the share gone and asks again.
+        entry.state.wide.store(false, Ordering::SeqCst);
+        if entry.state.active_streams.load(Ordering::SeqCst) > 0 {
+            entry.state.wide.store(true, Ordering::SeqCst);
+            senders += 1;
+        }
+    }
+    let receive = crate::transport::shared_window(receivers);
+    let send = Some(crate::transport::shared_window(senders));
+    for entry in connections.values_mut() {
+        let wide = entry.state.wide.load(Ordering::SeqCst);
+        if (wide || entry.receive_window.is_some()) && entry.receive_window != Some(receive) {
+            entry.receive_window = Some(receive);
+            entry.conn.set_receive_window(receive);
+        }
+        let send = send.filter(|_| wide);
+        if entry.send_window != send {
+            entry.send_window = send;
+            entry.conn.set_send_window(send);
+        }
+    }
+}
+
 /// Write the status byte that answers a stream header; true when it was written.
 async fn answer_status(send: &mut SendStream, status: StreamStatus) -> bool {
-    if send.write_all(&[status.as_byte()]).await.is_err() {
+    if !answer(send, &[status.as_byte()]).await {
         return false;
     }
     if !status.is_success() {

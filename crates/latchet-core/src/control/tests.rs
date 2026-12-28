@@ -371,6 +371,8 @@ struct Behaviour {
     register_error: Option<ErrorCode>,
     pause_error: Option<ErrorCode>,
     push_netmap: bool,
+    /// Push a map with this many peers, and then changes to it without end.
+    push_changes_to: usize,
     close_immediately: bool,
     close_after_register: bool,
     /// Read requests but never answer them, so a test can stall the client.
@@ -517,6 +519,19 @@ async fn serve_test_connection(
                         )),
                     )
                     .await?;
+                } else if behaviour.push_changes_to > 0 {
+                    let mut map = large_map(peer_key, behaviour.push_changes_to);
+                    push_event(&mut write_half, PushEvent::Netmap(Box::new(map.clone()))).await?;
+                    loop {
+                        let delta = latchet_proto::netmap::NetmapDelta {
+                            base: map.version,
+                            version: map.version + 1,
+                            upsert: Vec::new(),
+                            remove: Vec::new(),
+                        };
+                        map.version += 1;
+                        push_event(&mut write_half, PushEvent::Delta(Box::new(delta))).await?;
+                    }
                 } else if behaviour.push_netmap {
                     push_event(
                         &mut write_half,
@@ -1510,6 +1525,76 @@ async fn a_logout_stops_the_client_after_the_answer() {
         Ok(other) => panic!("unexpected end: {other:?}"),
         Err(error) => panic!("the task failed: {error}"),
     }
+}
+
+fn large_map(self_id: NodeId, peers: usize) -> Netmap {
+    let mut map = sample_map(self_id);
+    let network = map.network.id;
+    map.peers = (0..peers)
+        .map(|number| {
+            let mut key = [9u8; 32];
+            key[..8].copy_from_slice(&(number as u64).to_be_bytes());
+            let key = NodeId::from_bytes(key);
+            latchet_proto::netmap::Peer {
+                key,
+                name: NodeName::parse(&format!("peer-{number:06}")).expect("name"),
+                ip6: latchet_proto::names::node_ip6(&network, &key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                endpoints: Vec::new(),
+                home_relay: None,
+                services: Vec::new(),
+                allow_in: latchet_proto::policy::AllowList::empty(),
+                allow_out: latchet_proto::policy::AllowList::empty(),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }
+        })
+        .collect();
+    map
+}
+
+/// A server can send changes faster than they are merged. The other networks of
+/// the process run on the same threads, and must get most of the time, and only
+/// one of all those maps may wait to be taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_never_stops_sending_leaves_time_for_others() {
+    let behaviour = Arc::new(Behaviour {
+        push_changes_to: 3000,
+        ..Behaviour::default()
+    });
+    let address = spawn_server(behaviour).await;
+    let client = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (events, mut received) = mpsc::channel(64);
+            let (_handle, task) = ControlClient::new(test_config(address)).start(events);
+            let task = tokio::spawn(task);
+            while !matches!(next_event(&mut received).await, ControlEvent::Netmap(_)) {}
+            let start = std::time::Instant::now();
+            let mut turns = 0;
+            while start.elapsed() < Duration::from_secs(3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                turns += 1;
+            }
+            task.abort();
+            let mut maps = Vec::new();
+            while let Ok(event) = received.try_recv() {
+                if let ControlEvent::Netmap(map) = event {
+                    maps.push(map.version);
+                }
+            }
+            (turns, maps)
+        })
+    });
+    let (turns, maps) = client.await.expect("the client ran");
+    assert!(turns > 100, "{turns} turns in three seconds");
+    assert_eq!(maps.len(), 1, "{maps:?}");
 }
 
 #[tokio::test]

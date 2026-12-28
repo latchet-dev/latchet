@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
-pub use latchet_tun::names::{peer_names, LocalNames, Pace};
+pub use latchet_tun::names::{peer_names, LocalNames};
 use latchet_tun::networks::View;
 use latchet_tun::{LocalBlock, PinnedNames};
 

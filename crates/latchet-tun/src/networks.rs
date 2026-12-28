@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::names::Pace;
 use crate::ownership::Claims;
 use crate::Ownership;
 use latchet_core::node::{Node, NodeEvent};
+use latchet_core::pace::Pace;
 use latchet_core::state::StateLocation;
 use latchet_proto::identity::{NetworkId, NodeId};
 use latchet_proto::ip::Ipv4Cidr;
@@ -416,11 +416,12 @@ async fn keep_claims(networks: Weak<Networks>, mut applied: watch::Receiver<u64>
             return;
         };
         let saving = tokio::task::spawn_blocking(move || {
-            pace.update(|| networks.save_claims());
+            pace.run(|| networks.save_claims());
             pace
         });
         pace = saving.await.unwrap_or_default();
-        if pace.changed(&mut applied).await.is_err() {
+        pace.wait().await;
+        if applied.changed().await.is_err() {
             return;
         }
     }

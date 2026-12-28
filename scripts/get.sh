@@ -1391,6 +1391,10 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
         # in case wait_for_status observed node_removed before the daemon finished
         # cleaning them itself.
         stop_service_for_login
+        # Without the note the daemon leaves, the settings would be taken for
+        # those of whatever network comes next.
+        state_run test -e "$state_dir/former-network.json" ||
+            printf '{}\n' | state_run tee "$state_dir/former-network.json" >/dev/null || true
         state_run rm -f -- \
             "$state_dir/state.json" \
             "$state_dir/node.key" \

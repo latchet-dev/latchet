@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::{
     AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult,
@@ -63,6 +63,9 @@ use crate::tls::Identity;
 use crate::transport::udp::PeerSocket;
 use crate::udp::{UdpListener, UdpSocket};
 
+/// How long a publication waits for the control connection that replaces the one
+/// it was sent on.
+const REPLACED_CONNECTION_WAIT: Duration = Duration::from_secs(3);
 /// How long [Node::start] waits for the first registration and network map
 /// before it gives up and reports a timeout.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2369,6 +2372,11 @@ impl Node {
     /// Sends the current published port list and waits for the acknowledgement.
     async fn flush_services(&self) -> Result<(), ErrorObject> {
         let mut attempts = 0u32;
+        // The connection is replaced when the way to the server changes, which is
+        // common right after a join. A request it takes with it is sent again on
+        // the next one. A node that was offline to begin with says so at once.
+        let again_until = (*self.inner.connection.borrow() == ConnectionState::Registered)
+            .then(|| Instant::now() + REPLACED_CONNECTION_WAIT);
         loop {
             let Some(handle) = self.inner.control_handle() else {
                 return Err(ErrorObject::new(
@@ -2384,6 +2392,12 @@ impl Node {
                 Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error)
+                    if error.code == ErrorCode::ControlUnavailable
+                        && again_until.is_some_and(|until| Instant::now() < until) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -3131,7 +3145,7 @@ impl Node {
         )
     }
 
-    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+    pub(crate) fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         self.check_running()?;
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
@@ -3514,10 +3528,11 @@ async fn dispatch_loop(inner: Arc<Inner>, events: mpsc::Receiver<ControlEvent>) 
 }
 
 async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
+    let mut pace = crate::pace::Pace::default();
     loop {
         let check = inner.foreign.next_check();
         let event = tokio::select! {
-            event = events.recv() => event,
+            event = async { pace.wait().await; events.recv().await } => event,
             () = tokio::time::sleep(check.unwrap_or_default()), if check.is_some() => {
                 drop_expired_peers(inner);
                 continue;
@@ -3541,7 +3556,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => on_netmap(inner, map),
+            ControlEvent::Netmap(map) => pace.run(|| on_netmap(inner, map)),
             ControlEvent::NetmapRejected(error) => {
                 on_netmap_rejected(inner, error);
             }

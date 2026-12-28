@@ -37,8 +37,13 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
   ports did not count the UDP ports from start options or a config file.
 - The daemon asks the system for room for more open files. The nodes of one
-  network can hold at most a quarter of it, and 4,096 connections, to the ports a
+  network can hold at most a quarter of it, and 16,384 connections, to the ports a
   device publishes and through its routes together.
+- Networks share the memory and the processor time of the daemon more evenly:
+  connections that are in use divide a fixed amount of buffer memory, a daemon
+  keeps at most 4,096 connections with nodes of one network, fewer on a machine
+  with less than 2 GB of memory, and updates of a very large network are taken in
+  with pauses.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
 

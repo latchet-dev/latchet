@@ -46,7 +46,8 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync, Pace};
+use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync};
+use latchet_core::pace::Pace;
 use latchet_tun::networks::{Networks, View};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
@@ -623,11 +624,11 @@ async fn run(
                     break;
                 }
             },
-            changed = pace.changed(&mut applied) => {
+            changed = async { pace.wait().await; applied.changed().await } => {
                 if changed.is_err() {
                     break;
                 }
-                pending.view = Some(pace.update(|| {
+                pending.view = Some(pace.run(|| {
                     let view = networks.refresh();
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
                     view
@@ -719,8 +720,8 @@ async fn pump(engine: &mut RewriteTerminator, writer: &mut (impl AsyncWriteExt +
     });
     for packet in packets {
         if let Err(error) = writer.write(&packet).await {
+            // The rest can be of other networks and may well fit.
             debug!(%error, "the TUN device write failed");
-            return;
         }
     }
 }

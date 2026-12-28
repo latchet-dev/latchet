@@ -42,6 +42,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::netmap_view::{MapView, ResyncReason, ViewOutcome};
+use crate::pace::Pace;
 use crate::proxy::{ProxySettings, TargetAddr};
 use crate::server_key::{self, ServerKeyTrust};
 use crate::tls::{self, Identity};
@@ -224,10 +225,20 @@ const MAX_RESYNC_STREAK: u32 = 3;
 struct Outbox {
     queue: VecDeque<ControlEvent>,
     map: Option<Arc<Netmap>>,
+    /// How many events went into the channel after the last map.
+    after_map: Option<usize>,
     closed: bool,
 }
 
 impl Outbox {
+    /// Whether the last map is still in the channel. The next one waits for it
+    /// here, where a newer one replaces it: each map is a whole copy, and a
+    /// channel of them is a lot of memory.
+    fn map_is_queued(&self, events: &mpsc::Sender<ControlEvent>) -> bool {
+        let queued = events.max_capacity() - events.capacity();
+        self.after_map.is_some_and(|after| queued > after)
+    }
+
     /// Queues an event for the application.
     fn push(&mut self, event: ControlEvent) {
         match event {
@@ -252,7 +263,7 @@ impl Outbox {
     fn flush(&mut self, events: &mpsc::Sender<ControlEvent>) -> bool {
         while let Some(event) = self.queue.pop_front() {
             match events.try_send(event) {
-                Ok(()) => {}
+                Ok(()) => self.after_map = self.after_map.map(|after| after + 1),
                 Err(TrySendError::Full(event)) => {
                     self.queue.push_front(event);
                     return true;
@@ -264,9 +275,12 @@ impl Outbox {
             }
         }
         crate::shrink_deque_if_empty(&mut self.queue, 16);
+        if self.map_is_queued(events) {
+            return !events.is_closed();
+        }
         if let Some(map) = self.map.take() {
             match events.try_send(ControlEvent::Netmap(map)) {
-                Ok(()) => {}
+                Ok(()) => self.after_map = Some(0),
                 Err(TrySendError::Full(ControlEvent::Netmap(map))) => {
                     self.map = Some(map);
                     return true;
@@ -1632,14 +1646,15 @@ impl ControlClient {
                             let outcome = match event {
                                 PushEvent::Netmap(map) => {
                                     let _ = view.on_other_event();
-                                    Some(view.on_full(*map))
+                                    Some(reader.pace.run(|| view.on_full(*map)))
                                 }
                                 PushEvent::Delta(delta) => {
                                     let _ = view.on_other_event();
-                                    Some(view.on_delta(&delta))
+                                    Some(reader.pace.run(|| view.on_delta(&delta)))
                                 }
                                 PushEvent::Part(part) => {
-                                    Some(view.on_part(&part, std::time::Instant::now()))
+                                    let now = std::time::Instant::now();
+                                    Some(reader.pace.run(|| view.on_part(&part, now)))
                                 }
                                 PushEvent::MapError { error } => {
                                     if is_permanent(error.code) {
@@ -1684,7 +1699,8 @@ impl ControlClient {
                                 match outcome {
                                     ViewOutcome::Apply(map) => {
                                         resync_streak = 0;
-                                        match verify_netmap(&map, self_id, &server_keys) {
+                                        let verified = reader.pace.run(|| verify_netmap(&map, self_id, &server_keys));
+                                        match verified {
                                             Ok(()) => {
                                                 outbox.push(ControlEvent::Netmap(map));
                                             }
@@ -2127,6 +2143,8 @@ struct FrameReader<R> {
     // Keep the read scratch buffer off the async state machine stack so
     // `ControlClient::connect_and_serve` does not embed 8 KiB per future.
     read_buf: Box<[u8]>,
+    /// The time spent on what this server sent.
+    pace: Pace,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -2135,14 +2153,16 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             read,
             decoder: FrameDecoder::new(),
             read_buf: vec![0u8; READ_BUFFER].into_boxed_slice(),
+            pace: Pace::default(),
         }
     }
 
     async fn next_message(&mut self) -> Result<ServerFrame, ConnectionError> {
+        self.pace.wait().await;
         loop {
             match self.decoder.next_frame() {
                 Ok(Some(payload)) => {
-                    return match ServerFrame::decode(&payload) {
+                    return self.pace.run(|| match ServerFrame::decode(&payload) {
                         Ok(message) => Ok(message),
                         Err(_) => {
                             if let Some(error) = classify_invalid_netmap(&payload) {
@@ -2151,7 +2171,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                                 Err(ConnectionError::Protocol)
                             }
                         }
-                    };
+                    });
                 }
                 Ok(None) => {}
                 Err(_) => return Err(ConnectionError::Protocol),

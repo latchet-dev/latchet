@@ -31,7 +31,8 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
-use crate::tun_names::{self, lock_files, LocalNames, NameSync, Pace};
+use crate::tun_names::{self, lock_files, LocalNames, NameSync};
+use latchet_core::pace::Pace;
 use latchet_tun::networks::Networks;
 
 /// A running TUN bridge with the tasks that keep it attached to the node.
@@ -340,11 +341,11 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                     break;
                 }
             }
-            changed = pace.changed(&mut applied) => {
+            changed = async { pace.wait().await; applied.changed().await } => {
                 if changed.is_err() {
                     break;
                 }
-                pace.update(|| attached.apply_map());
+                pace.run(|| attached.apply_map());
                 attached.apply_exit();
             }
         }

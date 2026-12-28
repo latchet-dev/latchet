@@ -403,14 +403,11 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
     } else {
         VIA_TOTAL_CONNECT_TIMEOUT
     };
-    tokio::time::timeout(
-        limit,
-        crate::egress::connect_tcp_addrs(addresses.iter().copied()),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
+    tokio::time::timeout(limit, crate::egress::connect_routed(addresses))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
 }
 
 /// One per-source admission of VIA requests on a router.

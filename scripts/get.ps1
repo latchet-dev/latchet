@@ -889,6 +889,12 @@ function Write-LatchetPathNote {
 # node and the installer is signing in again to rejoin.
 function Clear-LatchetStaleIdentity {
     param([string]$StateDir)
+    # Without the note the daemon leaves, the settings would be taken for those
+    # of whatever network comes next.
+    $former = Join-Path $StateDir 'former-network.json'
+    if (-not (Test-Path -LiteralPath $former)) {
+        Set-Content -LiteralPath $former -Value '{}' -Encoding ascii -ErrorAction SilentlyContinue
+    }
     foreach ($name in 'state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json') {
         Remove-Item -LiteralPath (Join-Path $StateDir $name) -Force -ErrorAction SilentlyContinue
     }

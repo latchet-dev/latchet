@@ -105,6 +105,7 @@ use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node};
 use latchet_core::node::{Node as CoreNode, Target as CoreTarget};
+use latchet_core::pace::Pace;
 use latchet_core::session::TcpStream as CoreTcpStream;
 use latchet_core::state::{self, StateLocation};
 use latchet_core::udp::UdpSocket as CoreUdpSocket;
@@ -120,7 +121,7 @@ use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
 use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
-use latchet_tun::names::{LocalNames, Pace};
+use latchet_tun::names::LocalNames;
 use latchet_tun::networks::{ExitUse, Member, Networks, View};
 use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
@@ -2470,8 +2471,9 @@ async fn watch_netmaps(device: Arc<Device>) {
     let mut pace = Pace::default();
     loop {
         applied.mark_unchanged();
-        pace.update(|| device.refresh(false));
-        if pace.changed(&mut applied).await.is_err() {
+        pace.run(|| device.refresh(false));
+        pace.wait().await;
+        if applied.changed().await.is_err() {
             return;
         }
     }

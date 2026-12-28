@@ -37,6 +37,10 @@ use crate::sys::Markable;
 /// address concurrently.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
+/// How long two addresses of a routed name have before the next two are tried.
+#[cfg(feature = "router")]
+const ROUTED_PAIR_TIMEOUT: Duration = Duration::from_secs(2);
+
 const FAMILY_NONE: u8 = 0;
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
@@ -699,11 +703,18 @@ impl ControlServers {
         let proven = &mut self.node(node).proven;
         proven.retain(|(name, _)| name != host);
         // The server names the hosts, so there is a limit.
-        proven.truncate(MAX_CONTROL - 1);
+        let dropped = proven.split_off(proven.len().min(MAX_CONTROL - 1));
         proven.insert(0, (host.to_owned(), address));
         // The server names the hosts. It has no say in where the proxy is.
-        let is_proxy = proxy_hosts().iter().any(|proxy| proxy == host);
-        if let Some(before) = before.filter(|before| *before != address && !is_proxy) {
+        let proxies = proxy_hosts();
+        let is_proxy = |host: &str| proxies.iter().any(|proxy| proxy == host);
+        for (name, _) in dropped {
+            let known = |(_, reached): &(NodeId, Reached)| reached.proven_at(&name).is_some();
+            if !is_proxy(&name) && !self.nodes.iter().any(known) {
+                self.found.retain(|(host, _)| *host != name);
+            }
+        }
+        if let Some(before) = before.filter(|before| *before != address && !is_proxy(host)) {
             self.add_found(host, [before]);
         }
     }
@@ -1184,6 +1195,28 @@ impl Drop for OutcomeSender {
             ));
         }
     }
+}
+
+/// [connect_tcp_addrs] for a request of a peer: at most two attempts at a time.
+/// The request counts as one local socket, and the peer can choose a name with
+/// many addresses that do not answer.
+#[cfg(feature = "router")]
+pub(crate) async fn connect_routed(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = None;
+    let mut pairs = addresses.chunks(2).peekable();
+    while let Some(pair) = pairs.next() {
+        let attempt = connect_tcp_addrs(pair.iter().copied());
+        // The last ones have all the time the caller leaves.
+        if pairs.peek().is_none() {
+            return attempt.await;
+        }
+        match tokio::time::timeout(ROUTED_PAIR_TIMEOUT, attempt).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => last = Some(error),
+            Err(_) => last = Some(io::ErrorKind::TimedOut.into()),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::ErrorKind::InvalidInput.into()))
 }
 
 async fn connect_addrs_with<F, Fut>(

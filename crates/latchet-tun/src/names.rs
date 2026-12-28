@@ -4,13 +4,10 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
 use latchet_core::state::{LocalNamesWriter, StateLocation};
 use latchet_proto::identity::NetworkId;
 use latchet_proto::netmap::Netmap;
-use tokio::sync::watch;
-use tokio::time::Instant;
 
 use crate::networks::{Networks, View};
 use crate::{lock_responder, LocalBlock, MappingTable, Ownership, PinnedNames, Records, Responder};
@@ -285,45 +282,6 @@ impl LocalNames {
 
 /// Leaves time for the packets between two updates.
 ///
-/// Taking a map in costs time a network can use up by sending one after the
-/// other. The first map is taken in at once; the next one waits so long that
-/// updates get a tenth of the time.
-#[derive(Debug)]
-pub struct Pace {
-    next: Instant,
-}
-
-impl Default for Pace {
-    fn default() -> Self {
-        let next = Instant::now();
-        Self { next }
-    }
-}
-
-impl Pace {
-    /// Longest wait before the next update.
-    const LONGEST: Duration = Duration::from_secs(5);
-
-    /// Waits for a change that may be taken in now. The caller sees the latest
-    /// state then, so changes in between cost nothing.
-    pub async fn changed(
-        &self,
-        changes: &mut watch::Receiver<u64>,
-    ) -> Result<(), watch::error::RecvError> {
-        tokio::time::sleep_until(self.next).await;
-        changes.changed().await
-    }
-
-    /// Runs one update.
-    pub fn update<T>(&mut self, update: impl FnOnce() -> T) -> T {
-        let start = Instant::now();
-        let done = update();
-        let end = Instant::now();
-        self.next = end + ((end - start) * 9).min(Self::LONGEST);
-        done
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,17 +640,5 @@ mod tests {
         assert_eq!(networks.view().first(), Some(second.network.id));
         assert_eq!(names.name_of(old), None);
         assert_eq!(lock_responder(&responder).mapping().lookup(api, 1), None);
-    }
-
-    #[tokio::test]
-    async fn the_first_change_is_taken_in_at_once_and_the_next_after_a_rest() {
-        let (sender, mut changes) = watch::channel(0);
-        let mut pace = Pace::default();
-        assert!(pace.next <= Instant::now());
-        let start = Instant::now();
-        pace.update(|| std::thread::sleep(Duration::from_millis(20)));
-        sender.send_replace(1);
-        pace.changed(&mut changes).await.unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(200));
     }
 }

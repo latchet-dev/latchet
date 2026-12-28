@@ -95,8 +95,8 @@
       "riscv64gc-unknown-linux-gnu": 6650000,
       "x86_64-unknown-linux-musl": 8390000,
       "aarch64-unknown-linux-musl": 6610000,
-      "x86_64-pc-windows-msvc": 7750000,
-      "aarch64-pc-windows-msvc": 7350000
+      "x86_64-pc-windows-msvc": 7850000,
+      "aarch64-pc-windows-msvc": 7450000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4150000,
@@ -115,7 +115,7 @@
     "network_sizes": {
       "10": {
         "rust": { "max_idle_increment_kb": 7500 },
-        "cli": { "max_idle_increment_kb": 11600 },
+        "cli": { "max_idle_increment_kb": 11700 },
         "python": { "max_idle_increment_kb": 13800 },
         "node": { "max_idle_increment_kb": 19800 },
         "go": { "max_idle_increment_kb": 9100 },

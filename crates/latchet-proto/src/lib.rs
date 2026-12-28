@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 pub mod b64;
+mod bounded;
 pub mod codec;
 pub mod control;
 #[cfg(feature = "cross-org")]

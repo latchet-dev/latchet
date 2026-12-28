@@ -861,7 +861,9 @@ pub fn note_former_network(location: &StateLocation) -> Result<(), ErrorObject> 
     let (Some(directory), Some(saved)) = (location.path(), load(location)?) else {
         return Ok(());
     };
-    let next = load_server_key_next(location)?.map(|record| record.key);
+    // One that cannot be read says nothing, and must not keep the identity.
+    let next = load_server_key_next(location).ok().flatten();
+    let next = next.map(|record| record.key);
     let former = Former {
         network: saved.network.id,
         servers: std::iter::once(saved.server_key).chain(next).collect(),

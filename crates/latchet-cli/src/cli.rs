@@ -32,7 +32,11 @@ use crate::network_report::{self, for_network, Asked};
 use crate::sys;
 
 /// Most local sockets that the peers of one network can hold open.
-const MAX_LOCAL_SOCKETS: usize = 4096;
+const MAX_LOCAL_SOCKETS: usize = 16_384;
+/// Most connections with nodes of one network that are open at a time, on a
+/// machine with little memory and on any other.
+const MIN_CONNECTIONS: usize = 512;
+const MAX_CONNECTIONS: usize = 4096;
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
 const DEFAULT_WORKER_THREADS: usize = 2;
 /// Default number of events the events command shows.
@@ -1207,6 +1211,10 @@ pub fn main() -> ExitCode {
         // quarter of it at most.
         let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
         latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
+        // They share the memory too, and a connection can take half a megabyte.
+        let room = sys::malloc::machine_memory().map_or(u64::MAX, |bytes| bytes / (512 * 1024));
+        let room = usize::try_from(room).unwrap_or(usize::MAX);
+        latchet_core::session::limit_connections(room.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
     }
     let json = cli.json;
     let starting = matches!(cli.command, Command::Up { .. });

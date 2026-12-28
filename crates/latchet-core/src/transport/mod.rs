@@ -87,9 +87,40 @@ const CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
 const MEMORY_FIRST_STREAM_WINDOW: u64 = 2 * 1024 * 1024;
 /// Memory-first connection-level receive window.
 const MEMORY_FIRST_CONNECTION_WINDOW: u64 = 4 * 1024 * 1024;
-/// Memory-first bound on written but unacknowledged bytes per connection. The
-/// default bound (quinn's 10 MiB) is kept on other builds.
+/// Memory-first bound on written but unacknowledged bytes per connection.
 const MEMORY_FIRST_SEND_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// Both windows of a connection that carries no stream.
+///
+/// A few round trips of slow start fit in it, and the wider window that comes
+/// with the first stream is announced before those are over.
+const UNUSED_CONNECTION_WINDOW: u64 = 32 * 1024;
+/// The receive windows that the connections of one node in use share. What a
+/// peer has sent and nobody has read is held in memory, and a network can have
+/// thousands of peers.
+///
+/// What was announced to a peer cannot be taken back before it is used, so when
+/// ever more peers fill what they got and nobody reads it, each doubling of their
+/// number adds half of this again.
+const NODE_WINDOW_BUDGET: u64 = if crate::sys::MEMORY_FIRST {
+    16 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
+/// The default send window of quinn.
+const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
+
+/// The window of each connection in use while a node has this many of them.
+/// It moves in powers of two, so that it seldom changes.
+pub(crate) fn shared_window(connections: usize) -> u64 {
+    let largest = if crate::sys::MEMORY_FIRST {
+        MEMORY_FIRST_CONNECTION_WINDOW
+    } else {
+        CONNECTION_RECEIVE_WINDOW
+    };
+    let sharers = (connections.max(1) as u64).next_power_of_two();
+    (NODE_WINDOW_BUDGET / sharers).clamp(UNUSED_CONNECTION_WINDOW, largest)
+}
 
 /// Where a wildcard bind lands when the socket can carry both families.
 ///
@@ -1426,6 +1457,30 @@ impl PeerConn {
     pub fn connection(&self) -> &quinn::Connection {
         &self.connection
     }
+
+    /// Sets how much the peer may send before it is read.
+    pub(crate) fn set_receive_window(&self, window: u64) {
+        // The packet extension has one small window for every connection.
+        if !cfg!(feature = "packet-extension") {
+            let window = quinn::VarInt::from_u64(window).expect("window");
+            self.connection.set_receive_window(window);
+        }
+    }
+
+    /// Sets how much may be written before the peer acknowledges it: a share
+    /// of what the node has, or with `None` what a connection without streams
+    /// gets.
+    pub(crate) fn set_send_window(&self, window: Option<u64>) {
+        let largest = if crate::sys::MEMORY_FIRST {
+            MEMORY_FIRST_SEND_WINDOW
+        } else {
+            CONNECTION_SEND_WINDOW
+        };
+        if !cfg!(feature = "packet-extension") {
+            let window = window.unwrap_or(UNUSED_CONNECTION_WINDOW);
+            self.connection.set_send_window(window.min(largest));
+        }
+    }
 }
 
 /// Transport parameters shared by every connection.
@@ -1474,18 +1529,19 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     // The default windows (1.25 MiB per stream) cap a single stream on a path
     // with tens of milliseconds of round trip; the targets are measured over
     // shaped links and through the relay, so both windows are raised. QUIC
-    // allocates receive memory as data arrives, not up front, and every peer is
-    // a known member of the network, so the larger advertisement is bounded by
-    // traffic the peer actually sent.
+    // allocates receive memory as data arrives, not up front. The connection
+    // window stays small until the session layer gives a connection in use its
+    // share of what the node has.
     let (stream_window, connection_window) = if extension {
         // Many peers can be stalled simultaneously behind the same phone.
         config.send_window(128 * 1024);
         (64 * 1024, 128 * 1024)
     } else if crate::sys::MEMORY_FIRST {
-        config.send_window(MEMORY_FIRST_SEND_WINDOW);
-        (MEMORY_FIRST_STREAM_WINDOW, MEMORY_FIRST_CONNECTION_WINDOW)
+        config.send_window(UNUSED_CONNECTION_WINDOW);
+        (MEMORY_FIRST_STREAM_WINDOW, UNUSED_CONNECTION_WINDOW)
     } else {
-        (STREAM_RECEIVE_WINDOW, CONNECTION_RECEIVE_WINDOW)
+        config.send_window(UNUSED_CONNECTION_WINDOW);
+        (STREAM_RECEIVE_WINDOW, UNUSED_CONNECTION_WINDOW)
     };
     config.stream_receive_window(quinn::VarInt::from_u64(stream_window).expect("window"));
     config.receive_window(quinn::VarInt::from_u64(connection_window).expect("window"));
