@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::{
     AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult,
@@ -27,7 +27,7 @@ use latchet_proto::control::{
 };
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::identity::{ControlEndpoint, JoinToken, NetworkId, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
 use latchet_proto::netmap::{
     Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
@@ -63,6 +63,9 @@ use crate::tls::Identity;
 use crate::transport::udp::PeerSocket;
 use crate::udp::{UdpListener, UdpSocket};
 
+/// How long a publication waits for the control connection that replaces a lost one.
+/// The first attempt to connect again comes within five seconds.
+const REPLACED_CONNECTION_WAIT: Duration = Duration::from_secs(6);
 /// How long [Node::start] waits for the first registration and network map
 /// before it gives up and reports a timeout.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -567,6 +570,8 @@ pub struct NodeConfig {
     /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
     /// directory so CLI commands can tell them apart from a stopped daemon.
     pub daemon: bool,
+    /// See [NodeConfig::with_network].
+    pub network: Option<NetworkId>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -611,12 +616,21 @@ impl NodeConfig {
             data_plane_thread: false,
             hostname: None,
             daemon: false,
+            network: None,
         }
     }
 
     /// Marks this node as owned by the CLI daemon rather than an embedded SDK.
     pub fn with_daemon(mut self, daemon: bool) -> Self {
         self.daemon = daemon;
+        self
+    }
+
+    /// Names the network the saved identity belongs to. A server that says the
+    /// node is in another one is refused, so it cannot pass itself off as a
+    /// different network the device is in.
+    pub fn with_network(mut self, network: NetworkId) -> Self {
+        self.network = Some(network);
         self
     }
 
@@ -803,6 +817,7 @@ impl Join {
 }
 
 struct Inner {
+    _map: crate::netmap_view::MapHolder,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -849,6 +864,8 @@ struct Inner {
     cross_org_dir: Option<PathBuf>,
     /// True when the first registration of this key still needs the join key.
     initial_secret: bool,
+    /// The network the saved identity belongs to, when the caller named it.
+    joined: Option<NetworkId>,
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
@@ -1232,6 +1249,9 @@ async fn resolve_short_key(
         }
     }
     let proxy = proxy_settings(config)?;
+    if let Some(proxy) = &proxy {
+        proxy.reserve(&[]);
+    }
     crate::discovery::resolve(key, proxy.as_ref())
         .await
         .map(Some)
@@ -1455,6 +1475,9 @@ impl Node {
         // same proxy and a malformed setting fails the start instead of one
         // reconnect attempt.
         let proxy = proxy_settings(&config)?.map(Arc::new);
+        if let Some(proxy) = &proxy {
+            proxy.reserve(&lock(&join.endpoints));
+        }
 
         if let Some(hostname) = &config.hostname {
             if hostname.is_empty()
@@ -1469,6 +1492,13 @@ impl Node {
             }
         }
 
+        // A node that comes back without a join key can only be in the network
+        // it joined. Its server must not hand it the place of another one.
+        let joined = config.network.or_else(|| {
+            let saved = saved.as_ref().filter(|_| config.token.is_none())?;
+            Some(saved.network.id)
+        });
+
         let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
@@ -1479,6 +1509,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
+                _map: crate::netmap_view::MapHolder::default(),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,
@@ -1506,6 +1537,7 @@ impl Node {
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
                 initial_secret: saved.is_none(),
+                joined,
                 connection,
                 registered: RwLock::new(None),
                 netmap: RwLock::new(None),
@@ -2340,6 +2372,18 @@ impl Node {
     /// Sends the current published port list and waits for the acknowledgement.
     async fn flush_services(&self) -> Result<(), ErrorObject> {
         let mut attempts = 0u32;
+        // The connection is replaced when the way to the server changes, which is
+        // common right after a join. What is published meanwhile waits for the next
+        // one. A node that has been offline for longer says so at once.
+        let replaced = match &*self.inner.connection.borrow() {
+            ConnectionState::Registered => true,
+            ConnectionState::Connecting => read(&self.inner.registered).is_some(),
+            ConnectionState::Reconnecting { attempt, .. } => {
+                *attempt <= 2 && read(&self.inner.registered).is_some()
+            }
+            _ => false,
+        };
+        let again_until = replaced.then(|| Instant::now() + REPLACED_CONNECTION_WAIT);
         loop {
             let Some(handle) = self.inner.control_handle() else {
                 return Err(ErrorObject::new(
@@ -2355,6 +2399,12 @@ impl Node {
                 Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error)
+                    if error.code == ErrorCode::ControlUnavailable
+                        && again_until.is_some_and(|until| Instant::now() < until) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -2707,7 +2757,7 @@ impl Node {
     }
 
     /// The local service helpers of this node, created lazily once its peer network is running.
-    fn services(&self) -> Result<Arc<Services>, ErrorObject> {
+    pub(crate) fn services(&self) -> Result<Arc<Services>, ErrorObject> {
         if let Some(services) = self.inner.service_helpers.get() {
             return Ok(Arc::clone(services));
         }
@@ -2902,21 +2952,6 @@ impl Node {
         token: Option<String>,
     ) -> Result<crate::services::ProxyUrl, ErrorObject> {
         self.services()?.proxy_with(port, token).await
-    }
-
-    /// Starts the no-credential proxy for a browser or proxy application on
-    /// this machine.
-    ///
-    /// `addr` must be a loopback address. The host decides which destinations
-    /// the proxy may reach and which documents its port serves; see
-    /// [crate::local_proxy]. Dropping the value stops the proxy.
-    #[cfg(feature = "daemon")]
-    pub async fn local_proxy(
-        &self,
-        addr: SocketAddr,
-        host: std::sync::Arc<dyn crate::local_proxy::LocalProxyHost>,
-    ) -> Result<crate::local_proxy::LocalProxy, ErrorObject> {
-        self.services()?.local_proxy(addr, host).await
     }
 
     /// Maps the local source address of an exposed connection to its peer.
@@ -3117,7 +3152,7 @@ impl Node {
         )
     }
 
-    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+    pub(crate) fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         self.check_running()?;
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
@@ -3366,6 +3401,9 @@ fn startup_timeout_error(
         )
         .with_hint("Wait a minute and start the node again.");
     }
+    if last == Some(ErrorCode::ServerKeyChanged) {
+        return crate::control::server_key_changed();
+    }
     let unreached = matches!(
         last,
         None | Some(ErrorCode::ControlUnavailable | ErrorCode::Timeout)
@@ -3497,10 +3535,11 @@ async fn dispatch_loop(inner: Arc<Inner>, events: mpsc::Receiver<ControlEvent>) 
 }
 
 async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
+    let mut pace = crate::pace::Pace::default();
     loop {
         let check = inner.foreign.next_check();
         let event = tokio::select! {
-            event = events.recv() => event,
+            event = async { pace.wait().await; events.recv().await } => event,
             () = tokio::time::sleep(check.unwrap_or_default()), if check.is_some() => {
                 drop_expired_peers(inner);
                 continue;
@@ -3512,6 +3551,9 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
         if inner.is_stopped() {
             return;
         }
+        let start = tokio::time::Instant::now();
+        // Its time goes into writing the state file, and it comes once per connection.
+        let registered = matches!(event, ControlEvent::Identity(_));
         match event {
             ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
@@ -3554,6 +3596,9 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                     path.on_peer_relay_punch_event(*event);
                 }
             }
+        }
+        if !registered {
+            pace.count(start);
         }
     }
 }
@@ -3616,6 +3661,29 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
 }
 
 fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    let known = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id)
+        .or(inner.joined);
+    if result.network.id == NetworkId::NONE {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server sent a network ID that is not valid.",
+        ));
+    }
+    if known.is_some_and(|id| id != result.network.id) {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server put this node in another network than the one it joined.",
+        ));
+    }
+    latchet_proto::names::parse_suffix(&result.network.suffix).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            format!("The server sent a network suffix that is not valid: {error}."),
+        )
+    })?;
+    let reached = lock(&inner.join.endpoints).first().cloned();
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }
@@ -3627,6 +3695,12 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         &lock(&inner.join.endpoints),
         primary.as_ref(),
     );
+    state.control_address = reached
+        .as_ref()
+        .and_then(|endpoint| crate::egress::proven_control(inner.node_id(), endpoint.host()));
+    state.control_reached = reached
+        .map(|endpoint| endpoint.to_string())
+        .filter(|reached| *reached != state.control);
     // Only the first registration of a new identity asks for a name, and a
     // network that is not locked may hand out another one when it is taken.
     if inner.initial_secret && read(&inner.registered).is_none() {
@@ -3697,6 +3771,20 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         debug!(version, "ignoring a network map that is not newer");
         return;
     }
+    // Only the suffix of a network can change. The id says which network this
+    // is, so another one would take what a different network has here.
+    let id = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id);
+    if id.is_some_and(|id| id != map.network.id) {
+        return on_netmap_rejected(
+            inner,
+            ErrorObject::new(
+                ErrorCode::NetmapInvalid,
+                "The network map is of another network than the one this node joined.",
+            ),
+        );
+    }
     // A locked node verifies the signed policy and every peer proof chain and
     // replaces the control plane's compiled view with its own before anything
     // else sees the map. A map that fails verification is not applied at all.
@@ -3762,15 +3850,9 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         }
     };
     if let Some(registered) = updated_registration {
-        let mut state = NodeState::from_registration(
-            inner.node_id(),
-            inner.server_keys.pinned(),
-            &registered,
-            &lock(&inner.join.endpoints),
-        );
-        state.lock_required = inner.session_admission.is_some();
-        if let Err(error) = state::save(&inner.location, &state) {
-            warn!(%error, "the updated network suffix could not be saved");
+        if !inner.is_stopped() {
+            let locked = inner.session_admission.is_some();
+            save_network(&inner.location, registered.network, locked);
         }
     }
     *write(&inner.netmap) = Some(map);
@@ -3784,6 +3866,22 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     drop(network_lock);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
+}
+
+/// Keeps what the server says about the network. The endpoint that proved to
+/// have the server key is known from the registration alone and has to stay.
+///
+/// Without a saved state the node was logged out meanwhile: a file written now
+/// would bring back a membership whose key is gone.
+fn save_network(location: &StateLocation, network: latchet_proto::netmap::Network, locked: bool) {
+    let Some(mut state) = state::load(location).ok().flatten() else {
+        return;
+    };
+    state.network = network;
+    state.lock_required = locked;
+    if let Err(error) = state::save(location, &state) {
+        warn!(%error, "the updated network suffix could not be saved");
+    }
 }
 
 fn feed_sinks(inner: &Inner, map: &Arc<Netmap>) {
@@ -4493,6 +4591,32 @@ impl Node {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {
+        let dir = std::env::temp_dir().join(format!("latchet-late-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let location = StateLocation::directory(&dir);
+        let state: NodeState = serde_json::from_value(serde_json::json!({
+            "version": state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "control.example:443",
+        }))
+        .unwrap();
+        state::save(&location, &state).unwrap();
+        let mut network = state.network.clone();
+        network.suffix = "beta-owl".to_owned();
+        save_network(&location, network.clone(), false);
+        let saved = state::load(&location).unwrap().unwrap();
+        assert_eq!(saved.network.suffix, "beta-owl");
+        state::clear_registration(&location).unwrap();
+        save_network(&location, network, false);
+        assert!(state::load(&location).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn one_dial_reaches_the_next_online_replica_after_backend_refusal() {
         let first = NodeId::from_bytes([1; 32]);
@@ -4820,6 +4944,17 @@ mod tests {
             );
             assert!(!error.hint.contains("join key"), "{}", error.hint);
         }
+    }
+
+    #[test]
+    fn a_start_that_met_another_server_key_says_so() {
+        let error = startup_timeout_error(
+            Some(ErrorCode::ServerKeyChanged),
+            None,
+            Some("s.example:7300"),
+        );
+        assert_eq!(error.code, ErrorCode::ServerKeyChanged);
+        assert!(error.message.contains("key"), "{}", error.message);
     }
 
     #[test]

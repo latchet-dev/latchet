@@ -28,6 +28,9 @@ use crate::tun::{CommandRunner, RouteTool, SystemRunner};
 /// The route tool of this host.
 pub const ROUTE_TOOL: RouteTool = RouteTool::Netsh;
 
+/// Whether the device gets its address only when the routes into it exist.
+pub const ADDRESS_AFTER_ROUTES: bool = false;
+
 /// The system-stack mode needs an inbound listener on the adapter, which the
 /// Windows firewall blocks on an unidentified network; TUN mode runs the
 /// userspace stack instead.
