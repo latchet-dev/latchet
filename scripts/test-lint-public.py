@@ -207,6 +207,12 @@ class ProseLintTests(unittest.TestCase):
             errs = self._run_on_file(exempt, agent_body)
             self.assertEqual([e for e in errs if "leaked agent directive" in e], [], (exempt, errs))
 
+    def test_bilingual_404_html_allows_cjk_while_other_root_html_does_not(self):
+        body = "Page not found\n\u9875\u9762\u672a\u627e\u5230\n"
+        self.assertEqual(self._run_on_file("404.html", body), [])
+        errs = self._run_on_file("index.html", body)
+        self.assertTrue(any("CJK text" in e for e in errs), errs)
+
 
 class PrebuiltLibraryTests(unittest.TestCase):
     NAME = "lib/linux_amd64/liblatchet_ffi.a"

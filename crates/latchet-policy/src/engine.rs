@@ -17,10 +17,9 @@ use latchet_proto::routes::{targets_cover, RouteTarget};
 use crate::model::{
     CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary, NodeIndex,
     NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary, RuleGroup,
-    GATEWAY_TAG,
 };
 use crate::ranges::PortRanges;
-use crate::validate::{is_single_port, is_single_tcp_port};
+use crate::validate::{is_single_port, resolve_ingress_endpoint, MissingNode};
 use crate::PolicyError;
 
 /// Largest number of entries one proposal diff may contain.
@@ -458,67 +457,20 @@ pub fn compile_ingress(
         if expires_at.is_some_and(|expires| expires <= now_unix) {
             continue;
         }
-        let gateway = match &endpoint.gateway {
-            // A gateway removed or expired after the policy was applied leaves
-            // the ingress inactive; it never moves to another node.
-            Selector::Node(name) => match index.by_name(name) {
-                Some(node) => node,
-                None => continue,
-            },
-            _ => {
-                return Err(PolicyError::endpoint(format!(
-                    "public ingress {} gateway must be a node:<name> selector",
-                    endpoint.name
-                )))
-            }
+        // A gateway or target removed or expired after the policy was applied
+        // leaves the ingress inactive; it never moves to another node.
+        let Some(resolved) = resolve_ingress_endpoint(endpoint, index, MissingNode::Skip)? else {
+            continue;
         };
-        if !gateway.has_tag(GATEWAY_TAG) {
-            return Err(PolicyError::endpoint(format!(
-                "public ingress {} gateway {} does not carry the {GATEWAY_TAG} tag",
-                endpoint.name, gateway.name
-            )));
-        }
-        let target = match &endpoint.target {
-            // A target removed or expired after the policy was applied leaves
-            // the ingress inactive; it never moves to another node.
-            Selector::Node(name) => match index.by_name(name) {
-                Some(node) => node,
-                None => continue,
-            },
-            _ => {
-                return Err(PolicyError::endpoint(format!(
-                    "public ingress {} target must be a node:<name> selector",
-                    endpoint.name
-                )))
-            }
-        };
-        if gateway.id == target.id {
-            return Err(PolicyError::endpoint(format!(
-                "public ingress {} targets its own gateway node {}",
-                endpoint.name, gateway.name
-            )));
-        }
-        let listen = single_tcp_port(endpoint.listen).ok_or_else(|| {
-            PolicyError::endpoint(format!(
-                "public ingress {} listen must be one tcp:<port>",
-                endpoint.name
-            ))
-        })?;
-        let port = single_tcp_port(endpoint.port).ok_or_else(|| {
-            PolicyError::endpoint(format!(
-                "public ingress {} port must be one tcp:<port>",
-                endpoint.name
-            ))
-        })?;
         per_gateway
-            .entry(gateway.id)
+            .entry(resolved.gateway.id)
             .or_default()
             .push(CompiledIngress {
                 name: endpoint.name.clone(),
-                gateway: gateway.id,
-                listen,
-                target: target.id,
-                port,
+                gateway: resolved.gateway.id,
+                listen: resolved.listen,
+                target: resolved.target.id,
+                port: resolved.port,
                 allow_cidrs: endpoint.allow_cidrs.clone(),
                 expires_at,
             });
@@ -985,14 +937,6 @@ fn single_port(spec: PortSpec) -> Option<(Proto, u16)> {
         PortSpec::Tcp { lo, hi } if lo == hi => Some((Proto::Tcp, lo)),
         PortSpec::Udp { lo, hi } if lo == hi => Some((Proto::Udp, lo)),
         _ => None,
-    }
-}
-
-fn single_tcp_port(spec: PortSpec) -> Option<u16> {
-    if is_single_tcp_port(spec) {
-        spec.range().map(|(port, _)| port)
-    } else {
-        None
     }
 }
 

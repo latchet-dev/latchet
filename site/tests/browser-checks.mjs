@@ -439,8 +439,28 @@ await check('copy action prevents concurrent fetches and surfaces HTTP and clipb
   await c2.close();
 });
 
+await check('changelog routes render in English and Chinese', async () => {
+  const cases = [
+    ['/changelog', 'en-US', 'en', 'Changelog', '/changelog.md'],
+    ['/zh/changelog', 'zh-CN', 'zh-CN', '\u66f4\u65b0\u8bb0\u5f55', '/zh/changelog.md'],
+  ];
+  for (const [path, locale, htmlLang, heading, mdHref] of cases) {
+    const c = await context({ locale });
+    const page = await c.newPage();
+    const response = await page.goto(base + path, { waitUntil: 'networkidle' });
+    assert.equal(response?.status(), 200, path);
+    assert.equal(new URL(page.url()).pathname, path, path);
+    assert.equal(await page.getAttribute('html', 'lang'), htmlLang, path);
+    assert.equal((await page.locator('h1').first().textContent())?.trim(), heading, path);
+    assert.equal(await page.locator('.doc-actions a').getAttribute('href'), mdHref, path);
+    assert.equal(await page.locator('[data-stale-translation="true"]').count(), 0, path);
+    assert.equal(await page.locator('meta[name="robots"][content="noindex"]').count(), 0, path);
+    await c.close();
+  }
+});
+
 await check('no request leaves the site on a sample of pages', async () => {
-  for (const p of ['/', '/spec/relay', '/reference/api-rust', '/quickstart', '/troubleshooting', '/cloud/ingress', '/zh', '/zh/quickstart', '/zh/reference/api-rust']) {
+  for (const p of ['/', '/changelog', '/spec/relay', '/reference/api-rust', '/quickstart', '/troubleshooting', '/cloud/ingress', '/zh', '/zh/changelog', '/zh/quickstart', '/zh/reference/api-rust']) {
     const c = await context({ locale: 'en-US' });
     const page = await c.newPage();
     await page.goto(base + p, { waitUntil: 'networkidle' });

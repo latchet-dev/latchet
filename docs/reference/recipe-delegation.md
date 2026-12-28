@@ -91,8 +91,9 @@ mint further tokens, never outlives the orchestrator, and is automatically
 revoked along with any unused child join keys when the orchestrator is removed,
 logs out, or expires. To stop an orchestrator from minting further keys and
 drop its children, remove the orchestrator itself: a single-use join key that
-has already been used cannot be revoked, and revoking a reusable key does not
-remove an already-joined orchestrator.
+has already been used cannot be revoked, and revoking the orchestrator's key
+stops further minting and ends its unused child keys, but does not remove an
+already-joined orchestrator or its live children.
 
 ## Hand the key to the child without leaking it
 
@@ -177,7 +178,8 @@ attempting second-hop delegation fails with `delegation_denied`.
 | `invalid_delegation_scope` | `allow_delegation: true` without valid bounds | pass non-empty `delegable_tags` and positive `delegable_max_ttl_seconds` and `delegable_max_children` |
 | `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
 | `delegation_denied` | the orchestrator's key has no delegation scope, a reusable admitting key was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
-| `delegation_tag_denied` | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
+| `delegation_tag_denied` | a tag outside the scope | have the orchestrator request a subset of the scope tags |
+| `invalid_argument`, `invalid_params` | an empty tag list fails validation before delegation checks (`invalid_argument` in SDK clients; `invalid_params` on direct control requests) | pass at least one tag within the delegation scope |
 | `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
 | `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
 | the child disappears while the task is still running | the child TTL expired, or the orchestrator was removed or logged out | set the child TTL long enough for the task and avoid removing or logging out the orchestrator while children are running |
