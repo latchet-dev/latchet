@@ -59,6 +59,9 @@
 #   restart-alone      the device starts with the second network only
 #   removed            a network that removes the device takes only itself away
 #   leave-all          logout --all leaves no key behind
+#   back-again         a device that its only network removed and that joins the
+#                      same one again has its ports and settings as before
+#   other-network      one that joins another network has none of them
 #   login-while-starting  a device whose only server is down is told to wait, not
 #                      to leave its network
 #
@@ -199,6 +202,9 @@ save_key sev-one-both admin1 --tags client "${lock_args[@]}"
 save_key sev-one-db admin1 --tags db "${lock_args[@]}"
 save_key sev-one-again admin1 --tags client "${lock_args[@]}"
 save_key sev-one-last admin1 --tags client "${lock_args[@]}"
+save_key sev-one-only admin1 --tags client "${lock_args[@]}"
+save_key sev-one-back admin1 --tags client "${lock_args[@]}"
+save_key sev-two-next admin2 --tags client
 save_key sev-two-both admin2 --tags client
 save_key sev-two-twice admin2 --tags client
 save_key sev-two-db admin2 --tags db
@@ -791,6 +797,47 @@ answer="$(both logout --all 2>&1)" || problems+=" $answer"
 left="$(run_on node_a sh -c "find $STATE -name state.json -o -name networks.json -o -name '*.key'" | tr '\n' ' ')"
 [ -z "$left" ] || problems+=" left: $left"
 check leave-all "$problems"
+
+# --- What a network leaves when its server removes the device -----------------------------
+# The ports, the exit node setting and the router role that the device has.
+settings_left() {
+    run_on node_a python3 -c '
+import json, sys
+def read(name):
+    try:
+        return json.load(open(sys.argv[1] + "/" + name))
+    except FileNotFoundError:
+        return {}
+saved = read("node-config.json")
+print("9000" in json.dumps(read("published.json")), saved.get("exit_node", False), saved.get("router", False))' "$STATE" 2>/dev/null
+}
+only_in() { # KEY_FILE NAME
+    start_node node_a both1 "$1" --tun --dns=resolv-conf
+    wait_for "$2 registered " 60 states
+}
+remove_only() {
+    local name
+    name="$(both --json status | json_field name)"
+    admin1 node remove "$name" >/dev/null 2>&1 || echo " remove $name"
+    wait_for "" 20 states
+}
+problems="$(only_in sev-one-only one)"
+for change in "expose add 9000" "set exit-node on" "set router on"; do
+    both $change >/dev/null 2>&1 || problems+=" $change failed"
+    problems+="$(wait_for "one registered " 30 states)"
+done
+problems+="$(wait_for "True True True" 10 settings_left
+    remove_only
+    only_in sev-one-back one
+    wait_for "True True True" 10 settings_left)"
+check back-again "$problems"
+problems="$(remove_only
+    only_in sev-two-next two
+    wait_for "False False False" 10 settings_left)"
+[ "$(both --json expose list 2>/dev/null | tr -d ' \n')" = "[]" ] || problems+=" published: $(both --json expose list 2>&1)"
+[ "$(both --json status | python3 -c 'import json, sys; print(json.load(sys.stdin).get("exit_node") or "")' | grep -c '"on"\|using')" = 0 ] || problems+=" the exit node is on"
+check other-network "$problems"
+both logout --all >/dev/null 2>&1
 
 # A node that starts lists no network yet, and must not be taken for one in none.
 problems=""

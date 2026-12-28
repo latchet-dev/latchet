@@ -1531,6 +1531,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - A connection through a subnet route no longer stalls for a few seconds right
   after it starts, or again later. This happened when the router's own address
   was inside the subnet it routes.
+- A device that its network removed and that joins another network no longer
+  brings its saved ports, forwards, router role and exit node setting along.
 
 ### Before you upgrade
 

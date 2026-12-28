@@ -475,6 +475,10 @@ async fn run_session(
         .with_hint("Use another --state-dir for a node with --state-secret, --status-configmap or --cross-org-dir."));
     }
 
+    if !options.ephemeral {
+        forget_former_network(&state_dir)?;
+    }
+
     let mut saved = if options.ephemeral {
         latchet_core::state::NodePreferences::default()
     } else {
@@ -668,7 +672,26 @@ async fn run_session(
                 .map(|state| state.node_id)
         };
         match Node::start(config).await {
-            Ok(node) => Some(node),
+            Ok(node) => {
+                // The settings were read before the network was known.
+                let former = if options.ephemeral {
+                    Ok(false)
+                } else {
+                    forget_former_network(&state_dir)
+                };
+                if !matches!(former, Ok(false)) {
+                    stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                    shut_down(Some(&node)).await;
+                    former?;
+                    return Ok(SessionEnd::Restart(Restart {
+                        previous: latchet_core::state::load_preferences(
+                            &StateLocation::directory(state_dir),
+                        )?,
+                        require_tun: false,
+                    }));
+                }
+                Some(node)
+            }
             Err(error) => {
                 stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                 if join_token.is_none()
@@ -942,6 +965,24 @@ async fn shut_down(node: Option<&Node>) {
     if let Some(node) = node {
         let _ = node.shutdown().await;
     }
+}
+
+/// Clears what another network left in the directory: the server removed this
+/// device from that one, and it has joined this one since. One that comes back
+/// to the same network goes on with it. True when there was something.
+pub(crate) fn forget_former_network(state_dir: &Path) -> Result<bool, ErrorObject> {
+    let Some(before) = latchet_tun::networks::claims::network_of(state_dir) else {
+        return Ok(false);
+    };
+    let location = StateLocation::directory(state_dir);
+    // A state that cannot be read ends the start of the node.
+    match latchet_core::state::load(&location) {
+        Ok(Some(state)) if state.network.id != before => {}
+        _ => return Ok(false),
+    }
+    latchet_core::state::forget_former_network(&location)?;
+    tracing::warn!("this device is in another network now: the published ports, the forwards, and the router, gateway and exit node settings of the one before are cleared");
+    Ok(true)
 }
 
 /// How the node of the first network is started, without a join key.

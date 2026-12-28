@@ -638,7 +638,8 @@ impl Host {
         };
         let name = node.name().map(|name| name.as_str().to_owned());
         let key = node.node_id().to_hex();
-        self.open(&place, node);
+        self.open(&place, node.clone());
+        settled(&node).await;
         value(JoinedView {
             network: NetworkView {
                 id: network.id.to_string(),
@@ -1603,6 +1604,32 @@ async fn log_out_of_listed_offline(state_dir: &Path) -> Result<bool, ErrorObject
 fn saved_suffix(dir: &Path) -> Option<String> {
     let saved = latchet_core::state::load(&StateLocation::directory(dir.to_path_buf()));
     saved.ok().flatten().map(|saved| saved.network.suffix)
+}
+
+/// Waits for a network that was just joined to be connected for good.
+///
+/// Its server can lie in a route of another network, which leaves it out only
+/// now. That ends the connection once, and the next request with it.
+async fn settled(node: &Node) {
+    let carried = || {
+        let servers = latchet_core::egress::proven_controls(node.node_id());
+        let mut servers = servers.into_iter();
+        servers.any(|at| latchet_core::egress::is_carried((at, 443).into()))
+    };
+    if !carried() {
+        return;
+    }
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if carried() {
+            continue;
+        }
+        // The node looks at its connection four times a second.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if node.status().state == ConnectionState::Registered {
+            return;
+        }
+    }
 }
 
 /// Whether a join key is for the server of the network saved in a directory.

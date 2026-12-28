@@ -24,7 +24,7 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::RouteOut;
 
-mod claims;
+pub mod claims;
 
 /// One network this device is in.
 #[derive(Clone)]

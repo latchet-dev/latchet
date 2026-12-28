@@ -91,6 +91,21 @@ pub fn load(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims
     })
 }
 
+/// The network the file is about. It outlives the membership when the server
+/// removes the device.
+pub fn network_of(dir: &Path) -> Option<NetworkId> {
+    #[derive(Deserialize)]
+    struct Whose {
+        network: NetworkId,
+    }
+    let path = dir.join(CLAIMS_FILE);
+    if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    let whose: Whose = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    Some(whose.network)
+}
+
 /// The suffix a node saved with its identity, as all that is known of a
 /// network which an earlier release joined.
 pub fn suffix_of(dir: &Path, network: NetworkId, control_host: &str) -> Option<Claims> {

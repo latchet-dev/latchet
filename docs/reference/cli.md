@@ -399,7 +399,9 @@ peers, which is when it can reach them. Check it instead of the state word.
 daemon that is already stopped it succeeds too, and prints
 `{"stopped": true, "already_stopped": true}`. After a logout, or after an
 administrator removed the node, `status` and the other commands say how to join
-again.
+again. A removed node that joins the same network again keeps its saved ports,
+forwards and settings. If it joins another network, the saved ports and forwards
+are gone and the router, gateway and exit node settings are off.
 
 `services` shows the local proxy by its address only. `latchet proxy` prints the
 URLs that hold its token.

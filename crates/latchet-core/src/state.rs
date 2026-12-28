@@ -813,6 +813,29 @@ pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject>
     save_preferences(location, &kept)
 }
 
+/// Clears what the network this device was in before left in the directory:
+/// its published ports and forwards, and what the settings let it do.
+#[cfg(feature = "daemon")]
+pub fn forget_former_network(location: &StateLocation) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    forget_network_roles(location)?;
+    let mut kept = load_preferences(location)?;
+    if std::mem::take(&mut kept.exit_node) {
+        save_preferences(location, &kept)?;
+    }
+    // The claims last: they say whose the rest is.
+    for name in [
+        latchet_proto::naming::PUBLISHED_FILE,
+        latchet_proto::naming::PROXY_FILE,
+        latchet_proto::naming::CLAIMS_FILE,
+    ] {
+        remove_saved_file(directory, name)?;
+    }
+    Ok(())
+}
+
 /// An embedded SDK process currently holding a persistent state directory.
 #[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1624,6 +1647,42 @@ mod tests {
         assert!(!path.join(STATE_FILE).exists());
         assert!(!path.join(NODE_KEY_FILE).exists());
         assert!(path.join(NODE_CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_former_network_leaves_the_settings_of_the_machine_only() {
+        let path = directory("former-network");
+        let location = StateLocation::directory(&path);
+        fs::create_dir_all(&path).unwrap();
+        for name in NETWORK_FILES.into_iter().chain([LOCAL_NAMES_FILE]) {
+            fs::write(path.join(name), "x").unwrap();
+        }
+        let machine = NodePreferences {
+            tun: true,
+            relay: Some(false),
+            ..NodePreferences::default()
+        };
+        let saved = NodePreferences {
+            router: true,
+            gateway: true,
+            exit_node: true,
+            ..machine
+        };
+        save_preferences(&location, &saved).unwrap();
+        forget_former_network(&location).unwrap();
+        assert_eq!(load_preferences(&location).unwrap(), machine);
+        for (name, left) in [
+            (latchet_proto::naming::PUBLISHED_FILE, false),
+            (latchet_proto::naming::PROXY_FILE, false),
+            (latchet_proto::naming::CLAIMS_FILE, false),
+            (NODE_KEY_FILE, true),
+            (STATE_FILE, true),
+            (LOCAL_NAMES_FILE, true),
+        ] {
+            assert_eq!(path.join(name).exists(), left, "{name}");
+        }
         let _ = fs::remove_dir_all(&path);
     }
 

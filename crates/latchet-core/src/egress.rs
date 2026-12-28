@@ -829,7 +829,7 @@ pub(crate) fn shows_server(node: NodeId, address: SocketAddr) -> bool {
 }
 
 /// Whether what this process sends to an address enters its own TUN device.
-pub(crate) fn is_carried(address: SocketAddr) -> bool {
+pub fn is_carried(address: SocketAddr) -> bool {
     #[cfg(feature = "daemon")]
     return crate::routes::transport_enters_own_tunnel(address);
     #[cfg(not(feature = "daemon"))]
