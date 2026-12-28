@@ -304,6 +304,21 @@ class SyncTests(unittest.TestCase):
             for key in required:
                 self.assertTrue(strings.get(key), f"missing ui.{locale}.{key}")
 
+    def test_404_page_has_no_md_source_is_unindexed_and_has_recovery_links(self):
+        path = os.path.join(self.content, "404.md")
+        self.assertTrue(os.path.isfile(path))
+        data = front(path)
+        self.assertNotIn("mdSource", data)
+        self.assertIs(data["pagefind"], False)
+        with open(path, encoding="utf-8") as handle:
+            body = handle.read()
+        for target in ("(/)", "(/zh)", "(/quickstart)", "(/zh/quickstart)"):
+            self.assertIn(target, body)
+        self.assertFalse(os.path.exists(os.path.join(self.site, ".generated", "raw", "404.md")))
+        with open(os.path.join(self.site, ".generated", "manifest.json"), encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertFalse(any(p["route"] == "/404" or p["path"] == "404.md" for p in manifest["pages"]))
+
 
 @unittest.skipUnless(os.path.isfile(os.path.join(DIST, "index.html")), "site not built (scripts/site.sh)")
 class BuiltSiteTests(unittest.TestCase):
@@ -387,6 +402,15 @@ class BuiltSiteTests(unittest.TestCase):
         problems, widest, _pages = postbuild.check(DIST, manifest)
         self.assertEqual(problems, [])
         self.assertLessEqual(widest[1], postbuild.JS_BUDGET_BYTES)
+
+    def test_404_page_omits_markdown_actions_and_locale_redirect_and_has_recovery_links(self):
+        page = self.page("404.html")
+        self.assertNotIn('class="doc-actions"', page)
+        self.assertNotIn('data-copy-md="', page)
+        self.assertNotIn("data-lang-redirect", page)
+        self.assertNotIn("location.replace", page)
+        for href in ('href="/"', 'href="/zh"', 'href="/quickstart"', 'href="/zh/quickstart"'):
+            self.assertIn(href, page)
 
 
 class ExternalScanTests(unittest.TestCase):
