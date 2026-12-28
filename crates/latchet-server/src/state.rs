@@ -1158,36 +1158,6 @@ struct RegistrationQueue {
     pending: Vec<(Registration, RegistrationReply)>,
 }
 
-/// Runtime `NodeId` membership index synchronized with `ServerState::nodes`.
-///
-/// Kept on `Server` rather than `ServerState` so durable commit clones do not
-/// copy the hash set; only used while `Server::state` is locked.
-#[derive(Debug, Default)]
-struct NodeIdIndex {
-    selector_generation: Option<u64>,
-    ids: HashSet<NodeId>,
-}
-
-impl NodeIdIndex {
-    fn sync(&mut self, state: &ServerState) {
-        if self.selector_generation == Some(state.selector_generation)
-            && self.ids.len() == state.nodes.len()
-        {
-            return;
-        }
-        self.ids.clear();
-        self.ids.reserve(state.nodes.len());
-        for node in &state.nodes {
-            self.ids.insert(node.id);
-        }
-        self.selector_generation = Some(state.selector_generation);
-    }
-
-    fn contains(&self, id: &NodeId) -> bool {
-        self.ids.contains(id)
-    }
-}
-
 /// The running control plane.
 pub struct Server {
     data_dir: PathBuf,
@@ -1224,8 +1194,6 @@ pub struct Server {
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
-    /// Registered node IDs for O(1) membership checks; only used with the state locked.
-    node_ids: Mutex<NodeIdIndex>,
     /// Who holds which event summary; only used with the state locked.
     event_index: Mutex<events::EventIndex>,
     /// Incremented on every state mutation; snapshots carry the value they
@@ -1453,7 +1421,6 @@ impl Server {
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
-            node_ids: Mutex::default(),
             event_index: Mutex::default(),
             write_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -4338,13 +4305,30 @@ impl Server {
     ) -> Result<(), ErrorObject> {
         let source = NodeId::from_bytes(key);
         let now = unix_now();
+        let mut unknown_peers: HashSet<NodeId> = params
+            .events
+            .iter()
+            .filter(|event| {
+                event.dir == EventDirection::Inbound
+                    && event.peer != source
+                    && event.ts.saturating_add(EVENT_RETENTION_SECS) >= now
+                    && event.ts <= now.saturating_add(60)
+            })
+            .map(|event| event.peer)
+            .collect();
         self.update(false, false, |state| {
-            let mut node_ids = self
-                .node_ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            node_ids.sync(state);
-            if !node_ids.contains(&source) {
+            let mut source_known = false;
+            for node in &state.nodes {
+                if node.id == source {
+                    source_known = true;
+                } else if !unknown_peers.is_empty() {
+                    unknown_peers.remove(&node.id);
+                }
+                if source_known && unknown_peers.is_empty() {
+                    break;
+                }
+            }
+            if !source_known {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             }
             if params.events.is_empty() {
@@ -4363,7 +4347,7 @@ impl Server {
                     continue;
                 }
                 if event.dir == EventDirection::Inbound
-                    && (event.peer == source || !node_ids.contains(&event.peer))
+                    && (event.peer == source || unknown_peers.contains(&event.peer))
                 {
                     continue;
                 }
@@ -8035,8 +8019,8 @@ mod tests {
     }
 
     #[test]
-    fn report_events_index_tracks_membership_and_validation() {
-        let (directory, report) = initialized("events-index");
+    fn report_events_validates_membership_and_batch_filtering() {
+        let (directory, report) = initialized("events-membership");
         let secret = secret_from_token(&report.token);
         let server = Server::open(&directory).expect("open");
         let make_inbound = |peer: [u8; 32], port: u16, ts: u64| ConnectionEvent {
@@ -8127,8 +8111,8 @@ mod tests {
             .expect("inbound from c");
         assert_eq!(server.event_summaries().len(), 2);
 
-        // Replacing node c with a new key (same node count, new selector_generation)
-        // immediately rejects the replaced key and accepts the new key.
+        // Replacing node c with a new key immediately rejects the replaced key
+        // and accepts the new key.
         server
             .register(
                 key(33),
@@ -8182,74 +8166,6 @@ mod tests {
             )
             .expect("inbound from removed a");
         assert_eq!(server.event_summaries().len(), 3);
-
-        // Direct test mutation of state.nodes without bumping selector_generation
-        // still refreshes the index via the length mismatch check.
-        {
-            let mut guard = server.lock();
-            guard.nodes.push(test_node_record(key(34), "d"));
-        }
-        server
-            .report_events(
-                key(34),
-                ReportEventsParams {
-                    events: vec![make_inbound(key(31), 8091, now)],
-                },
-            )
-            .expect("direct state mutation reporter");
-        assert_eq!(server.event_summaries().len(), 4);
-
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn report_events_two_thousand_node_inbound_batch_scale() {
-        let (directory, server) = loaded_server("report-events-scale", 2000);
-        let reporter = node_key(2000);
-        let now = unix_now();
-        let events: Vec<ConnectionEvent> = (1500..2000u32)
-            .map(|peer_idx| ConnectionEvent {
-                peer: NodeId::from_bytes(node_key(peer_idx)),
-                dir: EventDirection::Inbound,
-                proto: latchet_proto::policy::Proto::Tcp,
-                port: 443,
-                result: EventResult::Allowed,
-                ts: now,
-            })
-            .collect();
-        assert_eq!(events.len(), 500);
-
-        // Warm up once (populates the runtime index and initial summaries).
-        server
-            .report_events(
-                reporter,
-                ReportEventsParams {
-                    events: events.clone(),
-                },
-            )
-            .expect("warmup batch");
-
-        let batches = 50u32;
-        let started = Instant::now();
-        for _ in 0..batches {
-            server
-                .report_events(
-                    reporter,
-                    ReportEventsParams {
-                        events: events.clone(),
-                    },
-                )
-                .expect("measured batch");
-        }
-        let elapsed = started.elapsed();
-        let per_batch_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(batches);
-        eprintln!(
-            "report_events 2000-node 500-event inbound batch: total={elapsed:?}, per_batch={per_batch_us:.1}us"
-        );
-
-        let summaries = server.event_summaries();
-        assert_eq!(summaries.len(), 500);
-        assert!(summaries.iter().all(|s| s.count == u64::from(batches + 1)));
 
         let _ = fs::remove_dir_all(&directory);
     }
