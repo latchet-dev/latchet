@@ -125,8 +125,7 @@ type Session struct {
 	started   time.Time
 	drops     [dropReasons]atomic.Uint64
 
-	netmap    atomic.Pointer[wire.Netmap]
-	admission atomic.Pointer[Admission]
+	netmap atomic.Pointer[wire.Netmap]
 
 	mu         sync.Mutex
 	changed    chan struct{}
@@ -219,20 +218,9 @@ func (s *Session) run(f func()) {
 	}()
 }
 
-// SetAdmission installs the network-lock session admission gate. Passing nil
-// disables admission gating (for unlocked networks).
-func (s *Session) SetAdmission(a *Admission) {
-	s.admission.Store(a)
-}
-
-func (s *Session) admitPeer(peer wire.NodeID) bool {
-	a := s.admission.Load()
-	return a == nil || a.Check(peer)
-}
-
 // known accepts the keys of the current map, before anything else is sent.
 func (s *Session) known(key wire.NodeID) error {
-	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil || !s.admitPeer(key) {
+	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil {
 		return identity.ErrUntrusted
 	}
 	return nil

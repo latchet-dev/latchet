@@ -279,19 +279,14 @@ for rel in go_tracked:
         copy_file(rel, sub, executable=(sub == "build.sh"))
 
 # Minimal native workspace for latchet-ffi (including optional packet feature).
-# LICENSE-APACHE and NOTICE already live at the archive root.
-native_base = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md")
+native_base = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "NOTICE", "README.md")
 for rel in native_base:
     copy_file(rel, f"native/{rel}")
 
 def unused_in_build(rel):
-    # `#[cfg(test)]` modules, already-applied vendor patches, and crates.io
-    # lock/metadata files of vendored crates: Cargo reads none of them.
-    if rel.startswith("third_party/patches/"):
-        return True
-    if rel.startswith("third_party/") and rel.endswith(
-        ("/Cargo.lock", "/Cargo.toml.orig", "/.cargo_vcs_info.json")
-    ):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
         return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
 
@@ -357,13 +352,9 @@ exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "script
 exp = importlib.util.module_from_spec(exp_spec)
 exp_spec.loader.exec_module(exp)
 def unused_in_build(rel):
-    # `#[cfg(test)]` modules, already-applied vendor patches, and crates.io
-    # lock/metadata files of vendored crates: Cargo reads none of them.
-    if rel.startswith("third_party/patches/"):
-        return True
-    if rel.startswith("third_party/") and rel.endswith(
-        ("/Cargo.lock", "/Cargo.toml.orig", "/.cargo_vcs_info.json")
-    ):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
         return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
 

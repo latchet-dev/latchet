@@ -1,36 +1,32 @@
-//! Cross-language Rust/Go security test vector verification for network lock.
+//! Cross-language Rust/Go security test vector verification for network lock codecs
+//! and policy parsing.
 //!
-//! Reads the shared JSON vectors at `bindings/go/internal/lock/testdata/lock_vectors.json`
-//! and verifies every binary codec, signature, PKCS#8 v2 admission key, chain check,
-//! local policy evaluation, and `lock.json` state file against `latchet-core` and
-//! `latchet-proto`.
+//! Reads the shared JSON vectors at `bindings/go/internal/wire/testdata/lock_vectors.json`
+//! and verifies every binary codec, signature, chain check, policy document parse rule,
+//! and local policy evaluation against `latchet-proto` and `latchet-core::lock::verify`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use latchet_core::lock::{sha256_hex, verify, NetworkLock, LOCK_STATE_FILE};
+use latchet_core::lock::{sha256_hex, verify};
 use latchet_proto::b64;
 use latchet_proto::identity::{NodeId, NodeName, Tag};
-use latchet_proto::limits::MAX_LOCK_POLICY_OBJECT;
+use latchet_proto::limits::{MAX_LOCK_GRANT_BYTES, MAX_LOCK_MEMBER_BYTES, MAX_LOCK_POLICY_OBJECT};
 use latchet_proto::lock::{
     local_allow_out_with, verify_chain, verify_grant, verify_member, verify_policy, ChainCheck,
     ChainStatus, Grant, MemberDeclaration, SignedPolicy, GRANT_ID_LEN,
 };
 use latchet_proto::policy::{NodeIdent, PolicyDocument};
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct LockVectorFile {
-    admission_key_pkcs8_v2_b64: String,
-    admission_key_pub_hex: String,
     grants: Vec<GrantVector>,
     members: Vec<MemberVector>,
     policies: Vec<PolicyVector>,
     chains: Vec<ChainVector>,
+    policy_docs: Vec<PolicyDocVector>,
     policy_eval: Vec<PolicyEvalVector>,
-    lock_state_json: String,
-    lock_state_node_key_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +74,13 @@ struct ChainVector {
 }
 
 #[derive(Deserialize)]
+struct PolicyDocVector {
+    name: String,
+    document_json: String,
+    want_valid: bool,
+}
+
+#[derive(Deserialize)]
 struct PolicyEvalPeer {
     key_hex: String,
     name: String,
@@ -112,22 +115,14 @@ fn shared_lock_vectors_match_go() {
     let vector_path = manifest_dir
         .join("..")
         .join("..")
-        .join("bindings/go/internal/lock/testdata/lock_vectors.json");
+        .join("bindings/go/internal/wire/testdata/lock_vectors.json");
     let raw = std::fs::read_to_string(&vector_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", vector_path.display()));
     let vec: LockVectorFile = serde_json::from_str(&raw).expect("valid vector json");
 
-    // 1. PKCS#8 v2 admission key vector.
-    let der = b64::decode(&vec.admission_key_pkcs8_v2_b64, 128).expect("valid b64 pkcs8");
-    let pair = Ed25519KeyPair::from_pkcs8(&der).expect("ring accepts PKCS#8 v2");
-    assert_eq!(
-        hex::encode(pair.public_key().as_ref()),
-        vec.admission_key_pub_hex
-    );
-
-    // 2. Grant vectors.
+    // 1. Grant vectors.
     for gv in &vec.grants {
-        let bytes = b64::decode(&gv.encoded_b64, 512).expect("b64 grant");
+        let bytes = b64::decode(&gv.encoded_b64, MAX_LOCK_GRANT_BYTES).expect("valid b64");
         let decoded = Grant::decode_signed(&bytes);
         assert_eq!(decoded.is_ok(), gv.want_decode, "grant {}", gv.name);
         if let Ok((grant, sig)) = decoded {
@@ -135,68 +130,70 @@ fn shared_lock_vectors_match_go() {
             assert_eq!(
                 verify_grant(&grant, &sig, &nk, verify),
                 gv.want_verify,
-                "grant {}",
+                "grant verify {}",
                 gv.name
             );
         }
     }
 
-    // 3. Member vectors.
+    // 2. Member vectors.
     for mv in &vec.members {
-        let bytes = b64::decode(&mv.encoded_b64, 256).expect("b64 member");
+        let bytes = b64::decode(&mv.encoded_b64, MAX_LOCK_MEMBER_BYTES).expect("valid b64");
         let decoded = MemberDeclaration::decode_signed(&bytes);
         assert_eq!(decoded.is_ok(), mv.want_decode, "member {}", mv.name);
         if let Ok((member, sig)) = decoded {
-            let grant_pub = parse_node_id(&mv.grant_pub_hex);
-            let dummy_grant = Grant {
-                id: parse_grant_id(&mv.grant_id_hex),
+            let gp = parse_node_id(&mv.grant_pub_hex);
+            let gid = parse_grant_id(&mv.grant_id_hex);
+            let grant = Grant {
+                id: gid,
                 tags: vec![],
                 ephemeral: false,
                 admit_until: None,
                 max_members: 1,
-                grant_pub,
+                grant_pub: gp,
                 policy_version: 1,
                 name: None,
             };
             assert_eq!(
-                verify_member(&member, &sig, &dummy_grant, verify),
+                verify_member(&member, &sig, &grant, verify),
                 mv.want_verify,
-                "member {}",
+                "member verify {}",
                 mv.name
             );
         }
     }
 
-    // 4. Policy vectors.
+    // 3. Policy vectors.
     for pv in &vec.policies {
-        let bytes = b64::decode(&pv.encoded_b64, MAX_LOCK_POLICY_OBJECT).expect("b64 policy");
+        let bytes = b64::decode(&pv.encoded_b64, MAX_LOCK_POLICY_OBJECT).expect("valid b64");
+        assert!(bytes.len() <= MAX_LOCK_POLICY_OBJECT);
         let decoded = SignedPolicy::decode_signed(&bytes);
         assert_eq!(decoded.is_ok(), pv.want_decode, "policy {}", pv.name);
         if let Ok((policy, sig)) = decoded {
             assert_eq!(
                 sha256_hex(&policy.sign_bytes()),
                 pv.sign_sha256_hex,
-                "policy {}",
+                "policy sha256 {}",
                 pv.name
             );
             let nk = parse_node_id(&pv.network_key_hex);
             assert_eq!(
                 verify_policy(&policy, &sig, &nk, verify),
                 pv.want_verify,
-                "policy {}",
+                "policy verify {}",
                 pv.name
             );
         }
     }
 
-    // 5. Chain vectors.
+    // 4. Chain vectors.
     for cv in &vec.chains {
         let nk = parse_node_id(&cv.network_key_hex);
-        let g_bytes = b64::decode(&cv.grant_b64, 512).expect("b64 grant");
-        let (grant, grant_sig) = Grant::decode_signed(&g_bytes).expect("decode grant");
-        let m_bytes = b64::decode(&cv.member_b64, 256).expect("b64 member");
+        let g_bytes = b64::decode(&cv.grant_b64, MAX_LOCK_GRANT_BYTES).expect("grant b64");
+        let m_bytes = b64::decode(&cv.member_b64, MAX_LOCK_MEMBER_BYTES).expect("member b64");
+        let (grant, grant_sig) = Grant::decode_signed(&g_bytes).expect("valid grant");
         let (member, member_sig) =
-            MemberDeclaration::decode_signed(&m_bytes).expect("decode member");
+            MemberDeclaration::decode_signed(&m_bytes).expect("valid member");
         let rev_grants: Vec<[u8; GRANT_ID_LEN]> = cv
             .revoked_grants_hex
             .as_deref()
@@ -231,6 +228,12 @@ fn shared_lock_vectors_match_go() {
             "chain {}",
             cv.name
         );
+    }
+
+    // 5. Policy document parse vectors.
+    for dv in &vec.policy_docs {
+        let parsed = PolicyDocument::parse_json(dv.document_json.as_bytes());
+        assert_eq!(parsed.is_ok(), dv.want_valid, "policy_doc {}", dv.name);
     }
 
     // 6. Local policy evaluation vectors.
@@ -290,18 +293,4 @@ fn shared_lock_vectors_match_go() {
             );
         }
     }
-
-    // 7. lock.json interop vector: Rust loads the exact lock.json written by Go.
-    let tmp = std::env::temp_dir().join(format!("latchet-lock-vec-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("create tempdir");
-    std::fs::write(tmp.join(LOCK_STATE_FILE), vec.lock_state_json.as_bytes())
-        .expect("write lock.json");
-    let node_key = parse_node_id(&vec.lock_state_node_key_hex);
-    let reloaded = NetworkLock::from_state_dir(&tmp, node_key)
-        .expect("Rust NetworkLock::from_state_dir loads Go lock.json")
-        .expect("lock present");
-    let _ = std::fs::remove_dir_all(&tmp);
-    assert_eq!(reloaded.policy_version(), 3);
-    assert_eq!(reloaded.name().as_str(), "api");
 }

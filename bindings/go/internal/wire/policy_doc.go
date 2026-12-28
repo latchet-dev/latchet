@@ -218,8 +218,8 @@ func ParsePolicyDocument(data []byte) (*PolicyDocument, error) {
 		})
 	}
 
-	// Routes (optional, default empty)
-	if !f.null("routes") {
+	// Routes (optional, default empty; explicit null is refused to match Rust)
+	if f.has("routes") {
 		rawRoutes := f.list("routes", MaxRoutes)
 		if f.err != nil {
 			return nil, errPolicy

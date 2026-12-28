@@ -58,7 +58,10 @@ regexes = ['^1234567890abcdef$']
 [[rules.allowlists]]
 description = "The shared Rust/Go lock test vectors hold fixed-seed test keys."
 condition = "AND"
-paths = ['^bindings/go/internal/lock/testdata/lock_vectors\.json$']
+paths = [
+  '^bindings/go/internal/lock/testdata/lock_vectors\.json$',
+  '^bindings/go/internal/wire/testdata/lock_vectors\.json$',
+]
 regexTarget = "secret"
 regexes = [
   '^MFECAQEwBQYDK2VwBCIEIAIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhgSEAQ83AI9ItX54QfRoGk0V9NdHRDrfSHHIRkvVvXeQGZdM$',

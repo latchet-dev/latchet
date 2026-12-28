@@ -29,17 +29,10 @@ func normalized(target string) string {
 	return strings.ToLower(strings.TrimRight(target, "."))
 }
 
-// lockNameView holds the unambiguous verified dial names from the last
-// verified map of a locked node.
-type lockNameView struct {
-	ownAmbiguous bool
-	dialNames    map[wire.NodeID]string
-}
-
 // resolve finds the nodes a target stands for. shared is set for a custom name,
 // which may stand for several. A node's own name wins over a custom name: it is
 // the same on every machine and never moves.
-func resolve(netmap *wire.Netmap, names *lockNameView, target string) (keys []wire.NodeID, shared bool, failure *wire.Error) {
+func resolve(netmap *wire.Netmap, target string) (keys []wire.NodeID, shared bool, failure *wire.Error) {
 	hidden := func(what string) *wire.Error {
 		return wire.Errorf(wire.CodeNotFound, "No peer matching %s is visible in the current network map.", what)
 	}
@@ -58,22 +51,11 @@ func resolve(netmap *wire.Netmap, names *lockNameView, target string) (keys []wi
 	text := normalized(target)
 	matches := func(name string) bool { return text == name || text == name+"."+netmap.Suffix }
 	if matches(netmap.SelfName) {
-		if names != nil && names.ownAmbiguous {
-			return nil, false, hidden(text)
-		}
 		return []wire.NodeID{netmap.Self}, false, nil
 	}
 	for i := range netmap.Peers {
-		peer := &netmap.Peers[i]
-		name := peer.Name
-		if names != nil {
-			var ok bool
-			if name, ok = names.dialNames[peer.Key]; !ok {
-				continue
-			}
-		}
-		if matches(name) {
-			return []wire.NodeID{peer.Key}, false, nil
+		if matches(netmap.Peers[i].Name) {
+			return []wire.NodeID{netmap.Peers[i].Key}, false, nil
 		}
 	}
 	full := text
@@ -173,7 +155,7 @@ func (n *Node) candidates(target string, proto wire.Proto, port uint16) ([]wire.
 	if n.netmap == nil {
 		return nil, false, noNetmap()
 	}
-	keys, shared, err := resolve(n.netmap, n.lockNames, target)
+	keys, shared, err := resolve(n.netmap, target)
 	if err != nil || !shared {
 		return keys, false, err
 	}
@@ -181,16 +163,10 @@ func (n *Node) candidates(target string, proto wire.Proto, port uint16) ([]wire.
 	return keys, true, err
 }
 
-func (n *Node) mapView() (*wire.Netmap, *lockNameView) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.netmap, n.lockNames
-}
-
 // eligible checks a replica again after a wait.
 func (n *Node) eligible(target string, proto wire.Proto, port uint16, key wire.NodeID) bool {
-	netmap, names := n.mapView()
-	keys, shared, err := resolve(netmap, names, target)
+	netmap := n.Netmap()
+	keys, shared, err := resolve(netmap, target)
 	if err != nil || !shared || !slices.Contains(keys, key) {
 		return false
 	}
@@ -286,11 +262,11 @@ func (n *Node) rest(key wire.NodeID, port uint16) {
 
 // router resolves the node a caller named as router.
 func (n *Node) router(name string) (wire.NodeID, *wire.Error) {
-	netmap, names := n.mapView()
+	netmap := n.Netmap()
 	if netmap == nil {
 		return wire.NodeID{}, noNetmap()
 	}
-	keys, _, err := resolve(netmap, names, name)
+	keys, _, err := resolve(netmap, name)
 	if err != nil {
 		return wire.NodeID{}, err
 	}
@@ -322,7 +298,7 @@ func (n *Node) dialAny(ctx context.Context, host string, port uint16) (*session.
 	if port == 0 {
 		return nil, wire.Errorf(wire.CodeInvalidArgument, "Port 0 is not a valid destination.")
 	}
-	netmap, names := n.mapView()
+	netmap := n.Netmap()
 	if netmap == nil {
 		return nil, noNetmap()
 	}
@@ -343,7 +319,7 @@ func (n *Node) dialAny(ctx context.Context, host string, port uint16) (*session.
 		}
 		return nil, wire.Errorf(wire.CodeAmbiguousRoute, "More than one route reaches %s:%d.", host, port)
 	}
-	if _, _, err := resolve(netmap, names, host); err == nil {
+	if _, _, err := resolve(netmap, host); err == nil {
 		return n.Dial(ctx, host, port)
 	}
 	if !routable {
