@@ -500,3 +500,11 @@ X: 1",
     let v6 = TargetAddr::new("2001:db8::1", 7300).expect("v6");
     assert_eq!(v6.to_string(), "[2001:db8::1]:7300");
 }
+
+#[test]
+fn an_exempt_control_server_is_reached_without_the_proxy() {
+    let settings = ProxySettings::parse("http://proxy.example:3128", Some("near.example")).unwrap();
+    let at = |text: &str| ControlEndpoint::parse(text).unwrap();
+    assert!(!settings.leads_to(&at("near.example:7300")));
+    assert!(settings.leads_to(&at("far.example:7300")));
+}

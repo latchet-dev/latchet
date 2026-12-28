@@ -1004,6 +1004,7 @@ impl PathLayer {
         };
         let local_addr = std_socket.local_addr()?;
         let udp = Arc::new(UdpSocket::from_std(std_socket)?);
+        crate::egress::keep_path_socket(&udp)?;
         let local_udp = udp.local_addr()?;
         let (home, _home_rx) = watch::channel(None);
         let _ = &identity;
@@ -2163,7 +2164,7 @@ impl PathLayer {
                 direct::Outbound::Direct { to, datagram } => {
                     if let Some(address) = to_socket_addr(to) {
                         #[cfg(feature = "daemon")]
-                        if crate::routes::enters_own_tunnel(address) {
+                        if crate::routes::transport_enters_own_tunnel(address) {
                             continue;
                         }
                         let address = socket_target(self.local_udp, address);
@@ -3034,7 +3035,9 @@ impl PathLayer {
             peer_relay::ClientAction::SendUdp { to, bytes } => {
                 // Without an answer to its HELLO the relay is never used.
                 #[cfg(feature = "daemon")]
-                if bytes.first() == Some(&RELAY_HELLO) && crate::routes::enters_own_tunnel(to) {
+                if bytes.first() == Some(&RELAY_HELLO)
+                    && crate::routes::transport_enters_own_tunnel(to)
+                {
                     return;
                 }
                 let target = socket_target(self.local_udp, to);
@@ -3300,7 +3303,7 @@ impl PathLayer {
         if let Some(reader) = self.route_source_override.get() {
             return reader(destination);
         }
-        crate::egress::route_source(destination)
+        crate::egress::transport_source(destination)
     }
 
     /// Updates direct paths after a host address or route change, and when
@@ -3782,11 +3785,11 @@ fn read_host(relays: Vec<SocketAddr>) -> HostRead {
         v6_flags: crate::sys::ipv6_address_flags(),
         routes: relays
             .into_iter()
-            .map(|relay| (relay, crate::egress::route_source(relay)))
+            .map(|relay| (relay, crate::egress::transport_source(relay)))
             .collect(),
         outgoing: ANY_DESTINATION
             .into_iter()
-            .filter_map(|ip| crate::egress::route_source(SocketAddr::new(ip, 9)))
+            .filter_map(|ip| crate::egress::transport_source(SocketAddr::new(ip, 9)))
             .collect(),
     }
 }
@@ -3880,7 +3883,7 @@ fn local_block_self_addrs() -> impl Iterator<Item = Ipv4Addr> {
 }
 
 /// True when `ip` is inside the IPv6 prefix TUN mode keeps for itself.
-fn in_reserved_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) fn in_reserved_ipv6(ip: Ipv6Addr) -> bool {
     let cidr = latchet_proto::naming::LOCAL_RESERVED_IPV6_CIDR;
     let Some((base, len)) = cidr.split_once('/') else {
         return false;
@@ -5072,7 +5075,7 @@ mod tests {
     fn the_route_source_of_a_loopback_destination_is_loopback() {
         let destination: SocketAddr = "127.0.0.1:9".parse().expect("loopback");
         assert_eq!(
-            crate::egress::route_source(destination),
+            crate::egress::transport_source(destination),
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
     }

@@ -1,4 +1,4 @@
-<!-- source-sha256: a850fef89cd55f99bf8dbf54d78a4d378629604d6da09363d1edb5a2729c22f6 -->
+<!-- source-sha256: 36605ed7ed1842f35cc26d6f482f8380a033b921f33805d0eb01f4d34e723b8d -->
 # 接入 AWS VPC
 
 在 VPC 里放一个小的 Latchet 节点，其他节点就能访问那里的私有地址，比如 RDS 数据库或内部 API。这个节点叫路由节点。它不开任何入站端口，VPC 也不会暴露到公网。只有你批准的策略路由允许时，节点才能访问 VPC 里的地址。
@@ -8,7 +8,7 @@
 ## 开始前
 
 - 一个 AWS 账号、AWS CLI 和 Terraform 1.5 或更新版本。
-- VPC 里一个能出站访问互联网的子网。用 NAT 网关后面的私有子网，或者用公有子网并设 `assign_public_ip = true`。
+- VPC 里一个能出站访问互联网的子网。用 NAT 网关后面的私有子网，或者用公有子网并设 `assign_public_ip = true`（所需出站端口见[防火墙端口与 NAT 穿透](../reference/firewall-ports.md)）。
 - 一个 Latchet 网络，以及创建加入密钥和批准策略的权限。
 - 给可以使用 VPC 的节点打一个标签，比如 `engineers`。下面的路由会用到它。
 

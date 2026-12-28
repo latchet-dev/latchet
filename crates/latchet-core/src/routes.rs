@@ -51,6 +51,18 @@ fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
 
+/// True for an address that means something only behind this host's own TUN
+/// device: a peer or a name that a network answers for.
+pub fn is_own_address(ip: IpAddr) -> bool {
+    let Some(block) = own_block() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(ip) => block.contains(ip),
+        IpAddr::V6(ip) => crate::path::in_reserved_ipv6(ip),
+    }
+}
+
 /// Counts the changes to the system routes into this host's TUN device, and to
 /// the ports this process listens on for its own user.
 static OWN_ROUTES: AtomicU32 = AtomicU32::new(0);
@@ -62,7 +74,7 @@ pub fn own_routes_changed() {
 }
 
 /// The current count of [own_routes_changed].
-pub(crate) fn own_routes_version() -> u32 {
+pub fn own_routes_version() -> u32 {
     OWN_ROUTES.load(Ordering::Acquire)
 }
 
@@ -72,10 +84,13 @@ pub(crate) fn own_routes_version() -> u32 {
 /// itself. The system's routing table is asked instead of a copy of the
 /// installed routes, so the answer also holds for routes changed by others.
 pub(crate) fn enters_own_device(ip: Ipv4Addr) -> bool {
+    enters_device(ip, crate::egress::route_source)
+}
+
+fn enters_device(ip: Ipv4Addr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     own_block().is_some_and(|block| {
         block.contains(ip)
-            || crate::egress::route_source(SocketAddr::from((ip, 9)))
-                .is_some_and(|source| in_block(block, source))
+            || source(SocketAddr::from((ip, 9))).is_some_and(|source| in_block(block, source))
     })
 }
 
@@ -101,6 +116,7 @@ struct TunnelRouteStamp {
     generation: u32,
     block: Ipv4Cidr,
     bypass_mark: Option<u32>,
+    transport_interface: u32,
 }
 
 #[cfg(feature = "daemon")]
@@ -114,7 +130,7 @@ struct TunnelRouteEntry {
 #[derive(Default)]
 struct TunnelRouteCache {
     stamp: Option<TunnelRouteStamp>,
-    entries: HashMap<Ipv4Addr, TunnelRouteEntry>,
+    entries: HashMap<(Ipv4Addr, bool), TunnelRouteEntry>,
 }
 
 #[cfg(feature = "daemon")]
@@ -139,14 +155,26 @@ impl TunnelRouteStamp {
             generation: OWN_TUNNEL_CACHE_GENERATION.load(Ordering::Acquire),
             block,
             bypass_mark: crate::egress::bypass_mark(),
+            transport_interface: crate::egress::transport_interface_index(),
         }
     }
+}
+
+#[cfg(feature = "daemon")]
+fn enters_own_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    crate::path::in_reserved_ipv6(ip)
+        || OWN_IPV6
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|own| own.octets()[..6] == ip.octets()[..6])
 }
 
 #[cfg(feature = "daemon")]
 fn enters_own_tunnel_with<B, S, F>(
     cache: &Mutex<TunnelRouteCache>,
     to: SocketAddr,
+    transport: bool,
     now: Instant,
     read_block: B,
     read_stamp: S,
@@ -157,9 +185,13 @@ where
     S: Fn(Ipv4Cidr) -> TunnelRouteStamp,
     F: FnOnce(Ipv4Addr, Ipv4Cidr) -> bool,
 {
-    let IpAddr::V4(ip) = to.ip().to_canonical() else {
-        return false;
+    let ip = match to.ip().to_canonical() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(ip) => return enters_own_ipv6(ip),
     };
+    if ip.is_loopback() {
+        return false;
+    }
     let Some(block) = read_block() else {
         return false;
     };
@@ -168,13 +200,14 @@ where
     }
 
     let stamp = read_stamp(block);
+    let key = (ip, transport);
 
     {
         let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         if guard.stamp != Some(stamp) {
             guard.entries.clear();
             guard.stamp = Some(stamp);
-        } else if let Some(&entry) = guard.entries.get(&ip) {
+        } else if let Some(&entry) = guard.entries.get(&key) {
             if now.saturating_duration_since(entry.checked_at) < OWN_TUNNEL_CACHE_TTL {
                 return entry.enters;
             }
@@ -196,17 +229,23 @@ where
         guard.entries.clear();
         guard.stamp = Some(stamp);
     }
-    if !guard.entries.contains_key(&ip) && guard.entries.len() >= OWN_TUNNEL_CACHE_MAX_ENTRIES {
+    if !guard.entries.contains_key(&key) && guard.entries.len() >= OWN_TUNNEL_CACHE_MAX_ENTRIES {
         guard.entries.clear();
     }
     guard.entries.insert(
-        ip,
+        key,
         TunnelRouteEntry {
             enters,
             checked_at: now,
         },
     );
     enters
+}
+
+/// True when what this host sends to an address goes into its own TUN device.
+#[cfg(feature = "daemon")]
+pub fn enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, false, crate::egress::route_source)
 }
 
 /// True when a datagram of the transport itself would go into this host's own
@@ -217,18 +256,37 @@ where
 /// carried through the tunnel and answered, but the tunnel cannot run over
 /// itself.
 #[cfg(feature = "daemon")]
-pub(crate) fn enters_own_tunnel(to: SocketAddr) -> bool {
+pub(crate) fn transport_enters_own_tunnel(to: SocketAddr) -> bool {
+    enters_tunnel(to, true, crate::egress::transport_source)
+}
+
+#[cfg(feature = "daemon")]
+fn enters_tunnel(
+    to: SocketAddr,
+    transport: bool,
+    source: fn(SocketAddr) -> Option<IpAddr>,
+) -> bool {
     enters_own_tunnel_with(
         &OWN_TUNNEL_CACHE,
         to,
+        transport,
         Instant::now(),
         own_block,
         TunnelRouteStamp::current,
-        |ip, block| {
-            crate::egress::route_source(SocketAddr::from((ip, 9)))
-                .is_some_and(|source| in_block(block, source))
-        },
+        |ip, block| source(SocketAddr::from((ip, 9))).is_some_and(|source| in_block(block, source)),
     )
+}
+
+/// The addresses of this host's own TUN device in its networks, each of which
+/// has the /48 around one. The prefix of the mapped names is the same on every
+/// device and not listed.
+#[cfg(feature = "daemon")]
+static OWN_IPV6: RwLock<Vec<std::net::Ipv6Addr>> = RwLock::new(Vec::new());
+
+/// Names the IPv6 addresses this host's own TUN device has.
+#[cfg(feature = "daemon")]
+pub fn set_own_ipv6(addresses: Vec<std::net::Ipv6Addr>) {
+    *OWN_IPV6.write().unwrap_or_else(|error| error.into_inner()) = addresses;
 }
 
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
@@ -497,14 +555,11 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
     } else {
         VIA_TOTAL_CONNECT_TIMEOUT
     };
-    tokio::time::timeout(
-        limit,
-        crate::egress::connect_tcp_addrs(addresses.iter().copied()),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
+    tokio::time::timeout(limit, crate::egress::connect_routed(addresses))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|stream| !reaches_inside(Proto::Tcp, stream.local_addr(), stream.peer_addr()))
 }
 
 /// One per-source admission of VIA requests on a router.

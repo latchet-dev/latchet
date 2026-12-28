@@ -13,7 +13,9 @@ creates the router. It takes a few minutes.
 
 - An AWS account, the AWS CLI, and Terraform 1.5 or newer.
 - A subnet in the VPC with outbound internet access. Use a private subnet behind
-  a NAT gateway, or a public subnet and `assign_public_ip = true`.
+  a NAT gateway, or a public subnet and `assign_public_ip = true` (see
+  [Firewall ports and NAT traversal](../reference/firewall-ports.md) for the
+  required outbound ports).
 - A Latchet network, and permission to create join keys and approve policy.
 - A tag on the nodes that may use the VPC, such as `engineers`. The route below
   names it.

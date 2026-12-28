@@ -218,34 +218,39 @@ Without the network lock, a compromised node that can reach the control plane's
 join path can be admitted as a peer, so protect join keys and control-plane
 access.
 
-### 6.1 Memory one peer can make a node hold
+### 6.1 Memory peers can make a node hold
 
 A peer can send data on its streams that the receiving application does not
-read yet, or with gaps, so the node keeps it. What one peer can make a node keep
-this way is bounded:
+read yet, or with gaps, so the node keeps it. What peers can make a node keep
+this way is bounded, for one peer and for all of them together:
 
-- **Data.** At most 8 MiB per stream and 16 MiB across all of the peer's
-  streams, the QUIC receive windows.
-- **Receive buffers kept with the data.** Every received datagram is copied into
-  a buffer of its own, and kept data is counted at the size of the datagram it
-  came in, not the few bytes it may carry. Once what a stream keeps exceeds its
-  data by more than 32 KiB or by half again its data, whichever is larger, the
-  stream copies its data into exact-size buffers and lets the datagrams go. One
-  stream therefore keeps at most its data, plus that allowance, plus one
-  datagram (at most 1,472 bytes). Across one peer that is at most 40 MiB for
-  the data and its buffers and 34 MiB for the allowance of 1024 streams.
-- **Pieces.** Data split by gaps is kept as separate pieces, at most 1024 per
-  stream, or one per KiB held up to 8192; a frame beyond that closes the
-  connection. Tiny pieces cost about 200 KB of bookkeeping per stream at the
-  limit.
-- **Streams.** A peer can have 1024 streams open at once.
+- **Data.** The QUIC receive window of a connection is 32 KiB until it carries a
+  stream. The first four that do get 16 MiB each, the next four 8 MiB, the next
+  eight 4 MiB and so on, so each time the number of such peers doubles, 32 MiB
+  is added. Data of a connection that ended counts until the application lets go
+  of it: a peer with such connections gets half the window for each when it
+  connects again, so at most twice as much in all. One stream takes at most half
+  the window of its connection, or 320 KiB where that is more.
+- **What the data takes.** Every received datagram is copied into a buffer of
+  its own, and data split by gaps is kept as separate pieces. A connection counts
+  the buffers and the bookkeeping of all its streams. When they take more than
+  twice its window and 96 KiB, it copies the data into exact-size buffers, and
+  closes if that does not help. Between two counts the total can go half beyond
+  that.
+- **Streams.** A peer can have 1024 streams open at once. A stream whose header
+  is not complete after ten seconds is reset. At most 2048 streams of all peers
+  together are being opened at a time; the others wait and take nothing beyond
+  the window.
+- **Connections.** The Latchet daemon keeps at most 4,096 connections with the
+  nodes of one network, and fewer on a machine with less than 2 GB of memory. A
+  new peer takes the place of a connection that is not in use.
 
-Together that is at most about 280 MB for one peer in the worst case, most of
-it piece bookkeeping on 1024 streams, and reaching it takes about a million
-datagrams from the peer. In a measured attack where a peer sends one byte per
-burst of full datagrams on streams the application never reads, each stream
-made the node keep about 2.5 to 3.5 MB. Only a member of the network can do
-this, and closing the connection frees all of it.
+For one peer that is about 50 MiB in the worst case. Only a member of the
+network can do this, and closing the connection frees all of it.
+
+A control server cannot make a node work without end either: network maps are
+taken in with pauses, so that they get about a tenth of one processor, and only
+the newest of them waits.
 
 ### 6.2 A compromised delegating node
 

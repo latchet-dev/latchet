@@ -171,12 +171,11 @@ impl ResolvedLink {
             resolver.to_string(),
         ])?;
         let mut list: Vec<String> = Vec::with_capacity(domains.route.len() + domains.search.len());
-        for domain in &domains.route {
-            if crate::tun::valid_host_name(domain) {
-                let routed = format!("~{domain}");
-                if !list.contains(&routed) {
-                    list.push(routed);
-                }
+        let room = MAX_LINK_DOMAINS.saturating_sub(domains.search.len());
+        for domain in valid_domains(&domains.route).into_iter().take(room) {
+            let routed = format!("~{domain}");
+            if !list.contains(&routed) {
+                list.push(routed);
             }
         }
         for domain in &domains.search {
@@ -497,6 +496,10 @@ pub const MACOS_RESOLVER_DIR: &str = "/etc/resolver";
 /// writes; files without it belong to someone else and are never changed or
 /// removed.
 const RESOLVER_FILE_MARK: &str = "managed resolver file, removed when latchet stops";
+/// Most domains given to systemd-resolved, which refuses the whole list of a
+/// link when it has more than 1024.
+const MAX_LINK_DOMAINS: usize = 1000;
+
 /// Most resolver files written; a map with more domains is cut at this many.
 const MAX_RESOLVER_FILES: usize = 256;
 
