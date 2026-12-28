@@ -66,6 +66,19 @@ pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
+/// Whether a stream to a node ended because the connection or the permission is
+/// gone, for example because its network was left.
+///
+/// The application then needs a reset. One that saw only an end of file could go
+/// on sending, and in clear once the route is gone too.
+pub fn is_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::NotConnected
+    )
+}
+
 /// Milliseconds since this process loaded the library.
 ///
 /// Every part of one node's packet path has to share a clock: the resolver, the

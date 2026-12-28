@@ -905,7 +905,8 @@ pub fn configure_ipv6_address(
 /// A connection that is open while the daemon restarts sends again as soon as
 /// its address exists. Without a route into the device that would leave in clear
 /// through another interface, so the address comes after the routes of the
-/// block, the networks and the exit node, and goes before them.
+/// block, the networks and the exit node, and goes before those of the block and
+/// the networks.
 pub fn device_address(
     runner: &dyn CommandRunner,
     device: &str,
@@ -3140,13 +3141,7 @@ async fn run_tcp_flow(
     let reset = flow.aborter();
     if let Err(error) = tokio::io::copy_bidirectional(&mut flow, &mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
-        // The connection to the node is gone, for example because its network
-        // was left. An application that only saw an end of file could go on
-        // sending, and in clear once the route is gone too.
-        if matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionAborted | io::ErrorKind::NotConnected
-        ) {
+        if latchet_tun::is_lost(&error) {
             reset();
         }
     }

@@ -14,6 +14,9 @@
 #                   IPv6, or to a subnet behind it leaves in clear through
 #                   another interface; the device has many other routes, which
 #                   take a while to install
+#   withdrawn       a connection to the subnet is reset when the policy takes the
+#                   route away: a program that did not notice sends nothing in
+#                   clear
 #   before          traffic by name works and the egress check is ok
 #   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
 #                   tun-block check says the addresses moved and names the
@@ -70,18 +73,21 @@ print(egress.get("state", ""), " ".join(l.get("address", "") + "@" + l.get("devi
 
 tl_setup
 tl_peer node_b b "$STATE_B" --router || { fail_step "peer-b" "node_b did not start"; exit 1; }
+apply_policy() { # reads the policy
+    lab_compose exec -T node_wan sh -c 'cat > /lab-secrets/tlg-policy.json'
+    local lock_args proposal
+    mapfile -t lock_args < <(lab_lock_args)
+    proposal="$(tl_admin policy propose /lab-secrets/tlg-policy.json "${lock_args[@]}" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null)"
+    lab_embedded_policy_apply "$TL_SERVER" "$LATCHET_LAB_DATA" "$proposal" "${lock_args[@]}" >/dev/null
+}
 python3 -c '
 import json
 targets = [f"10.64.{part}.0/24" for part in range(191)] + ["10.77.1.0/24"]
 routes = [{"name": f"r{at}", "via": "node:b", "src": ["*"], "ports": ["*"], "targets": targets[at:at + 64]}
           for at in range(0, len(targets), 64)]
 print(json.dumps({"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [], "routes": routes}))' \
-    | lab_compose exec -T node_wan sh -c 'cat > /lab-secrets/tlg-policy.json'
-mapfile -t lock_args < <(lab_lock_args)
-proposal="$(tl_admin policy propose /lab-secrets/tlg-policy.json "${lock_args[@]}" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null)"
-lab_embedded_policy_apply "$TL_SERVER" "$LATCHET_LAB_DATA" "$proposal" "${lock_args[@]}" >/dev/null \
-    || { fail_step "policy" "it was not applied"; exit 1; }
+    | apply_policy || { fail_step "policy" "it was not applied"; exit 1; }
 lab_compose exec -T node_b ip addr add 10.77.1.7/32 dev lo >/dev/null 2>&1
 lab_exec_detached node_b python3 /lab/open_connections.py serve 10.77.1.7
 lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; ip link del leak6 2>/dev/null; true" >/dev/null 2>&1
@@ -110,6 +116,21 @@ lab_compose exec -T node_a ip link del leak6 >/dev/null 2>&1 || true
 if [ "$seen" = "open=46nu 4=0 6=0 n=0 u=0" ]; then pass_step "restart"; else
     fail_step "restart" "packets in clear: $seen"
 fi
+
+lab_compose exec -T node_a rm -f /tmp/tlg-go /tmp/tlg-late >/dev/null 2>&1
+lab_exec_detached node_a sh -c "python3 -u /lab/open_connections.py late 10.77.1.7 /tmp/tlg-go >/tmp/tlg-late 2>&1"
+
+if lab_wait_for_text node_a /tmp/tlg-late "open" 20 \
+    && echo '{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [], "routes": []}' | apply_policy; then
+    for _ in $(seq 1 40); do
+        lab_compose exec -T node_a ip route get 10.77.1.7 | grep -q "dev latchet" || break
+        sleep 0.5
+    done
+    lab_compose exec -T node_a touch /tmp/tlg-go
+    lab_wait_for_text node_a /tmp/tlg-late "clear=" 20
+fi
+late="$(lab_compose exec -T node_a cat /tmp/tlg-late | tr -d '\r' | tail -1)"
+if [ "$late" = "clear=0" ]; then pass_step "withdrawn"; else fail_step "withdrawn" "$late"; fi
 
 address="$(tl_wait_addr node_a "b.$SUFFIX")"
 block="$(tl_block node_a "$STATE_A")"

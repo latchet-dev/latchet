@@ -10,9 +10,13 @@ other systems run a packet capture beside it.
 
 Usage: open_connections.py ADDRESS4 ADDRESS6 PORT OUT [SUBNET]
        open_connections.py serve SUBNET    (behind the router)
+       open_connections.py late SUBNET GO  (an idle connection that never reads:
+           it sends once the file GO exists, and prints how many packets of it
+           were seen outside the TUN device)
 OUT is rewritten all the time: "open=46 4=0 6=0" means that both connections
 were opened and no packet of either was seen. "n" and "u" are added the same way.
 """
+import os
 import socket
 import sys
 import threading
@@ -88,7 +92,25 @@ def serve(address):
         threading.Thread(target=drain, args=listener.accept()[:1], daemon=True).start()
 
 
+def late(address, go):
+    seen["w"] = 0
+    threading.Thread(target=look, daemon=True).start()
+    conn = socket.create_connection((address, 8080), 10)
+    print("open", flush=True)
+    while not os.path.exists(go):
+        time.sleep(0.1)
+    for _ in range(10):
+        try:
+            conn.send(b"plain-w ")
+        except OSError:
+            pass
+        time.sleep(0.1)
+    print(f"clear={seen['w']}", flush=True)
+
+
 def main():
+    if sys.argv[1] == "late":
+        return late(*sys.argv[2:])
     if sys.argv[1] == "serve":
         serve(sys.argv[2])
     address4, address6, port, out = sys.argv[1:5]

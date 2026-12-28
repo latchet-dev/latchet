@@ -1134,9 +1134,14 @@ impl RewriteTerminator {
             };
             // Either the copy finishes or the engine aborts the flow; in both
             // cases the accepted socket is dropped at the end of the task, which
-            // closes the kernel side with a FIN.
+            // closes the kernel side with a FIN unless the node is gone.
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {}
+                copied = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {
+                    if copied.is_err_and(|error| crate::is_lost(&error)) {
+                        // The drop then resets the connection.
+                        let _ = kernel.set_zero_linger();
+                    }
+                }
                 _ = abort_rx.recv() => {}
             }
             send_control(

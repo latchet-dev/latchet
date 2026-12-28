@@ -12,6 +12,7 @@
 #[cfg(feature = "router")]
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -480,14 +481,29 @@ async fn acceptor_and_many_raw(plan: NodePlan, count: usize) -> (Node, Vec<RawPe
 }
 
 /// Writes until the other side gives no more room, and says how much went in.
-async fn fill(send: &mut SendStream) -> usize {
+async fn fill(sends: &mut [SendStream]) -> usize {
     let block = vec![0u8; 16 * 1024];
-    let mut total = 0;
-    // Long enough for a busy machine, or a pause would count as the end.
-    while let Ok(Ok(written)) = timeout(Duration::from_secs(3), send.write(&block)).await {
-        total += written;
+    let total = AtomicUsize::new(0);
+    let writers = futures_join(sends.iter_mut().map(async |send| {
+        while let Ok(written) = send.write(&block).await {
+            total.fetch_add(written, Ordering::Relaxed);
+        }
+    }));
+    // The end is when no stream gets on: on a slow machine one of them can
+    // wait for the others. Long enough for a busy machine, or a pause would
+    // count as the end.
+    let quiet = async {
+        let mut before = usize::MAX;
+        while before != total.load(Ordering::Relaxed) {
+            before = total.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    };
+    tokio::select! {
+        _ = writers => {}
+        () = quiet => {}
     }
-    total
+    total.load(Ordering::Relaxed)
 }
 
 /// A peer can open streams and never finish a header. They must not hold their
@@ -564,8 +580,7 @@ async fn unread_data_of_many_peers_has_one_bound() {
         open.push((recv, stream));
         streams.push(send);
     }
-    let filled = streams.iter_mut().map(fill);
-    let total: usize = futures_join(filled).await.into_iter().sum();
+    let total = fill(&mut streams).await;
     // Every one got room, all of them far less than 16 MiB each.
     assert!(total >= PEERS * 1024 * 1024, "{total}");
     assert!(total <= 64 * 1024 * 1024 * 5 / 2, "{total}");
@@ -627,7 +642,7 @@ async fn an_unread_stream_does_not_block_the_others() {
             paused.write_all(&block).await.expect("write");
             stream.read_exact(&mut buffer).await.expect("read");
         }
-        let unread = fill(&mut paused).await;
+        let unread = fill(std::slice::from_mut(&mut paused)).await;
         // A stream is told of new room once an eighth of its window was read, so
         // up to that much of the 1 MiB is missing.
         assert!(unread >= 896 * 1024, "peer {place}: {unread}");
@@ -671,10 +686,7 @@ async fn a_peer_gets_no_new_room_by_connecting_again() {
             sends.push(send);
             kept.push(stream);
         }
-        let unread: usize = futures_join(sends.iter_mut().map(fill))
-            .await
-            .into_iter()
-            .sum();
+        let unread = fill(&mut sends).await;
         conn.close(0, b"");
         unread
     };
@@ -695,6 +707,43 @@ async fn a_peer_gets_no_new_room_by_connecting_again() {
         }
     }
     assert!(after >= 12 * 1024 * 1024, "{after}");
+}
+
+/// A peer that only stops reading has not gone away: what it sent can still be
+/// read. A withdrawn permission and a closed connection look different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_stops_reading_is_told_apart_from_a_lost_one() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9407)]), 1).await;
+    let mut listener = node.layer.listen_tcp(9407).expect("listen");
+    let conn = raws[0].connect(node.id()).await;
+    let mut ends = Vec::new();
+    for code in [
+        Some(0),
+        Some(latchet_proto::session::STREAM_ERROR_NOT_ALLOWED),
+        None,
+    ] {
+        let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+        let header = [STREAM_TCP_CONNECT, 0x24, 0xbf];
+        send.write_all(&header).await.expect("write");
+        assert_eq!(read_status(&mut recv).await, 0);
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        match code {
+            Some(code) => recv.stop(code.into()).expect("stop"),
+            None => conn.close(0, b""),
+        }
+        let end = timeout(STEP, async {
+            loop {
+                if let Err(error) = stream.write_all(b"data").await {
+                    break error.kind();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        ends.push(end.await.expect("the write ends"));
+    }
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted};
+    assert_eq!(ends, [BrokenPipe, ConnectionAborted, ConnectionAborted]);
 }
 
 /// What limited the sending of a connection can end without a new stream.

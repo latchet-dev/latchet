@@ -565,6 +565,9 @@ pub async fn start_system(
         tun::device_address(runner.as_ref(), &resources.device, block.self_addr(), true)
     {
         resources.stop_tasks();
+        for listener in std::mem::take(&mut resources.listeners) {
+            let _ = listener.await;
+        }
         route_state.cleanup();
         let _ = lock_files(&resources.files).close();
         return Err(route_error("set the address of the TUN device", error).into());

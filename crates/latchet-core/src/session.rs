@@ -5528,7 +5528,18 @@ impl AsyncWrite for TcpStream {
                     %error,
                     "the peer stopped accepting bytes on this stream"
                 );
+                // Unless the peer withdrew its permission, the connection is
+                // still good, and what it sent before can still be delivered.
+                let withdrawn = u64::from(STREAM_ERROR_NOT_ALLOWED);
+                let stopped = this.shared.failure().is_none()
+                    && matches!(error, quinn::WriteError::Stopped(code) if code.into_inner() != withdrawn);
                 this.shared.fail(StreamFailure::Unreachable);
+                if stopped {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        StreamFailure::Unreachable.error(),
+                    )));
+                }
                 Poll::Ready(Err(io_error(
                     this.shared
                         .failure()
