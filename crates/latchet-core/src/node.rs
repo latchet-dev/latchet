@@ -63,9 +63,9 @@ use crate::tls::Identity;
 use crate::transport::udp::PeerSocket;
 use crate::udp::{UdpListener, UdpSocket};
 
-/// How long a publication waits for the control connection that replaces the one
-/// it was sent on.
-const REPLACED_CONNECTION_WAIT: Duration = Duration::from_secs(3);
+/// How long a publication waits for the control connection that replaces a lost one.
+/// The first attempt to connect again comes within five seconds.
+const REPLACED_CONNECTION_WAIT: Duration = Duration::from_secs(6);
 /// How long [Node::start] waits for the first registration and network map
 /// before it gives up and reports a timeout.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2373,10 +2373,17 @@ impl Node {
     async fn flush_services(&self) -> Result<(), ErrorObject> {
         let mut attempts = 0u32;
         // The connection is replaced when the way to the server changes, which is
-        // common right after a join. A request it takes with it is sent again on
-        // the next one. A node that was offline to begin with says so at once.
-        let again_until = (*self.inner.connection.borrow() == ConnectionState::Registered)
-            .then(|| Instant::now() + REPLACED_CONNECTION_WAIT);
+        // common right after a join. What is published meanwhile waits for the next
+        // one. A node that has been offline for longer says so at once.
+        let replaced = match &*self.inner.connection.borrow() {
+            ConnectionState::Registered => true,
+            ConnectionState::Connecting => read(&self.inner.registered).is_some(),
+            ConnectionState::Reconnecting { attempt, .. } => {
+                *attempt <= 2 && read(&self.inner.registered).is_some()
+            }
+            _ => false,
+        };
+        let again_until = replaced.then(|| Instant::now() + REPLACED_CONNECTION_WAIT);
         loop {
             let Some(handle) = self.inner.control_handle() else {
                 return Err(ErrorObject::new(

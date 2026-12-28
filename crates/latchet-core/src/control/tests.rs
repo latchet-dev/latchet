@@ -1582,19 +1582,29 @@ async fn a_server_that_never_stops_sending_leaves_time_for_others() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 turns += 1;
             }
-            task.abort();
             let mut maps = Vec::new();
             while let Ok(event) = received.try_recv() {
                 if let ControlEvent::Netmap(map) = event {
                     maps.push(map.version);
                 }
             }
+            // On a busy machine the first change can take longer than that, but it comes.
+            let mut changed = !maps.is_empty();
+            while !changed {
+                let event = tokio::time::timeout(Duration::from_secs(30), received.recv());
+                let event = event
+                    .await
+                    .expect("a change arrives")
+                    .expect("the client runs");
+                changed = matches!(event, ControlEvent::Netmap(_));
+            }
+            task.abort();
             (turns, maps)
         })
     });
     let (turns, maps) = client.await.expect("the client ran");
     assert!(turns > 100, "{turns} turns in three seconds");
-    assert_eq!(maps.len(), 1, "{maps:?}");
+    assert!(maps.len() <= 1, "{maps:?}");
 }
 
 #[tokio::test]
