@@ -186,11 +186,6 @@ pub struct Report {
 }
 
 impl Report {
-    /// The exit code the command returns.
-    pub fn exit_ok(&self) -> bool {
-        self.ok
-    }
-
     /// Marks whether a standalone report ran on a temporary throwaway node.
     pub fn with_standalone_context(mut self, temporary_node: bool) -> Self {
         if self.mode == "standalone" {
@@ -2651,36 +2646,6 @@ impl Prober for DaemonProber {
             .await
         })
     }
-}
-
-/// Runs every check against the daemon of one state directory.
-pub async fn daemon_report(state_dir: &Path, mode: &str) -> Result<Report, ErrorObject> {
-    let snapshot: DoctorSnapshot =
-        protocol::call_typed_once(state_dir, Method::Doctor, serde_json::json!({})).await?;
-    let prober = DaemonProber::new(state_dir);
-    Ok(report(
-        Inputs {
-            mode: mode.to_owned(),
-            snapshot,
-            token: TokenState::Unverified,
-            targets: Vec::new(),
-        },
-        &prober,
-    )
-    .await)
-}
-
-/// Runs every check against a node the caller started itself.
-pub async fn node_report(
-    node: &Node,
-    mode: &str,
-    state_dir: &Path,
-    token: TokenState,
-    targets: Vec<ConnectTarget>,
-) -> Report {
-    node_report_with_snapshot(node, mode, state_dir, token, targets)
-        .await
-        .0
 }
 
 /// Runs every check against a node the caller started itself, returning both the
