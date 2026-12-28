@@ -312,8 +312,11 @@ struct Reached {
     proven: Vec<(String, IpAddr)>,
     /// What the lookups gave since the connection was lost.
     tried: Vec<IpAddr>,
-    /// See [proven_servers], the last one last.
-    servers: Vec<IpAddr>,
+    /// See [proven_servers], the last one last, and whether it was reached
+    /// without another network.
+    servers: Vec<(IpAddr, bool)>,
+    /// Those that only answer through another network.
+    not_direct: Vec<IpAddr>,
 }
 
 #[cfg(feature = "daemon")]
@@ -698,7 +701,9 @@ impl ControlServers {
         // The server names the hosts, so there is a limit.
         proven.truncate(MAX_CONTROL - 1);
         proven.insert(0, (host.to_owned(), address));
-        if let Some(before) = before.filter(|before| *before != address) {
+        // The server names the hosts. It has no say in where the proxy is.
+        let is_proxy = proxy_hosts().iter().any(|proxy| proxy == host);
+        if let Some(before) = before.filter(|before| *before != address && !is_proxy) {
             self.add_found(host, [before]);
         }
     }
@@ -778,7 +783,7 @@ pub fn proven_controls(node: NodeId) -> Vec<IpAddr> {
         Some(at) => vec![at],
         None => reached.proven.iter().map(|(_, at)| *at).collect(),
     };
-    controls.retain(|at| reached.servers.contains(at));
+    controls.retain(|at| reached.servers.iter().any(|(known, _)| known == at));
     controls
 }
 
@@ -823,76 +828,114 @@ pub(crate) fn shows_server(node: NodeId, address: SocketAddr) -> bool {
     }
 }
 
-/// Keeps the address a server of a node's network, a relay or the control
-/// server, proved its key at, see [shows_server].
-///
-/// The routes of the networks joined earlier then leave it out. True when a
-/// connection went through one of them and has to be opened again.
-pub(crate) async fn reached_server(node: NodeId, address: SocketAddr) -> bool {
+/// Whether what this process sends to an address enters its own TUN device.
+pub(crate) fn is_carried(address: SocketAddr) -> bool {
     #[cfg(feature = "daemon")]
-    {
-        let through = crate::routes::transport_enters_own_tunnel(address);
-        if !prove_server(node, address.ip()) || !through {
-            return false;
-        }
-        for _ in 0..LEFT_OUT_WAIT {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if !crate::routes::transport_enters_own_tunnel(address) {
-                return true;
-            }
-        }
-    }
+    return crate::routes::transport_enters_own_tunnel(address);
     #[cfg(not(feature = "daemon"))]
-    let _ = (node, address);
-    false
+    {
+        let _ = address;
+        false
+    }
 }
 
-/// How often [reached_server] looks at the routes, ten times a second.
-#[cfg(feature = "daemon")]
-const LEFT_OUT_WAIT: u32 = 50;
+/// Whether an open connection goes through this host's own TUN device. The
+/// routes can have changed since it was opened.
+pub(crate) fn went_into_tunnel(stream: &TcpStream) -> bool {
+    #[cfg(feature = "daemon")]
+    return stream
+        .local_addr()
+        .is_ok_and(|from| crate::routes::is_own_address(from.ip()));
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = stream;
+        false
+    }
+}
 
 /// Most addresses kept of the servers of one network.
 #[cfg(feature = "daemon")]
 const MAX_SERVERS: usize = 2 * MAX_CONTROL;
 
-/// Keeps an address for [proven_servers]. False when it is known.
-pub fn prove_server(node: NodeId, address: IpAddr) -> bool {
+/// Keeps the address a server of a node's network, a relay or the control
+/// server, proved its key at, see [shows_server]. The routes of the networks
+/// joined earlier then leave it out.
+pub(crate) fn prove_server(node: NodeId, address: SocketAddr) {
+    note_server(node, address.ip(), !is_carried(address));
+}
+
+/// Takes up an address of [proven_servers] from an earlier run.
+pub fn recall_server(node: NodeId, address: IpAddr) {
+    note_server(node, address, true);
+}
+
+fn note_server(node: NodeId, address: IpAddr, direct: bool) {
     #[cfg(feature = "daemon")]
     {
         let mut servers = control_servers();
-        let known = &mut servers.node(node).servers;
-        if known.contains(&address) {
-            return false;
+        let reached = servers.node(node);
+        if direct {
+            reached.not_direct.retain(|at| *at != address);
+        } else if reached.not_direct.contains(&address) {
+            return;
         }
-        if known.len() >= MAX_SERVERS {
-            known.remove(0);
+        let known = reached.servers.iter().position(|(at, _)| *at == address);
+        // The one proved last goes last, so those in use are not dropped.
+        let before = known.map(|place| reached.servers.remove(place).1);
+        if reached.servers.len() >= MAX_SERVERS {
+            reached.servers.remove(0);
         }
-        known.push(address);
-        CONTROL_CHANGED.notify_one();
-        true
+        let now = direct || before == Some(true);
+        reached.servers.push((address, now));
+        if before != Some(now) {
+            CONTROL_CHANGED.notify_one();
+        }
     }
     #[cfg(not(feature = "daemon"))]
-    {
-        let _ = (node, address);
-        false
+    let _ = (node, address, direct);
+}
+
+/// Says that servers do not answer directly. One that was only ever reached
+/// through another network goes back into the routes of that network.
+pub(crate) fn unanswered(node: NodeId, addresses: &[SocketAddr]) {
+    #[cfg(feature = "daemon")]
+    for address in addresses {
+        let ip = address.ip();
+        let is_known = |servers: &mut ControlServers| {
+            let known = &servers.node(node).servers;
+            known.iter().any(|(at, direct)| *at == ip && !direct)
+        };
+        if !is_known(&mut control_servers()) || is_carried(*address) {
+            continue;
+        }
+        let mut servers = control_servers();
+        let reached = servers.node(node);
+        reached.servers.retain(|(at, _)| *at != ip);
+        if reached.not_direct.len() >= MAX_SERVERS {
+            reached.not_direct.remove(0);
+        }
+        reached.not_direct.push(ip);
+        CONTROL_CHANGED.notify_one();
     }
+    #[cfg(not(feature = "daemon"))]
+    let _ = (node, addresses);
 }
 
 /// Where the servers of a node's network proved their key, also in an earlier
-/// run.
-pub fn proven_servers(node: NodeId) -> Vec<IpAddr> {
+/// run. With `direct`, only those that did without another network.
+pub fn proven_servers(node: NodeId, direct: bool) -> Vec<IpAddr> {
     #[cfg(feature = "daemon")]
     {
         let servers = control_servers();
         let mut nodes = servers.nodes.iter();
-        let found = nodes.find(|(id, _)| *id == node);
-        found
-            .map(|(_, reached)| reached.servers.clone())
-            .unwrap_or_default()
+        let known = nodes.find(|(id, _)| *id == node).into_iter();
+        let known = known.flat_map(|(_, reached)| &reached.servers);
+        let known = known.filter(|(_, was)| *was || !direct);
+        known.map(|(at, _)| *at).collect()
     }
     #[cfg(not(feature = "daemon"))]
     {
-        let _ = node;
+        let _ = (node, direct);
         Vec::new()
     }
 }
@@ -1309,6 +1352,35 @@ mod tests {
         let task =
             tokio::spawn(async move { while let Ok((_stream, _)) = listener.accept().await {} });
         (addr, task)
+    }
+
+    /// One that only answers through another network must not be kept out of
+    /// the routes of that network, or it is never reached again.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_server_that_does_not_answer_directly_is_not_left_out() {
+        let node = NodeId::from_bytes([0xd1; 32]);
+        let at = |last| IpAddr::from([203, 0, 113, last]);
+        let of = |last| SocketAddr::new(at(last), 7300);
+        note_server(node, at(1), false);
+        note_server(node, at(2), true);
+        assert_eq!(proven_servers(node, false), [at(1), at(2)]);
+        assert_eq!(proven_servers(node, true), [at(2)], "what is saved");
+        unanswered(node, &[of(1), of(2)]);
+        assert_eq!(proven_servers(node, false), [at(2)]);
+        note_server(node, at(1), false);
+        assert_eq!(proven_servers(node, false), [at(2)]);
+        // Until it does answer directly.
+        note_server(node, at(1), true);
+        assert_eq!(proven_servers(node, true), [at(2), at(1)]);
+        unanswered(node, &[of(1)]);
+        assert_eq!(proven_servers(node, true), [at(2), at(1)]);
+        // The one in use stays, however many others there are.
+        for last in 10..100 {
+            note_server(node, at(last), true);
+            note_server(node, at(1), true);
+        }
+        assert!(proven_servers(node, true).contains(&at(1)));
     }
 
     /// An exit node may lie between this machine and its name server.
@@ -1874,6 +1946,13 @@ mod tests {
         use_proxy("127.0.0.1", []);
         assert!(is_proxy_local());
         assert_eq!(control_proxies(), all, "no route takes this one");
+        // The server of a network names its hosts, and the proxy is sent a
+        // password.
+        let node = NodeId::from_bytes([0xd2; 32]);
+        for last in [1, 2] {
+            prove_control(node, named, [192, 0, 2, last].into());
+        }
+        assert_eq!(control_proxies(), all);
     }
 
     /// A lost connection does not take away where it led.

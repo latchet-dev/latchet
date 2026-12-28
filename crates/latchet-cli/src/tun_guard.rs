@@ -1217,7 +1217,7 @@ mod tests {
         // The key can have come from a node of that network.
         assert_eq!(servers.map(routed), [1, 1, 1]);
         for relay in [servers[0], servers[1], servers[2], "203.0.113.78"] {
-            latchet_core::egress::prove_server(node, at(relay).into());
+            latchet_core::egress::recall_server(node, at(relay).into());
         }
         assert_eq!(servers.map(routed), [0, 0, 0]);
         // It is not a relay any more.

@@ -65,7 +65,7 @@ impl Member {
         // Before a route of another network can cover them.
         if let (Some(node), Some(saved)) = (node_id, &saved) {
             for server in &saved.servers {
-                latchet_core::egress::prove_server(node, (*server).into());
+                latchet_core::egress::recall_server(node, (*server).into());
             }
         }
         Self {
@@ -79,8 +79,9 @@ impl Member {
         }
     }
 
-    fn proven_servers(&self) -> Vec<Ipv4Addr> {
-        let proven = self.node_id.map(latchet_core::egress::proven_servers);
+    fn proven_servers(&self, direct: bool) -> Vec<Ipv4Addr> {
+        let proven = |node| latchet_core::egress::proven_servers(node, direct);
+        let proven = self.node_id.map(proven);
         let proven = proven.into_iter().flatten();
         proven
             .filter_map(|address| match address {
@@ -383,7 +384,7 @@ impl Networks {
             };
             let claims = Claims {
                 held_suffix: view.ownership.holds_suffix(index),
-                servers: entry.member.proven_servers(),
+                servers: entry.member.proven_servers(true),
                 ..entry.claims()
             };
             if entry.member.saved.as_deref() == Some(&claims) {
@@ -766,7 +767,7 @@ impl View {
         let Some(entry) = self.entries.get(network) else {
             return Vec::new();
         };
-        let mut proven = entry.member.proven_servers();
+        let mut proven = entry.member.proven_servers(false);
         if entry.map.is_some() {
             let listed = self.relays_of(network);
             proven.retain(|relay| listed.contains(relay));

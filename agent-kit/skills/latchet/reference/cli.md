@@ -178,7 +178,8 @@ the one joined first has it:
   network covers it. Until then the connection goes through that route;
 * the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
   network;
-* while an exit node is on, only its network gives routes to public addresses;
+* while an exit node carries the traffic, only its network gives routes to
+  public addresses;
 * a network whose suffix equals or contains that of an earlier one has no names
   on this device. Use node keys there.
 
@@ -205,9 +206,10 @@ machine, the exit node carries what the proxy sends:
   minute, run `latchet set exit-node off`, wait until the network is connected,
   then run `latchet set exit-node on`.
 
-An exit node carries what no network has a name or a route for. While one is on,
-no other network gives routes to public addresses, but their names still lead to
-them, also names under public domains.
+An exit node carries what no network has a name or a route for. While it
+does, no other network gives routes to public addresses, but their names still
+lead to them, also names under public domains. When its network stops offering
+it, those routes are used again, and other public addresses go the ordinary way.
 
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators

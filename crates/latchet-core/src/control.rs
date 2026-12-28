@@ -1387,8 +1387,12 @@ impl ControlClient {
         debug!(endpoint = %active_endpoint, "control connection established");
         // Through a proxy, the address of the server is not known.
         let proxy = self.config.proxy.as_ref();
+        let mut carried = None;
         if !proxy.is_some_and(|proxy| proxy.leads_to(&active_endpoint)) {
             let address = crate::egress::proven_control(self.node_id(), active_endpoint.host());
+            let server =
+                address.map(|address| std::net::SocketAddr::new(address, active_endpoint.port()));
+            carried = server.filter(|_| crate::egress::went_into_tunnel(tls.get_ref().0));
             crate::egress::set_connected_control(self.node_id(), address);
         }
         outbox.push(ControlEvent::KeyExchange(tls::kx_group_name(
@@ -1806,6 +1810,12 @@ impl ControlClient {
                 _ = watchdog.tick() => {
                     if !outbox.flush(events) {
                         return Ok(Attempt::Stopped);
+                    }
+                    // The connection went through another network, whose routes
+                    // leave the server out by now. Nothing comes back on it.
+                    if carried.is_some_and(|server| !crate::egress::is_carried(server)) {
+                        let error = io::Error::other("the server is reached directly now");
+                        return Ok(self.transient(&ConnectionError::Io(error)));
                     }
                     // A part sequence that never finished is dropped, and the
                     // node asks for a whole map instead of waiting for parts that
@@ -2447,11 +2457,13 @@ async fn connect_parts(
         let (stream, address) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(connected)) => connected,
             Ok(Err(error)) => {
+                crate::egress::unanswered(node, &addresses);
                 tried.extend(addresses);
                 last = ConnectionError::Io(error);
                 continue;
             }
             Err(_) => {
+                crate::egress::unanswered(node, &addresses);
                 tried.extend(addresses);
                 last = ConnectionError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -2466,11 +2478,8 @@ async fn connect_parts(
         match authenticate(params, endpoint, stream).await {
             Ok(done) => {
                 crate::egress::prove_control(node, endpoint.host(), address.ip());
-                let shows =
-                    showing.contains(&address) && crate::egress::shows_server(node, address);
-                if shows && crate::egress::reached_server(node, address).await {
-                    parts.push_front(vec![address]);
-                    continue;
+                if showing.contains(&address) && crate::egress::shows_server(node, address) {
+                    crate::egress::prove_server(node, address);
                 }
                 return Ok(done);
             }
@@ -2484,6 +2493,7 @@ async fn connect_parts(
             }
             Err(error) => last = error,
         }
+        crate::egress::unanswered(node, &[address]);
         spoken += 1;
         if spoken == MAX_SPOKEN {
             break;

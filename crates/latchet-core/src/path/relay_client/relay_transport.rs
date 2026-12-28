@@ -57,6 +57,8 @@ pub(crate) struct TcpLink {
     writer: WriteHalf<TlsStream<TcpStream>>,
     inbound: mpsc::Receiver<RelayMessage>,
     reader: JoinHandle<()>,
+    /// The relay, when the connection goes through another network.
+    carried: Option<SocketAddr>,
 }
 
 /// The two halves of a TCP link, for the session loop.
@@ -64,6 +66,8 @@ pub(crate) struct TcpParts {
     pub(crate) writer: WriteHalf<TlsStream<TcpStream>>,
     pub(crate) inbound: mpsc::Receiver<RelayMessage>,
     pub(crate) reader: JoinHandle<()>,
+    /// See [TcpLink::carried].
+    pub(crate) carried: Option<SocketAddr>,
 }
 
 impl TcpLink {
@@ -119,8 +123,12 @@ impl TcpLink {
         let (stream, peer) = within(timeout, crate::egress::connect_relay(addrs.to_vec()))
             .await
             .map_err(|error| (None, error))?;
+        let carried = crate::egress::went_into_tunnel(&stream).then_some(peer);
         match Self::from_stream(relay_key, stream, timeout, shutdown).await {
-            Ok(link) => Ok((link, peer)),
+            Ok(mut link) => {
+                link.carried = carried;
+                Ok((link, peer))
+            }
             Err(error) => Err((Some(peer), error)),
         }
     }
@@ -150,6 +158,7 @@ impl TcpLink {
             writer: write_half,
             inbound,
             reader,
+            carried: None,
         })
     }
 
@@ -183,6 +192,7 @@ impl TcpLink {
             writer: self.writer,
             inbound: self.inbound,
             reader: self.reader,
+            carried: self.carried,
         }
     }
 }

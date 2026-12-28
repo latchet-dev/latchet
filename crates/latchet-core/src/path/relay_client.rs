@@ -191,6 +191,10 @@ fn reauth_due(config: &ClientConfig, session_expires_at: u64, now_secs: u64) -> 
 /// Keepalive answers that may be missed before the session is declared dead.
 const MAX_MISSED_KEEPALIVES: u32 = 3;
 
+/// How often a session that goes through another network looks whether the
+/// relay is left out of its routes by now. The connection is dead then.
+const WAY_CHECK: Duration = Duration::from_secs(1);
+
 /// Timings of the UDP to TCP fallback, with the protocol defaults.
 ///
 /// They are configurable only so that a test can exercise a fallback and a
@@ -719,7 +723,7 @@ async fn udp_authenticate(
                 rtt,
             } => {
                 if outside_own_tunnel(addr) {
-                    crate::egress::reached_server(credentials.local_id, addr).await;
+                    crate::egress::prove_server(credentials.local_id, addr);
                 }
                 return Ok(build_session(auth_ok, grant, link, rtt));
             }
@@ -805,6 +809,7 @@ async fn tcp_authenticate(
             Ok(connected) => connected,
             Err((Some(peer), error)) => {
                 debug!(relay = %config.id, addr = %peer, %error, "the relay TCP fallback failed TLS handshake");
+                crate::egress::unanswered(node, &[peer]);
                 let before = remaining.len();
                 remaining.retain(|candidate| *candidate != peer);
                 if remaining.len() == before {
@@ -814,6 +819,7 @@ async fn tcp_authenticate(
             }
             Err((None, error)) => {
                 debug!(relay = %config.id, %error, "the relay TCP fallback could not connect");
+                crate::egress::unanswered(node, &remaining);
                 break;
             }
         };
@@ -824,9 +830,8 @@ async fn tcp_authenticate(
         }
         match authenticate_tcp_link(config, credentials, link, peer).await {
             Ok(Some(session)) => {
-                let shows = crate::egress::shows_server(node, peer);
-                if shows && crate::egress::reached_server(node, peer).await {
-                    return Err(AuthFailure::Retry);
+                if crate::egress::shows_server(node, peer) {
+                    crate::egress::prove_server(node, peer);
                 }
                 return Ok(session);
             }
@@ -1298,6 +1303,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
     let parts = tcp.into_parts();
     let mut writer = parts.writer;
     let mut inbound = parts.inbound;
+    let carried = parts.carried;
+    let mut way = tokio::time::interval(WAY_CHECK);
+    way.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Everything the loop needs is copied out first, so no branch of the select
     // borrows the configuration while another branch reads from it.
@@ -1353,6 +1361,12 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                 }
             }
             () = shared_networks.changed() => {}
+            _ = way.tick(), if carried.is_some() => {
+                if carried.is_some_and(|relay| !crate::egress::is_carried(relay)) {
+                    debug!(relay = %relay, "the relay can be reached without another network now");
+                    break Served::Ended;
+                }
+            }
             _ = timer.tick() => {
                 missed = missed.saturating_add(1);
                 if missed >= MAX_MISSED_KEEPALIVES {
@@ -1436,7 +1450,7 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                             );
                                         }
                                         if outside_own_tunnel(current.addr) {
-                                            crate::egress::reached_server(credentials.local_id, current.addr).await;
+                                            crate::egress::prove_server(credentials.local_id, current.addr);
                                         }
                                         break 'serve Served::Switched(build_session(
                                             ok,

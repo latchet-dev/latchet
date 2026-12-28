@@ -37,6 +37,8 @@
 #                      up the second network
 #   relay-covered      a relay of the second network that a route of the first
 #                      covers is reached, and then left out of that route
+#   server-covered     so is the server of a network that the device joins, and
+#                      a request right after that gets its answer
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
 #   exit-withdrawn     when the first network stops offering the exit node, the
@@ -607,8 +609,31 @@ problems+="$(wait_for "" 40 relay_way
 admin2 relay remove covered >/dev/null 2>&1 || problems+=" relay remove"
 problems+="$(wait_for "dev latchet" 20 relay_way)"
 run_on node_wan sh -c "pkill -f '[r]elay run --server-key'; true" >/dev/null 2>&1
-for router in router_a router_b; do run_on "$router" nft delete table ip lab_relay >/dev/null 2>&1; done
 check relay-covered "$problems"
+
+DATA3=/tmp/srv-third
+problems=""
+run_on node_wan sh -c "rm -rf $DATA3; $SERVER --json --data $DATA3 init --listen 0.0.0.0:7600 --relay 0.0.0.0:7601 --advertise $RELAY_IP" >/dev/null 2>&1
+lab_exec_detached node_wan sh -c "$SERVER --data $DATA3 run >/tmp/server3.out 2>/tmp/server3.log"
+admin3() { run_on node_wan "$SERVER" --json --data "$DATA3" admin "$@"; }
+third_up() { admin3 status >/dev/null 2>&1 && echo up; }
+problems+="$(wait_for up 30 third_up)"
+admin3 suffix set three.sev.example >/dev/null || problems+=" suffix"
+save_key sev-three admin3 --tags client
+join_with sev-three >/dev/null 2>&1 || problems+=" it did not join"
+for round in at-once later; do
+    answer="$(timeout 10 docker exec "$(lab_container node_a)" "$LATCHET" --state-dir "$STATE" expose add 9000 --network three.sev.example 2>&1)" ||
+        problems+=" $round: expose gave [$answer]"
+    problems+="$(wait_for "" 20 relay_way
+        wait_for "dev latchet" 5 beside_relay
+        wait_for "one registered two registered three registered " 10 states)"
+done
+both logout --network three.sev.example >/dev/null 2>&1 || problems+=" logout"
+problems+="$(wait_for "one registered two registered " 10 states
+    wait_for "dev latchet" 20 relay_way)"
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA3 run'; true" >/dev/null 2>&1
+for router in router_a router_b; do run_on "$router" nft delete table ip lab_relay >/dev/null 2>&1; done
+check server-covered "$problems"
 
 problems=""
 routes_policy admin1 "$SHARED, $EVERYTHING" || problems+=" policy of the first"
