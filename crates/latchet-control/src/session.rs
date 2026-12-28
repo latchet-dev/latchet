@@ -62,10 +62,6 @@ pub(super) struct Session {
     set_endpoints_limit: RateLimiter,
     /// Bounds `set_services` requests from this connection.
     set_services_limit: RateLimiter,
-    /// Bounds `mint_child_key` requests from this connection.
-    mint_child_key_limit: RateLimiter,
-    /// Bounds `revoke_child_key` requests from this connection.
-    revoke_child_key_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -169,14 +165,6 @@ impl Session {
             set_services_limit: RateLimiter::new(
                 super::limits::SET_SERVICES_BURST,
                 super::limits::SET_PUBLICATION_INTERVAL,
-            ),
-            mint_child_key_limit: RateLimiter::new(
-                super::limits::MINT_CHILD_KEY_BURST,
-                super::limits::MINT_CHILD_KEY_INTERVAL,
-            ),
-            revoke_child_key_limit: RateLimiter::new(
-                super::limits::MINT_CHILD_KEY_BURST,
-                super::limits::MINT_CHILD_KEY_INTERVAL,
             ),
             set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
@@ -936,7 +924,7 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
-                        if !session.mint_child_key_limit.try_acquire(Instant::now()) {
+                        if !self.try_acquire_mint_child_key(session.key) {
                             session
                                 .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
                                 .await?;
@@ -962,7 +950,7 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
-                        if !session.revoke_child_key_limit.try_acquire(Instant::now()) {
+                        if !self.try_acquire_revoke_child_key(session.key) {
                             session
                                 .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
                                 .await?;
@@ -1301,26 +1289,140 @@ pub(super) struct RateLimiter {
 
 impl RateLimiter {
     pub(super) fn new(burst: u32, refill: Duration) -> Self {
+        Self::with_now(burst, refill, Instant::now())
+    }
+
+    pub(super) fn with_now(burst: u32, refill: Duration, now: Instant) -> Self {
         Self {
             tokens: burst,
             burst,
             refill,
-            last: Instant::now(),
+            last: now,
         }
     }
 
+    fn refilled_tokens(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.last);
+        let steps = elapsed.as_nanos() / self.refill.as_nanos().max(1);
+        u32::try_from(steps).unwrap_or(u32::MAX)
+    }
+
     pub(super) fn try_acquire(&mut self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.last);
-        let refilled = (elapsed.as_nanos() / self.refill.as_nanos().max(1)) as u32;
+        let refilled = self.refilled_tokens(now);
         if refilled > 0 {
-            self.tokens = (self.tokens + refilled).min(self.burst);
-            self.last += self.refill * refilled;
+            self.tokens = self.tokens.saturating_add(refilled).min(self.burst);
+            self.last = if self.tokens == self.burst {
+                now
+            } else {
+                self.last + self.refill * refilled
+            };
         }
         if self.tokens == 0 {
             return false;
         }
         self.tokens -= 1;
         true
+    }
+
+    pub(super) fn is_full(&self, now: Instant) -> bool {
+        if self.tokens >= self.burst {
+            return true;
+        }
+        self.tokens.saturating_add(self.refilled_tokens(now)) >= self.burst
+    }
+}
+
+/// Minimum spacing between periodic idle-entry sweeps of [`DelegationLimitMap`].
+const DELEGATION_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+/// Map size above which [`DelegationLimitMap`] sweeps idle entries immediately.
+const MAX_DELEGATION_LIMIT_ENTRIES: usize = 4096;
+
+/// Per-node token buckets for `mint_child_key` and `revoke_child_key`.
+struct DelegationRateLimiters {
+    mint: RateLimiter,
+    revoke: RateLimiter,
+}
+
+impl DelegationRateLimiters {
+    fn new(now: Instant) -> Self {
+        Self {
+            mint: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+            revoke: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+        }
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.mint.is_full(now) && self.revoke.is_full(now)
+    }
+}
+
+/// Per-node delegation rate limiters kept across reconnects, with idle eviction.
+pub(crate) struct DelegationLimitMap {
+    entries: std::collections::HashMap<NodeKey, DelegationRateLimiters>,
+    last_prune: Instant,
+}
+
+impl DelegationLimitMap {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            last_prune: now,
+        }
+    }
+
+    pub(crate) fn evict_idle(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| !entry.is_idle(now));
+        self.last_prune = now;
+    }
+
+    fn maybe_evict_idle(&mut self, now: Instant) {
+        if self.entries.len() > MAX_DELEGATION_LIMIT_ENTRIES
+            || now.saturating_duration_since(self.last_prune) >= DELEGATION_LIMIT_PRUNE_INTERVAL
+        {
+            self.evict_idle(now);
+        }
+    }
+
+    pub(crate) fn try_acquire_mint(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .mint
+            .try_acquire(now)
+    }
+
+    pub(crate) fn try_acquire_revoke(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .revoke
+            .try_acquire(now)
+    }
+}
+
+impl<H: Handler> ControlServer<H> {
+    fn try_acquire_mint_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_mint(key, Instant::now())
+    }
+
+    fn try_acquire_revoke_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_revoke(key, Instant::now())
     }
 }
 
@@ -1483,5 +1585,65 @@ mod reconnect_budget_tests {
         );
         assert!(!charges_reconnect_budget(true, false, false));
         assert!(!charges_reconnect_budget(false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delegation_limit_tests {
+    use super::{DelegationLimitMap, DELEGATION_LIMIT_PRUNE_INTERVAL};
+    use crate::limits::{MINT_CHILD_KEY_BURST, MINT_CHILD_KEY_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_delegation_limit_entries_are_evicted_after_full_refill() {
+        let t0 = Instant::now();
+        let mut map = DelegationLimitMap::new(t0);
+        let node_a = [1u8; 32];
+        let node_b = [2u8; 32];
+        let node_c = [3u8; 32];
+
+        assert!(map.try_acquire_mint(node_a, t0));
+        for _ in 0..3 {
+            assert!(map.try_acquire_revoke(node_b, t0));
+        }
+        assert_eq!(map.entries.len(), 2);
+
+        // After one refill interval, node_a is back to full capacity while
+        // node_b still has tokens missing. Another node's call sweeps node_a.
+        let t1 = t0 + MINT_CHILD_KEY_INTERVAL.max(DELEGATION_LIMIT_PRUNE_INTERVAL);
+        assert!(map.try_acquire_mint(node_c, t1));
+        assert!(
+            !map.entries.contains_key(&node_a),
+            "refilled node_a entry must be evicted"
+        );
+        assert!(
+            map.entries.contains_key(&node_b),
+            "partially refilled node_b entry must be retained"
+        );
+        assert!(map.entries.contains_key(&node_c));
+
+        // Exhaust node_b's full burst and verify it stays tracked until the
+        // entire burst has refilled.
+        for _ in 0..MINT_CHILD_KEY_BURST {
+            map.try_acquire_mint(node_b, t1);
+        }
+        let half_refill = t1 + MINT_CHILD_KEY_INTERVAL * (MINT_CHILD_KEY_BURST / 2);
+        map.evict_idle(half_refill);
+        assert!(
+            map.entries.contains_key(&node_b),
+            "node_b must stay tracked while still below full burst"
+        );
+        assert!(
+            !map.entries.contains_key(&node_c),
+            "refilled node_c entry must be evicted"
+        );
+
+        let full_refill =
+            t1 + MINT_CHILD_KEY_INTERVAL * MINT_CHILD_KEY_BURST + Duration::from_secs(1);
+        map.evict_idle(full_refill);
+        assert!(
+            map.entries.is_empty(),
+            "all entries must be evicted once their buckets refill to full capacity"
+        );
     }
 }
