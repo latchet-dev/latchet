@@ -11,7 +11,9 @@
 # Steps:
 #   restart         while the daemon stops and starts three times, nothing that
 #                   programs send on open connections to node_b, over IPv4 and
-#                   IPv6, leaves in clear through another interface
+#                   IPv6, or to a subnet behind it leaves in clear through
+#                   another interface; the device has many other routes, which
+#                   take a while to install
 #   before          traffic by name works and the egress check is ok
 #   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
 #                   tun-block check says the addresses moved and names the
@@ -34,6 +36,8 @@ cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
     lab_compose exec -T node_a sh -c "ip link del leak0 2>/dev/null; ip link del leak6 2>/dev/null; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_b pkill -f '[o]pen_connections' >/dev/null 2>&1 || true
+    lab_compose exec -T node_b ip addr del 10.77.1.7/32 dev lo >/dev/null 2>&1 || true
     lab_stop_helpers node_b
 }
 trap 'cleanup; tl_finish' EXIT
@@ -65,18 +69,32 @@ print(egress.get("state", ""), " ".join(l.get("address", "") + "@" + l.get("devi
 }
 
 tl_setup
-tl_peer node_b b "$STATE_B" || { fail_step "peer-b" "node_b did not start"; exit 1; }
+tl_peer node_b b "$STATE_B" --router || { fail_step "peer-b" "node_b did not start"; exit 1; }
+python3 -c '
+import json
+targets = [f"10.64.{part}.0/24" for part in range(191)] + ["10.77.1.0/24"]
+routes = [{"name": f"r{at}", "via": "node:b", "src": ["*"], "ports": ["*"], "targets": targets[at:at + 64]}
+          for at in range(0, len(targets), 64)]
+print(json.dumps({"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}], "tests": [], "endpoints": [], "routes": routes}))' \
+    | lab_compose exec -T node_wan sh -c 'cat > /lab-secrets/tlg-policy.json'
+mapfile -t lock_args < <(lab_lock_args)
+proposal="$(tl_admin policy propose /lab-secrets/tlg-policy.json "${lock_args[@]}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null)"
+lab_embedded_policy_apply "$TL_SERVER" "$LATCHET_LAB_DATA" "$proposal" "${lock_args[@]}" >/dev/null \
+    || { fail_step "policy" "it was not applied"; exit 1; }
+lab_compose exec -T node_b ip addr add 10.77.1.7/32 dev lo >/dev/null 2>&1
+lab_exec_detached node_b python3 /lab/open_connections.py serve 10.77.1.7
 lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; ip link del leak6 2>/dev/null; true" >/dev/null 2>&1
 tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start"; exit 1; }
 
-# open_connections.py sends to node_b over each family and looks for that on
-# every interface but the TUN device.
+# open_connections.py sends to node_b over each family and to the subnet, and
+# looks for that on every interface but the TUN device.
 lab_compose exec -T node_a sh -c "ip link add leak6 type dummy && ip link set leak6 up && ip -6 route add default dev leak6" >/dev/null 2>&1
 b_ip6="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir "$STATE_B" status 2>/dev/null | tr -d '\r' \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ip6", ""))' 2>/dev/null)"
-lab_exec_detached node_a python3 /lab/open_connections.py "$(tl_wait_addr node_a "b.$SUFFIX")" "$b_ip6" 8000 /tmp/tlg-seen
+lab_exec_detached node_a python3 /lab/open_connections.py "$(tl_wait_addr node_a "b.$SUFFIX")" "$b_ip6" 8000 /tmp/tlg-seen 10.77.1.7
 for _ in $(seq 1 30); do
-    lab_compose exec -T node_a grep -q "open=46" /tmp/tlg-seen 2>/dev/null && break
+    lab_compose exec -T node_a grep -q "open=46nu" /tmp/tlg-seen 2>/dev/null && break
     sleep 1
 done
 seen=""
@@ -89,7 +107,7 @@ done
 seen="$(lab_compose exec -T node_a cat /tmp/tlg-seen | tr -d '\r')"
 lab_compose exec -T node_a pkill -f '[o]pen_connections' >/dev/null 2>&1 || true
 lab_compose exec -T node_a ip link del leak6 >/dev/null 2>&1 || true
-if [ "$seen" = "open=46 4=0 6=0" ]; then pass_step "restart"; else
+if [ "$seen" = "open=46nu 4=0 6=0 n=0 u=0" ]; then pass_step "restart"; else
     fail_step "restart" "packets in clear: $seen"
 fi
 

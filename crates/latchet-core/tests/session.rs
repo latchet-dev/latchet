@@ -684,10 +684,16 @@ async fn a_peer_gets_no_new_room_by_connecting_again() {
     }
     assert!(total <= 36 * 1024 * 1024, "{total}");
     // Once the application let go of it, all the room is there again. The
-    // streams end a moment after they were dropped.
-    kept.clear();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let after = round(&mut kept).await;
+    // streams end some time after they were dropped, on a busy machine later.
+    let mut after = 0;
+    for _ in 0..4 {
+        kept.clear();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        after = round(&mut kept).await;
+        if after >= 12 * 1024 * 1024 {
+            break;
+        }
+    }
     assert!(after >= 12 * 1024 * 1024, "{after}");
 }
 

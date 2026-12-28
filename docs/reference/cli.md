@@ -165,7 +165,9 @@ and `routes` show every network without it. Adding or removing with `expose`
 and `forward`, and `set exit-node`, use the network that was joined first,
 unless a forward names its target in full. The same goes for ports, forwards and
 the router role from a config file, the environment or the flags of `up`: once
-the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. Joining or leaving
+the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. A program that already sends UDP to
+a subnet of a network goes on sending when you leave it, and then in clear over
+the ordinary network: close it first. Joining or leaving
 a network does not interrupt the others. On Windows, adding one to the system
 service needs an administrator.
 

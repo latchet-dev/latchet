@@ -222,6 +222,11 @@ pub async fn start(
     };
     // The route targets are routed before the bridge counts as started.
     attached.apply_map();
+    attached.apply_exit();
+    if let Err(error) = attached.bridge.give_address() {
+        attached.stop().await;
+        return Err(error.into());
+    }
     attached.guard.keep_block();
     let task = tokio::spawn(async move {
         supervise(attached, shutdown_rx).await;
@@ -303,12 +308,27 @@ impl Attached {
         self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
+
+    async fn stop(mut self) {
+        self.name_sync.stop();
+        for listener in &self.listeners {
+            listener.abort();
+        }
+        // Wait until the sockets are closed, so a bridge started next on the same
+        // address can bind it.
+        for listener in std::mem::take(&mut self.listeners) {
+            let _ = listener.await;
+        }
+        self.exit.stop(&SystemRunner);
+        if let Err(error) = self.bridge.shutdown().await {
+            warn!(error = %error.message, "TUN mode cleanup failed");
+        }
+    }
 }
 
 /// Keeps the bridge in step with the network map and stops it on request.
 async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) {
     let monitor = attached.guard.spawn_monitor(Arc::clone(&attached.networks));
-    attached.apply_exit();
     let mut applied = attached.applied.clone();
     let mut pace = Pace::default();
     let mut lost6 = attached.guard.lost6();
@@ -358,19 +378,7 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
         }
     }
     monitor.abort();
-    attached.name_sync.stop();
-    for listener in &attached.listeners {
-        listener.abort();
-    }
-    // Wait until the sockets are closed, so a bridge started next on the same
-    // address can bind it.
-    for listener in std::mem::take(&mut attached.listeners) {
-        let _ = listener.await;
-    }
-    attached.exit.stop(&SystemRunner);
-    if let Err(error) = attached.bridge.shutdown().await {
-        warn!(error = %error.message, "TUN mode cleanup failed");
-    }
+    attached.stop().await;
 }
 
 /// Answers flows with ordinary peer sessions.

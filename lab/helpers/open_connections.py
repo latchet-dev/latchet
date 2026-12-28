@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Keeps sending on one IPv4 and one IPv6 connection, to see where it goes.
 
-Every piece of data has a mark, "plain-4" or "plain-6". On Linux this program
+With SUBNET it also sends to that address behind a router: "n" over TCP to port
+8080, and "u" over connected UDP to port 9000.
+
+Every piece of data has a mark, such as "plain-4" or "plain-6". On Linux this program
 also counts the packets with a mark on every interface but the TUN device; on
 other systems run a packet capture beside it.
 
-Usage: open_connections.py ADDRESS4 ADDRESS6 PORT OUT
+Usage: open_connections.py ADDRESS4 ADDRESS6 PORT OUT [SUBNET]
+       open_connections.py serve SUBNET    (behind the router)
 OUT is rewritten all the time: "open=46 4=0 6=0" means that both connections
-were opened and no packet of either was seen.
+were opened and no packet of either was seen. "n" and "u" are added the same way.
 """
 import socket
 import sys
@@ -35,6 +39,26 @@ def send(host, port, mark):
         time.sleep(0.05)
 
 
+def send_udp(host, port, mark):
+    # The TCP connection shows that the address is routed into the device.
+    while "n" not in opened:
+        time.sleep(0.1)
+    conn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    conn.connect((host, port))
+    conn.setblocking(False)
+    while True:
+        try:
+            conn.send(b"plain-" + mark.encode() + b" ")
+        except OSError:
+            pass
+        try:
+            if conn.recv(100):
+                opened.add(mark)
+        except OSError:
+            pass
+        time.sleep(0.05)
+
+
 def look():
     raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     while True:
@@ -46,16 +70,41 @@ def look():
                 seen[mark] += 1
 
 
+def serve(address):
+    listener = socket.create_server((address, 8080))
+    echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    echo.bind((address, 9000))
+
+    def answer():
+        while True:
+            echo.sendto(*echo.recvfrom(100))
+
+    def drain(conn):
+        while conn.recv(65536):
+            pass
+
+    threading.Thread(target=answer, daemon=True).start()
+    while True:
+        threading.Thread(target=drain, args=listener.accept()[:1], daemon=True).start()
+
+
 def main():
-    address4, address6, port, out = sys.argv[1:]
+    if sys.argv[1] == "serve":
+        serve(sys.argv[2])
+    address4, address6, port, out = sys.argv[1:5]
+    flows = [(send, address4, int(port), "4"), (send, address6, int(port), "6")]
+    for subnet in sys.argv[5:]:
+        flows += [(send, subnet, 8080, "n"), (send_udp, subnet, 9000, "u")]
+        seen.update(n=0, u=0)
     if hasattr(socket, "AF_PACKET"):
         threading.Thread(target=look, daemon=True).start()
-    for host, mark in ((address4, "4"), (address6, "6")):
-        threading.Thread(target=send, args=(host, int(port), mark), daemon=True).start()
+    for target, *flow in flows:
+        threading.Thread(target=target, args=flow, daemon=True).start()
     while True:
         time.sleep(0.5)
         with open(out, "w") as file:
-            file.write(f"open={''.join(sorted(opened))} 4={seen['4']} 6={seen['6']}\n")
+            counts = " ".join(f"{mark}={count}" for mark, count in seen.items())
+            file.write(f"open={''.join(sorted(opened))} {counts}\n")
 
 
 if __name__ == "__main__":

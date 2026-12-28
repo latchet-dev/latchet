@@ -824,7 +824,9 @@ pub enum RouteTool {
 }
 
 /// Makes the installed routes equal to `desired`: adds the missing ones, then
-/// removes the ones no longer wanted.
+/// removes the ones no longer wanted. They are added in the order given, which
+/// is that of the networks: many routes of a later one do not hold up those of
+/// an earlier one.
 ///
 /// A route that fails to install is logged and left out, so the next call
 /// tries it again.
@@ -839,15 +841,14 @@ pub fn sync_routes(
 fn sync_routes_with(
     tool: RouteTool,
     installed: &mut Vec<RoutePlan>,
-    mut desired: Vec<RoutePlan>,
+    desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
 ) {
-    desired.sort_unstable_by_key(RoutePlan::cidr);
-    desired.dedup();
     let unwanted: Vec<RoutePlan> = installed
         .extract_if(.., |plan| !desired.contains(plan))
         .collect();
     for plan in desired {
+        // Also when it is there twice.
         if installed.contains(&plan) {
             continue;
         }
@@ -902,8 +903,9 @@ pub fn configure_ipv6_address(
 /// own ([crate::sys::tun::ADDRESS_AFTER_ROUTES]).
 ///
 /// A connection that is open while the daemon restarts sends again as soon as
-/// its address exists. Without the route of the local block that would leave in
-/// clear through another interface, so the route is there first and goes last.
+/// its address exists. Without a route into the device that would leave in clear
+/// through another interface, so the address comes after the routes of the
+/// block, the networks and the exit node, and goes before them.
 pub fn device_address(
     runner: &dyn CommandRunner,
     device: &str,
@@ -2159,6 +2161,22 @@ impl TunBridge {
         start_with_io(device, name, options, network, runner).await
     }
 
+    /// Gives the device its address: the last step of a start, see
+    /// [device_address].
+    pub fn give_address(&self) -> Result<(), ErrorObject> {
+        device_address(
+            self.runner.as_ref(),
+            &self.device_name,
+            self.block.self_addr(),
+            true,
+        )
+        .map_err(|error| {
+            io_failure(format!(
+                "The address of the TUN device could not be set: {error}."
+            ))
+        })
+    }
+
     /// The interface name the kernel assigned.
     pub fn device_name(&self) -> &str {
         &self.device_name
@@ -2465,13 +2483,6 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let route = RoutePlan::block(block, device_name.clone())?
         .with_rule_record(options.state_dir.as_deref());
     route.add(runner.as_ref()).map_err(block_route_failure)?;
-    if let Err(error) = device_address(runner.as_ref(), &device_name, block.self_addr(), true) {
-        let _ = route.remove(runner.as_ref());
-        return Err(io_failure(format!(
-            "The address of the TUN device could not be set: {error}."
-        ))
-        .into());
-    }
     let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
@@ -3126,8 +3137,18 @@ async fn run_tcp_flow(
             return;
         }
     };
+    let reset = flow.aborter();
     if let Err(error) = tokio::io::copy_bidirectional(&mut flow, &mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
+        // The connection to the node is gone, for example because its network
+        // was left. An application that only saw an end of file could go on
+        // sending, and in clear once the route is gone too.
+        if matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::NotConnected
+        ) {
+            reset();
+        }
     }
 }
 
@@ -4578,6 +4599,44 @@ mod tests {
         targets: mpsc::UnboundedSender<(Ipv4Addr, u16)>,
         udp: mpsc::UnboundedSender<UdpSide>,
         fail_dial: AtomicBool,
+        lose: AtomicBool,
+    }
+
+    /// A stream whose connection to the node is lost.
+    struct Lost;
+
+    impl tokio::io::AsyncRead for Lost {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Lost {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
     }
 
     /// The fake network plus the receivers of what the bridge dialled.
@@ -4597,6 +4656,7 @@ mod tests {
             targets,
             udp,
             fail_dial: AtomicBool::new(false),
+            lose: AtomicBool::new(false),
         });
         (network, dial_receiver, target_receiver, udp_receiver)
     }
@@ -4606,7 +4666,11 @@ mod tests {
             let dials = self.dials.clone();
             let targets = self.targets.clone();
             let fail = self.fail_dial.load(Ordering::Relaxed);
+            let lose = self.lose.load(Ordering::Relaxed);
             Box::pin(async move {
+                if lose {
+                    return Ok(Box::new(Lost) as Box<dyn PeerStream>);
+                }
                 if fail {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
@@ -5039,6 +5103,23 @@ mod tests {
         test.finish().await;
     }
 
+    /// An end of file would leave the application sending on a connection whose
+    /// network is gone.
+    #[tokio::test]
+    async fn a_lost_connection_to_the_node_resets_the_local_one() {
+        let mut test = test_bridge().await;
+        test.network.lose.store(true, Ordering::Relaxed);
+        let local = SocketAddr::from((LOCAL_APP, 20_000));
+        let remote = SocketAddr::from((REMOTE_IP, 8000));
+        handshake(&mut test.app, local, remote).await;
+        let end = test
+            .app
+            .expect_tcp(|info| matches!(info.control, TcpControl::Rst | TcpControl::Fin))
+            .await;
+        assert_eq!(end.control, TcpControl::Rst);
+        test.finish().await;
+    }
+
     #[tokio::test]
     async fn a_udp_flow_is_forwarded_to_the_peer_network() {
         let mut test = test_bridge().await;
@@ -5115,6 +5196,7 @@ mod tests {
                     return;
                 }
             };
+            bridge.give_address().expect("address");
             eprintln!("TUN bridge probe using interface {}", bridge.device_name());
             // The block route already sends the pinned peer address into the
             // device; the device itself only has a host address.
@@ -5436,6 +5518,7 @@ options edns0
         )
         .await
         .expect("bridge");
+        bridge.give_address().expect("address");
         let installed = table.entries.lock().expect("table lock").len();
         assert!(installed >= 2, "the block route and the IPv6 route");
         bridge
@@ -5468,6 +5551,10 @@ options edns0
         )
         .await
         .expect("bridge");
+        bridge
+            .update_routes(&[(Ipv4Addr::new(10, 77, 1, 0), 24)], Vec::new())
+            .expect("routes");
+        bridge.give_address().expect("address");
         bridge.shutdown().await.expect("shutdown");
         let calls: Vec<_> = runner
             .calls()
@@ -5477,6 +5564,8 @@ options edns0
         let at = |start: &str| calls.iter().position(|call| call.starts_with(start));
         if crate::sys::tun::ADDRESS_AFTER_ROUTES {
             assert!(at("route replace").expect("route") < at("addr replace").expect("address"));
+            let routed = at("route replace 10.77.1.0/24").expect("route");
+            assert!(routed < at("addr replace").expect("address"));
             assert!(at("addr del").expect("address") < at("route del").expect("route"));
         } else {
             assert_eq!(at("addr"), None);

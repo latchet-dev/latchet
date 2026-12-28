@@ -378,11 +378,6 @@ pub async fn start_system(
         }
         return Err(route_error("install the local address route", error).into());
     }
-    if let Err(error) = tun::device_address(runner.as_ref(), &device_name, block.self_addr(), true)
-    {
-        let _ = block_route.remove(runner.as_ref());
-        return Err(route_error("set the address of the TUN device", error).into());
-    }
     routes.push(block_route);
     // Subscribe before reading the first map so an update that arrives during
     // startup is queued rather than missed.
@@ -557,8 +552,7 @@ pub async fn start_system(
         apply_names(&networks, &now, &responder, &names, &name_sync);
         route_state.apply_view(&now);
     }
-    guard.keep_block();
-    let resources = Resources {
+    let mut resources = Resources {
         names,
         files,
         name_sync,
@@ -567,6 +561,15 @@ pub async fn start_system(
         monitor,
         listeners,
     };
+    if let Err(error) =
+        tun::device_address(runner.as_ref(), &resources.device, block.self_addr(), true)
+    {
+        resources.stop_tasks();
+        route_state.cleanup();
+        let _ = lock_files(&resources.files).close();
+        return Err(route_error("set the address of the TUN device", error).into());
+    }
+    resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
     let task = tokio::spawn(async move {
