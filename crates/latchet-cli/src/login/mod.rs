@@ -772,7 +772,27 @@ async fn running_node(state_dir: &Path, with_key: bool) -> Result<Option<String>
         .into_iter()
         .map(|network| network.network.suffix)
         .collect();
+    // A node that has never been connected since its start lists no network yet.
+    // It must not be taken for one that is in none: a new registration would
+    // replace the one it has.
+    if names.is_empty() && sys::state_dir::has_registration(state_dir) {
+        let status =
+            protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({})).await;
+        if status.is_ok_and(|status| status.control.state == "connecting") {
+            return Err(still_connecting());
+        }
+    }
     Ok((!names.is_empty()).then(|| names.join(", ")))
+}
+
+fn still_connecting() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "This device is still connecting to the network it is in.",
+    )
+    .with_hint(
+        "To add another network, run latchet login again once latchet status shows it is connected.",
+    )
 }
 
 /// Which failures to ask the daemon for its networks end the command.

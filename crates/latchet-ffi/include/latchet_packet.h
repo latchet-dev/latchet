@@ -272,6 +272,11 @@ int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char
  * again. That way the traffic of a host that lost its exit network is held and
  * not handed to another one.
  *
+ * When the user switches the exit node off, the interface still has its
+ * default route for a moment. Pass a directory of no network first, and null
+ * once that route is gone, or another network with public routes gets what
+ * comes in meanwhile.
+ *
  * Until this is called the default route belongs to the network that was added
  * first. router is the one of
  * latchet_packet_set_exit: a node key, or null to let the library choose

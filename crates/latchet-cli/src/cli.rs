@@ -3280,6 +3280,14 @@ async fn leave_offline(
         ));
     }
     require_stopped_system_write(state_dir)?;
+    // One that starts has the networks in memory before it answers.
+    if !wait_for_daemon_exit(state_dir).await {
+        return Err(ErrorObject::new(
+            ErrorCode::Timeout,
+            "Latchet is starting or stopping on this device.",
+        )
+        .with_hint("Run the command again in a moment."));
+    }
     let last = daemon::forget_offline(state_dir, network)?;
     if last {
         let dir = state_dir.to_path_buf();
@@ -3315,8 +3323,10 @@ async fn leave_network(
             "Start it to leave one network, or add --force to leave without telling the server.",
         ),
         ErrorCode::NotFound | ErrorCode::InvalidArgument => error,
-        // Only what telling the server ran into. After a timeout it may still
-        // be told.
+        ErrorCode::Timeout if !force => error.with_hint(
+            "Try again. If the server keeps not answering, add --force to leave without telling it.",
+        ),
+        // Only what telling the server ran into.
         ErrorCode::ControlUnavailable | ErrorCode::ServerKeyChanged | ErrorCode::TlsInvalid
             if !force && !error.hint.contains("--force") =>
         {

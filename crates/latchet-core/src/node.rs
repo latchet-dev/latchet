@@ -3822,22 +3822,9 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         }
     };
     if let Some(registered) = updated_registration {
-        // Only the network changed. The endpoint that proved to have the server
-        // key is known from the registration alone and has to stay.
-        let saved = state::load(&inner.location).ok().flatten();
-        let mut state = saved.unwrap_or_else(|| {
-            NodeState::from_registration_with_primary(
-                inner.node_id(),
-                inner.server_keys.pinned(),
-                &registered,
-                &lock(&inner.join.endpoints),
-                inner.join.primary().as_ref(),
-            )
-        });
-        state.network = registered.network;
-        state.lock_required = inner.session_admission.is_some();
-        if let Err(error) = state::save(&inner.location, &state) {
-            warn!(%error, "the updated network suffix could not be saved");
+        if !inner.is_stopped() {
+            let locked = inner.session_admission.is_some();
+            save_network(&inner.location, registered.network, locked);
         }
     }
     *write(&inner.netmap) = Some(map);
@@ -3851,6 +3838,22 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     drop(network_lock);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
+}
+
+/// Keeps what the server says about the network. The endpoint that proved to
+/// have the server key is known from the registration alone and has to stay.
+///
+/// Without a saved state the node was logged out meanwhile: a file written now
+/// would bring back a membership whose key is gone.
+fn save_network(location: &StateLocation, network: latchet_proto::netmap::Network, locked: bool) {
+    let Some(mut state) = state::load(location).ok().flatten() else {
+        return;
+    };
+    state.network = network;
+    state.lock_required = locked;
+    if let Err(error) = state::save(location, &state) {
+        warn!(%error, "the updated network suffix could not be saved");
+    }
 }
 
 fn feed_sinks(inner: &Inner, map: &Arc<Netmap>) {
@@ -4559,6 +4562,32 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {
+        let dir = std::env::temp_dir().join(format!("latchet-late-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let location = StateLocation::directory(&dir);
+        let state: NodeState = serde_json::from_value(serde_json::json!({
+            "version": state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "control.example:443",
+        }))
+        .unwrap();
+        state::save(&location, &state).unwrap();
+        let mut network = state.network.clone();
+        network.suffix = "beta-owl".to_owned();
+        save_network(&location, network.clone(), false);
+        let saved = state::load(&location).unwrap().unwrap();
+        assert_eq!(saved.network.suffix, "beta-owl");
+        state::clear_registration(&location).unwrap();
+        save_network(&location, network, false);
+        assert!(state::load(&location).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn one_dial_reaches_the_next_online_replica_after_backend_refusal() {

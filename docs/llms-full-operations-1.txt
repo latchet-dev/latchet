@@ -1519,6 +1519,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 - On macOS with an exit node on, traffic of other programs to the addresses of
   the server, the relays and other nodes goes through the exit node too.
+- A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
+  ports did not count the UDP ports from start options or a config file.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
 

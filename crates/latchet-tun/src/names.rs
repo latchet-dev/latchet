@@ -53,28 +53,21 @@ fn share_room(names: &mut [(NetworkId, Vec<String>)], room: usize) {
 #[derive(Default)]
 struct Owners {
     ownership: Ownership,
-    networks: Vec<Option<NetworkId>>,
     /// Every network the device is in, also those without a map.
-    joined: Vec<NetworkId>,
+    networks: Vec<NetworkId>,
 }
 
 impl Owners {
     fn of(view: &View) -> Self {
-        let mut networks = Vec::new();
-        for (index, map) in view.maps() {
-            networks.resize(index + 1, None);
-            networks[index] = Some(map.network.id);
-        }
         Self {
             ownership: view.ownership().clone(),
-            networks,
-            joined: view.networks().collect(),
+            networks: view.networks().collect(),
         }
     }
 
     fn of_name(&self, name: &str) -> Option<NetworkId> {
         let index = self.ownership.network_of_name(name)?;
-        *self.networks.get(index)?
+        self.networks.get(index).copied()
     }
 }
 
@@ -250,7 +243,7 @@ impl LocalNames {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Owners::of(view);
         let several = before.networks.len() > 1 || now.networks.len() > 1;
-        if several || before.joined != now.joined {
+        if several || before.networks != now.networks {
             mapping.retain(|name| before.of_name(name) == now.of_name(name));
         }
         *before = now;
@@ -460,6 +453,44 @@ mod tests {
             assert_eq!(names.name_of(gone), None);
             names.apply(&view(&[(&first, true)]), |_, _, _| ());
             assert_eq!(addresses(&names), before, "{known}");
+        }
+    }
+
+    /// Also when nothing is connected in between, as on a host that takes the
+    /// node off first.
+    #[test]
+    fn a_name_of_a_network_that_was_left_does_not_lead_to_the_next_owner() {
+        let block = crate::dns::block_fixture().0;
+        let with_name = |byte, suffix, name: Option<&str>| {
+            let mut map = map_of(byte, suffix, NODES.map(String::from));
+            let mut entry = map.names.take().unwrap().swap_remove(0);
+            map.names = name.map(|name| {
+                entry.name = name.to_owned();
+                vec![entry]
+            });
+            map
+        };
+        let name = "crm.example.com";
+        let first = with_name(1, "alpha-fox", Some(name));
+        let second = with_name(2, "beta-owl", None);
+        let later = with_name(2, "beta-owl", Some(name));
+        let both_away = view(&[(&first, false), (&second, false)]);
+        for steps in [
+            vec![view(&[(&first, true), (&second, false)]), both_away.clone()],
+            vec![view(&[(&first, true)]), view(&[(&first, false)]), both_away],
+        ] {
+            let names = LocalNames::new(block, [7; 16], &StateLocation::Memory, false);
+            let responder = Responder::for_block(block, 64, 300_000);
+            let mapping = responder.mapping().clone();
+            names.forget_moved(&steps[0], &mapping);
+            let address = mapping.bind(name, 0).unwrap();
+            for step in &steps[1..] {
+                names.forget_moved(step, &mapping);
+                assert_eq!(mapping.lookup(address, 1).as_deref(), Some(name));
+            }
+            names.forget_moved(&view(&[(&second, false)]), &mapping);
+            names.forget_moved(&view(&[(&later, true)]), &mapping);
+            assert_eq!(mapping.lookup(address, 1), None);
         }
     }
 

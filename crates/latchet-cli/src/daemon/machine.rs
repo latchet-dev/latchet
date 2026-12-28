@@ -241,6 +241,6 @@ fn role_of(first: Option<&DaemonState>) -> Result<&DaemonState, ErrorObject> {
             ErrorCode::ControlUnavailable,
             "Only the network this device joined first can have this role, and it is not connected.",
         )
-        .with_hint("If the device left that network, run latchet logout --all and join again.")
+        .with_hint("Try again once it is connected. If the device left that network, no other one can have the role: run latchet logout --all, then join again.")
     })
 }

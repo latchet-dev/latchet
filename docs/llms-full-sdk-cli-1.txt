@@ -1404,6 +1404,10 @@ machine, the exit node carries what the proxy sends:
   minute, run `latchet set exit-node off`, wait until the network is connected,
   then run `latchet set exit-node on`.
 
+An exit node carries what no network has a name or a route for. While one is on,
+no other network gives routes to public addresses, but their names still lead to
+them, also names under public domains.
+
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators
 of two networks can still see the same public IP address.

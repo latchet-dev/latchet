@@ -48,6 +48,8 @@
 #   restart-alone      the device starts with the second network only
 #   removed            a network that removes the device takes only itself away
 #   leave-all          logout --all leaves no key behind
+#   login-while-starting  a device whose only server is down is told to wait, not
+#                      to leave its network
 #
 # Usage: lab/scenarios/several-networks.sh
 set -uo pipefail
@@ -669,3 +671,14 @@ answer="$(both logout --all 2>&1)" || problems+=" $answer"
 left="$(run_on node_a sh -c "find $STATE -name state.json -o -name networks.json -o -name '*.key'" | tr '\n' ' ')"
 [ -z "$left" ] || problems+=" left: $left"
 check leave-all "$problems"
+
+# A node that starts lists no network yet, and must not be taken for one in none.
+problems=""
+run_on node_a2 "$LATCHET" --state-dir "$STATE" down >/dev/null 2>&1
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA2 run'; true" >/dev/null 2>&1
+lab_exec_detached node_a2 sh -c "$LATCHET up --state-dir $STATE >/tmp/sev-db.out 2>>/tmp/sev-db.log"
+problems+="$(wait_for connecting 15 control_state node_a2)"
+answer="$(run_on node_a2 sh -c "LATCHET_JOIN=\$(cat /lab-secrets/sev-one-last) $LATCHET --state-dir $STATE login" 2>&1)" &&
+    problems+=" it was accepted"
+[[ "$answer" == *"still connecting"* ]] || problems+=" $answer"
+check login-while-starting "$problems"

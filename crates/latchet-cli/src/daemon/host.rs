@@ -511,30 +511,45 @@ impl Host {
             })
             .transpose()?;
         let _changing = self.inner.changing.lock().await;
-        // The key is meant to join that network again, not to add one. A full
-        // key says which server it is for.
-        let leads_to = |place: &Place| match &credential {
-            JoinCredential::Token(token) => {
-                let host = joined::control_host(&place.path);
-                let mut hosts =
-                    std::iter::once(token.endpoint()).chain(token.additional_endpoints());
-                host.is_none_or(|host| hosts.any(|other| other.host() == host))
+        // The networks whose server has another key now. A join key for the same
+        // server is meant to join that network again, not to add one.
+        let changed: Vec<Place> = self
+            .entries()
+            .iter()
+            .filter(|entry| {
+                let state = entry
+                    .unit
+                    .as_ref()
+                    .map(|unit| unit.state.inner.node.status().state);
+                let code = match &state {
+                    Some(ConnectionState::Failed(error)) => Some(error.code),
+                    Some(ConnectionState::Reconnecting { code, .. }) => *code,
+                    Some(_) => None,
+                    None => entry.error.as_ref().map(|error| error.code),
+                };
+                code == Some(ErrorCode::ServerKeyChanged)
+            })
+            .map(|entry| entry.place.clone())
+            .collect();
+        let mut shutdown = self.inner.shutdown.clone();
+        let credential = match credential {
+            // Only its full form says which server it is for.
+            JoinCredential::Short(key) if !changed.is_empty() => {
+                let proxy = latchet_core::proxy::ProxySettings::from_environment(None, None);
+                let proxy = proxy.ok().flatten();
+                let token = tokio::select! {
+                    _ = shutdown.wait_for(|stop| *stop) => {
+                        return Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                    }
+                    token = latchet_core::discovery::resolve(&key, proxy.as_ref()) => token?,
+                };
+                JoinCredential::Token(Box::new(token))
             }
-            JoinCredential::Short(_) => true,
+            credential => credential,
         };
-        let other_key = self.entries().iter().find_map(|entry| {
-            let state = entry
-                .unit
-                .as_ref()
-                .map(|unit| unit.state.inner.node.status().state);
-            let code = match &state {
-                Some(ConnectionState::Failed(error)) => Some(error.code),
-                Some(ConnectionState::Reconnecting { code, .. }) => *code,
-                Some(_) => None,
-                None => entry.error.as_ref().map(|error| error.code),
-            };
-            (code == Some(ErrorCode::ServerKeyChanged) && leads_to(&entry.place))
-                .then(|| entry.place.clone())
+        let other_key = changed.into_iter().find(|place| match &credential {
+            JoinCredential::Token(token) => is_server_of(token, &place.path),
+            JoinCredential::Short(_) => false,
         });
         if let Some(place) = other_key {
             let network = self.label(&place);
@@ -557,7 +572,6 @@ impl Host {
             })
             .with_join(credential);
         config.name = name;
-        let mut shutdown = self.inner.shutdown.clone();
         let started = tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => Err(ErrorObject::from_code(ErrorCode::NotRunning)),
             started = Node::start(config) => started,
@@ -1574,6 +1588,20 @@ fn saved_suffix(dir: &Path) -> Option<String> {
     saved.ok().flatten().map(|saved| saved.network.suffix)
 }
 
+/// Whether a join key is for the server of the network saved in a directory.
+fn is_server_of(token: &latchet_proto::identity::JoinToken, dir: &Path) -> bool {
+    let saved = latchet_core::state::load(&StateLocation::directory(dir.to_path_buf()));
+    let saved = saved.ok().flatten().map(|saved| saved.endpoints());
+    // What cannot be read may be that network.
+    let Some(Ok(endpoints)) = saved else {
+        return true;
+    };
+    token
+        .endpoints()
+        .iter()
+        .any(|endpoint| endpoints.contains(endpoint))
+}
+
 /// Says how to leave a network whose server cannot be told.
 fn still_in(error: ErrorObject, network: &str) -> ErrorObject {
     if error.code == ErrorCode::NotFound {
@@ -1870,6 +1898,36 @@ mod tests {
         assert_eq!(Found::load(&root).unwrap().unwrap().exit, None);
         let saved = latchet_core::state::load_preferences(&location).unwrap();
         assert!(saved.exit_node);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A server with another key only stands in the way of its own join keys.
+    #[test]
+    fn a_join_key_belongs_to_a_network_by_its_server() {
+        let root = std::env::temp_dir().join(format!("latchet-server-of-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let token = |endpoint: &str| {
+            latchet_proto::identity::JoinToken::new(
+                latchet_proto::identity::ControlEndpoint::parse(endpoint).unwrap(),
+                latchet_proto::identity::NodeId::from_bytes([3; 32]),
+                latchet_proto::identity::JoinSecret::parse(&"a".repeat(16)).unwrap(),
+            )
+        };
+        let own = token("control.example:443");
+        assert!(is_server_of(&own, &root), "nothing can be read there");
+        let state = json!({
+            "version": latchet_core::state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "control.example:443",
+        });
+        std::fs::write(root.join(naming::STATE_FILE), state.to_string()).unwrap();
+        assert!(is_server_of(&own, &root));
+        for other in ["other.example:443", "control.example:8443"] {
+            assert!(!is_server_of(&token(other), &root), "{other}");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

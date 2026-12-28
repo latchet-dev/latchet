@@ -435,7 +435,7 @@ impl Ownership {
                 }
                 let owner = self
                     .suffix_owner(&name)
-                    .or_else(|| wildcard.then(|| self.suffix_below(&name)).flatten())
+                    .or_else(|| wildcard.then(|| self.suffix_below(&name, index)).flatten())
                     .filter(|owner| *owner != index)
                     .or_else(|| self.wildcard_above(&name))
                     .or_else(|| served.owner(&name, wildcard))
@@ -539,12 +539,14 @@ impl Ownership {
             .map(|(_, owner)| *owner)
     }
 
-    /// The owner of a suffix that a wildcard over `base` would reach into.
-    fn suffix_below(&self, base: &str) -> Option<usize> {
+    /// The owner of a suffix that a wildcard of `network` over `base` would
+    /// reach into. Its own suffix can be below the same name.
+    fn suffix_below(&self, base: &str, network: usize) -> Option<usize> {
         self.suffixes
             .iter()
             .filter(|(suffix, _)| suffix.as_str() != base && covers(base, suffix))
             .map(|(_, owner)| *owner)
+            .filter(|owner| *owner != network)
             .min()
     }
 
@@ -722,6 +724,25 @@ mod tests {
             [Some(0), Some(1), Some(1), None]
         );
         assert!(table.refused().is_empty());
+    }
+
+    /// Two networks of one organization: neither gets a wildcard over both.
+    #[test]
+    fn a_wildcard_over_two_suffixes_is_refused() {
+        let wide = network("a.corp.example", &["*.corp.example"], &[]);
+        let second = network("b.corp.example", &["git.b.corp.example"], &[]);
+        let held = |network: &Claims| Claims {
+            held_suffix: true,
+            ..network.clone()
+        };
+        let table = Ownership::resolve(&[held(&wide), held(&second)]);
+        let wildcard = String::from("*.corp.example");
+        assert_eq!(refusals(&table), [(0, wildcard.clone(), Some(1))]);
+        assert!(table.has_name(1, "git.b.corp.example"));
+        let table = Ownership::resolve(&[held(&second), held(&wide)]);
+        assert_eq!(refusals(&table), [(1, wildcard, Some(0))]);
+        // Alone it covers its own suffix.
+        assert_eq!(refusals(&Ownership::resolve(&[held(&wide)])), []);
     }
 
     #[test]

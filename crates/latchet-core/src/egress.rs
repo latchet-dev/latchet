@@ -594,23 +594,33 @@ pub fn is_local(ip: Ipv4Addr) -> bool {
 ///
 /// The exit node of one of several networks may answer the lookup, and whoever
 /// is taken for the proxy is sent its password. Only addresses known from
-/// before are used then.
+/// before are used then, and without one there is no connection.
 pub(crate) async fn connect_proxy(host: &str, port: u16) -> io::Result<TcpStream> {
     #[cfg(feature = "daemon")]
     let known = || {
         let known = control_servers().proxy_addresses(host).into_iter();
         let known: Vec<_> = known.map(|at| SocketAddr::new(at, port)).collect();
-        (exit_in_use() && several_networks() && !known.is_empty()).then_some(known)
+        (exit_in_use() && several_networks()).then_some(known)
+    };
+    #[cfg(feature = "daemon")]
+    let dial = |known: Vec<SocketAddr>| async move {
+        if known.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the address of the outbound proxy is not known, and it is not looked up through the exit node",
+            ));
+        }
+        connect_parts(vec![known]).await
     };
     #[cfg(feature = "daemon")]
     if let Some(known) = known() {
-        return connect_parts(vec![known]).await;
+        return dial(known).await;
     }
     let found = control_addresses(None, host, port).await?.parts;
     // Switched on during the lookup.
     #[cfg(feature = "daemon")]
     if let Some(known) = known() {
-        return connect_parts(vec![known]).await;
+        return dial(known).await;
     }
     #[cfg(feature = "daemon")]
     if proxy_hosts().iter().any(|proxy| proxy == host) {

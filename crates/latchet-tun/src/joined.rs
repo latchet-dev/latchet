@@ -78,7 +78,7 @@ impl Joined {
                 format!("The list of networks {} {reason}.", path.display()),
             )
             .with_hint(
-                "Restore the file from a backup, or remove it to keep only the first network.",
+                "Restore the file from a backup. Without it, this device leaves every network but the first.",
             )
         };
         let bytes = match std::fs::metadata(&path) {
@@ -94,7 +94,8 @@ impl Joined {
         let list: Self =
             serde_json::from_slice(&bytes).map_err(|_| damaged("could not be read"))?;
         if list.version != VERSION {
-            return Err(damaged("was written by a newer release of Latchet"));
+            return Err(damaged("was written by a newer release of Latchet")
+                .with_hint("Update Latchet on this device, then try again."));
         }
         let distinct = |mut keys: Vec<&str>| {
             let count = keys.len();
