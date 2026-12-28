@@ -18,6 +18,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -31,7 +32,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   pick-mac:
+    needs: scope
+    if: needs.scope.outputs.mac == 'true'
     uses: ./.github/workflows/pick-mac.yml
     permissions:
       contents: read
@@ -40,6 +46,8 @@ jobs:
       hosted: macos-latest
 
   server-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -64,7 +72,8 @@ jobs:
 
   windows:
     name: Windows CLI, daemon, named pipe, SDK tests
-    needs: server-linux
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
     # WSL 1 is enabled on this image; the loopback-shared network stack of
     # WSL 1 is what lets Windows processes reach the server over UDP.
     runs-on: windows-2022
@@ -166,7 +175,8 @@ jobs:
         run: exit 1
 
   macos:
-    needs: pick-mac
+    needs: [scope, pick-mac]
+    if: needs.scope.outputs.mac == 'true'
     name: macOS CLI, daemon, SDK tests
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     timeout-minutes: 20
@@ -241,6 +251,8 @@ jobs:
         run: exit 1
 
   macos-tun:
+    needs: scope
+    if: needs.scope.outputs.mac == 'true'
     name: macOS TUN mode, single-label node names
     # Needs sudo without a password, so only hosted machines; the Intel ones
     # are not short of capacity as the arm64 ones are.
@@ -385,6 +397,8 @@ jobs:
           echo "resolver configuration is clean"
 
   linux-docker-tun:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Linux release Docker image TUN (host & service:latchet)
     runs-on: ubuntu-latest
     timeout-minutes: 20
