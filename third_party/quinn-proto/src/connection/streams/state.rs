@@ -133,8 +133,12 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
-    /// Configured upper bound for how much unacked data the peer can send us per stream
+    /// Configured upper bound for how much unacked data the peer can send us on a new stream
     pub(super) stream_receive_window: u64,
+    /// The same for a stream that is being read
+    ///
+    /// Follows `receive_window`, see [`set_receive_window`](Self::set_receive_window).
+    pub(super) read_stream_receive_window: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -189,6 +193,7 @@ impl StreamsState {
             buffered_data: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
+            read_stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -588,7 +593,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let (max, _) = rs.max_stream_data(self.read_stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -995,6 +1000,9 @@ impl StreamsState {
 
     /// Set the receive_window and returns whether the receive_window has been
     /// expanded or shrunk: true if expanded, false if shrunk.
+    ///
+    /// A stream that is being read gets up to half of it from then on, so that one stream which
+    /// is not read leaves room for the others.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
         let receive_window = receive_window.into();
         let mut expanded = false;
@@ -1017,6 +1025,7 @@ impl StreamsState {
             self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
         }
         self.receive_window = receive_window;
+        self.read_stream_receive_window = self.stream_receive_window.max(receive_window / 2);
         expanded
     }
 
@@ -2279,6 +2288,46 @@ mod tests {
             let _ = receive(&mut server, index % 8, index / 8 * 40, 40).unwrap();
         }
         assert!(retained(&server) <= limit * 2);
+    }
+
+    #[test]
+    fn a_read_stream_gets_half_the_receive_window() {
+        let mut server = make(Side::Server);
+        let initial = server.stream_receive_window;
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let frame = |offset: u64, len: usize| frame::Stream {
+            id,
+            offset,
+            fin: false,
+            data: Bytes::from(vec![0; len]),
+        };
+        let mut read = |server: &mut StreamsState| {
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: server,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+            let _ = chunks.finalize();
+            let update = pending.max_stream_data.contains(&id);
+            let recv = server.recv.get_mut(&id).unwrap().as_mut().unwrap();
+            let recv = recv.as_open_recv_mut().unwrap();
+            let (max, _) = recv.max_stream_data(server.read_stream_receive_window);
+            recv.record_sent_max_stream_data(max);
+            (update, max)
+        };
+
+        server.set_receive_window(((initial * 8) as u32).into());
+        assert_eq!(server.received(frame(0, 1), 1), Ok(ShouldTransmit(false)));
+        assert_eq!(read(&mut server), (true, 1 + initial * 4));
+        // Nothing is taken back, and nothing underflows
+        server.set_receive_window(((initial * 4) as u32).into());
+        assert_eq!(server.received(frame(1, 1), 1), Ok(ShouldTransmit(false)));
+        assert_eq!(read(&mut server), (false, 1 + initial * 4));
+        // A new stream starts with what the transport parameters say
+        assert_eq!(server.stream_receive_window, initial);
     }
 
     #[test]

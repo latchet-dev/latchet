@@ -225,10 +225,10 @@ read yet, or with gaps, so the node keeps it. What peers can make a node keep
 this way is bounded, for one peer and for all of them together:
 
 - **Data.** The QUIC receive window of a connection is 32 KiB until it carries a
-  stream. Connections that do divide 64 MiB between them, and none gets more than
-  16 MiB; one stream takes at most 8 MiB. Room a peer was given before others
-  came stays with it until it is used, so each time the number of such peers
-  doubles, at most 32 MiB is added.
+  stream. The first four that do get 16 MiB each, the next four 8 MiB, the next
+  eight 4 MiB and so on, so each time the number of such peers doubles, 32 MiB
+  is added. One stream takes at most half the window of its connection, or
+  320 KiB where that is more.
 - **What the data takes.** Every received datagram is copied into a buffer of
   its own, and data split by gaps is kept as separate pieces. A connection counts
   the buffers and the bookkeeping of all its streams. When they take more than
@@ -236,7 +236,7 @@ this way is bounded, for one peer and for all of them together:
   closes if that does not help. Between two counts the total can go half beyond
   that.
 - **Streams.** A peer can have 1024 streams open at once. A stream whose header
-  is not complete after ten seconds is reset. At most 1024 streams of all peers
+  is not complete after ten seconds is reset. At most 2048 streams of all peers
   together are being opened at a time; the others wait and take nothing beyond
   the window.
 - **Connections.** The Latchet daemon keeps at most 4,096 connections with the

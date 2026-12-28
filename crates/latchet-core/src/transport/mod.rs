@@ -75,17 +75,20 @@ const MAX_DATAGRAM: usize = 2048;
 /// piece per KiB held (at least 1024, at most 8192), which covers every other
 /// packet lost across this window; the release closed the connection past
 /// 1024 pieces.
-const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
+///
+/// This is what a new stream starts with. The patched quinn-proto widens it to
+/// half the window of the connection as the stream is read. A stream that nobody
+/// reads thus leaves room for the others, also when many peers share what the
+/// node has. A message of 256 KiB fits in the start with what goes before it.
+const STREAM_RECEIVE_WINDOW: u64 = 320 * 1024;
 /// Connection-level receive window, shared by all streams of one connection.
 const CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
 /// The memory-first windows. A transfer's peak memory is the data the windows
 /// let into flight: what the peer may send before this node reads it, and what
-/// this node has written but the peer has not acknowledged. A 2 MiB stream
-/// window still carries about 300 Mbit/s at a 50 ms round trip, more than a
-/// phone link usually gives one stream; halving it again saved little more
-/// memory in the lab and would halve that rate.
-const MEMORY_FIRST_STREAM_WINDOW: u64 = 2 * 1024 * 1024;
-/// Memory-first connection-level receive window.
+/// this node has written but the peer has not acknowledged. The half of it that
+/// one stream gets still carries about 300 Mbit/s at a 50 ms round trip, more
+/// than a phone link usually gives one stream; halving it again saved little
+/// more memory in the lab and would halve that rate.
 const MEMORY_FIRST_CONNECTION_WINDOW: u64 = 4 * 1024 * 1024;
 /// Memory-first bound on written but unacknowledged bytes per connection.
 const MEMORY_FIRST_SEND_WINDOW: u64 = 4 * 1024 * 1024;
@@ -99,9 +102,9 @@ const UNUSED_CONNECTION_WINDOW: u64 = 32 * 1024;
 /// peer has sent and nobody has read is held in memory, and a network can have
 /// thousands of peers.
 ///
-/// What was announced to a peer cannot be taken back before it is used, so when
-/// ever more peers fill what they got and nobody reads it, each doubling of their
-/// number adds half of this again.
+/// What was announced to a peer cannot be taken back, so a connection keeps what
+/// it got, later ones get less, and each doubling of their number adds half of
+/// this again.
 const NODE_WINDOW_BUDGET: u64 = if crate::sys::MEMORY_FIRST {
     16 * 1024 * 1024
 } else {
@@ -110,8 +113,9 @@ const NODE_WINDOW_BUDGET: u64 = if crate::sys::MEMORY_FIRST {
 /// The default send window of quinn.
 const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
 
-/// The window of each connection in use while a node has this many of them.
-/// It moves in powers of two, so that it seldom changes.
+/// The window of each connection that sends while a node has this many of them,
+/// and the receive window of the last of this many. It moves in powers of two, so
+/// that it seldom changes.
 pub(crate) fn shared_window(connections: usize) -> u64 {
     let largest = if crate::sys::MEMORY_FIRST {
         MEMORY_FIRST_CONNECTION_WINDOW
@@ -1536,9 +1540,6 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
         // Many peers can be stalled simultaneously behind the same phone.
         config.send_window(128 * 1024);
         (64 * 1024, 128 * 1024)
-    } else if crate::sys::MEMORY_FIRST {
-        config.send_window(UNUSED_CONNECTION_WINDOW);
-        (MEMORY_FIRST_STREAM_WINDOW, UNUSED_CONNECTION_WINDOW)
     } else {
         config.send_window(UNUSED_CONNECTION_WINDOW);
         (STREAM_RECEIVE_WINDOW, UNUSED_CONNECTION_WINDOW)

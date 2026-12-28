@@ -570,6 +570,75 @@ async fn unread_data_of_many_peers_has_one_bound() {
     assert!(total <= 64 * 1024 * 1024 * 5 / 2, "{total}");
 }
 
+/// A peer that no rule allows anything cannot keep the others waiting, whatever
+/// it opens and leaves unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_peer_does_not_take_all_places_for_new_streams() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9402)]), 2).await;
+    let echo = spawn_echo(node.layer.clone(), 9402);
+    let hostile = raws[0].connect(node.id()).await;
+    let mut held = Vec::new();
+    for _ in 0..1024 {
+        let (mut send, recv) = hostile.connection().open_bi().await.expect("open");
+        send.write_all(&[STREAM_TCP_CONNECT]).await.expect("write");
+        held.push((send, recv));
+    }
+    // More would have been taken by now if they could be.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let other = raws[1].connect(node.id()).await;
+    let (mut send, mut recv) = other.connection().open_bi().await.expect("open");
+    let header = [STREAM_TCP_CONNECT, 0x24, 0xba];
+    send.write_all(&header).await.expect("write");
+    let answered = timeout(Duration::from_secs(2), read_status(&mut recv)).await;
+    assert_eq!(answered.expect("in time"), 0);
+    echo.abort();
+}
+
+/// A stream that nobody reads must leave room for the other streams of its
+/// peer, however many peers there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_stream_does_not_block_the_others() {
+    const PEERS: usize = 17;
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9403)]), PEERS).await;
+    let mut listener = node.layer.listen_tcp(9403).expect("listen");
+    let mut kept = Vec::new();
+    for (place, raw) in raws.iter().enumerate() {
+        let conn = raw.connect(node.id()).await;
+        let mut accepted = async || {
+            let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+            let answered = timeout(STEP, async {
+                let header = [STREAM_TCP_CONNECT, 0x24, 0xbb];
+                send.write_all(&header).await.expect("write");
+                read_status(&mut recv).await
+            })
+            .await;
+            assert_eq!(answered.ok(), Some(0), "peer {place}");
+            let (stream, _) = listener.accept().await.expect("accept");
+            (send, recv, stream)
+        };
+        let (mut paused, recv, mut stream) = accepted().await;
+        // Read for a while first, so that it has all the room it can get.
+        let block = vec![0u8; 16 * 1024];
+        let mut buffer = vec![0u8; 16 * 1024];
+        for _ in 0..512 {
+            paused.write_all(&block).await.expect("write");
+            stream.read_exact(&mut buffer).await.expect("read");
+        }
+        let unread = fill(&mut paused).await;
+        assert!(unread >= 1024 * 1024, "peer {place}: {unread}");
+        let (mut send, other_recv, mut other) = accepted().await;
+        timeout(STEP, async {
+            send.write_all(&block).await.expect("write");
+            other.read_exact(&mut buffer).await.expect("read");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("peer {place} is blocked after {unread}"));
+        kept.push((conn, paused, recv, stream, send, other_recv, other));
+    }
+}
+
 async fn futures_join<F: std::future::Future>(all: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut all: Vec<_> = all.map(Box::pin).map(Some).collect();
     let mut done: Vec<Option<F::Output>> = all.iter().map(|_| None).collect();

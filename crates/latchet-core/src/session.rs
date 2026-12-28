@@ -122,7 +122,10 @@ const STREAM_BURST: f64 = 256.0;
 /// Most streams of one node that are being opened: whose header is still on the
 /// way, or that wait for their answer. The next ones stay with QUIC, which
 /// holds them to the window of their connection.
-const MAX_OPENING_STREAMS: usize = 1024;
+const MAX_OPENING_STREAMS: usize = 2048;
+/// Most of those of one connection, so that one peer cannot keep the others
+/// waiting.
+const MAX_OPENING_STREAMS_PER_CONNECTION: usize = 128;
 /// How long a peer has for the header of a stream it opened, and to take the
 /// answer. A stream it leaves unfinished must not hold its place for long.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1094,6 +1097,8 @@ pub(crate) struct ConnectionState {
     next_flow_id: AtomicU64,
     last_datagram: Mutex<Option<Instant>>,
     limiter: tokio::sync::Mutex<StreamLimiter>,
+    /// See [MAX_OPENING_STREAMS_PER_CONNECTION].
+    opening_streams: Arc<Semaphore>,
     closed: AtomicBool,
 }
 
@@ -1151,6 +1156,7 @@ impl ConnectionState {
             next_flow_id: AtomicU64::new(0),
             last_datagram: Mutex::new(None),
             limiter: tokio::sync::Mutex::new(StreamLimiter::new()),
+            opening_streams: Arc::new(Semaphore::new(MAX_OPENING_STREAMS_PER_CONNECTION)),
             closed: AtomicBool::new(false),
         }
     }
@@ -1659,10 +1665,13 @@ fn accept_via_boxed(
 
 /// A stream that was just accepted.
 type NewStream = (SendStream, RecvStream, DialGuard);
-/// The wait for a place among [MAX_OPENING_STREAMS], see [Inner::stream_place].
-type StreamPlace = Pin<Box<dyn Future<Output = Option<OwnedSemaphorePermit>> + Send>>;
-/// A stream a peer opened, with its place among [MAX_OPENING_STREAMS].
-type OpeningStream = (SendStream, RecvStream, OwnedSemaphorePermit);
+/// A place among the opening streams of the connection and one among those of
+/// the node.
+type StreamPlace = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+/// The wait for a place, see [Inner::stream_place].
+type StreamPlaceWait = Pin<Box<dyn Future<Output = Option<StreamPlace>> + Send>>;
+/// A stream a peer opened, with its place.
+type OpeningStream = (SendStream, RecvStream, StreamPlace);
 
 struct Inner {
     self_key: NodeKey,
@@ -2561,7 +2570,7 @@ impl Inner {
                 .collect()
         };
         for key in gone {
-            let departed = lock(&self.connections).remove(&key);
+            let departed = remove_connection(&mut lock(&self.connections), &key);
             let Some(entry) = departed else {
                 // No connection: still make sure a stream of that peer cannot
                 // outlive the map change.
@@ -2924,7 +2933,7 @@ impl Inner {
                 return Ok(());
             }
         }
-        let replaced = connections.remove(&peer);
+        let replaced = remove_connection(&mut connections, &peer);
         if direction == Direction::Accepted
             && replaced.is_none()
             && connections.len() >= self.max_connections
@@ -2939,7 +2948,7 @@ impl Inner {
                 conn.close(CLOSE_NO_ERROR, b"");
                 return Ok(());
             };
-            if let Some(entry) = connections.remove(&idle) {
+            if let Some(entry) = remove_connection(&mut connections, &idle) {
                 entry.state.closed.store(true, Ordering::Release);
                 entry.conn.close(CLOSE_NO_ERROR, b"");
                 entry.task.abort();
@@ -3028,7 +3037,7 @@ impl Inner {
         let mut deadline = None;
         let mut flush = None;
         // The stream accepted last, until there is a place for it.
-        let mut waiting: Option<(NewStream, StreamPlace)> = None;
+        let mut waiting: Option<(NewStream, StreamPlaceWait)> = None;
         loop {
             if self.refuses_new_work() || state.closed.load(Ordering::Acquire) {
                 break;
@@ -3048,7 +3057,7 @@ impl Inner {
                         // Held from here on, so that the idle reaper cannot
                         // close the connection before the stream is registered.
                         let guard = DialGuard::new(state.clone());
-                        let place: StreamPlace = Box::pin(self.clone().stream_place(conn.clone(), state.clone()));
+                        let place: StreamPlaceWait = Box::pin(self.clone().stream_place(conn.clone(), state.clone()));
                         waiting = Some(((send, recv, guard), place));
                     }
                     Err(error) => {
@@ -3088,11 +3097,8 @@ impl Inner {
         if is_current {
             // Dropping the entry would only detach the keepalive task, which
             // waits up to one interval; close the connection first so it exits.
-            if let Some(entry) = connections.remove(&peer) {
+            if let Some(entry) = remove_connection(&mut connections, &peer) {
                 entry.keepalive.abort();
-                if entry.receive_window.is_some() {
-                    share_windows(&mut connections);
-                }
             }
             crate::shrink_map_if_sparse(&mut connections, 16);
         }
@@ -3118,7 +3124,7 @@ impl Inner {
         conn: PeerConn,
         state: Arc<ConnectionState>,
         (send, recv, guard): NewStream,
-        place: OwnedSemaphorePermit,
+        place: StreamPlace,
     ) {
         let inner = self.clone();
         self.spawn_on_plane(async move {
@@ -3138,12 +3144,14 @@ impl Inner {
         self: Arc<Self>,
         conn: PeerConn,
         state: Arc<ConnectionState>,
-    ) -> Option<OwnedSemaphorePermit> {
+    ) -> Option<StreamPlace> {
         let place = async {
             // A peer may open at most 256 streams per second on one connection;
             // the excess waits instead of being dropped.
             StreamLimiter::acquire(&state.limiter).await;
-            Arc::clone(&self.opening_streams).acquire_owned().await.ok()
+            let own = Arc::clone(&state.opening_streams).acquire_owned().await;
+            let node = Arc::clone(&self.opening_streams).acquire_owned().await;
+            own.ok().zip(node.ok())
         };
         tokio::select! {
             biased;
@@ -3275,7 +3283,7 @@ impl Inner {
             return None;
         }
         state.closed.store(true, Ordering::Release);
-        let removed = connections.remove(peer);
+        let removed = remove_connection(&mut connections, peer);
         crate::shrink_map_if_sparse(&mut connections, 16);
         drop(connections);
         conn.close(CLOSE_NO_ERROR, b"");
@@ -3590,7 +3598,7 @@ impl Inner {
     fn forget_connection(&self, peer: NodeKey) {
         let removed = {
             let mut connections = lock(&self.connections);
-            let removed = connections.remove(&peer);
+            let removed = remove_connection(&mut connections, &peer);
             if removed.is_some() {
                 crate::shrink_map_if_sparse(&mut connections, 16);
             }
@@ -4392,7 +4400,8 @@ impl Inner {
         };
         match header {
             StreamHeader::TcpConnect { port } => {
-                self.accept_tcp(conn, state, port, send, recv).await;
+                self.accept_tcp(conn, state, port, (send, recv, place))
+                    .await;
             }
             StreamHeader::UdpAssoc { port } => {
                 self.accept_udp(conn, state, port, send, recv).await;
@@ -4429,7 +4438,7 @@ impl Inner {
                 // No L3 format exists in this version, so nothing after the type
                 // byte is read.
                 let status = [StreamStatus::Unsupported.as_byte()];
-                if send.write_all(&status).await.is_ok() {
+                if answer(&mut send, &status).await {
                     let _ = send.finish();
                 }
             }
@@ -4441,8 +4450,7 @@ impl Inner {
         conn: PeerConn,
         state: Arc<ConnectionState>,
         port: u16,
-        mut send: SendStream,
-        recv: RecvStream,
+        (mut send, recv, place): OpeningStream,
     ) {
         let Some((peer_entry, peer_info)) = self.netmap.peer_with_info(&conn.peer()) else {
             // The peer left the map between the connection check and this
@@ -4481,6 +4489,9 @@ impl Inner {
                 return;
             }
         };
+        // The queue of the port bounds it from here on, and a backend that is
+        // slow to answer must not hold up the other ports.
+        drop(place);
         // A replica may be retried only until success is sent.
         let needs_backend = backend.is_some();
         let backend = match backend {
@@ -6122,17 +6133,20 @@ async fn answer(send: &mut SendStream, bytes: &[u8]) -> bool {
 ///
 /// What a stream sends and the application does not read stays in memory up to
 /// the window, so the windows of all peers together have to have a bound too.
-/// What a peer may send cannot be taken back once it was told, so a connection
-/// that carried a stream counts until it ends. What this side sends can, so only
-/// those with a stream now share that.
+/// What this side sends can be limited at any time, so the connections with a
+/// stream now share that equally.
+///
+/// What a peer may send cannot be taken back once it was told: a smaller window
+/// would leave the peer no room at all until everything it sent is read. So a
+/// connection gets its receive window with its first stream, by how many came
+/// before it, keeps it until it ends, and only moves up when one before it ends.
 fn share_windows(connections: &mut HashMap<NodeKey, ConnEntry>) {
     let (mut receivers, mut senders) = (0, 0);
     for entry in connections.values_mut() {
+        receivers += usize::from(entry.receive_window.is_some());
         if !entry.state.wide.load(Ordering::SeqCst) {
-            receivers += usize::from(entry.receive_window.is_some());
             continue;
         }
-        receivers += 1;
         // Withdrawn before looking: a stream that is registered meanwhile
         // either shows here or finds the share gone and asks again.
         entry.state.wide.store(false, Ordering::SeqCst);
@@ -6141,19 +6155,47 @@ fn share_windows(connections: &mut HashMap<NodeKey, ConnEntry>) {
             senders += 1;
         }
     }
-    let receive = crate::transport::shared_window(receivers);
-    let send = Some(crate::transport::shared_window(senders));
+    let send = crate::transport::shared_window(senders);
     for entry in connections.values_mut() {
         let wide = entry.state.wide.load(Ordering::SeqCst);
-        if (wide || entry.receive_window.is_some()) && entry.receive_window != Some(receive) {
-            entry.receive_window = Some(receive);
-            entry.conn.set_receive_window(receive);
+        if wide && entry.receive_window.is_none() {
+            receivers += 1;
+            set_receive_window(entry, receivers);
         }
-        let send = send.filter(|_| wide);
+        let send = wide.then_some(send);
         if entry.send_window != send {
             entry.send_window = send;
             entry.conn.set_send_window(send);
         }
+    }
+}
+
+/// Takes a connection out, and gives those that came after it the receive
+/// windows of the places before theirs.
+fn remove_connection(
+    connections: &mut HashMap<NodeKey, ConnEntry>,
+    peer: &NodeKey,
+) -> Option<ConnEntry> {
+    let ended = connections.remove(peer)?;
+    if ended.receive_window.is_none() {
+        return Some(ended);
+    }
+    let mut receivers: Vec<_> = connections
+        .values_mut()
+        .filter(|entry| entry.receive_window.is_some())
+        .collect();
+    receivers.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.receive_window));
+    for (before, entry) in receivers.into_iter().enumerate() {
+        set_receive_window(entry, before + 1);
+    }
+    Some(ended)
+}
+
+fn set_receive_window(entry: &mut ConnEntry, place: usize) {
+    let window = crate::transport::shared_window(place);
+    if entry.receive_window < Some(window) {
+        entry.receive_window = Some(window);
+        entry.conn.set_receive_window(window);
     }
 }
 

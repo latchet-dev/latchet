@@ -1725,6 +1725,11 @@ fn unlist(state_dir: &Path, place: &Place) -> Result<(), ErrorObject> {
         list.exit = Some(NO_EXIT);
     }
     list.save(state_dir)?;
+    if list.networks.is_empty() && !state_dir.join(naming::STATE_FILE).is_file() {
+        // It was the last one, and the next can be any.
+        let settings = StateLocation::directory(state_dir.to_path_buf());
+        latchet_core::state::forget_network_roles(&settings)?;
+    }
     joined::remove_dir(&place.path)
 }
 
@@ -1876,6 +1881,39 @@ mod tests {
         std::fs::write(cut.join(naming::STATE_FILE), "{}").unwrap();
         assert!(forget_offline(&root, &id).unwrap() && !cut.exists());
         assert!(!dir.exists() && !root.join(naming::NETWORKS_FILE).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What this machine did for the networks it was in is not for the next one.
+    #[test]
+    fn the_roles_end_with_the_last_network() {
+        let root = std::env::temp_dir().join(format!("latchet-roles-{}", std::process::id()));
+        let mut list = Joined::default();
+        let mut places = Vec::new();
+        for id in [2u8, 3] {
+            let further = Further {
+                id: NetworkId::from_bytes([id; 16]),
+                dir: id.to_string(),
+            };
+            let path = further.path(&root);
+            std::fs::create_dir_all(&path).unwrap();
+            places.push(Place {
+                id: further.id,
+                path,
+                root: false,
+            });
+            list.networks.push(further);
+        }
+        list.save(&root).unwrap();
+        let location = StateLocation::directory(root.clone());
+        let mut saved = latchet_core::state::load_preferences(&location).unwrap();
+        (saved.gateway, saved.tun) = (true, true);
+        latchet_core::state::save_preferences(&location, &saved).unwrap();
+        for (place, gateway) in places.iter().zip([true, false]) {
+            unlist(&root, place).unwrap();
+            let saved = latchet_core::state::load_preferences(&location).unwrap();
+            assert_eq!((saved.gateway, saved.tun), (gateway, true));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

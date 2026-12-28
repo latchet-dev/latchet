@@ -41,6 +41,8 @@
 #                      covers is reached, and then left out of that route
 #   server-covered     so is the server of a network that the device joins, and
 #                      a request right after that gets its answer
+#   server-elsewhere   when that server is away, the device does not go to an
+#                      address in the first network that the server also named
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
 #   exit-withdrawn     when the first network stops offering the exit node, the
@@ -611,6 +613,7 @@ check open-files "$problems"
 # --- Whose way out it is --------------------------------------------------------------------
 EXTRA='{"name": "extra", "via": "node:db", "src": ["*"], "targets": ["198.51.101.0/24"], "ports": ["*"]}'
 SHARED='{"name": "shared", "via": "node:db", "src": ["*"], "targets": ["198.51.100.0/24"], "ports": ["*"]}'
+INNER='{"name": "inner", "via": "node:db", "src": ["*"], "targets": ["10.213.0.0/24"], "ports": ["*"]}'
 EVERYTHING='{"name": "exit", "via": "node:db", "src": ["*"], "targets": ["0.0.0.0/0"], "ports": ["tcp:9"]}'
 routes_policy() { # ADMIN ROUTES
     run_on node_wan sh -c 'cat > /lab-secrets/sev-policy.json' <<EOF
@@ -641,7 +644,7 @@ table ip lab_relay {
 EOF
 done
 problems=""
-routes_policy admin1 "$SHARED, $EXTRA" || problems+=" policy of the first"
+routes_policy admin1 "$SHARED, $EXTRA, $INNER" || problems+=" policy of the first"
 problems+="$(wait_for "dev latchet" 20 relay_way)"
 lab_exec_detached node_wan sh -c "$(lab_binary latchet-relay) run --server-key $server2_key --listen 0.0.0.0:7501 --advertise $RELAY_IP:7501 --key-file /tmp/second-relay.key >/tmp/second-relay.out 2>/tmp/second-relay.log"
 lab_wait_for_text node_wan /tmp/second-relay.out "relay-key:" 30 || problems+=" the relay did not start"
@@ -656,8 +659,9 @@ check relay-covered "$problems"
 
 DATA3=/tmp/srv-third
 problems=""
-run_on node_wan sh -c "rm -rf $DATA3; $SERVER --json --data $DATA3 init --listen 0.0.0.0:7600 --relay 0.0.0.0:7601 --advertise $RELAY_IP" >/dev/null 2>&1
-lab_exec_detached node_wan sh -c "$SERVER --data $DATA3 run >/tmp/server3.out 2>/tmp/server3.log"
+run_on node_wan sh -c "rm -rf $DATA3; $SERVER --json --data $DATA3 init --listen 0.0.0.0:7600 --relay 0.0.0.0:7601 --advertise $RELAY_IP --advertise 10.213.0.7" >/dev/null 2>&1
+start_third() { lab_exec_detached node_wan sh -c "$SERVER --data $DATA3 run >/tmp/server3.out 2>/tmp/server3.log"; }
+start_third
 admin3() { run_on node_wan "$SERVER" --json --data "$DATA3" admin "$@"; }
 third_up() { admin3 status >/dev/null 2>&1 && echo up; }
 problems+="$(wait_for up 30 third_up)"
@@ -671,12 +675,34 @@ for round in at-once later; do
         wait_for "dev latchet" 5 beside_relay
         wait_for "one registered two registered three registered " 10 states)"
 done
+check server-covered "$problems"
+
+# db of the first network has the other address and counts who comes.
+run_on node_b ip addr add 10.213.0.7/32 dev lo >/dev/null 2>&1
+lab_exec_detached node_b python3 -c '
+import socket
+server = socket.create_server(("10.213.0.7", 7600))
+while True:
+    server.accept()[0].close()
+    open("/tmp/sev-came", "a").write("x")' sev-count
+came() { run_on node_b sh -c 'cat /tmp/sev-came 2>/dev/null | wc -c' | tr -d ' \r'; }
+run_on node_b rm -f /tmp/sev-came
+run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA3 run'; true" >/dev/null 2>&1
+sleep 20
+problems=""
+[ "$(came)" = 0 ] || problems+=" it went there $(came) times"
+# The address answers, or the check says nothing.
+run_on node_a python3 -c 'import socket; socket.create_connection(("10.213.0.7", 7600), 5)' >/dev/null 2>&1
+[ "$(came)" != 0 ] || problems+=" nothing answers there"
+start_third
+problems+="$(wait_for "one registered two registered three registered " 60 states)"
+run_on node_b sh -c 'pkill -f "[s]ev-count"; ip addr del 10.213.0.7/32 dev lo' >/dev/null 2>&1
 both logout --network three.sev.example >/dev/null 2>&1 || problems+=" logout"
 problems+="$(wait_for "one registered two registered " 10 states
     wait_for "dev latchet" 20 relay_way)"
 run_on node_wan sh -c "pkill -9 -f '[l]atchet-server --data $DATA3 run'; true" >/dev/null 2>&1
 for router in router_a router_b; do run_on "$router" nft delete table ip lab_relay >/dev/null 2>&1; done
-check server-covered "$problems"
+check server-elsewhere "$problems"
 
 problems=""
 routes_policy admin1 "$SHARED, $EVERYTHING" || problems+=" policy of the first"

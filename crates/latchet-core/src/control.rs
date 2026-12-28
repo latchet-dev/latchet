@@ -350,6 +350,8 @@ struct TransportParams {
     server_keys: Arc<ServerKeyTrust>,
     identity: Arc<Identity>,
     proxy: Option<Arc<ProxySettings>>,
+    /// The addresses are from the join key, which the user chose to trust.
+    joining: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1112,6 +1114,7 @@ impl ControlClient {
             server_keys: Arc::clone(&self.config.server_keys),
             identity: Arc::clone(&self.config.identity),
             proxy: self.config.proxy.clone(),
+            joining: self.config.join_secret.is_some(),
         }
     }
 
@@ -2463,11 +2466,15 @@ async fn connect_parts(
     // An address in two parts is not worth waiting for twice.
     let mut tried: Vec<std::net::SocketAddr> = Vec::new();
     while let Some(mut addresses) = parts.pop_front() {
-        addresses.retain(|address| !tried.contains(address));
+        let node = NodeId::from_bytes(params.identity.node_key());
+        addresses.retain(|address| {
+            !tried.contains(address)
+                && (params.joining
+                    || crate::egress::may_reach_control(node, endpoint.host(), *address))
+        });
         if addresses.is_empty() {
             continue;
         }
-        let node = NodeId::from_bytes(params.identity.node_key());
         let showing: Vec<_> = addresses
             .iter()
             .copied()

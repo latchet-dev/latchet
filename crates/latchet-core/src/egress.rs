@@ -820,9 +820,49 @@ pub(crate) fn is_carried_by_other(node: NodeId, address: SocketAddr) -> bool {
     if ip.is_private() || ip.is_link_local() || crate::routes::is_own_address(ip.into()) {
         return false;
     }
+    carrier_of(address).is_some_and(|by| by != node)
+}
+
+#[cfg(feature = "daemon")]
+fn carrier_of(address: SocketAddr) -> Option<NodeId> {
     let carrier = CARRIER.read().unwrap_or_else(|error| error.into_inner());
-    let by = carrier.as_ref().and_then(|carrier| carrier(ip.into()));
-    by.is_some_and(|by| by != node)
+    carrier
+        .as_ref()
+        .and_then(|carrier| carrier(address.ip().to_canonical()))
+}
+
+/// Whether the control connection of a node may go to an address.
+///
+/// The server says where else it can be reached. An address in another network
+/// of this device would make the device open connections there for that server,
+/// which learns from the time they take what answers. A server that really is in
+/// another network was reached there when the user joined, and is known by that.
+pub(crate) fn may_reach_control(node: NodeId, host: &str, address: SocketAddr) -> bool {
+    #[cfg(feature = "daemon")]
+    {
+        use crate::routes::transport_enters_own_tunnel;
+        if !several_networks()
+            || !transport_enters_own_tunnel(address)
+            || is_carried_by_other(node, address)
+            || carrier_of(address) == Some(node)
+        {
+            return true;
+        }
+        let proven = control_servers().proven(node, host);
+        proven.is_some_and(|ip| {
+            let at = SocketAddr::new(ip, address.port());
+            // Its address there can change.
+            ip == address.ip()
+                || transport_enters_own_tunnel(at)
+                    && !is_carried_by_other(node, at)
+                    && carrier_of(at) != Some(node)
+        })
+    }
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = (node, host, address);
+        true
+    }
 }
 
 /// Whether what has the key of a server at an address shows that the server is
@@ -1385,6 +1425,28 @@ mod tests {
         let task =
             tokio::spawn(async move { while let Ok((_stream, _)) = listener.accept().await {} });
         (addr, task)
+    }
+
+    /// The server names the addresses, so one could be in another network, where
+    /// it has no business.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_server_does_not_send_the_device_into_another_network() {
+        set_several_networks();
+        let node = NodeId::from_bytes([0xd4; 32]);
+        let inside: SocketAddr = "[fd81:a0f3:8d5a:1::5]:443".parse().unwrap();
+        let beside: SocketAddr = "[fd81:a0f3:8d5a:1::6]:443".parse().unwrap();
+        let outside: SocketAddr = "192.0.2.5:443".parse().unwrap();
+        let allowed = |host, address| may_reach_control(node, host, address);
+        assert!(allowed("named.example", outside));
+        assert!(!allowed("named.example", inside));
+        // Being reached outside says nothing about an address inside.
+        prove_control(node, "named.example", outside.ip());
+        assert!(!allowed("named.example", inside));
+        // One the user joined there may move there, and only that one.
+        prove_control(node, "there.example", inside.ip());
+        assert!(allowed("there.example", inside) && allowed("there.example", beside));
+        assert!(!allowed("named.example", inside));
     }
 
     /// One that only answers through another network must not be kept out of
