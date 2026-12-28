@@ -27,6 +27,54 @@ pub struct NetworkView {
     pub suffix: String,
 }
 
+/// One network of a device that can be in several.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkStateView {
+    /// The network.
+    #[serde(flatten)]
+    pub network: NetworkView,
+    /// Whether its node runs. One that does not is started again until its
+    /// server answers.
+    pub running: bool,
+    /// Whether this machine's traffic goes through its exit node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit: bool,
+    /// Why the last start failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+/// Something a network has that does not work on this device, because another
+/// network or the device itself has it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InactiveView {
+    /// suffix, name, route or ipv6, or more for the number of those left out.
+    pub kind: String,
+    /// The suffix, name or range.
+    pub value: String,
+    /// The suffix of the network that has it, or none when it is this
+    /// device's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Set when the owner did not simply have it first: `exit` for a route to
+    /// public addresses while the exit node of the owner is in use, `limit` for
+    /// the routes beyond what one network gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The answer to a join.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinedView {
+    /// The network.
+    pub network: NetworkView,
+    /// The NodeId this device has in it.
+    pub node: String,
+    /// The node name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// State of the control connection, as the CLI shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlView {
@@ -47,6 +95,13 @@ pub struct ControlView {
 }
 
 impl ControlView {
+    /// Whether the last attempt met a server with a key this device does not
+    /// trust.
+    pub fn has_other_key(&self) -> bool {
+        let code = self.code.as_deref();
+        code == Some(latchet_proto::errors::ErrorCode::ServerKeyChanged.as_str())
+    }
+
     /// Builds the view from the node state.
     pub fn from_state(state: &ConnectionState) -> Self {
         match state {
@@ -236,6 +291,10 @@ pub struct StatusView {
     /// Peer-relay hosting state and aggregate counters (zero client metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_relay: Option<PeerRelayView>,
+    /// What this network has that another network of this device has too, so
+    /// that it does not work here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inactive: Vec<InactiveView>,
     /// Whether this machine's traffic goes through an exit node, once the node
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +391,10 @@ pub fn exit_node_view(
             "not_working",
             Some(String::from("the TUN device does not run")),
         );
+    }
+    // Before the routes are looked at: a network that is away has none.
+    if let (true, Some(reason)) = (outcome.installed, &outcome.problem) {
+        return view("not_working", Some(reason.clone()));
     }
     let Some(route) = route else {
         return view(
@@ -751,7 +814,7 @@ pub struct LocalDnsView {
 }
 
 /// Everything the services command shows.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServicesView {
     /// Ports this daemon publishes to the network.
     pub published: Vec<ServiceView>,
@@ -804,6 +867,9 @@ pub struct EventView {
     /// What happened, for an event of this host's TUN mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Id of the network, while the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The answer of the events command.
@@ -990,6 +1056,10 @@ pub struct DoctorSnapshot {
     /// the tunnel; a probe needs the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_mark: Option<u32>,
+    /// The interface the daemon keeps its own sockets on for the same reason,
+    /// where there are no marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_interface: Option<String>,
     /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_proxy: Option<String>,
@@ -1055,6 +1125,7 @@ pub fn status_view(
         settings: None,
         peer_relay: None,
         exit_node: None,
+        inactive: Vec::new(),
     }
 }
 
@@ -1241,6 +1312,7 @@ pub fn doctor_snapshot(
         routes_in,
         icmp_support,
         bypass_mark: latchet_core::egress::bypass_mark(),
+        bypass_interface: None,
         outbound_proxy,
         outbound_proxy_has_auth,
         outbound_no_proxy,
@@ -1273,21 +1345,13 @@ fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
 
     Some(crate::tun_guard::preflight_report(
         node,
-        control_host(state_dir).as_deref(),
+        latchet_tun::joined::control_host(state_dir).as_slice(),
         state_dir,
         vec![
             (String::from("mapped host range"), HOST_MAPPING_CIDR),
             (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
         ],
     ))
-}
-
-/// The control plane host this state directory registered with.
-pub fn control_host(state_dir: &Path) -> Option<String> {
-    let location = latchet_core::state::StateLocation::directory(state_dir);
-    let state = latchet_core::state::load(&location).ok().flatten()?;
-    let endpoint = state.endpoint().ok()?;
-    Some(endpoint.host().to_owned())
 }
 
 /// Renders one path for output.

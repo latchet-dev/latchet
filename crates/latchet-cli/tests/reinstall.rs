@@ -898,6 +898,7 @@ impl LocalHandler for HealthyDaemonHandler {
                     "socket": state_dir.join("daemon.sock").display().to_string(),
                     "started_unix": 1_790_000_000u64
                 })),
+                LocalMethod::Networks => Ok(json!([])),
                 _ => Ok(json!({})),
             }
         })

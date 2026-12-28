@@ -538,6 +538,61 @@ async fn a_reconnecting_node_keeps_its_identity_without_a_secret() {
     harness.stop().await;
 }
 
+/// The connection is replaced when the way to the server changes. What a node
+/// publishes at that moment must not fail for it, whether the request goes with
+/// the old connection or finds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_is_published_although_its_connection_is_replaced() {
+    let harness = Harness::start("replaced-connection").await;
+    let secret = JoinToken::parse(harness.token()).expect("token");
+    for with_request in [true, false] {
+        // Forwards one connection until told to cut it; the node then goes to the
+        // address the server gave it.
+        let between = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = between.local_addr().expect("address").to_string();
+        let token = JoinToken::new(
+            latchet_proto::identity::ControlEndpoint::parse(&address).expect("endpoint"),
+            harness.server_key,
+            secret.secret().clone(),
+        );
+        let (cut, cutting) = tokio::sync::oneshot::channel::<()>();
+        let server = harness.address;
+        let forwarding = tokio::spawn(async move {
+            let (mut near, _) = between.accept().await.expect("the node connects");
+            let mut far = tokio::net::TcpStream::connect(server)
+                .await
+                .expect("server");
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                _ = cutting => {}
+            }
+            if with_request {
+                let _ = near.readable().await;
+            }
+        });
+        let mut config =
+            latchet_core::node::NodeConfig::new(latchet_core::state::StateLocation::Memory);
+        config.token = Some(token);
+        let node = latchet_core::node::Node::start(config).await.expect("node");
+        cut.send(()).expect("the connection is there");
+        let offline = || node.status().state != latchet_core::node::ConnectionState::Registered;
+        for _ in 0..5000 {
+            if with_request || offline() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(with_request || offline(), "the connection ends");
+        let _listener = tokio::time::timeout(Duration::from_secs(10), node.listen_tcp(8080))
+            .await
+            .expect("in time")
+            .expect("published on the next connection");
+        let _ = node.shutdown().await;
+        forwarding.await.expect("forwarding");
+    }
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_applied_policy_changes_the_maps_and_minimises_them() {
     let harness = Harness::start("policy").await;

@@ -225,6 +225,10 @@ pub const NETWORK_ID_LEN: usize = 16;
 pub struct NetworkId([u8; NETWORK_ID_LEN]);
 
 impl NetworkId {
+    /// Stands for no network. An ID is random or a hash, and a node does not
+    /// join a network that says it has this one.
+    pub const NONE: Self = Self([0; NETWORK_ID_LEN]);
+
     /// Wraps the raw bytes.
     pub const fn from_bytes(bytes: [u8; NETWORK_ID_LEN]) -> Self {
         Self(bytes)

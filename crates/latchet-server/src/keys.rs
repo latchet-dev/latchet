@@ -35,6 +35,7 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Number of random bytes in a generated join key.
 ///
@@ -103,9 +104,9 @@ pub struct ServerKey {
 impl ServerKey {
     /// Generates a new key from the operating system random number generator.
     pub fn generate() -> Result<Self, KeyError> {
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         SystemRandom::new()
-            .fill(&mut seed)
+            .fill(&mut *seed)
             .map_err(|_| KeyError::Random)?;
         Self::from_seed(&seed)
     }
@@ -126,7 +127,7 @@ impl ServerKey {
     /// Loads the key from the data directory.
     pub fn load(data_dir: &Path) -> Result<Self, KeyError> {
         let path = data_dir.join(SERVER_KEY_FILE);
-        let text = fs::read_to_string(&path)?;
+        let text = Zeroizing::new(fs::read_to_string(&path)?);
         let seed = parse_seed(&text)?;
         Self::from_seed(&seed)
     }
@@ -134,7 +135,7 @@ impl ServerKey {
     /// Writes the key to the data directory with owner-only permissions.
     pub fn save(&self, data_dir: &Path) -> Result<(), KeyError> {
         let seed = self.identity.to_seed();
-        let text = format!("{}\n", hex::encode(seed.as_slice()));
+        let text = encode_seed_hex(&seed, true);
         let path = data_dir.join(SERVER_KEY_FILE);
         let temporary = data_dir.join(format!("{SERVER_KEY_FILE}.tmp"));
         let mut file = OpenOptions::new()
@@ -406,17 +407,17 @@ impl fmt::Debug for ServerKeys {
 /// Reads the recorded rotation, when there is one.
 fn read_next_key(data_dir: &Path) -> Result<Option<NextServerKey>, KeyError> {
     let path = data_dir.join(SERVER_KEY_NEXT_FILE);
-    let bytes = match fs::read(&path) {
+    let bytes = Zeroizing::new(match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(KeyError::Io(error)),
-    };
+    });
     if bytes.len() as u64 > MAX_NEXT_KEY_FILE {
         return Err(KeyError::NextKey(
             "the file is larger than the limit".to_owned(),
         ));
     }
-    #[derive(Deserialize)]
+    #[derive(Deserialize, ZeroizeOnDrop)]
     #[serde(deny_unknown_fields)]
     struct RotationFile {
         at: u64,
@@ -451,11 +452,18 @@ pub fn write_rotation(data_dir: &Path, at: u64) -> Result<ServerKey, KeyError> {
     }
     let key = ServerKey::generate()?;
     let seed = key.identity.to_seed();
-    let document = serde_json::json!({
-        "at": at,
-        "seed": hex::encode(seed.as_slice()),
-    });
-    let bytes = serde_json::to_vec(&document).map_err(|_| KeyError::InvalidServerKey)?;
+    #[derive(Serialize)]
+    struct RotationDocument {
+        at: u64,
+        #[serde(serialize_with = "serialize_zeroizing_str")]
+        seed: Zeroizing<String>,
+    }
+    let document = RotationDocument {
+        at,
+        seed: encode_seed_hex(&seed, false),
+    };
+    let bytes =
+        Zeroizing::new(serde_json::to_vec(&document).map_err(|_| KeyError::InvalidServerKey)?);
     let path = data_dir.join(SERVER_KEY_NEXT_FILE);
     let temporary = data_dir.join(format!("{SERVER_KEY_NEXT_FILE}.tmp"));
     let mut file = OpenOptions::new()
@@ -496,8 +504,30 @@ fn public_key_bytes(signing: &Ed25519KeyPair) -> [u8; 32] {
     out
 }
 
+/// Encodes a 32-byte seed as lowercase hexadecimal directly inside a zeroizing
+/// buffer so no unzeroized intermediate string is allocated.
+fn encode_seed_hex(seed: &[u8; 32], trailing_newline: bool) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(64 + usize::from(trailing_newline)));
+    for &byte in seed {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+fn serialize_zeroizing_str<S>(value: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
 /// Parses the key file: sixty-four lowercase hex characters plus a newline.
-fn parse_seed(text: &str) -> Result<[u8; 32], KeyError> {
+fn parse_seed(text: &str) -> Result<Zeroizing<[u8; 32]>, KeyError> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     if text.len() != 64 {
         return Err(KeyError::InvalidServerKey);
@@ -508,7 +538,7 @@ fn parse_seed(text: &str) -> Result<[u8; 32], KeyError> {
     {
         return Err(KeyError::InvalidServerKey);
     }
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
         let hi = (pair[0] as char)
             .to_digit(16)
@@ -1442,6 +1472,117 @@ mod tests {
         let keys = ServerKeys::load(&directory).expect("load");
         assert_eq!(keys.identity(at + 1).node_key(), next.identity().node_key());
         assert_eq!(keys.node_id(at + 1), next.node_id());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parse_seed_accepts_canonical_hex_and_rejects_invalid_inputs() {
+        let mut expected = [0u8; 32];
+        for (index, byte) in expected.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let hex_seed = hex::encode(expected);
+        assert_eq!(*parse_seed(&hex_seed).expect("bare hex"), expected);
+        assert_eq!(
+            *parse_seed(&format!("{hex_seed}\n")).expect("with newline"),
+            expected
+        );
+
+        let uppercase = hex_seed.to_ascii_uppercase();
+        for invalid in [
+            "",
+            "\n",
+            &hex_seed[..63],
+            &format!("{hex_seed}0"),
+            &format!("{hex_seed}\n\n"),
+            &format!("{hex_seed}\r\n"),
+            &uppercase,
+            &format!("{}g", &hex_seed[..63]),
+            &format!(" {hex_seed}"),
+        ] {
+            assert!(
+                matches!(parse_seed(invalid), Err(KeyError::InvalidServerKey)),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn server_key_save_and_load_round_trip_preserves_seed_and_signing() {
+        let directory = test_directory("server-key-round-trip");
+        let key = ServerKey::generate().expect("key");
+        let expected_seed = key.identity().to_seed();
+        key.save(&directory).expect("save");
+
+        let raw = fs::read_to_string(directory.join(SERVER_KEY_FILE)).expect("read");
+        assert_eq!(raw, format!("{}\n", hex::encode(expected_seed.as_slice())));
+
+        let loaded = ServerKey::load(&directory).expect("load");
+        assert_eq!(loaded.node_id(), key.node_id());
+        assert_eq!(*loaded.identity().to_seed(), *expected_seed);
+
+        let message = b"round-trip signature check";
+        let sig = loaded.sign(message);
+        assert!(verify_with(&key, message, &sig));
+
+        let missing_dir = test_directory("server-key-missing");
+        assert!(matches!(
+            ServerKey::load(&missing_dir),
+            Err(KeyError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&directory);
+        let _ = fs::remove_dir_all(&missing_dir);
+    }
+
+    #[test]
+    fn write_rotation_and_read_next_key_round_trip_and_reject_invalid_files() {
+        let directory = test_directory("next-key-round-trip");
+        assert!(read_next_key(&directory).expect("missing file").is_none());
+
+        let at = 1_900_000_000;
+        let written = write_rotation(&directory, at).expect("write rotation");
+        let raw = fs::read(directory.join(SERVER_KEY_NEXT_FILE)).expect("read");
+        let parsed_json: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
+        assert_eq!(parsed_json["at"], serde_json::json!(at));
+        let seed_str = parsed_json["seed"].as_str().expect("seed string");
+        assert_eq!(seed_str.len(), 64);
+        assert_eq!(
+            seed_str,
+            hex::encode(written.identity().to_seed().as_slice())
+        );
+
+        let loaded = read_next_key(&directory)
+            .expect("read next key")
+            .expect("present");
+        assert_eq!(loaded.at, at);
+        assert_eq!(loaded.key.node_id(), written.node_id());
+
+        // Oversized file.
+        let oversized = vec![b' '; (MAX_NEXT_KEY_FILE as usize) + 1];
+        fs::write(directory.join(SERVER_KEY_NEXT_FILE), &oversized).expect("write oversized");
+        assert!(matches!(
+            read_next_key(&directory),
+            Err(KeyError::NextKey(_))
+        ));
+
+        // Invalid JSON, unknown field, zero switch time, and malformed seeds.
+        let valid_seed = "ab".repeat(32);
+        let uppercase_seed = "AB".repeat(32);
+        for payload in [
+            "not json".to_owned(),
+            format!(r#"{{"at":{at},"seed":"{valid_seed}","extra":1}}"#),
+            format!(r#"{{"at":0,"seed":"{valid_seed}"}}"#),
+            format!(r#"{{"at":{at},"seed":"{uppercase_seed}"}}"#),
+            format!(r#"{{"at":{at},"seed":"short"}}"#),
+        ] {
+            fs::write(directory.join(SERVER_KEY_NEXT_FILE), &payload).expect("write bad payload");
+            assert!(
+                matches!(read_next_key(&directory), Err(KeyError::NextKey(_))),
+                "payload {payload:?} must be rejected"
+            );
+        }
+
         let _ = fs::remove_dir_all(&directory);
     }
 }

@@ -12,6 +12,9 @@
 # interfaces and advertise the host's address instead of loopback, so an
 # Android emulator (whose 127.0.0.1 is the guest) can reach it through its NAT;
 # the emulator's alias for the host, 10.0.2.2, is advertised as well.
+# Set LATCHET_NETWORK_PORT to run a second network next to the first, with
+# another DIR; it takes that port and the next one. LATCHET_NETWORK_SUFFIX gives
+# it names of its own.
 # Set LATCHET_NETWORK_PROXY=1 to put a fault-injecting, packet-counting proxy
 # in front of the control plane and relay (excluding rustecho by PID) and
 # advertise primary/secondary control endpoints on port 17300.
@@ -22,7 +25,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ACTION="${1:-}"
 DIR="${2:-}"
-[ -n "$ACTION" ] && [ -n "$DIR" ] || { sed -n '2,18p' "$0" >&2; exit 2; }
+[ -n "$ACTION" ] && [ -n "$DIR" ] || { sed -n '2,21p' "$0" >&2; exit 2; }
 mkdir -p "$DIR"
 DIR=$(cd "$DIR" && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
@@ -31,14 +34,15 @@ if [ "$(uname -s)" = Darwin ]; then
 else
     LAN_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)
 fi
-CONTROL=127.0.0.1:17300
-RELAY=127.0.0.1:17301
+PORT="${LATCHET_NETWORK_PORT:-17300}"
+CONTROL="127.0.0.1:$PORT"
+RELAY="127.0.0.1:$((PORT + 1))"
 ADVERTISE=127.0.0.1
 if [ "${LATCHET_NETWORK_LAN:-}" = 1 ]; then
     [ -n "$LAN_IP" ] || { echo "apple-network: no LAN address found" >&2; exit 1; }
     ADVERTISE="$LAN_IP"
-    CONTROL=0.0.0.0:17300
-    RELAY=0.0.0.0:17301
+    CONTROL="0.0.0.0:$PORT"
+    RELAY="0.0.0.0:$((PORT + 1))"
 fi
 ECHO_PORT=9100
 
@@ -126,15 +130,17 @@ start)
         sleep 1
         curl -fsS "$PROXY_ADMIN/reset" >/dev/null
     else
-        extra_advertise=()
-        [ "${LATCHET_NETWORK_LAN:-}" = 1 ] && extra_advertise=(--advertise 10.0.2.2)
-        init=$("$server" --json --data "$DIR/server" init --listen "$CONTROL" --relay "$RELAY" --advertise "$ADVERTISE" ${extra_advertise[@]+"${extra_advertise[@]}"})
+        extra=()
+        [ "${LATCHET_NETWORK_LAN:-}" = 1 ] && extra+=(--advertise 10.0.2.2)
+        init=$("$server" --json --data "$DIR/server" init --listen "$CONTROL" --relay "$RELAY" --advertise "$ADVERTISE" ${extra[@]+"${extra[@]}"})
         ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"], end="")' > "$DIR/join.token" )
         [ -s "$DIR/join.token" ] || { echo "apple-network: server init gave no join key" >&2; exit 1; }
 
         nohup "$server" --data "$DIR/server" run > "$DIR/server.out" 2> "$DIR/server.log" < /dev/null &
         echo $! > "$DIR/server.pid"
         wait_for "$DIR/server.log" "embedded relay listening" 60
+        [ -z "${LATCHET_NETWORK_SUFFIX:-}" ] ||
+            "$server" --data "$DIR/server" admin suffix set "$LATCHET_NETWORK_SUFFIX" > /dev/null
 
         LATCHET_JOIN=$(cat "$DIR/join.token") nohup "$listen_bin" --name rustecho --port "$ECHO_PORT" \
             --linger-ms 1000 > "$DIR/node.out" 2> "$DIR/node.log" < /dev/null &

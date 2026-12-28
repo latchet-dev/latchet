@@ -35,6 +35,7 @@ use latchet_proto::naming::{
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 /// Largest JSON draft file or stdin payload accepted by `draft` and `revoke`.
 const MAX_DRAFT_JSON_BYTES: usize = 1024 * 1024;
@@ -235,7 +236,7 @@ pub fn sign(
     let complete = !signature_is_zero(&customer) && !signature_is_zero(&vendor);
     CrossOrgAuthorization::decode_signed(&auth.encode_signed(&customer, &vendor).map_err(reject)?)
         .map_err(reject)?;
-    write_file(out, &object, false)?;
+    write_file(out, &object)?;
     Ok(SignedReport {
         authorization_id: authorization.id,
         version: authorization.version,
@@ -265,13 +266,13 @@ fn signature_array(signature: &ring::signature::Signature) -> [u8; SIGNATURE_LEN
 }
 
 fn load_key(path: &Path) -> Result<Ed25519KeyPair, ErrorObject> {
-    let bytes = fs::read(path).map_err(|error| {
+    let bytes = Zeroizing::new(fs::read(path).map_err(|error| {
         ErrorObject::new(
             ErrorCode::NotFound,
             format!("The key file could not be read: {error}."),
         )
         .with_hint("Generate a key with latchet cross-org keygen --out FILE first.")
-    })?;
+    })?);
     Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -346,7 +347,7 @@ pub fn draft(draft_path: &Path, out: &Path) -> Result<DraftReport, ErrorObject> 
 /// and writes them to `out`.
 pub fn draft_from_str(draft_json: &str, out: &Path) -> Result<DraftReport, ErrorObject> {
     let (auth, body) = build_authorization_body(draft_json)?;
-    write_file(out, &body, false)?;
+    write_file(out, &body)?;
     Ok(DraftReport {
         authorization_id: auth.id,
         version: auth.version,
@@ -1258,7 +1259,7 @@ fn sign_and_write_revocation(
     CrossOrgRevocation::decode_signed_for_role(&signed, role)
         .map_err(|err| explain_revocation_error(err, role))?;
 
-    write_file(out, &signed, false)?;
+    write_file(out, &signed)?;
     Ok(RevokeReport {
         list_version: revocation.list_version,
         network_id: revocation.network_id,
@@ -1552,7 +1553,7 @@ fn refuse_existing_key_file(out: &Path) -> Result<(), ErrorObject> {
     let Ok(handle) = fs::File::open(out) else {
         return Ok(());
     };
-    let mut existing = Vec::new();
+    let mut existing = Zeroizing::new(Vec::new());
     if handle.take(4096).read_to_end(&mut existing).is_ok()
         && Ed25519KeyPair::from_pkcs8(&existing).is_ok()
     {
@@ -1568,7 +1569,7 @@ fn refuse_existing_key_file(out: &Path) -> Result<(), ErrorObject> {
     Ok(())
 }
 
-pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), ErrorObject> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), ErrorObject> {
     use std::io::Write;
 
     refuse_existing_key_file(path)?;
@@ -1597,21 +1598,7 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
         )
     })?;
     drop(file);
-    if private {
-        restrict_to_owner(path)?;
-    }
     Ok(())
-}
-
-/// Narrows a private key file to its owner.
-fn restrict_to_owner(path: &Path) -> Result<(), ErrorObject> {
-    crate::sys::private_file::restrict_to_owner(path).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::IoError,
-            format!("The key file's permissions could not be set: {error}."),
-        )
-        .with_hint("Make the file readable only by your user; it holds a private key.")
-    })
 }
 
 #[cfg(test)]

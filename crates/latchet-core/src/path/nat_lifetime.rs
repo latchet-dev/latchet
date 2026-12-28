@@ -121,7 +121,8 @@ async fn measure_in(
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     for delay in PROBE_DELAYS_SECS {
-        let Ok(socket) = crate::egress::bind_udp(SocketAddr::new(unspecified, 0)).await else {
+        let Ok(socket) = crate::egress::bind_relay_udp(SocketAddr::new(unspecified, 0)).await
+        else {
             return Measurement::default();
         };
         let Some(nonce) = random_nonce() else {

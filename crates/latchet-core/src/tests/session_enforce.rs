@@ -114,6 +114,9 @@ fn make_conn_entry(conn: &PeerConn) -> (ConnEntry, Arc<ConnectionState>) {
     let state = Arc::new(ConnectionState::new());
     let entry = ConnEntry {
         conn: conn.clone(),
+        receive_window: None,
+        send_window: None,
+        held: 0,
         direction: Direction::Dialed,
         state: state.clone(),
         task: tokio::spawn(std::future::pending()),
