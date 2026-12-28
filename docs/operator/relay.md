@@ -8,7 +8,8 @@ relays automatically.
 When a cloud provider maps a public IPv4 address to a private address on the VM,
 bind to the private address and advertise the public address or a hostname with
 an IPv4 DNS record pointing to it. Allow inbound TCP 7300 for the control
-server and UDP and TCP 7301 for the relay in the cloud firewall.
+server and UDP and TCP 7301 for the relay in the cloud firewall (see
+[Firewall ports and NAT traversal](../reference/firewall-ports.md)).
 
 For an embedded relay:
 
