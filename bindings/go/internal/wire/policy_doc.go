@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 )
 
 // SelectorKind distinguishes the four policy selector forms.
@@ -28,23 +29,17 @@ func ParseSelector(text string) (Selector, bool) {
 	if text == "*" {
 		return Selector{Kind: SelectorAny}, true
 	}
-	if tag, ok := strings.CutPrefix(text, "tag:"); ok {
-		if !ValidLabel(tag) {
-			return Selector{}, false
-		}
-		return Selector{Kind: SelectorTag, Value: tag}, true
+	prefix, val, ok := strings.Cut(text, ":")
+	if !ok || !ValidLabel(val) {
+		return Selector{}, false
 	}
-	if name, ok := strings.CutPrefix(text, "node:"); ok {
-		if !ValidLabel(name) {
-			return Selector{}, false
-		}
-		return Selector{Kind: SelectorNode, Value: name}, true
-	}
-	if name, ok := strings.CutPrefix(text, "shared:"); ok {
-		if !ValidLabel(name) {
-			return Selector{}, false
-		}
-		return Selector{Kind: SelectorShared, Value: name}, true
+	switch prefix {
+	case "tag":
+		return Selector{Kind: SelectorTag, Value: val}, true
+	case "node":
+		return Selector{Kind: SelectorNode, Value: val}, true
+	case "shared":
+		return Selector{Kind: SelectorShared, Value: val}, true
 	}
 	return Selector{}, false
 }
@@ -340,83 +335,83 @@ func (f *fields) routeVia(name string) []Selector {
 	}
 }
 
+// MatchesAny reports whether any selector in sels matches ident.
+func MatchesAny(sels []Selector, ident NodeIdent, poisoned map[string]bool) bool {
+	for _, s := range sels {
+		if s.Matches(ident, poisoned) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDup[T comparable](s []T) bool {
+	for i, v := range s {
+		if slices.Contains(s[:i], v) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *PolicyDocument) validate() error {
 	if len(d.Rules) > MaxPolicyRules || len(d.Tests) > MaxPolicyTests ||
 		len(d.Endpoints) > MaxIngressEndpoints || len(d.Routes) > MaxRoutes {
 		return errPolicy
 	}
 	routeNames := make(map[string]struct{}, len(d.Routes))
-	for _, route := range d.Routes {
-		if !ValidLabel(route.Name) {
+	for _, r := range d.Routes {
+		if !ValidLabel(r.Name) {
 			return errPolicy
 		}
-		if _, dup := routeNames[route.Name]; dup {
+		if _, dup := routeNames[r.Name]; dup {
 			return errPolicy
 		}
-		routeNames[route.Name] = struct{}{}
-		if len(route.Via) == 0 || len(route.Via) > MaxRouteRouters {
+		routeNames[r.Name] = struct{}{}
+		if len(r.Via) == 0 || len(r.Via) > MaxRouteRouters || hasDup(r.Via) ||
+			len(r.Targets) == 0 || len(r.Targets) > MaxRouteTargets || hasDup(r.Targets) ||
+			len(r.Ports) == 0 || len(r.Ports) > MaxPortsPerRule || hasDup(r.Ports) ||
+			len(r.Src) == 0 || len(r.Src) > MaxPolicyRouteSource || hasDup(r.Src) {
 			return errPolicy
 		}
-		for i, router := range route.Via {
-			if router.Kind != SelectorNode || slices.Contains(route.Via[:i], router) {
+		for _, router := range r.Via {
+			if router.Kind != SelectorNode {
 				return errPolicy
 			}
 		}
-		if len(route.Targets) == 0 || len(route.Targets) > MaxRouteTargets {
-			return errPolicy
-		}
-		for i, t := range route.Targets {
-			if slices.Contains(route.Targets[:i], t) {
+		for _, p := range r.Ports {
+			if !p.isValid() {
 				return errPolicy
 			}
 		}
-		if len(route.Ports) == 0 || len(route.Ports) > MaxPortsPerRule {
-			return errPolicy
-		}
-		for i, p := range route.Ports {
-			if !p.isValid() || slices.Contains(route.Ports[:i], p) {
-				return errPolicy
-			}
-		}
-		if len(route.Src) == 0 || len(route.Src) > MaxPolicyRouteSource {
-			return errPolicy
-		}
-		for i, sel := range route.Src {
-			if sel.Kind == SelectorShared || slices.Contains(route.Src[:i], sel) {
+		for _, sel := range r.Src {
+			if sel.Kind == SelectorShared {
 				return errPolicy
 			}
 		}
 	}
-
-	for _, rule := range d.Rules {
-		if len(rule.Src) == 0 || len(rule.Dst) == 0 || len(rule.Ports) == 0 ||
-			len(rule.Src) > MaxSelectorsPerRule || len(rule.Dst) > MaxSelectorsPerRule ||
-			len(rule.Ports) > MaxPortsPerRule {
+	for _, r := range d.Rules {
+		if len(r.Src) == 0 || len(r.Dst) == 0 || len(r.Ports) == 0 ||
+			len(r.Src) > MaxSelectorsPerRule || len(r.Dst) > MaxSelectorsPerRule ||
+			len(r.Ports) > MaxPortsPerRule || hasDup(r.Src) || hasDup(r.Dst) || hasDup(r.Ports) {
 			return errPolicy
 		}
-		for i, sel := range rule.Src {
-			if sel.Kind == SelectorShared || slices.Contains(rule.Src[:i], sel) {
+		for _, sel := range r.Src {
+			if sel.Kind == SelectorShared {
 				return errPolicy
 			}
 		}
-		for i, sel := range rule.Dst {
-			if slices.Contains(rule.Dst[:i], sel) {
-				return errPolicy
-			}
-		}
-		for i, p := range rule.Ports {
-			if !p.isValid() || p.kind == portICMP || slices.Contains(rule.Ports[:i], p) {
+		for _, p := range r.Ports {
+			if !p.isValid() || p.kind == portICMP {
 				return errPolicy
 			}
 		}
 	}
-
-	for _, test := range d.Tests {
-		if test.Src.Kind == SelectorShared || !test.Port.isSinglePort() || !test.Port.isValid() {
+	for _, t := range d.Tests {
+		if t.Src.Kind == SelectorShared || !t.Port.isSinglePort() || !t.Port.isValid() {
 			return errPolicy
 		}
 	}
-
 	epNames := make(map[string]struct{}, len(d.Endpoints))
 	type gwPort struct {
 		gw   string
@@ -429,24 +424,13 @@ func (d *PolicyDocument) validate() error {
 			return errPolicy
 		}
 		epNames[ep.Name] = struct{}{}
-		if ep.Gateway.Kind != SelectorNode || ep.Target.Kind != SelectorNode || ep.Gateway.Value == ep.Target.Value {
+		if ep.Gateway.Kind != SelectorNode || ep.Target.Kind != SelectorNode || ep.Gateway.Value == ep.Target.Value ||
+			!ep.Listen.singleTCP() || !ep.Port.singleTCP() ||
+			ep.Listen.lo < DefaultIngressMin || ep.Listen.lo > DefaultIngressMax ||
+			len(ep.AllowCIDRs) == 0 || len(ep.AllowCIDRs) > MaxIngressCIDRs || hasDup(ep.AllowCIDRs) {
 			return errPolicy
 		}
-		if !ep.Listen.singleTCP() || !ep.Port.singleTCP() {
-			return errPolicy
-		}
-		if ep.Listen.lo < DefaultIngressMin || ep.Listen.lo > DefaultIngressMax {
-			return errPolicy
-		}
-		if len(ep.AllowCIDRs) == 0 || len(ep.AllowCIDRs) > MaxIngressCIDRs {
-			return errPolicy
-		}
-		for i, cidr := range ep.AllowCIDRs {
-			if slices.Contains(ep.AllowCIDRs[:i], cidr) {
-				return errPolicy
-			}
-		}
-		key := gwPort{gw: ep.Gateway.Value, port: ep.Listen.lo}
+		key := gwPort{ep.Gateway.Value, ep.Listen.lo}
 		if _, dup := listens[key]; dup {
 			return errPolicy
 		}
@@ -466,76 +450,11 @@ func parseUTCTimestamp(text string) (uint64, bool) {
 		text[13] != ':' || text[16] != ':' || text[19] != 'Z' {
 		return 0, false
 	}
-	year, ok1 := parseFixedDigits(text[0:4])
-	month, ok2 := parseFixedDigits(text[5:7])
-	day, ok3 := parseFixedDigits(text[8:10])
-	hour, ok4 := parseFixedDigits(text[11:13])
-	minute, ok5 := parseFixedDigits(text[14:16])
-	second, ok6 := parseFixedDigits(text[17:19])
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+	t, err := time.Parse("2006-01-02T15:04:05Z", text)
+	if err != nil || t.Unix() < 0 {
 		return 0, false
 	}
-	if month < 1 || month > 12 || day == 0 || day > daysInMonth(int64(year), month) ||
-		hour > 23 || minute > 59 || second > 59 {
-		return 0, false
-	}
-	days := daysFromCivil(int64(year), month, day)
-	if days < 0 {
-		return 0, false
-	}
-	return uint64(days)*86400 + uint64(hour)*3600 + uint64(minute)*60 + uint64(second), true
-}
-
-func parseFixedDigits(text string) (uint32, bool) {
-	var v uint32
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		v = v*10 + uint32(c-'0')
-	}
-	return v, true
-}
-
-func isLeapYear(year int64) bool {
-	return year%4 == 0 && (year%100 != 0 || year%400 == 0)
-}
-
-func daysInMonth(year int64, month uint32) uint32 {
-	switch month {
-	case 1, 3, 5, 7, 8, 10, 12:
-		return 31
-	case 4, 6, 9, 11:
-		return 30
-	case 2:
-		if isLeapYear(year) {
-			return 29
-		}
-		return 28
-	default:
-		return 0
-	}
-}
-
-func daysFromCivil(year int64, month, day uint32) int64 {
-	if month <= 2 {
-		year--
-	}
-	era := year / 400
-	if year < 0 {
-		era = (year - 399) / 400
-	}
-	yoe := uint64(year - era*400)
-	var monthShifted uint64
-	if month > 2 {
-		monthShifted = uint64(month - 3)
-	} else {
-		monthShifted = uint64(month + 9)
-	}
-	doy := (153*monthShifted+2)/5 + uint64(day) - 1
-	doe := yoe*365 + yoe/4 - yoe/100 + doy
-	return era*146097 + int64(doe) - 719468
+	return uint64(t.Unix()), true
 }
 
 // CanonicalAllowList builds the canonical AllowList from arbitrary PortSpecs,
@@ -648,29 +567,11 @@ func LocalAllowOutWith(doc *PolicyDocument, src NodeIdent, peers []PeerIdent, po
 	for _, peer := range peers {
 		var specs []PortSpec
 		for _, rule := range doc.Rules {
-			srcMatch := false
-			for _, sel := range rule.Src {
-				if sel.Matches(src, poisoned) {
-					srcMatch = true
-					break
-				}
-			}
-			if !srcMatch {
-				continue
-			}
-			dstMatch := false
-			for _, sel := range rule.Dst {
-				if sel.Matches(peer.Ident, poisoned) {
-					dstMatch = true
-					break
-				}
-			}
-			if dstMatch {
+			if MatchesAny(rule.Src, src, poisoned) && MatchesAny(rule.Dst, peer.Ident, poisoned) {
 				specs = append(specs, rule.Ports...)
 			}
 		}
-		list := CanonicalAllowList(specs)
-		if len(list) > 0 {
+		if list := CanonicalAllowList(specs); len(list) > 0 {
 			table[peer.Key] = list
 		}
 	}

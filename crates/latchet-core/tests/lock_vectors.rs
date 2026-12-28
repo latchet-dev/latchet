@@ -120,7 +120,10 @@ fn shared_lock_vectors_match_go() {
     // 1. PKCS#8 v2 admission key vector.
     let der = b64::decode(&vec.admission_key_pkcs8_v2_b64, 128).expect("valid b64 pkcs8");
     let pair = Ed25519KeyPair::from_pkcs8(&der).expect("ring accepts PKCS#8 v2");
-    assert_eq!(hex::encode(pair.public_key().as_ref()), vec.admission_key_pub_hex);
+    assert_eq!(
+        hex::encode(pair.public_key().as_ref()),
+        vec.admission_key_pub_hex
+    );
 
     // 2. Grant vectors.
     for gv in &vec.grants {
@@ -129,7 +132,12 @@ fn shared_lock_vectors_match_go() {
         assert_eq!(decoded.is_ok(), gv.want_decode, "grant {}", gv.name);
         if let Ok((grant, sig)) = decoded {
             let nk = parse_node_id(&gv.network_key_hex);
-            assert_eq!(verify_grant(&grant, &sig, &nk, verify), gv.want_verify, "grant {}", gv.name);
+            assert_eq!(
+                verify_grant(&grant, &sig, &nk, verify),
+                gv.want_verify,
+                "grant {}",
+                gv.name
+            );
         }
     }
 
@@ -165,9 +173,19 @@ fn shared_lock_vectors_match_go() {
         let decoded = SignedPolicy::decode_signed(&bytes);
         assert_eq!(decoded.is_ok(), pv.want_decode, "policy {}", pv.name);
         if let Ok((policy, sig)) = decoded {
-            assert_eq!(sha256_hex(&policy.sign_bytes()), pv.sign_sha256_hex, "policy {}", pv.name);
+            assert_eq!(
+                sha256_hex(&policy.sign_bytes()),
+                pv.sign_sha256_hex,
+                "policy {}",
+                pv.name
+            );
             let nk = parse_node_id(&pv.network_key_hex);
-            assert_eq!(verify_policy(&policy, &sig, &nk, verify), pv.want_verify, "policy {}", pv.name);
+            assert_eq!(
+                verify_policy(&policy, &sig, &nk, verify),
+                pv.want_verify,
+                "policy {}",
+                pv.name
+            );
         }
     }
 
@@ -177,7 +195,8 @@ fn shared_lock_vectors_match_go() {
         let g_bytes = b64::decode(&cv.grant_b64, 512).expect("b64 grant");
         let (grant, grant_sig) = Grant::decode_signed(&g_bytes).expect("decode grant");
         let m_bytes = b64::decode(&cv.member_b64, 256).expect("b64 member");
-        let (member, member_sig) = MemberDeclaration::decode_signed(&m_bytes).expect("decode member");
+        let (member, member_sig) =
+            MemberDeclaration::decode_signed(&m_bytes).expect("decode member");
         let rev_grants: Vec<[u8; GRANT_ID_LEN]> = cv
             .revoked_grants_hex
             .as_deref()
@@ -216,9 +235,14 @@ fn shared_lock_vectors_match_go() {
 
     // 6. Local policy evaluation vectors.
     for ev in &vec.policy_eval {
-        let doc = PolicyDocument::parse_json(ev.document_json.as_bytes()).expect("valid policy doc");
+        let doc =
+            PolicyDocument::parse_json(ev.document_json.as_bytes()).expect("valid policy doc");
         let self_name = NodeName::parse(&ev.self_name).expect("self name");
-        let self_tags: Vec<Tag> = ev.self_tags.iter().map(|t| Tag::parse(t).expect("tag")).collect();
+        let self_tags: Vec<Tag> = ev
+            .self_tags
+            .iter()
+            .map(|t| Tag::parse(t).expect("tag"))
+            .collect();
         let self_ident = NodeIdent {
             name: &self_name,
             tags: &self_tags,
@@ -244,7 +268,12 @@ fn shared_lock_vectors_match_go() {
             .map(|(k, name, tags)| (*k, NodeIdent { name, tags }))
             .collect();
         let table = local_allow_out_with(&doc, &self_ident, peer_idents, &poisoned);
-        assert_eq!(table.len(), ev.want_allow_out.len(), "policy_eval {}", ev.name);
+        assert_eq!(
+            table.len(),
+            ev.want_allow_out.len(),
+            "policy_eval {}",
+            ev.name
+        );
         for (k_hex, want_ports) in &ev.want_allow_out {
             let key = parse_node_id(k_hex);
             let got_ports: Vec<String> = table
@@ -254,7 +283,11 @@ fn shared_lock_vectors_match_go() {
                 .iter()
                 .map(|p| p.to_string())
                 .collect();
-            assert_eq!(&got_ports, want_ports, "policy_eval {} peer {}", ev.name, k_hex);
+            assert_eq!(
+                &got_ports, want_ports,
+                "policy_eval {} peer {}",
+                ev.name, k_hex
+            );
         }
     }
 

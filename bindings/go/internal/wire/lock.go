@@ -4,17 +4,14 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
-	"errors"
 	"slices"
 	"unicode/utf8"
 )
 
-// Type prefixes of the signed network lock objects.
 const (
-	GrantTypePrefix      = "latchet-lock-grant-3"
-	MemberTypePrefix     = "latchet-lock-member-2"
-	PolicyTypePrefix     = "latchet-lock-policy-1"
-	NetworkKeyTypePrefix = "latchet-lock-network-key-1"
+	GrantTypePrefix  = "latchet-lock-grant-3"
+	MemberTypePrefix = "latchet-lock-member-2"
+	PolicyTypePrefix = "latchet-lock-policy-1"
 )
 
 // GrantID identifies one admission grant inside a locked network.
@@ -124,26 +121,17 @@ func DecodeSignedGrant(data []byte) (LockGrant, [ed25519.SignatureSize]byte, err
 		g.Tags = make([]string, 0, tagCount)
 	}
 	for i := 0; i < tagCount; i++ {
-		n := int(r.u8())
-		if n > MaxTag {
-			return zero, sig, errLimit
+		tag, err := r.label(MaxTag, false)
+		if err != nil {
+			return zero, sig, err
 		}
-		raw := r.take(n)
-		if r.err != nil {
-			return zero, sig, r.err
-		}
-		if !utf8.Valid(raw) {
-			return zero, sig, errValue
-		}
-		tag := string(raw)
-		if !ValidLabel(tag) || (i > 0 && g.Tags[i-1] >= tag) {
+		if i > 0 && g.Tags[i-1] >= tag {
 			return zero, sig, errValue
 		}
 		g.Tags = append(g.Tags, tag)
 	}
 	switch r.u8() {
 	case 0:
-		g.Ephemeral = false
 	case 1:
 		g.Ephemeral = true
 	default:
@@ -163,23 +151,11 @@ func DecodeSignedGrant(data []byte) (LockGrant, [ed25519.SignatureSize]byte, err
 	if r.err == nil && g.PolicyVersion == 0 {
 		return zero, sig, errValue
 	}
-	nameLen := int(r.u8())
-	if r.err != nil {
-		return zero, sig, r.err
+	name, err := r.label(MaxNodeName, true)
+	if err != nil {
+		return zero, sig, err
 	}
-	if nameLen > MaxNodeName {
-		return zero, sig, errLimit
-	}
-	if nameLen > 0 {
-		raw := r.take(nameLen)
-		if r.err != nil {
-			return zero, sig, r.err
-		}
-		if !utf8.Valid(raw) || !ValidLabel(string(raw)) {
-			return zero, sig, errValue
-		}
-		g.Name = string(raw)
-	}
+	g.Name = name
 	r.copy(sig[:])
 	if err := r.finish(); err != nil {
 		return zero, sig, err
@@ -226,21 +202,11 @@ func DecodeSignedMember(data []byte) (LockMember, [ed25519.SignatureSize]byte, e
 	var m LockMember
 	m.NodeKey = r.node()
 	r.copy(m.GrantID[:])
-	nameLen := int(r.u8())
-	if r.err != nil {
-		return zero, sig, r.err
+	name, err := r.label(MaxNodeName, false)
+	if err != nil {
+		return zero, sig, err
 	}
-	if nameLen > MaxNodeName {
-		return zero, sig, errLimit
-	}
-	raw := r.take(nameLen)
-	if r.err != nil {
-		return zero, sig, r.err
-	}
-	if !utf8.Valid(raw) || !ValidLabel(string(raw)) {
-		return zero, sig, errValue
-	}
-	m.Name = string(raw)
+	m.Name = name
 	m.IssuedAt = r.u64()
 	memberUntil, ok := r.optionalU64()
 	if !ok {
@@ -374,6 +340,30 @@ func DecodeSignedPolicy(data []byte) (LockPolicy, [ed25519.SignatureSize]byte, e
 	return p, sig, nil
 }
 
+func (r *reader) label(limit int, allowEmpty bool) (string, error) {
+	n := int(r.u8())
+	if r.err != nil {
+		return "", r.err
+	}
+	if n > limit {
+		return "", errLimit
+	}
+	if n == 0 {
+		if allowEmpty {
+			return "", nil
+		}
+		return "", errValue
+	}
+	raw := r.take(n)
+	if r.err != nil {
+		return "", r.err
+	}
+	if !utf8.Valid(raw) || !ValidLabel(string(raw)) {
+		return "", errValue
+	}
+	return string(raw), nil
+}
+
 func (r *reader) u32() uint32 {
 	if b := r.take(4); b != nil {
 		return binary.BigEndian.Uint32(b)
@@ -445,15 +435,10 @@ type VerifiedMember struct {
 	FixedName   string
 }
 
-// ErrChainInvalid is returned when a membership proof chain fails verification.
-var ErrChainInvalid = errors.New("membership proof chain is invalid")
-
 // VerifyChain verifies both Ed25519 signatures and all membership claims.
 func VerifyChain(check ChainCheck) (VerifiedMember, bool) {
-	if !VerifyGrant(check.Grant, check.GrantSignature, check.NetworkKey) {
-		return VerifiedMember{}, false
-	}
-	if !VerifyMember(check.Member, check.MemberSignature, check.Grant) {
+	if !VerifyGrant(check.Grant, check.GrantSignature, check.NetworkKey) ||
+		!VerifyMember(check.Member, check.MemberSignature, check.Grant) {
 		return VerifiedMember{}, false
 	}
 	return CheckChainClaims(check)

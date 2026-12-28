@@ -3,12 +3,10 @@
 package lock
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/asn1"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -199,23 +197,19 @@ func (l *NetworkLock) OwnTags() []string { return slices.Clone(l.ownTags) }
 // PolicyVersion returns the highest accepted signed-policy version.
 func (l *NetworkLock) PolicyVersion() uint64 { return l.policyVersion }
 
-// OwnNotAfter returns this node's member expiry timestamp, if set.
-func (l *NetworkLock) OwnNotAfter() *uint64 {
-	if l.ownNotAfter == nil {
+func cloneU64(p *uint64) *uint64 {
+	if p == nil {
 		return nil
 	}
-	v := *l.ownNotAfter
+	v := *p
 	return &v
 }
 
+// OwnNotAfter returns this node's member expiry timestamp, if set.
+func (l *NetworkLock) OwnNotAfter() *uint64 { return cloneU64(l.ownNotAfter) }
+
 // PolicyNotAfter returns the active signed policy's expiry timestamp, if set.
-func (l *NetworkLock) PolicyNotAfter() *uint64 {
-	if l.policyNotAfter == nil {
-		return nil
-	}
-	v := *l.policyNotAfter
-	return &v
-}
+func (l *NetworkLock) PolicyNotAfter() *uint64 { return cloneU64(l.policyNotAfter) }
 
 // PeerSessionDeadlines returns the member expiry timestamps of verified peers
 // that carry a member_until deadline.
@@ -460,7 +454,7 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 			"A locked network's map arrived without a signed policy.",
 		).WithHint("The control plane did not send the signed policy. The last verified policy stays in force.")
 	}
-	raw, err := decodeB64(*m.LockPolicy, wire.MaxLockPolicyObject)
+	raw, err := wire.DecodeBase64(*m.LockPolicy, wire.MaxLockPolicyObject)
 	if err != nil {
 		return nil, nil, zeroPolicy, "", badPolicy()
 	}
@@ -491,8 +485,8 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 		).WithHint("Publish a newer signed policy to resume new sessions.")
 	}
 	if policy.RevokedBefore < l.revokedBefore ||
-		!containsAllGrants(policy.RevokedGrants, l.revokedGrants) ||
-		(policy.RevokedBefore == l.revokedBefore && !containsAllNodes(policy.RevokedNodes, l.revokedNodes)) {
+		!containsAll(policy.RevokedGrants, l.revokedGrants, wire.GrantID.Compare) ||
+		(policy.RevokedBefore == l.revokedBefore && !containsAll(policy.RevokedNodes, l.revokedNodes, wire.NodeID.Compare)) {
 		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The signed policy omits a previously accepted revocation.",
@@ -703,14 +697,7 @@ func localRoutes(
 		slices.SortFunc(targets, wire.RouteTarget.Compare)
 		targets = slices.Compact(targets)
 
-		srcMatchesSelf := false
-		for _, sel := range route.Src {
-			if sel.Matches(selfIdent, poisoned) {
-				srcMatchesSelf = true
-				break
-			}
-		}
-		if srcMatchesSelf && !serves {
+		if wire.MatchesAny(route.Src, selfIdent, poisoned) && !serves {
 			var routers []wire.NodeID
 			for _, name := range routerNames {
 				if key, ok := verifiedKeyByName(verified, name, poisoned); ok {
@@ -735,15 +722,8 @@ func localRoutes(
 			var sources []wire.NodeID
 			for _, key := range peerKeys {
 				vp := verified[key]
-				if slices.Contains(routerNames, vp.Name) {
-					continue
-				}
-				ident := wire.NodeIdent{Name: vp.Name, Tags: vp.Tags}
-				for _, sel := range route.Src {
-					if sel.Matches(ident, poisoned) {
-						sources = append(sources, key)
-						break
-					}
+				if !slices.Contains(routerNames, vp.Name) && wire.MatchesAny(route.Src, wire.NodeIdent{Name: vp.Name, Tags: vp.Tags}, poisoned) {
+					sources = append(sources, key)
 				}
 			}
 			if len(sources) > 0 {
@@ -862,36 +842,9 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func decodeB64(encoded string, maxLen int) ([]byte, error) {
-	if encoded == "" {
-		return nil, errors.New("empty base64url")
-	}
-	if base64.RawURLEncoding.DecodedLen(len(encoded)) > maxLen+2 {
-		return nil, errors.New("base64url too large")
-	}
-	out, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-	if err != nil || len(out) > maxLen {
-		return nil, errors.New("invalid base64url")
-	}
-	return out, nil
-}
-
-func containsAllGrants(superset, subset []wire.GrantID) bool {
+func containsAll[T any](superset, subset []T, cmp func(T, T) int) bool {
 	for _, id := range subset {
-		_, found := slices.BinarySearchFunc(superset, id, func(a, b wire.GrantID) int {
-			return bytes.Compare(a[:], b[:])
-		})
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-func containsAllNodes(superset, subset []wire.NodeID) bool {
-	for _, id := range subset {
-		_, found := slices.BinarySearchFunc(superset, id, wire.NodeID.Compare)
-		if !found {
+		if _, found := slices.BinarySearchFunc(superset, id, cmp); !found {
 			return false
 		}
 	}
