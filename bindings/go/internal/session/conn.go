@@ -97,7 +97,7 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 		s.mu.Unlock()
 		_ = qc.CloseWithError(wire.CloseNoError, "")
 		return wire.NewError(wire.CodeCancelled)
-	case entry == nil:
+	case entry == nil || !s.admitPeer(peer):
 		s.mu.Unlock()
 		_ = qc.CloseWithError(wire.ClosePeerUnknown, "")
 		return wire.NewError(wire.CodePeerUnreachable)
