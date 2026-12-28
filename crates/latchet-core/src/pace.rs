@@ -5,8 +5,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// Taking in what a server sends costs time, and a server can send without end.
-/// Each piece of work is followed by a wait nine times as long, so that a network
-/// gets a tenth of one processor at most and the others keep the rest.
+/// Each piece of work is followed by a wait nine times as long. So each of the few
+/// steps a map goes through, with the programs it runs, takes a tenth of one
+/// processor at most, and the other networks keep the rest.
 #[derive(Debug)]
 pub struct Pace {
     next: Instant,

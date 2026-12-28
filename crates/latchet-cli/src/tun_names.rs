@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use latchet_core::pace::Pace;
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
 pub use latchet_tun::names::{peer_names, LocalNames};
@@ -1006,7 +1007,13 @@ impl NameSync {
             if first.await.is_err() {
                 debug!("the first name check did not finish");
             }
-            while receiver.changed().await.is_ok() {
+            let mut pace = Pace::default();
+            loop {
+                pace.wait().await;
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+                let start = tokio::time::Instant::now();
                 let set = receiver.borrow_and_update().clone();
                 let (files, lookups, passed) = (
                     Arc::clone(&files),
@@ -1023,6 +1030,7 @@ impl NameSync {
                 if let Ok(Err(error)) = result {
                     warn!(%error, "the system resolver could not be updated");
                 }
+                pace.count(start);
             }
         });
         Self { updates, task }

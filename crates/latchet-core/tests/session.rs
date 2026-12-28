@@ -680,10 +680,58 @@ async fn a_peer_gets_no_new_room_by_connecting_again() {
         total += round(&mut kept).await;
     }
     assert!(total <= 36 * 1024 * 1024, "{total}");
-    // Once the application let go of it, all the room is there again.
+    // Once the application let go of it, all the room is there again. The
+    // streams end a moment after they were dropped.
     kept.clear();
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let after = round(&mut kept).await;
     assert!(after >= 12 * 1024 * 1024, "{after}");
+}
+
+/// What limited the sending of a connection can end without a new stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_sends_with_the_full_window_again() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9406)]), 1).await;
+    let mut listener = node.layer.listen_tcp(9406).expect("listen");
+    let mut accepted = async || {
+        let conn = raws[0].connect(node.id()).await;
+        let window = 16u32 * 1024 * 1024;
+        conn.connection().set_receive_window(window.into());
+        let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+        let header = [STREAM_TCP_CONNECT, 0x24, 0xbe];
+        send.write_all(&header).await.expect("write");
+        assert_eq!(read_status(&mut recv).await, 0);
+        let (stream, _) = listener.accept().await.expect("accept");
+        (conn, send, recv, stream)
+    };
+    let mut kept = Vec::new();
+    for _ in 0..3 {
+        let (conn, _send, _recv, stream) = accepted().await;
+        conn.close(0, b"");
+        kept.push(stream);
+    }
+    let (_conn, _send, mut recv, mut stream) = accepted().await;
+    drop(kept);
+    tokio::time::sleep(latchet_core::session::KEEPALIVE_INTERVAL + Duration::from_secs(2)).await;
+
+    let block = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
+    // The peer's stream gets more room only once it is read.
+    for _ in 0..256 {
+        let (write, read) = tokio::join!(stream.write_all(&block), recv.read_exact(&mut buffer));
+        write.expect("write");
+        read.expect("read");
+    }
+    // Without the peer's acknowledgements only the send window counts.
+    for reader in &raws[0]._readers {
+        reader.abort();
+    }
+    let mut unacknowledged = 0;
+    while let Ok(Ok(written)) = timeout(Duration::from_secs(1), stream.write(&block)).await {
+        unacknowledged += written;
+    }
+    assert!(unacknowledged >= 6 * 1024 * 1024, "{unacknowledged}");
 }
 
 async fn futures_join<F: std::future::Future>(all: impl Iterator<Item = F>) -> Vec<F::Output> {

@@ -3552,6 +3552,8 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
             return;
         }
         let start = tokio::time::Instant::now();
+        // Its time goes into writing the state file, and it comes once per connection.
+        let registered = matches!(event, ControlEvent::Identity(_));
         match event {
             ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
@@ -3595,7 +3597,9 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                 }
             }
         }
-        pace.count(start);
+        if !registered {
+            pace.count(start);
+        }
     }
 }
 

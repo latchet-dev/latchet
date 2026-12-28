@@ -789,7 +789,12 @@ impl RoutePlan {
             let _ = change_rule_record(path, &self.cidr(), false);
         }
         let (program, args) = self.command_for(tool, false);
-        run_checked(runner, &program, &args)
+        let output = runner.run(&program, &args)?;
+        // Linux takes the routes of a device away with its last address.
+        if tool == RouteTool::Ip && output.stderr.contains("No such process") {
+            return Ok(());
+        }
+        checked(&program, &args, &output)
     }
 
     /// Deletes every copy of the bypass rule; `ip rule del` removes one per call
@@ -891,6 +896,27 @@ pub fn configure_ipv6_address(
     let (program, args) =
         ipv6_address_command(crate::sys::tun::ROUTE_TOOL, device, address, prefix_len);
     run_checked(runner, &program, &args)
+}
+
+/// Gives the device its address, or takes it away, where that is a step of its
+/// own ([crate::sys::tun::ADDRESS_AFTER_ROUTES]).
+///
+/// A connection that is open while the daemon restarts sends again as soon as
+/// its address exists. Without the route of the local block that would leave in
+/// clear through another interface, so the route is there first and goes last.
+pub fn device_address(
+    runner: &dyn CommandRunner,
+    device: &str,
+    address: Ipv4Addr,
+    add: bool,
+) -> io::Result<()> {
+    if !crate::sys::tun::ADDRESS_AFTER_ROUTES {
+        return Ok(());
+    }
+    let action = if add { "replace" } else { "del" };
+    let address = format!("{address}/32");
+    let args = ["addr", action, &address, "dev", device].map(String::from);
+    run_checked(runner, "ip", &args)
 }
 
 /// The prefix length the IPv6 overlay address is added with.
@@ -1032,7 +1058,10 @@ pub fn overlay_v6_network(prefix: [u8; 6]) -> Ipv6Addr {
 }
 
 fn run_checked(runner: &dyn CommandRunner, program: &str, args: &[String]) -> io::Result<()> {
-    let output = runner.run(program, args)?;
+    checked(program, args, &runner.run(program, args)?)
+}
+
+fn checked(program: &str, args: &[String], output: &CommandOutput) -> io::Result<()> {
     if output.success {
         return Ok(());
     }
@@ -1811,8 +1840,18 @@ fn lock_directory_of(path: &Path) -> Option<std::fs::File> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let directory = std::fs::File::open(parent).ok()?;
-    directory.lock().ok()?;
-    Some(directory)
+    // Any user can hold this lock, so it is not waited for without end.
+    for _ in 0..50 {
+        match directory.try_lock() {
+            Ok(()) => return Some(directory),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+    warn!(path = %path.display(), "another program keeps the directory of this file locked; the file is changed without the lock");
+    None
 }
 
 fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -2213,6 +2252,14 @@ impl TunBridge {
         let first = !self.cleaned.swap(true, Ordering::AcqRel);
         let mut result = Ok(());
         if first {
+            if let Err(error) = device_address(
+                self.runner.as_ref(),
+                &self.device_name,
+                self.block.self_addr(),
+                false,
+            ) {
+                debug!(%error, "the address of the TUN device could not be removed");
+            }
             // Remove the routes first: after this the kernel stops handing
             // overlay and routed packets to the device, so the file edits that
             // follow cannot race new flows. The fixed routes are among the
@@ -2361,6 +2408,13 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let route = RoutePlan::block(block, device_name.clone())?
         .with_rule_record(options.state_dir.as_deref());
     route.add(runner.as_ref()).map_err(block_route_failure)?;
+    if let Err(error) = device_address(runner.as_ref(), &device_name, block.self_addr(), true) {
+        let _ = route.remove(runner.as_ref());
+        return Err(io_failure(format!(
+            "The address of the TUN device could not be set: {error}."
+        ))
+        .into());
+    }
     let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
@@ -4806,12 +4860,13 @@ mod tests {
                 "the managed block must be gone"
             );
             assert!(written.contains("127.0.0.1 localhost"));
-            // The rules that keep the route first are checked on their own.
+            // The rules that keep the route first and the address of the device
+            // are checked on their own.
             let calls: Vec<_> = self
                 .runner
                 .calls()
                 .into_iter()
-                .filter(|(_, args)| !args.iter().any(|word| word == "rule"))
+                .filter(|(_, args)| !args.iter().any(|word| word == "rule" || word == "addr"))
                 .collect();
             assert_eq!(calls.len(), 2, "expected the route to be added and removed");
             // The host's own route tool; both forms are checked one by one above.
@@ -5317,6 +5372,43 @@ options edns0
             .expect("every route is removed exactly once");
         assert!(table.refused.lock().expect("table lock").is_empty());
         assert!(table.entries.lock().expect("table lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open connection sends as soon as the address of the device exists, so
+    /// the route of the block has to be there for all that time.
+    #[tokio::test]
+    async fn the_device_has_its_address_only_while_the_block_is_routed() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let runner = Arc::new(FakeRunner::default());
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        let bridge = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            runner.clone() as Arc<dyn CommandRunner>,
+        )
+        .await
+        .expect("bridge");
+        bridge.shutdown().await.expect("shutdown");
+        let calls: Vec<_> = runner
+            .calls()
+            .into_iter()
+            .map(|(_, args)| args.join(" "))
+            .collect();
+        let at = |start: &str| calls.iter().position(|call| call.starts_with(start));
+        if crate::sys::tun::ADDRESS_AFTER_ROUTES {
+            assert!(at("route replace").expect("route") < at("addr replace").expect("address"));
+            assert!(at("addr del").expect("address") < at("route del").expect("route"));
+        } else {
+            assert_eq!(at("addr"), None);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

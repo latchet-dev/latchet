@@ -4,6 +4,7 @@
 //! again and again, and not every service manager limits the size of a log.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,11 @@ impl<S: Subscriber> Layer<S> for LogLimit {
             .or_insert_with(|| Bucket::new(now));
         let logged = bucket.take(now);
         if logged && bucket.left == 0 {
-            eprintln!("The next message comes very often; most that follow are left out.");
+            // Not `eprintln!`, which panics when the disk under the log is full.
+            let _ = writeln!(
+                std::io::stderr(),
+                "The next message comes very often; most that follow are left out."
+            );
         }
         logged
     }

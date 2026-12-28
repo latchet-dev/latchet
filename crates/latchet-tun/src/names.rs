@@ -280,8 +280,6 @@ impl LocalNames {
     }
 }
 
-/// Leaves time for the packets between two updates.
-///
 #[cfg(test)]
 mod tests {
     use super::*;

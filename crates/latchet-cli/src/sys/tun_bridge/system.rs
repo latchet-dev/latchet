@@ -19,6 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use latchet_core::node::Node;
@@ -205,6 +206,11 @@ impl RouteState {
 
     fn cleanup(&mut self) {
         self.exit.stop(self.runner.as_ref());
+        let address = self.names.block().self_addr();
+        if let Err(error) = tun::device_address(self.runner.as_ref(), &self.device, address, false)
+        {
+            debug!(%error, "the address of the TUN device could not be removed");
+        }
         for plan in self.map_routes.iter().chain(&self.routes) {
             if let Err(error) = plan.remove(self.runner.as_ref()) {
                 warn!(route = %plan.cidr(), %error, "a system-stack route could not be removed");
@@ -221,14 +227,27 @@ struct PendingWork {
     withdraw_v6: bool,
 }
 
+impl PendingWork {
+    /// Whether this comes from the user or closes a leak. What only the networks
+    /// changed waits, so that none of them keeps the machine busy.
+    fn is_urgent(&self) -> bool {
+        self.exit_check || self.withdraw_v6
+    }
+}
+
 /// Route and exit-node reconciliation runs off the packet loop, one pass at a time.
 enum RouteWork {
     Idle(Box<RouteState>),
-    Running(JoinHandle<Box<RouteState>>),
+    /// With the time it started.
+    Running(JoinHandle<Box<RouteState>>, Instant),
     Failed,
 }
 
 impl RouteWork {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+
     fn maybe_start(self, pending: &mut PendingWork, current: impl FnOnce() -> Arc<View>) -> Self {
         let Self::Idle(mut state) = self else {
             return self;
@@ -236,38 +255,42 @@ impl RouteWork {
         if std::mem::take(&mut pending.withdraw_v6) {
             let view = pending.view.take().unwrap_or_else(current);
             pending.exit_check = false;
-            return Self::Running(tokio::task::spawn_blocking(move || {
+            let work = tokio::task::spawn_blocking(move || {
                 state.withdraw_ipv6(&view);
                 state
-            }));
+            });
+            return Self::Running(work, Instant::now());
         }
         if let Some(view) = pending.view.take() {
             pending.exit_check = false;
-            return Self::Running(tokio::task::spawn_blocking(move || {
+            let work = tokio::task::spawn_blocking(move || {
                 state.apply_view(&view);
                 state
-            }));
+            });
+            return Self::Running(work, Instant::now());
         }
         if pending.exit_check {
             pending.exit_check = false;
             let view = current();
-            return Self::Running(tokio::task::spawn_blocking(move || {
+            let work = tokio::task::spawn_blocking(move || {
                 state.check_exit(&view);
                 state
-            }));
+            });
+            return Self::Running(work, Instant::now());
         }
         Self::Idle(state)
     }
 
-    async fn finish(&mut self) -> Result<(), tokio::task::JoinError> {
-        let result = match self {
+    /// Waits for the end of the pass and says when it started.
+    async fn finish(&mut self) -> Result<Instant, tokio::task::JoinError> {
+        let (result, start) = match self {
             Self::Idle(_) | Self::Failed => return std::future::pending().await,
-            Self::Running(handle) => (&mut *handle).await,
+            Self::Running(handle, start) => ((&mut *handle).await, *start),
         };
         match result {
             Ok(state) => {
                 *self = Self::Idle(state);
-                Ok(())
+                Ok(start)
             }
             Err(error) => {
                 *self = Self::Failed;
@@ -279,7 +302,7 @@ impl RouteWork {
     async fn into_state(self) -> Option<Box<RouteState>> {
         match self {
             Self::Idle(state) => Some(state),
-            Self::Running(handle) => handle.await.ok(),
+            Self::Running(handle, _) => handle.await.ok(),
             Self::Failed => None,
         }
     }
@@ -354,6 +377,11 @@ pub async fn start_system(
             }));
         }
         return Err(route_error("install the local address route", error).into());
+    }
+    if let Err(error) = tun::device_address(runner.as_ref(), &device_name, block.self_addr(), true)
+    {
+        let _ = block_route.remove(runner.as_ref());
+        return Err(route_error("set the address of the TUN device", error).into());
     }
     routes.push(block_route);
     // Subscribe before reading the first map so an update that arrives during
@@ -590,6 +618,8 @@ async fn run(
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
     let mut pace = Pace::default();
+    // The names do not wait for the routes, which take much longer.
+    let mut route_pace = Pace::default();
     let mut buffer = vec![0u8; engine.mtu() + 4];
     let removed = super::device_removed(resources.device.clone());
     tokio::pin!(removed);
@@ -616,8 +646,11 @@ async fn run(
                 pump(&mut engine, &mut writer).await;
             }
             done = route_work.finish() => match done {
-                Ok(()) => {
-                    route_work = route_work.maybe_start(&mut pending, || networks.view());
+                Ok(start) => {
+                    route_pace.count(start);
+                    if pending.is_urgent() {
+                        route_work = route_work.maybe_start(&mut pending, || networks.view());
+                    }
                 }
                 Err(error) => {
                     warn!(%error, "route reconciliation task failed");
@@ -633,8 +666,10 @@ async fn run(
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
                     view
                 }));
-                route_work = route_work.maybe_start(&mut pending, || networks.view());
                 pump(&mut engine, &mut writer).await;
+            }
+            () = route_pace.wait(), if pending.view.is_some() && route_work.is_idle() => {
+                route_work = route_work.maybe_start(&mut pending, || networks.view());
             }
             () = exit_clock.due() => {
                 pending.exit_check = true;

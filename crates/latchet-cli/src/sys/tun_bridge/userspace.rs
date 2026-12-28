@@ -345,8 +345,10 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                 if changed.is_err() {
                     break;
                 }
-                pace.run(|| attached.apply_map());
-                attached.apply_exit();
+                pace.run(|| {
+                    attached.apply_map();
+                    attached.apply_exit();
+                });
             }
         }
     }

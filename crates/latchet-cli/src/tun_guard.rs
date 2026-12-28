@@ -727,6 +727,8 @@ impl TunGuard {
                     control,
                     fake_ip,
                 } = round;
+                // The networks can have changed while the round ran.
+                let view = networks.view();
                 let before = guard.allow_routes(&view);
                 if direct && !latchet_core::egress::exit_in_use() {
                     guard.learn_control(control);

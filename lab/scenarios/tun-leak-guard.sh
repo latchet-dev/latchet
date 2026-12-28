@@ -9,6 +9,9 @@
 # Nothing else changes: no network map update, no restart.
 #
 # Steps:
+#   restart         the device has its address only while the block is routed
+#                   into it, or connections that are open while the daemon
+#                   restarts send in clear through another interface
 #   before          traffic by name works and the egress check is ok
 #   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
 #                   tun-block check says the addresses moved and names the
@@ -65,6 +68,27 @@ tl_setup
 tl_peer node_b b "$STATE_B" || { fail_step "peer-b" "node_b did not start"; exit 1; }
 lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; true" >/dev/null 2>&1
 tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start"; exit 1; }
+
+lab_exec_detached node_a sh -c 'ip -4 -o monitor address route >/tmp/tlg-monitor 2>/dev/null'
+sleep 1
+tl_down node_a "$STATE_A"
+tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start again"; exit 1; }
+sleep 1
+lab_compose exec -T node_a pkill -f '[i]p -4 -o monitor' >/dev/null 2>&1 || true
+seen="$(lab_compose exec -T node_a cat /tmp/tlg-monitor | python3 -c '
+import re, sys
+steps = []
+for line in sys.stdin:
+    if "latchet0" not in line or line.startswith("local") or "table local" in line:
+        continue
+    kind = "address" if " inet " in line else "route" if re.search(r"100\.\S+/16 dev", line) else ""
+    if kind:
+        steps.append(("-" if line.startswith("Deleted") else "+") + kind)
+print(" ".join(dict.fromkeys(steps)))')"
+# The kernel removes the route with the address and does not report that.
+if [ "$seen" = "-address +route +address" ]; then pass_step "restart"; else
+    fail_step "restart" "order: $seen"
+fi
 
 address="$(tl_wait_addr node_a "b.$SUFFIX")"
 block="$(tl_block node_a "$STATE_A")"

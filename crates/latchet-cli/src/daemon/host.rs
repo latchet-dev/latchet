@@ -304,7 +304,13 @@ impl Host {
             })
             .collect();
         let host = Self::new(setup, entries);
-        for place in host.places() {
+        let places = host.places();
+        if !host.inner.first.desired.is_empty() && !places.iter().any(|place| place.root) {
+            tracing::warn!(
+                "the ports, forwards and the router role from the config file, the environment or the command line belong to the network joined first, which this device has left; they are not used (`latchet logout --all`, then joining again, makes the next network the first one)"
+            );
+        }
+        for place in places {
             host.supervise(&place);
         }
         host

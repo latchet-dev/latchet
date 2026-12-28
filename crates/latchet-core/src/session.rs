@@ -3225,7 +3225,7 @@ impl Inner {
                     failures = 0;
                     continue;
                 }
-                lock(&inner.connections).settle();
+                lock(&inner.connections).share_windows();
                 let received_before = conn.connection().stats().udp_rx.datagrams;
                 let failed = match tokio::time::timeout(KEEPALIVE_TIMEOUT, ping(&conn)).await {
                     Ok(Ok(())) => None,
