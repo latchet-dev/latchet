@@ -614,11 +614,20 @@ fn draft_check_offline_at(
 
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    let limits = latchet_policy::PolicyLimits::default();
+    let limits = latchet_policy::PolicyLimits {
+        inactive_shares: collect_shared_names(&document),
+        ..Default::default()
+    };
+    let has_shared = !limits.inactive_shares.is_empty();
     if let Some(nodes) = fixture_nodes {
         let node_infos = offline_node_infos(nodes);
         match latchet_policy::validate_apply(&document, &node_infos, &limits, now_unix) {
-            Ok(validation) => warnings = validation.warnings,
+            Ok(validation) => {
+                warnings = validation.warnings;
+                if let Err(error) = latchet_policy::compile(&document, &node_infos, now_unix) {
+                    errors.push(error.to_string());
+                }
+            }
             Err(error) => errors.push(error.to_string()),
         }
     } else if let Err(error) =
@@ -653,11 +662,11 @@ fn draft_check_offline_at(
     if fixture_nodes.is_none() {
         notes.push(if unmatched_tests > 0 {
             String::from(
-                "No --nodes fixture was provided, so node: selector existence, gateway tags, and self tests were not checked; pass --nodes <FILE> to check them offline.",
+                "No --nodes fixture was provided, so node: selector existence, gateway tags, compiled per-pair limits, and self tests were not checked; pass --nodes <FILE> to check them offline.",
             )
         } else {
             String::from(
-                "No --nodes fixture was provided, so node: selector existence and gateway tags were not checked; pass --nodes <FILE> to check them offline.",
+                "No --nodes fixture was provided, so node: selector existence, gateway tags, and compiled per-pair limits were not checked; pass --nodes <FILE> to check them offline.",
             )
         });
     } else if unmatched_tests > 0 {
@@ -668,6 +677,11 @@ fn draft_check_offline_at(
                 "{unmatched_tests} self tests matched no fixture node pair and were not checked here."
             )
         });
+    }
+    if has_shared {
+        notes.push(String::from(
+            "Offline fixtures cannot describe shared machines, so shared: destinations were treated as inactive shares and were not checked against live shares.",
+        ));
     }
     for warning in warnings {
         notes.push(warning.message);
@@ -697,6 +711,19 @@ fn draft_check_offline_at(
         endpoints,
         notes,
     })
+}
+
+fn collect_shared_names(document: &PolicyDocument) -> std::collections::BTreeSet<NodeName> {
+    document
+        .rules
+        .iter()
+        .flat_map(|rule| rule.dst.iter())
+        .chain(document.tests.iter().map(|test| &test.dst))
+        .filter_map(|selector| match selector {
+            Selector::Shared(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn default_endpoint_port_range_note() -> String {
@@ -2304,6 +2331,98 @@ mod tests {
                 .contains("2 self tests matched no fixture node pair and were not checked here.")),
             "{:?}",
             view.notes
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_with_nodes_rejects_compiled_port_range_overflow() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]},
+                {"name": "db", "tags": ["data"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+
+        // Five rules for the same source and destination, each with 64 separate
+        // non-adjacent ports (320 distinct ranges > 256 MAX_ALLOW_ENTRIES).
+        let rules: Vec<serde_json::Value> = (0..5)
+            .map(|rule_idx| {
+                let ports: Vec<String> = (0..64)
+                    .map(|i| format!("tcp:{}", 1000 + (rule_idx * 64 + i) * 2))
+                    .collect();
+                serde_json::json!({
+                    "src": ["node:api"],
+                    "dst": ["node:db"],
+                    "ports": ports,
+                })
+            })
+            .collect();
+        let draft = serde_json::to_vec(&serde_json::json!({
+            "rules": rules,
+            "tests": [],
+            "endpoints": [],
+            "routes": [],
+        }))
+        .expect("encode draft");
+
+        let view = draft_check_offline_at(&draft, Some(&nodes), 1_760_000_000)
+            .expect("compile overflow view");
+        assert!(!view.valid, "expected >256 compiled ranges to fail");
+        assert!(
+            view.errors
+                .iter()
+                .any(|err| err.contains("more than 256 port ranges")),
+            "{:?}",
+            view.errors
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_allows_shared_destinations_as_inactive_shares() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+        let draft = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["shared:partner-db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "shared:partner-db", "port": "tcp:5432", "expect": "allow"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+
+        let with_nodes = draft_check_offline_at(draft, Some(&nodes), 1_760_000_000)
+            .expect("shared dst with nodes");
+        assert!(with_nodes.valid, "{:?}", with_nodes.errors);
+        assert!(with_nodes.errors.is_empty());
+        assert_eq!(with_nodes.tests.len(), 1);
+        assert_eq!(with_nodes.tests[0].passed, None);
+        assert_eq!(with_nodes.tests[0].pairs, 0);
+        assert!(
+            with_nodes
+                .notes
+                .iter()
+                .any(|note| note.contains("shared:") && note.contains("inactive shares")),
+            "{:?}",
+            with_nodes.notes
+        );
+
+        let without_nodes =
+            draft_check_offline_at(draft, None, 1_760_000_000).expect("shared dst without nodes");
+        assert!(without_nodes.valid, "{:?}", without_nodes.errors);
+        assert!(
+            without_nodes
+                .notes
+                .iter()
+                .any(|note| note.contains("shared:") && note.contains("inactive shares")),
+            "{:?}",
+            without_nodes.notes
         );
     }
 
