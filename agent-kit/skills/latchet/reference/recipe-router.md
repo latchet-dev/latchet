@@ -12,7 +12,7 @@ alone opens nothing<!-- agent-only -->, and an agent cannot do either by itself<
 |---|---|
 | Write the route into a policy draft | you (a file, plus the diff to review) |
 | Propose, diff and apply the policy | the human |
-| Switch the connector's router role on | the daemon (`latchet up --router` / `latchet set router on`) or Rust SDK node, when the human asked for a router |
+| Switch the connector's router role on | the daemon (`latchet up --router` / `latchet set router on`) or an SDK node (Rust, Python, or Node.js), when the human asked for a router |
 | Prove a routed dial works | you, with a read-only check |
 
 <!-- /agent-only -->
@@ -63,7 +63,17 @@ let node = latchet::Node::builder()
 node.set_router(false)?;   // refuse from the next request on
 ```
 
-Only the daemon and the Rust SDK can run a router node.
+The daemon and the Rust, Python, and Node.js SDKs can run a router node:
+
+- Rust: `.router(true)` on the builder; `node.set_router(false)?` to turn it off.
+- Python: `up(..., router=True)`; `node.set_router(False)` to turn it off.
+- Node.js: `up({ ..., router: true })`; `node.setRouter(false)` to turn it off.
+
+With a state directory, turning the router role on at start-up persists across
+restarts: omitting the option or passing `false` on a later start keeps the
+saved choice on. Call the runtime setter with `false` to turn it off and clear
+the saved preference. Go, C, Kotlin, and Swift cannot run a router node; run
+the daemon alongside a Go program if it needs a router.
 
 ## Write the route
 

@@ -245,6 +245,13 @@ export interface UpOptions {
    * the deadline.
    */
   readonly shutdownTimeoutMs?: number
+  /**
+   * Opt this node into serving administrator-approved subnet routes.
+   * Defaults to false. With stateDir, turning it on persists across restarts
+   * even if a later start omits router or passes false; call
+   * node.setRouter(false) to turn it off.
+   */
+  readonly router?: boolean
 }
 
 /** A failure reported by the SDK. */
@@ -438,6 +445,15 @@ export declare class Node {
    * A node that no route names sees an empty list.
    */
   routes(): RouteInfo[]
+  /**
+   * Switches the router role on or off while the node runs.
+   *
+   * This is this node's own opt-in; an administrator-approved route through
+   * this node is still required before any traffic is forwarded.
+   */
+  setRouter(enabled: boolean): void
+  /** True when this node currently has the router role enabled. */
+  isRouter(): boolean
   /**
    * Opens an encrypted connection to a service another node published.
    *

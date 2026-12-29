@@ -26,13 +26,13 @@
     "python": {
       "linux_x86_64": {
         "max_native_lib_bytes": 5570000,
-        "max_wheel_bytes": 2618000
+        "max_wheel_bytes": 2645000
       }
     },
     "node": {
       "linux-x64-gnu": {
         "max_native_addon_bytes": 5507000,
-        "max_package_tgz_bytes": 2614000
+        "max_package_tgz_bytes": 2644000
       },
       "darwin-arm64": {
         "max_native_addon_bytes": 4800000,

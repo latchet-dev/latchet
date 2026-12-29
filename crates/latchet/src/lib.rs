@@ -951,8 +951,11 @@ impl Builder {
     ///
     /// This is the node's own consent, saved in the state directory like
     /// [Node::set_router]: an approved route through this node is still needed.
-    /// Without consent every routed request is answered with status 2, so a
-    /// node the policy routes through grants nothing by itself.
+    /// With a state directory, `router(true)` stays on across restarts even if
+    /// a later start omits it or passes `router(false)`; call
+    /// `node.set_router(false)` to turn it off. Without consent every routed
+    /// request is answered with status 2, so a node the policy routes through
+    /// grants nothing by itself.
     pub fn router(mut self, router: bool) -> Self {
         self.router = router;
         #[cfg(feature = "router")]

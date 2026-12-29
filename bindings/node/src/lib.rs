@@ -121,6 +121,8 @@ pub struct NodeOptions {
     pub state_dir: Option<String>,
     /// How long shutdown() waits for in-flight data, in milliseconds.
     pub shutdown_timeout_ms: Option<f64>,
+    /// Serve routed requests to external targets when the network policy approves routes through this node.
+    pub router: Option<bool>,
 }
 
 #[napi(object)]
@@ -506,6 +508,9 @@ impl NativeNode {
         if let Some(timeout) = shutdown_timeout {
             builder = builder.shutdown_timeout(timeout);
         }
+        if options.router == Some(true) {
+            builder = builder.router(true);
+        }
         let node = builder
             .build()
             .await
@@ -728,6 +733,20 @@ impl NativeNode {
                 }
             })
             .collect()
+    }
+
+    /// True when this node currently has the router role enabled.
+    #[napi]
+    pub fn is_router(&self) -> bool {
+        self.node.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
+    #[napi]
+    pub fn set_router(&self, enabled: bool) -> napi::Result<()> {
+        self.node
+            .set_router(enabled)
+            .map_err(|error| protocol_error(&error))
     }
 
     /// The peers this node can see, in network map order.

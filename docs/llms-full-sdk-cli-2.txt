@@ -120,8 +120,8 @@ says which of these interfaces are stable.
 | UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
-| Serve as a router | Yes | No | No | No | No | No | Yes |
-| Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
+| Serve as a router | Yes | Yes | Yes | No | No | No | Yes |
+| Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
 | Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -155,6 +155,8 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
 | Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
+| Switch the router role | `set_router` | `set_router` | `setRouter` | not available | not available | not available | not available |
+| Check router role | `is_router` | `is_router` | `isRouter` | not available | not available | not available | not available |
 | Mint a child join key (structured) | `mint_child_key` | `mint_child_key` | `mintChildKey` | `MintChildKey` | `mintChildKey` | `mintChildKey` | `latchet_mint_child_key` |
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
@@ -165,7 +167,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
-`state_dir` (`stateDirectory` in Swift), `ephemeral` and the shutdown timeout.
+`state_dir` (`stateDirectory` in Swift), `ephemeral`, `router` (Rust, Python, and Node.js; off by default), and the shutdown timeout.
 
 ## Behaviour that is the same everywhere
 

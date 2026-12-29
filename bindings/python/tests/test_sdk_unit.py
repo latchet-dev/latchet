@@ -93,6 +93,8 @@ def test_stub_declares_the_public_classes():
         "async def dial_via(",
         "async def dial_udp_via(",
         "def routes(",
+        "def is_router(",
+        "def set_router(",
         "async def mint_child_key(",
         "async def revoke_child_key(",
         "UDP_MAX_PAYLOAD: int",
@@ -356,5 +358,16 @@ def test_sync_module_mirrors_the_api():
     ):
         assert hasattr(latchet.sync, name), f"latchet.sync.{name} is missing"
     assert callable(latchet.sync.up)
-    for method in ("dial_via", "dial_udp_via", "routes"):
+    for method in ("dial_via", "dial_udp_via", "routes", "is_router", "set_router"):
         assert hasattr(latchet.sync.Node, method), f"latchet.sync.Node.{method} is missing"
+    for method in ("is_router", "set_router"):
+        assert hasattr(latchet.Node, method), f"latchet.Node.{method} is missing"
+
+
+def test_up_accepts_router_keyword_argument():
+    with pytest.raises(latchet.LatchetError) as raised:
+        asyncio.run(latchet.up(join="not-a-join-token", ephemeral=True, router=True))
+    assert raised.value.code == "invalid_join_token"
+    with pytest.raises(latchet.LatchetError) as raised:
+        latchet.sync.up(join="not-a-join-token", ephemeral=True, router=True)
+    assert raised.value.code == "invalid_join_token"

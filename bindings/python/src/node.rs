@@ -26,7 +26,7 @@ use crate::udp::{UdpListener, UdpSocket};
 /// keeps it across runs, `ephemeral=True` keeps it in memory and gives the node
 /// a new identity on every run. Passing neither is an error.
 #[pyfunction]
-#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None))]
+#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None, router=None))]
 pub fn up(
     py: Python<'_>,
     join: Option<String>,
@@ -34,6 +34,7 @@ pub fn up(
     ephemeral: Option<bool>,
     state_dir: Option<PathBuf>,
     shutdown_timeout: Option<f64>,
+    router: Option<bool>,
 ) -> PyResult<Bound<'_, PyAny>> {
     validate_location(ephemeral, &state_dir)?;
     let shutdown_duration = match shutdown_timeout {
@@ -71,6 +72,9 @@ pub fn up(
         };
         if let Some(duration) = shutdown_duration {
             builder = builder.shutdown_timeout(duration);
+        }
+        if router == Some(true) {
+            builder = builder.router(true);
         }
         let node = builder.build().await.map_err(from_error)?;
         Ok(Node::new(node))
@@ -402,6 +406,19 @@ impl Node {
             list.append(dict)?;
         }
         Ok(list.unbind())
+    }
+
+    /// True when this node currently has the router role enabled.
+    pub fn is_router(&self) -> bool {
+        self.inner.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
+    ///
+    /// This is this node's own opt-in; an administrator-approved route through
+    /// this node is still required before any traffic is forwarded.
+    pub fn set_router(&self, enabled: bool) -> PyResult<()> {
+        self.inner.set_router(enabled).map_err(from_error)
     }
 
     /// Mint a narrower, shorter lived join key for a child node and return its
