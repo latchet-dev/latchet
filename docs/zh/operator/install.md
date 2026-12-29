@@ -1,4 +1,4 @@
-<!-- source-sha256: c9c2a900e5e22dbb894925d9cc017d4644bd08df7ec1cdb495f2e7183f958f3e -->
+<!-- source-sha256: 675a499a3c5ac6abeedfbbb9db99d3cffaf12712e9df5a78b02afc19c3010d81 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -103,7 +103,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 节点可以用三种方式让本机程序访问网络：
 
 - **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。浏览器直接打开私有域名，其余流量照旧。`curl`、`git` 可以用 `latchet local-proxy --env` 接入。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
-- **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
+- **端口转发与 `nc`**：不改系统设置，使用 `--user` 用户服务时不需要 root。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。如果只想按需转发单个 TCP 流（如 SSH）而不监听本机端口，用 `latchet nc`：`ssh -o ProxyCommand='latchet nc %h %p' api`（系统服务的控制套接字属于 root，需用 `sudo latchet nc`）。
 - **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
 用 SDK 的程序不需要以上任何一种。
