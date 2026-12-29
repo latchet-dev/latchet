@@ -916,14 +916,8 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Advisory lock held by an embedded SDK node on its state directory until
     /// shutdown so the CLI can distinguish a running SDK process from a stopped
-    /// daemon. Shared with in-flight blocking state writes so a cancelled
-    /// `Node::start` does not release the directory before a write finishes.
-    sdk_lock: Mutex<Option<Arc<state::SdkProcessLock>>>,
-    /// Single-permit semaphore held across every blocking state-directory write
-    /// and closed in `run_stop` after `abort_tasks()` so any in-flight write
-    /// finishes before `sdk_lock` is released or `logout()` clears state files,
-    /// and no dispatch poll racing with abort can start a new write afterward.
-    persist_lock: Arc<tokio::sync::Semaphore>,
+    /// daemon.
+    sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
     #[cfg(test)]
@@ -1328,9 +1322,7 @@ impl Node {
             ));
         }
         let sdk_lock = match (config.daemon, &config.location) {
-            (false, StateLocation::Directory(dir)) => {
-                Some(Arc::new(state::lock_sdk_directory(dir)?))
-            }
+            (false, StateLocation::Directory(dir)) => Some(state::lock_sdk_directory(dir)?),
             _ => None,
         };
         let mut preferences = state::load_preferences(&config.location)?;
@@ -1587,7 +1579,6 @@ impl Node {
                 ),
                 tasks: Mutex::new(Vec::new()),
                 sdk_lock: Mutex::new(sdk_lock),
-                persist_lock: Arc::new(tokio::sync::Semaphore::new(1)),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
                 #[cfg(test)]
@@ -1613,7 +1604,6 @@ impl Node {
         impl Drop for Registering<'_> {
             fn drop(&mut self) {
                 self.0.abort_tasks();
-                self.0.persist_lock.close();
                 *lock(&self.0.sdk_lock) = None;
             }
         }
@@ -3347,14 +3337,6 @@ impl Node {
         // has shut down above, so these loops have no work left that matters
         // after the stop.
         self.inner.abort_tasks();
-        // Aborting the dispatch task does not stop a `spawn_blocking` write
-        // already running on the blocking pool, nor a dispatch poll currently
-        // running on another worker thread. Acquire the single permit so any
-        // in-flight write finishes, then close the semaphore before releasing
-        // it so no later write can start.
-        let permit = self.inner.persist_lock.acquire().await;
-        self.inner.persist_lock.close();
-        drop(permit);
         let path_shutdown = read(&self.inner.path_shutdown).clone();
         if let Some(shutdown) = path_shutdown.as_ref() {
             shutdown.send_replace(true);
@@ -3600,7 +3582,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
             ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
-                if let Err(error) = on_registered(inner, &result).await {
+                if let Err(error) = on_registered(inner, &result) {
                     if let Some(admission) = &inner.session_admission {
                         admission.pause();
                     }
@@ -3608,15 +3590,11 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => {
-                on_netmap(inner, map).await;
-            }
+            ControlEvent::Netmap(map) => on_netmap(inner, map),
             ControlEvent::NetmapRejected(error) => {
                 on_netmap_rejected(inner, error);
             }
-            ControlEvent::ServerKeyPinned(key) => {
-                on_server_key_pinned(inner, key).await;
-            }
+            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
                 inner.emit(NodeEvent::AccessRequestUpdate(*update));
@@ -3640,68 +3618,29 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
     }
 }
 
-/// Runs a blocking disk operation on Tokio's blocking pool while holding the
-/// node's `persist_lock` permit and a share of `sdk_lock` until the write
-/// completes. Returns an error without running `work` if `persist_lock` has
-/// been closed by stop/cancel.
-async fn run_blocking_io<F, T>(inner: &Inner, work: F) -> std::io::Result<T>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let permit = Arc::clone(&inner.persist_lock)
-        .acquire_owned()
-        .await
-        .map_err(|_| std::io::Error::other("node persistence is closed"))?;
-    let sdk_lock = lock(&inner.sdk_lock).clone();
-    #[cfg(test)]
-    let hook = lock(&inner.persist_hook).clone();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let _sdk_lock = sdk_lock;
-        #[cfg(test)]
-        if let Some(hook) = hook {
-            hook();
-        }
-        work()
-    })
-    .await
-    .map_err(std::io::Error::other)
-}
-
 /// Records that the connection authenticated the announced next server key.
 ///
 /// The control client already pinned it in the shared trust state; this persists
 /// the pin so a restart trusts the new key without a new join key, and drops
 /// the now superfluous announcement file.
-async fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) {
+fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) {
     debug!(server_key = %key.short(), "pinned the announced server key");
-    if inner.location.is_memory() {
-        return;
-    }
-    let location = inner.location.clone();
-    let result = run_blocking_io(inner, move || {
-        match state::load(&location) {
-            Ok(Some(mut node_state)) => {
-                if node_state.server_key != key {
-                    node_state.server_key = key;
-                    if let Err(error) = state::save(&location, &node_state) {
-                        warn!(%error, "the new server key could not be saved");
-                    }
+    match state::load(&inner.location) {
+        Ok(Some(mut node_state)) => {
+            if node_state.server_key != key {
+                node_state.server_key = key;
+                if let Err(error) = state::save(&inner.location, &node_state) {
+                    warn!(%error, "the new server key could not be saved");
                 }
             }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(%error, "the node state could not be read while pinning the server key")
-            }
         }
-        if let Err(error) = state::clear_server_key_next(&location) {
-            warn!(%error, "the announced server key file could not be removed");
+        Ok(None) => {}
+        Err(error) => {
+            warn!(%error, "the node state could not be read while pinning the server key")
         }
-    })
-    .await;
-    if let Err(error) = result {
-        warn!(%error, "the blocking task for pinning the server key failed");
+    }
+    if let Err(error) = state::clear_server_key_next(&inner.location) {
+        warn!(%error, "the announced server key file could not be removed");
     }
 }
 
@@ -3736,7 +3675,7 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
     inner.emit(NodeEvent::Control(mapped));
 }
 
-async fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
     let known = read(&inner.registered)
         .as_ref()
         .map(|registered| registered.network.id)
@@ -3790,24 +3729,12 @@ async fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<()
             }
         }
     }
-    let lock_required = inner.session_admission.is_some();
-    state.lock_required = lock_required;
-    if !inner.location.is_memory() {
-        let location = inner.location.clone();
-        let save_result = run_blocking_io(inner, move || state::save(&location, &state))
-            .await
-            .unwrap_or_else(|error| {
-                Err(ErrorObject::new(
-                    ErrorCode::Internal,
-                    format!("The assigned identity could not be saved: {error}."),
-                ))
-            });
-        if let Err(error) = save_result {
-            if lock_required {
-                return Err(error);
-            }
-            warn!(%error, "the assigned identity could not be saved");
+    state.lock_required = inner.session_admission.is_some();
+    if let Err(error) = state::save(&inner.location, &state) {
+        if state.lock_required {
+            return Err(error);
         }
+        warn!(%error, "the assigned identity could not be saved");
     }
     *write(&inner.registered) = Some(result.clone());
     // Republish the ports this node listens on: the list may have changed while
@@ -3850,7 +3777,7 @@ pub(crate) fn prepare_locked_netmap(
     })
 }
 
-async fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
+fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     let version = map.version;
     let applied = inner.applied.load(Ordering::Acquire);
     // Foreign peers that were dropped come back with the next map, which has
@@ -3903,15 +3830,11 @@ async fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         .as_mut()
         .and_then(crate::lock::PrepareOutcome::take_pending_write)
     {
-        let result = run_blocking_io(inner, move || pending_write.write())
-            .await
-            .unwrap_or_else(|error| {
-                Err(ErrorObject::new(
-                    ErrorCode::Internal,
-                    format!("The network lock state could not be saved: {error}."),
-                ))
-            });
-        if let Err(error) = result {
+        #[cfg(test)]
+        if let Some(hook) = lock(&inner.persist_hook).clone() {
+            hook();
+        }
+        if let Err(error) = pending_write.write() {
             if let Some(lock) = write(&inner.lock).as_mut() {
                 lock.mark_persist_failed();
             }
@@ -3950,25 +3873,12 @@ async fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
                 at: announcement.at,
             };
             if inner.server_keys.announce(next) {
-                if !inner.location.is_memory() {
-                    let record = state::ServerKeyNextRecord {
-                        key: next.key,
-                        at: next.at,
-                    };
-                    let location = inner.location.clone();
-                    match run_blocking_io(inner, move || {
-                        state::save_server_key_next(&location, &record)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            warn!(%error, "the announced server key could not be saved");
-                        }
-                        Err(error) => {
-                            warn!(%error, "the blocking task for saving the announced server key failed");
-                        }
-                    }
+                let record = state::ServerKeyNextRecord {
+                    key: next.key,
+                    at: next.at,
+                };
+                if let Err(error) = state::save_server_key_next(&inner.location, &record) {
+                    warn!(%error, "the announced server key could not be saved");
                 }
                 debug!(
                     server_key = %next.key.short(),
@@ -4016,15 +3926,9 @@ async fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         updated_registration
     };
     if let Some(registered) = updated_registration {
-        if !inner.is_stopped() && !inner.location.is_memory() {
-            let location = inner.location.clone();
-            let network = registered.network;
+        if !inner.is_stopped() {
             let locked = inner.session_admission.is_some();
-            if let Err(error) =
-                run_blocking_io(inner, move || save_network(&location, network, locked)).await
-            {
-                warn!(%error, "the blocking task for saving the updated network suffix failed");
-            }
+            save_network(&inner.location, registered.network, locked);
         }
     }
     inner.map_version.send_replace(version);
@@ -5216,7 +5120,7 @@ mod tests {
 
         let mut events = node.inner.events.subscribe();
         let inner = node.inner.clone();
-        let update_task = tokio::spawn(async move { on_netmap(&inner, Arc::new(map_v2)).await });
+        let update_task = tokio::task::spawn_blocking(move || on_netmap(&inner, Arc::new(map_v2)));
 
         tokio::task::spawn_blocking(move || {
             entered_rx
@@ -5273,7 +5177,7 @@ mod tests {
             .set_state_path(blocker.join(crate::lock::LOCK_STATE_FILE));
 
         let mut events = node.inner.events.subscribe();
-        on_netmap(&node.inner, Arc::new(map_v2)).await;
+        on_netmap(&node.inner, Arc::new(map_v2));
 
         assert_eq!(node.map_version(), 1);
         assert!(
@@ -5292,272 +5196,5 @@ mod tests {
 
         let _ = node.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn logout_waits_for_inflight_write_before_clearing_lock_file() {
-        let dir =
-            std::env::temp_dir().join(format!("latchet-lock-flush-logout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let (node, map_v2, _) = start_locked_test_node(&dir).await;
-        assert!(dir.join(crate::lock::LOCK_STATE_FILE).is_file());
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let entered_tx = Mutex::new(Some(entered_tx));
-        let release_rx = Mutex::new(Some(release_rx));
-        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
-            if let Some(tx) = lock(&entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&release_rx).take() {
-                let _ = rx.recv();
-            }
-        }));
-
-        let (tx, rx) = mpsc::channel(4);
-        let dispatch = tokio::spawn(dispatch_loop(node.inner.clone(), rx));
-        lock(&node.inner.tasks).push(dispatch);
-        tx.send(ControlEvent::Netmap(Arc::new(map_v2)))
-            .await
-            .unwrap();
-
-        tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("dispatch should reach lock persistence");
-        })
-        .await
-        .unwrap();
-
-        let logout_node = node.clone();
-        let mut logout_task = tokio::spawn(async move { logout_node.logout().await });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut logout_task)
-                .await
-                .is_err(),
-            "logout must wait for the held blocking write to finish"
-        );
-        assert_eq!(
-            state::lock_sdk_directory(&dir).unwrap_err().code,
-            ErrorCode::AlreadyRunning,
-            "state directory lock must stay held while write is in flight"
-        );
-
-        release_tx.send(()).unwrap();
-        logout_task.await.unwrap().unwrap();
-
-        assert!(
-            !dir.join(crate::lock::LOCK_STATE_FILE).exists(),
-            "late write must not recreate lock.json after logout cleared registration"
-        );
-        assert!(
-            state::lock_sdk_directory(&dir).is_ok(),
-            "state directory lock must be released once logout finishes"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn restart_in_same_directory_waits_for_inflight_write_on_shutdown() {
-        let dir =
-            std::env::temp_dir().join(format!("latchet-lock-flush-restart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let (node, map_v2, _) = start_locked_test_node(&dir).await;
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let entered_tx = Mutex::new(Some(entered_tx));
-        let release_rx = Mutex::new(Some(release_rx));
-        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
-            if let Some(tx) = lock(&entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&release_rx).take() {
-                let _ = rx.recv();
-            }
-        }));
-
-        let (tx, rx) = mpsc::channel(4);
-        let dispatch = tokio::spawn(dispatch_loop(node.inner.clone(), rx));
-        lock(&node.inner.tasks).push(dispatch);
-        tx.send(ControlEvent::Netmap(Arc::new(map_v2)))
-            .await
-            .unwrap();
-
-        tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("dispatch should reach lock persistence");
-        })
-        .await
-        .unwrap();
-
-        let shutdown_node = node.clone();
-        let mut shutdown_task = tokio::spawn(async move { shutdown_node.shutdown().await });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut shutdown_task)
-                .await
-                .is_err(),
-            "shutdown must wait for the held blocking write to finish"
-        );
-        assert_eq!(
-            state::lock_sdk_directory(&dir).unwrap_err().code,
-            ErrorCode::AlreadyRunning,
-            "second node must not acquire the directory while the old write is in flight"
-        );
-
-        release_tx.send(()).unwrap();
-        shutdown_task.await.unwrap().unwrap();
-
-        // A restarted node in the same directory can now acquire the lock, sees
-        // the finished write (v2), and can save newer state without the old
-        // write replacing it.
-        let _restarted_lock = state::lock_sdk_directory(&dir).unwrap();
-        let lock_path = dir.join(crate::lock::LOCK_STATE_FILE);
-        let mut saved: crate::lock::LockStateFile =
-            serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
-        assert_eq!(saved.policy_version, 2);
-
-        saved.policy_version = 3;
-        std::fs::write(&lock_path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
-        let reloaded: crate::lock::LockStateFile =
-            serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
-        assert_eq!(reloaded.policy_version, 3);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_start_holds_sdk_lock_until_inflight_write_finishes() {
-        let dir =
-            std::env::temp_dir().join(format!("latchet-lock-flush-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let (node, map_v2, _) = start_locked_test_node(&dir).await;
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let entered_tx = Mutex::new(Some(entered_tx));
-        let release_rx = Mutex::new(Some(release_rx));
-        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
-            if let Some(tx) = lock(&entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&release_rx).take() {
-                let _ = rx.recv();
-            }
-        }));
-
-        let (tx, rx) = mpsc::channel(4);
-        let dispatch = tokio::spawn(dispatch_loop(node.inner.clone(), rx));
-        lock(&node.inner.tasks).push(dispatch);
-        tx.send(ControlEvent::Netmap(Arc::new(map_v2)))
-            .await
-            .unwrap();
-
-        tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("dispatch should reach lock persistence");
-        })
-        .await
-        .unwrap();
-
-        // Simulate a cancelled `Node::start` running `Registering::drop`:
-        // tasks are aborted, persistence is closed, and `Inner::sdk_lock` is
-        // cleared synchronously.
-        node.inner.abort_tasks();
-        node.inner.persist_lock.close();
-        *lock(&node.inner.sdk_lock) = None;
-
-        assert_eq!(
-            state::lock_sdk_directory(&dir).unwrap_err().code,
-            ErrorCode::AlreadyRunning,
-            "sdk_lock share in the blocking closure must keep the directory locked until the write finishes"
-        );
-
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while state::lock_sdk_directory(&dir).is_err() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("directory lock must be released once the blocking write finishes");
-
-        let _ = node.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_blocking_io_returns_error_and_leaves_file_unchanged_after_close() {
-        let dir =
-            std::env::temp_dir().join(format!("latchet-lock-flush-closed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let node =
-            crate::control::tests::start_test_node(StateLocation::directory(&dir), None, None)
-                .await;
-        let target = dir.join("sentinel.txt");
-        std::fs::write(&target, b"before").unwrap();
-
-        node.inner.persist_lock.close();
-        let write_target = target.clone();
-        let result =
-            run_blocking_io(&node.inner, move || std::fs::write(&write_target, b"after")).await;
-        assert!(
-            result.is_err(),
-            "run_blocking_io must return an error once persist_lock is closed"
-        );
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            b"before",
-            "file must remain unchanged when persist_lock is closed"
-        );
-
-        let _ = node.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn in_memory_node_skips_blocking_writes() {
-        let node =
-            crate::control::tests::start_test_node(StateLocation::memory(), None, None).await;
-        let called = Arc::new(AtomicBool::new(false));
-        let called_hook = Arc::clone(&called);
-        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
-            called_hook.store(true, Ordering::Release);
-        }));
-
-        on_server_key_pinned(&node.inner, NodeId::from_bytes([0x44; 32])).await;
-        let reg = RegisterResult {
-            name: NodeName::parse("agent").unwrap(),
-            tags: vec![],
-            network: latchet_proto::netmap::Network {
-                id: NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
-                suffix: "net.latchet".into(),
-            },
-            expires_at: None,
-            notice: None,
-            control_endpoints: None,
-            network_name: None,
-            latest_version: None,
-        };
-        on_registered(&node.inner, &reg).await.unwrap();
-
-        assert!(
-            !called.load(Ordering::Acquire),
-            "in-memory nodes must not spawn blocking writes for no-op saves"
-        );
-
-        let _ = node.shutdown().await;
     }
 }

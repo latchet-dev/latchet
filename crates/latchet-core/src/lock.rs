@@ -776,7 +776,7 @@ impl NetworkLock {
     /// Verifies and rewrites `map` in memory without performing disk I/O.
     ///
     /// Callers holding a lock around [`NetworkLock`] can release it while
-    /// persisting [`PrepareOutcome::take_pending_write`] on a blocking thread,
+    /// persisting [`PrepareOutcome::take_pending_write`],
     /// then re-acquire the lock to call [`NetworkLock::commit_prepared`] or
     /// [`NetworkLock::commit_policy_prepared`] on success, or
     /// [`NetworkLock::mark_persist_failed`] on failure.
