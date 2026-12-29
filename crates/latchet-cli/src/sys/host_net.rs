@@ -294,7 +294,7 @@ pub fn link_is_up(text: &str) -> bool {
 pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
     #[cfg(target_os = "windows")]
     {
-        return windows_best_interface(std::net::IpAddr::V4(address));
+        windows_best_interface(std::net::IpAddr::V4(address))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -319,7 +319,7 @@ pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
 pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     #[cfg(target_os = "windows")]
     {
-        return windows_best_interface(std::net::IpAddr::V6(address));
+        windows_best_interface(std::net::IpAddr::V6(address))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -365,10 +365,10 @@ pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
         if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
             return Ok(None);
         }
-        return Ok(
+        Ok(
             windows_best_interface(std::net::IpAddr::V6(PUBLIC_IPV6_PROBE))?
                 .filter(|iface| iface != device),
-        );
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
