@@ -176,6 +176,10 @@ func (c *conn) handle(qs *quic.Stream) {
 		}
 		return
 	}
+	if header.Type != wire.StreamPing && c.session.admitStream(c.peer) != nil {
+		reset(qs, wire.ResetNotAllowed)
+		return
+	}
 	switch header.Type {
 	case wire.StreamTCP:
 		c.acceptTCP(qs, header.Port)

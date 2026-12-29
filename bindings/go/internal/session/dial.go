@@ -55,6 +55,10 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 		}
 		s.mu.Lock()
 		if c := s.conns[peer]; c != nil && !c.closed.Load() {
+			if err := s.admitStream(peer); err != nil {
+				s.mu.Unlock()
+				return nil, false, err
+			}
 			c.dials++
 			s.mu.Unlock()
 			return c, attempt == 0, nil

@@ -534,6 +534,3 @@ pub const ACCESS_REQUEST_LIMIT_PER_10_MIN: u32 = 5;
 
 /// Maximum `request_access` calls accepted per node in any 24-hour window.
 pub const ACCESS_REQUEST_LIMIT_PER_DAY: u32 = 20;
-
-/// Largest number of `access_request_update` events cached locally on a node.
-pub const MAX_CACHED_ACCESS_REQUEST_UPDATES: usize = 32;

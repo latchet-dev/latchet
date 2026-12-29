@@ -1415,12 +1415,35 @@ pub const EXIT_PANIC: i32 = 101;
 /// holds the node key and the session keys that were in memory. An ordinary
 /// exit leaves neither. The status is neither 0 nor 78, so the service manager
 /// starts the node again.
+///
+/// Printing to a pipe whose reader has left, as in `latchet peers | head -1`,
+/// also arrives here. That is no bug, so it ends quietly.
 fn exit_on_panic() {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| output_pipe_closed(message)) {
+            std::process::exit(EXIT_PIPE_CLOSED);
+        }
         print(info);
         std::process::exit(EXIT_PANIC);
     }));
+}
+
+/// Exit status when the reader of the output has left, the one a shell reports
+/// for a tool that the closed pipe ended.
+const EXIT_PIPE_CLOSED: i32 = 141;
+
+/// Whether this is the message `println!` or `eprintln!` panics with when the
+/// other end of the pipe is closed.
+fn output_pipe_closed(message: &str) -> bool {
+    message.starts_with("failed printing to std")
+        && message
+            .rsplit_once("(os error ")
+            .and_then(|(_, code)| code.strip_suffix(')')?.parse().ok())
+            .is_some_and(|code| {
+                std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::BrokenPipe
+            })
 }
 
 /// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).

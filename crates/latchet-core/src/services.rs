@@ -309,34 +309,8 @@ impl Services {
         target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
-        if port == 0 {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                "Port 0 is not a valid destination.",
-            ));
-        }
-        let named = OwnPort::claim(Proto::Tcp, listen);
-        let listener = bind_forward(listen).await?;
-        let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(Proto::Tcp, local));
-        self.host.session()?;
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let accepting = forward_loop(
-            self.host.clone(),
-            listener,
-            target.into(),
-            port,
-            shutdown_rx,
-        );
-        let task = tokio::spawn(async move {
-            let _own = own;
-            accepting.await;
-        });
-        Ok(ForwardHandle {
-            local,
-            shutdown,
-            task,
-        })
+        self.start_forward_tcp(listen, ForwardTarget::Direct(target.into()), port)
+            .await
     }
 
     /// Listens on a local address and forwards every connection through a router
@@ -352,6 +326,16 @@ impl Services {
         target: ViaTarget,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
+        self.start_forward_tcp(listen, ForwardTarget::Via { router, target }, port)
+            .await
+    }
+
+    async fn start_forward_tcp(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: ForwardTarget,
+        port: u16,
+    ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -362,9 +346,9 @@ impl Services {
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
         let own = (named, OwnPort::claim(Proto::Tcp, local));
-        let session = self.host.session()?;
+        self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
+        let accepting = forward_loop(self.host.clone(), listener, target, port, shutdown_rx);
         let task = tokio::spawn(async move {
             let _own = own;
             accepting.await;
@@ -1104,53 +1088,62 @@ pub(crate) async fn accept_failed(error: std::io::Error) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
-async fn forward_loop(
-    host: Arc<dyn ServiceHost>,
-    listener: tokio::net::TcpListener,
-    target: Target,
-    port: u16,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => { accept_failed(error).await; continue }
+/// Where a local TCP forward listener sends accepted connections.
+#[derive(Clone)]
+enum ForwardTarget {
+    Direct(Target),
+    #[cfg(feature = "daemon")]
+    Via {
+        router: NodeId,
+        target: ViaTarget,
+    },
+}
+
+impl ForwardTarget {
+    fn log_limit_reached(&self) {
+        match self {
+            Self::Direct(target) => debug!(%target, "forward connection limit reached"),
+            #[cfg(feature = "daemon")]
+            Self::Via { router, .. } => {
+                debug!(router = %router.short(), "forward via connection limit reached");
+            }
+        }
+    }
+
+    async fn dial(self, host: &dyn ServiceHost, port: u16) -> Option<session::TcpStream> {
+        match self {
+            Self::Direct(target) => match open_target(host, &target, port).await {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    debug!(%error, %target, "forward: the dial failed");
+                    None
+                }
+            },
+            #[cfg(feature = "daemon")]
+            Self::Via { router, target } => {
+                let session = match host.session() {
+                    Ok(session) => session,
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        return None;
+                    }
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(%target, "forward connection limit reached");
-                    continue;
-                };
-                let host=host.clone(); let target=target.clone();
-                // The connection is not owned by the listener handle: dropping
-                // the handle only stops new ones.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let mut local = local;
-                    let mut remote = match open_target(host.as_ref(),&target,port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, %target, "forward: the dial failed");
-                            return;
-                        }
-                    };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-                });
+                match session.dial_tcp_via(router, target, port).await {
+                    Ok(stream) => Some(stream),
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        None
+                    }
+                }
             }
         }
     }
 }
 
-/// One local forwarding loop that reaches its target through a router node.
-#[cfg(feature = "daemon")]
-async fn forward_loop_via(
-    session: Arc<SessionLayer>,
+async fn forward_loop(
+    host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
-    router: NodeId,
-    target: ViaTarget,
+    target: ForwardTarget,
     port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1164,20 +1157,18 @@ async fn forward_loop_via(
                     Err(error) => { accept_failed(error).await; continue }
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(router = %router.short(), "forward via connection limit reached");
+                    target.log_limit_reached();
                     continue;
                 };
-                let session = session.clone();
+                let host = host.clone();
                 let target = target.clone();
+                // The connection is not owned by the listener handle: dropping
+                // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut local = local;
-                    let mut remote = match session.dial_tcp_via(router, target, port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, router = %router.short(), "forward via: the dial failed");
-                            return;
-                        }
+                    let Some(mut remote) = target.dial(host.as_ref(), port).await else {
+                        return;
                     };
                     let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                 });
