@@ -56,6 +56,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Changed
 
+- Once a signed policy has expired, new streams on an open connection are refused
+  too.
 - On macOS with an exit node on, traffic of other programs to the addresses of
   the server, the relays and other nodes goes through the exit node too.
 - A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
@@ -73,6 +75,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- A program that stops a node and goes on running no longer keeps the node's UDP
+  socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
   from older data than it has on disk.
 - A connection through a subnet route no longer stalls for a few seconds right
@@ -83,6 +87,7 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - With the TUN device, TCP connections to a private network behind a router node
   end before the route to it is removed, also when the other side has already
   closed or the router node has just left.
+- `latchet peers | head -1` and similar pipes no longer end with a panic message.
 
 ### Before you upgrade
 

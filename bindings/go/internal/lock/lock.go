@@ -17,7 +17,10 @@ import (
 	"latchet.dev/latchet/internal/wire"
 )
 
-const verifiedCacheLimit = 4096
+// verifiedCacheLimit is sized above wire.MaxNetmapPeers (10,000) so a
+// full-size locked network stays cached across map updates; if churn fills it,
+// clearing it keeps memory bounded.
+const verifiedCacheLimit = 16384
 
 // VerifiedPeer holds the cryptographically verified identity of one peer from
 // the last verified map.

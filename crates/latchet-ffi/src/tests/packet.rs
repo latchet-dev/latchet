@@ -79,6 +79,8 @@ fn detach_does_not_deadlock_when_a_callback_reaches_the_registry() {
 /// must return only after the callback has ended.
 #[test]
 fn a_concurrent_detach_waits_until_the_callback_has_ended() {
+    // Its own, because the other tests share this registry.
+    const NODE: u64 = u64::MAX - 2;
     let in_callback = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
     let callback_ended = Arc::new(AtomicBool::new(false));
@@ -86,7 +88,7 @@ fn a_concurrent_detach_waits_until_the_callback_has_ended() {
         let in_callback = Arc::clone(&in_callback);
         let release = Arc::clone(&release);
         let callback_ended = Arc::clone(&callback_ended);
-        attached_with(move || {
+        attached_with_node(NODE, move || {
             // A callback that takes a while, as a host's write can.
             in_callback.store(true, Ordering::SeqCst);
             while !release.load(Ordering::SeqCst) {
@@ -124,7 +126,7 @@ fn a_concurrent_detach_waits_until_the_callback_has_ended() {
     // The interface is detaching: it takes no input, and the node still
     // counts as having an interface.
     assert!(!state.accepts_input());
-    assert!(registry().packet_for(u64::MAX - 1).is_some());
+    assert!(registry().packet_for(NODE).is_some());
 
     release.store(true, Ordering::SeqCst);
     for thread in threads {
@@ -132,7 +134,7 @@ fn a_concurrent_detach_waits_until_the_callback_has_ended() {
         assert_eq!(status, crate::error::STATUS_OK);
         assert!(ended, "detach returned before the callback had ended");
     }
-    assert!(registry().packet_for(u64::MAX - 1).is_none());
+    assert!(registry().packet_for(NODE).is_none());
     // A detach after the end is a no-op that still reports success.
     assert_eq!(detach(handle), crate::error::STATUS_OK);
 }
