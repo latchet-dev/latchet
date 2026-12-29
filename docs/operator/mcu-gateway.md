@@ -61,6 +61,24 @@ device.
 
 ## Approve a device
 
+A network made by `latchet-server init` starts with one rule that lets every
+node reach every published port. A new device would be reachable by all of them.
+Replace that rule before you approve the first device. `admin policy show`
+prints the rules in force. Put the rules you want into `policy.json`. This file
+allows nothing:
+
+```json
+{"rules":[],"tests":[],"endpoints":[]}
+```
+
+The second command prints the number of the proposal. Use it in the third.
+
+```sh
+latchet-server --data /var/lib/latchet admin policy show
+latchet-server --data /var/lib/latchet admin policy propose policy.json
+latchet-server --data /var/lib/latchet admin policy apply 1 --yes-i-reviewed 1
+```
+
 Open claim mode, for at most 10 minutes, and power on the device.
 
 ```sh
@@ -77,8 +95,8 @@ latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --p
 latchet-mcu-gateway claim close --state-dir /var/lib/latchet-mcu
 ```
 
-The device now has a node. Nothing can reach it, and it can reach nothing, until
-an access rule says so. For example, to let it send to port 8000 of the node
+The device now has a node. With the starting rule replaced, nothing can reach
+it, and it can reach nothing, until an access rule says so. For example, to let it send to port 8000 of the node
 `api`, apply a policy with the rule
 `{"src":["node:sensor-1"],"dst":["node:api"],"ports":["tcp:8000"]}`. See
 [how to write a policy](../reference/policy-guide.md).
