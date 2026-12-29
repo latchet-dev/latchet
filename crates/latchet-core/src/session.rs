@@ -2558,75 +2558,66 @@ impl Inner {
     /// merely no longer published refuses new streams but leaves the open ones
     /// alone, and a peer that left the map drains for a moment first.
     fn enforce(&self, netmap: &Netmap) {
-        let peers = |key: &NodeKey| netmap.peers.iter().find(|peer| peer.key.as_bytes() == key);
+        let mut peers: HashMap<NodeKey, &Peer> = HashMap::with_capacity(netmap.peers.len());
+        for peer in &netmap.peers {
+            peers.insert(*peer.key.as_bytes(), peer);
+        }
+
+        // Classify departed and paused connections in one lock pass so dials
+        // and accepts do not stall behind repeated scans of `self.connections`.
+        let mut departed: HashMap<NodeKey, (ConnEntry, Vec<Arc<StreamShared>>)> = HashMap::new();
+        let mut paused_peers: Vec<NodeKey> = Vec::new();
+        {
+            let mut connections = lock(&self.connections);
+            let mut departed_keys: Vec<NodeKey> = Vec::new();
+            for key in connections.keys() {
+                match peers.get(key) {
+                    None => departed_keys.push(*key),
+                    Some(peer) if peer.paused => paused_peers.push(*key),
+                    Some(_) => {}
+                }
+            }
+            if !departed_keys.is_empty() {
+                departed.reserve(departed_keys.len());
+                for key in departed_keys {
+                    if let Some(entry) = connections.end(&key) {
+                        departed.insert(key, (entry, Vec::new()));
+                    }
+                }
+                crate::shrink_map_if_sparse(&mut connections, 16);
+            }
+        }
 
         // A peer that left the map first stops accepting new streams and
         // datagrams; its connection and streams are closed after a short grace
         // so the application can read data and a FIN that already arrived.
-        let gone: Vec<NodeKey> = {
-            let connections = lock(&self.connections);
-            connections
-                .keys()
-                .filter(|key| peers(key).is_none())
-                .copied()
-                .collect()
-        };
-        for key in gone {
-            let departed = lock(&self.connections).end(&key);
-            let Some(entry) = departed else {
-                // No connection: still make sure a stream of that peer cannot
-                // outlive the map change.
-                for stream in self.streams.snapshot() {
-                    if stream.peer == key {
-                        stream.revoke(StreamFailure::Unreachable);
-                    }
-                }
-                continue;
-            };
+        // Mark every departing connection closed before taking the stream
+        // snapshot so no newly accepted stream can miss the grace timer.
+        for (key, (entry, _)) in &departed {
             debug!(
-                peer = %ShortPeer(&key),
+                peer = %ShortPeer(key),
                 version = netmap.version,
                 "a peer left the network map; draining its streams for a moment"
             );
-            // No new stream or datagram is accepted on this connection from now
-            // on; only the data already received is still delivered.
             entry.state.closed.store(true, Ordering::Release);
-            let conn = entry.conn.clone();
-            // Only the streams of the connection this map change removed: a peer
-            // that registers again during the grace builds a new connection and
-            // must not lose its streams to this timer.
-            let streams: Vec<Arc<StreamShared>> = self
-                .streams
-                .snapshot()
-                .into_iter()
-                .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
-                .collect();
-            drop(self.spawn_on_plane(boxed(async move {
-                tokio::time::sleep(DEPARTED_PEER_GRACE).await;
-                for stream in streams {
-                    stream.revoke(StreamFailure::Unreachable);
-                }
-                conn.close(CLOSE_PEER_UNKNOWN, b"");
-            })));
         }
 
         // Drop cached connections to peers that paused so later dials fail
         // locally with `peer_paused` rather than writing to a closing session.
-        let paused_peers: Vec<NodeKey> = {
-            let connections = lock(&self.connections);
-            connections
-                .keys()
-                .filter(|key| peers(key).is_some_and(|peer| peer.paused))
-                .copied()
-                .collect()
-        };
         for key in paused_peers {
             self.forget_connection(key);
         }
 
         for stream in self.streams.snapshot() {
-            let Some(peer) = peers(&stream.peer) else {
-                // Handled by the departure grace above.
+            let Some(&peer) = peers.get(&stream.peer) else {
+                // Only the streams of the connection this map change removed: a
+                // peer that registers again during the grace builds a new
+                // connection and must not lose its streams to this timer.
+                if let Some((entry, streams)) = departed.get_mut(&stream.peer) {
+                    if Arc::ptr_eq(&stream.connection, &entry.state) {
+                        streams.push(stream);
+                    }
+                }
                 continue;
             };
             // A routed stream is governed by the routes, not by the pair allow
@@ -2703,6 +2694,17 @@ impl Inner {
                     }
                 }
             }
+        }
+
+        for (_, (entry, streams)) in departed {
+            let conn = entry.conn;
+            drop(self.spawn_on_plane(boxed(async move {
+                tokio::time::sleep(DEPARTED_PEER_GRACE).await;
+                for stream in streams {
+                    stream.revoke(StreamFailure::Unreachable);
+                }
+                conn.close(CLOSE_PEER_UNKNOWN, b"");
+            })));
         }
     }
 
@@ -6643,7 +6645,7 @@ mod tests {
 
     /// A transport that never connects: enough to run the map watcher.
     #[derive(Debug)]
-    struct IdleTransport;
+    pub(super) struct IdleTransport;
 
     impl PeerTransport for IdleTransport {
         fn connect(&self, _peer: NodeKey) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
@@ -6663,7 +6665,7 @@ mod tests {
     }
 
     /// A map that passes validation, which the layer runs before applying.
-    fn valid_map(version: u64) -> Arc<Netmap> {
+    pub(super) fn valid_map(version: u64) -> Arc<Netmap> {
         use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
         let mut map = Netmap::clone(&test_map(version));
         let payload = RelayTicketPayload::new(map.self_node.key, map.network.id, 1_760_003_600);
@@ -7302,3 +7304,7 @@ mod tests {
         assert_eq!(transport.dials.load(Ordering::Relaxed), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/session_enforce.rs"]
+mod enforce_tests;
