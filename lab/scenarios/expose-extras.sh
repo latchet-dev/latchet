@@ -257,6 +257,13 @@ case "$direct_path" in
 direct*) pass_step "path-direct" ;;
 *) fail_step "path-direct" "${direct_path:-none}" ;;
 esac
+# --until-direct ends at the first direct answer, well before the ten pings are up.
+answers="$(as_nobody "'$LATCHET' ping api --until-direct --timeout 5s --json --state-dir /tmp/state-c 2>&1; echo exit=\$?")"
+case "$answers" in
+*'"path":"direct"'*exit=0) [ "$(printf '%s\n' "$answers" | grep -c '"path"')" -lt 10 ] && pass_step "until-direct" ||
+    fail_step "until-direct" "$(printf '%s' "$answers" | tail -2 | tr '\n' ' ')" ;;
+*) fail_step "until-direct" "$(printf '%s' "$answers" | tail -2 | tr '\n' ' ')" ;;
+esac
 body="$(as_nobody "curl -s -m 20 http://127.0.0.1:18000/")"
 result="$(check_body "$body" "name=c" "tags=prod,web" "src=$c_ip6" "dst=$api_ip6" "dport=8000" "sport=0" "header_bytes=69")"
 if [ "$result" = "ok" ]; then
@@ -295,6 +302,12 @@ done
 case "$relay_path" in
 relay*) pass_step "path-relay" ;;
 *) fail_step "path-relay" "${relay_path:-none}" ;;
+esac
+# Without a direct path the same command says so and fails.
+answers="$(lab_compose exec -T node_e "$LATCHET" ping api --until-direct -c 3 --state-dir /tmp/state-e 2>&1; echo "exit=$?")"
+case "$answers" in
+*"No direct path to api after 3 pings."*exit=1) pass_step "until-direct-relayed" ;;
+*) fail_step "until-direct-relayed" "$(printf '%s' "$answers" | tail -3 | tr '\n' ' ')" ;;
 esac
 relay_body="$(lab_compose exec -T node_e curl -s -m 20 http://127.0.0.1:18000/ 2>/dev/null)"
 result="$(check_body "$relay_body" "name=e" "tags=" "src=$e_ip6" "dst=$api_ip6" "dport=8000" "sport=0" "header_bytes=56")"
