@@ -1,4 +1,4 @@
-<!-- source-sha256: 61ce487c87b290f8227fb56f5ea898e060e7f67fad27f062c017cda89f6b048d -->
+<!-- source-sha256: 7fc754d565986cdf6fe78eb2572c05c395bff2d6dce0512b896082bb2ddb98a9 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- 交互式终端下，`latchet status`、`peers`、`services`、`doctor`、`cross-org inspect` 和错误提示会按语义着色与加粗，并遵循 `NO_COLOR`、`CLICOLOR`、`CLICOLOR_FORCE` 和 `TERM=dumb`。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
