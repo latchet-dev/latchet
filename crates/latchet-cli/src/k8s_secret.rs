@@ -122,8 +122,8 @@ impl K8sSecretStore {
         })?;
         let roots = parse_pem_roots(&ca_pem, &ca_path)?;
         let client_config =
-            ClientConfig::builder_with_provider(crate::tls_probe::web_crypto_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
                 .map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::Internal,

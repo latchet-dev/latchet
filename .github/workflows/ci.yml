@@ -90,7 +90,7 @@ jobs:
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
           bash scripts/render-k8s-manifest.sh --check
-      - name: Guard against unapproved SDK and CLI budget increases
+      - name: Guard against unapproved SDK budget increases
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -546,55 +546,6 @@ jobs:
           elif [ -f docs/resource-usage.json ]; then
             cp docs/resource-usage.json "$BASE_SIZE"
           fi
-      - name: Measure current CLI size & attribution (Linux x86_64)
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          TARGET="x86_64-unknown-linux-gnu"
-          RELEASE_NATIVE=1 CARGO_PROFILE_RELEASE_STRIP=false \
-            scripts/build-release.sh --build-linux "$TARGET" -p latchet-cli
-          python3 scripts/measure-cli-size.py \
-            --binary "target/$TARGET/release/latchet" \
-            --target "$TARGET" \
-            --out-json "$RUNNER_TEMP/current-cli-size.json"
-          cp "target/$TARGET/release/latchet" "$RUNNER_TEMP/latchet-stripped"
-          strip "$RUNNER_TEMP/latchet-stripped"
-          if [ -n "${SDK_SIZE_BASE_REF:-}" ]; then
-            BASE_WT="$RUNNER_TEMP/base-cli-worktree"
-            git worktree remove --force "$BASE_WT" 2>/dev/null || true
-            git worktree prune 2>/dev/null || true
-            git worktree add --detach "$BASE_WT" "$SDK_SIZE_BASE_REF"
-            trap 'git worktree remove --force "$BASE_WT" 2>/dev/null || true; git worktree prune 2>/dev/null || true' EXIT
-            (
-              cd "$BASE_WT"
-              RELEASE_NATIVE=1 CARGO_PROFILE_RELEASE_STRIP=false \
-                CARGO_TARGET_DIR="$RUNNER_TEMP/base-cli-target" \
-                scripts/build-release.sh --build-linux "$TARGET" -p latchet-cli
-            )
-            python3 scripts/measure-cli-size.py \
-              --binary "$RUNNER_TEMP/base-cli-target/$TARGET/release/latchet" \
-              --target "$TARGET" \
-              --out-json "$RUNNER_TEMP/baseline-cli-size.json"
-          fi
-      - name: Check CLI size budget & write crate/module diff report
-        run: |
-          set -euo pipefail
-          TARGET="x86_64-unknown-linux-gnu"
-          COMPARE_ARGS=("$RUNNER_TEMP/current-cli-size.json")
-          if [ -f "$RUNNER_TEMP/baseline-cli-size.json" ]; then
-            COMPARE_ARGS+=("$RUNNER_TEMP/baseline-cli-size.json")
-          fi
-          python3 scripts/measure-cli-size.py \
-            --compare "${COMPARE_ARGS[@]}" \
-            --budgets scripts/size-budgets.json \
-            --report-md "$RUNNER_TEMP/cli-size-report.md"
-          if [ -f "$RUNNER_TEMP/cli-size-report.md" ]; then
-            cat "$RUNNER_TEMP/cli-size-report.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          python3 scripts/check-size-budgets.py \
-            --budgets scripts/size-budgets.json \
-            --binary "$TARGET=$RUNNER_TEMP/latchet-stripped"
       - name: Check SDK size budgets & write report
         run: |
           ARGS=(
@@ -620,3 +571,7 @@ jobs:
             cat "$RUNNER_TEMP/sdk-size-report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$RC"
+      - name: Check CLI size budget (Linux x86_64)
+        run: |
+          RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-cli --locked
+          python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet

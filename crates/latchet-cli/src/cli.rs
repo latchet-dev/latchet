@@ -6,20 +6,6 @@
 //! the only command that also works when no daemon runs, in which case it
 //! checks the network itself with a temporary node.
 
-#[cfg(feature = "audit")]
-mod audit;
-#[cfg(feature = "completions")]
-mod completion;
-#[cfg(feature = "policy")]
-mod policy;
-
-#[cfg(feature = "audit")]
-pub use audit::AuditCommand;
-#[cfg(feature = "completions")]
-pub use completion::CompletionShell;
-#[cfg(feature = "policy")]
-pub use policy::PolicyCommand;
-
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -123,6 +109,31 @@ pub enum Switch {
     On,
     /// Switched off.
     Off,
+}
+
+/// Target shell for `latchet completion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompletionShell {
+    /// Bourne Again SHell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive SHell.
+    Fish,
+    /// PowerShell.
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+impl CompletionShell {
+    fn into_clap_shell(self) -> clap_complete::Shell {
+        match self {
+            Self::Bash => clap_complete::Shell::Bash,
+            Self::Zsh => clap_complete::Shell::Zsh,
+            Self::Fish => clap_complete::Shell::Fish,
+            Self::PowerShell => clap_complete::Shell::PowerShell,
+        }
+    }
 }
 
 /// Whether the daemon offers to host peer relays (`--relay=on|off`).
@@ -448,7 +459,6 @@ pub enum Command {
     /// Print the Latchet version and build commit.
     Version,
     /// Print shell completion script for bash, zsh, fish, or PowerShell.
-    #[cfg(feature = "completions")]
     Completion {
         /// Target shell.
         #[arg(value_enum, value_name = "SHELL")]
@@ -506,7 +516,6 @@ pub enum Command {
         network: NetworkArg,
     },
     /// Read-only policy diagnostics from this node's network map.
-    #[cfg(feature = "policy")]
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
@@ -722,7 +731,6 @@ pub enum Command {
         report: Option<PathBuf>,
     },
     /// Verify an exported approval log without any network access.
-    #[cfg(feature = "audit")]
     Audit {
         #[command(subcommand)]
         command: AuditCommand,
@@ -877,6 +885,37 @@ pub enum ExitNodeCommand {
     List,
 }
 
+/// The read-only policy diagnostic subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Explain whether this node's network map allows an access and whether the port is published.
+    Explain {
+        /// Source node name, "self", or node id.
+        #[arg(value_name = "SRC")]
+        src: String,
+        /// Destination node name, "self", node id, or routed target.
+        #[arg(value_name = "DST")]
+        dst: String,
+        /// Port to check, such as tcp:5432, udp:53, or icmp.
+        #[arg(value_name = "PORT")]
+        port: String,
+    },
+    /// Validate a policy draft against this node's network map, or locally with `--offline`.
+    ///
+    /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
+    DraftCheck {
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Validate syntax, schema, and self tests locally without a running daemon.
+        #[arg(long)]
+        offline: bool,
+        /// Path to a JSON node fixture file (`[{"name": "...", "tags": [...]}]`) for offline self tests.
+        #[arg(long, value_name = "FILE", requires = "offline")]
+        nodes: Option<PathBuf>,
+    },
+}
+
 /// The local daemon administration subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
@@ -968,6 +1007,21 @@ pub enum CrossOrgCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Check an exported approval log against the log key.
+    Verify {
+        /// The directory `latchet-server admin audit export --out DIR` wrote.
+        dir: PathBuf,
+        /// Public half of the log key, 64 lowercase hex characters.
+        #[arg(long = "log-key", value_name = "HEX")]
+        log_key: String,
+        /// An earlier checkpoint file to check the append-only property against.
+        #[arg(long, value_name = "FILE")]
+        previous: Option<PathBuf>,
+    },
+}
+
 fn wants_json_before_separator<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -1021,14 +1075,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Access & policy",
-        &[
-            "request",
-            #[cfg(feature = "policy")]
-            "policy",
-            #[cfg(feature = "audit")]
-            "audit",
-            "cross-org",
-        ],
+        &["request", "policy", "audit", "cross-org"],
     ),
     (
         "Diagnostics & maintenance",
@@ -1038,7 +1085,6 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "admin",
             "update",
             "uninstall",
-            #[cfg(feature = "completions")]
             "completion",
             "version",
         ],
@@ -1123,6 +1169,59 @@ pub(crate) fn cli_command() -> clap::Command {
         .mut_subcommand("doctor", |sub| sub.arg(visible_join))
 }
 
+/// Copies a `clap::Command` tree without hidden arguments or subcommands so
+/// `clap_complete` does not emit internal flags or the hidden global `--join`.
+fn strip_hidden_args(cmd: &clap::Command) -> clap::Command {
+    let mut out = clap::Command::new(cmd.get_name().to_owned())
+        .visible_aliases(cmd.get_visible_aliases().map(str::to_owned));
+    if let Some(about) = cmd.get_about() {
+        out = out.about(about.to_string());
+    }
+    if let Some(version) = cmd.get_version() {
+        out = out.version(version.to_owned());
+    }
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
+        // Drop conflicts referencing stripped hidden args so clap's conflict
+        // lookup (used by zsh completion) does not panic on unknown ids.
+        let visible_conflicts: Vec<clap::Id> = cmd
+            .get_arg_conflicts_with(arg)
+            .into_iter()
+            .filter(|other| !other.is_hide_set())
+            .map(|other| other.get_id().clone())
+            .collect();
+        out = out.arg(
+            arg.clone()
+                .conflicts_with(clap::builder::Resettable::Reset)
+                .conflicts_with_all(visible_conflicts),
+        );
+    }
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        out = out.subcommand(strip_hidden_args(sub));
+    }
+    out
+}
+
+fn render_completion(shell: CompletionShell) -> Vec<u8> {
+    let mut cmd = strip_hidden_args(&cli_command());
+    let mut buf = Vec::new();
+    clap_complete::generate(
+        shell.into_clap_shell(),
+        &mut cmd,
+        naming::BINARY_NAME,
+        &mut buf,
+    );
+    buf
+}
+
+fn write_completion(shell: CompletionShell, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    let bytes = render_completion(shell);
+    match out.write_all(&bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
     exit_on_panic();
@@ -1167,9 +1266,8 @@ pub fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    #[cfg(feature = "completions")]
     if let Command::Completion { shell } = cli.command {
-        if let Err(err) = completion::write_completion(shell, &mut std::io::stdout()) {
+        if let Err(err) = write_completion(shell, &mut std::io::stdout()) {
             eprintln!("error: failed to write completion script: {err}");
             return ExitCode::FAILURE;
         }
@@ -1920,11 +2018,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
     match cli.command {
-        Command::Up { .. } | Command::Version => {
-            unreachable!("handled above")
-        }
-        #[cfg(feature = "completions")]
-        Command::Completion { .. } => {
+        Command::Up { .. } | Command::Version | Command::Completion { .. } => {
             unreachable!("handled above")
         }
         Command::Login {
@@ -2722,12 +2816,103 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
-        #[cfg(feature = "policy")]
-        Command::Policy { action, network } => {
-            policy::run_policy_command(&state_dir, json, action, network).await
-        }
-        #[cfg(feature = "audit")]
-        Command::Audit { command } => audit::run_audit_command(json, command),
+        Command::Policy { action, network } => match action {
+            PolicyCommand::Explain { src, dst, port } => {
+                let view: crate::policy::ExplainView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::PolicyExplain,
+                    network_report::for_network(
+                        json!({ "src": src, "dst": dst, "port": port }),
+                        network.network.as_deref(),
+                    ),
+                )
+                .await?;
+                print_policy_explain(json, &view);
+                Ok(ExitCode::SUCCESS)
+            }
+            PolicyCommand::DraftCheck {
+                file,
+                offline,
+                nodes,
+            } => {
+                let view: crate::policy::DraftCheckView = if offline {
+                    if network.network.is_some() {
+                        return Err(ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            "Cannot combine --network with --offline.",
+                        )
+                        .with_hint(
+                            "Omit --network for offline validation, or omit --offline to check against a running network.",
+                        ));
+                    }
+                    let bytes = read_policy_draft_bytes(file.as_deref())?;
+                    let fixture_nodes = match nodes.as_deref() {
+                        Some(path) => Some(read_offline_nodes_input(path)?),
+                        None => None,
+                    };
+                    crate::policy::draft_check_offline(&bytes, fixture_nodes.as_deref())?
+                } else {
+                    let policy = read_policy_draft_input(file.as_deref())?;
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::PolicyDraftCheck,
+                        network_report::for_network(
+                            json!({ "policy": policy }),
+                            network.network.as_deref(),
+                        ),
+                    )
+                    .await?
+                };
+                print_policy_draft_check(json, &view);
+                Ok(if view.valid {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+        },
+        Command::Audit { command } => match command {
+            AuditCommand::Verify {
+                dir,
+                log_key,
+                previous,
+            } => {
+                let report = crate::audit::verify(&dir, &log_key, previous.as_deref())?;
+                let hex_of = |bytes: &[u8]| -> String {
+                    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+                };
+                if json {
+                    let mut value = serde_json::json!({
+                        "ok": true,
+                        "origin": report.origin,
+                        "size": report.size,
+                        "root": hex_of(&report.root),
+                    });
+                    if let Some(older) = &report.previous {
+                        value["previous"] = serde_json::json!({
+                            "size": older.size,
+                            "root": hex_of(&older.root),
+                            "consistent": true,
+                        });
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+                    );
+                } else {
+                    println!("verified {} approval log entries", report.size);
+                    println!("origin: {}", report.origin);
+                    println!("root: {}", hex_of(&report.root));
+                    if let Some(older) = &report.previous {
+                        println!(
+                            "previous checkpoint: {} entries, consistent with this log",
+                            older.size
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::CrossOrg { command } => match command {
             CrossOrgCommand::Keygen { out } => {
                 let public = crate::cross_org::keygen(&out)?;
@@ -6807,6 +6992,288 @@ fn print_routes(routes: &[RouteView]) {
 }
 
 /// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
+const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
+
+fn read_policy_draft_bytes(file: Option<&Path>) -> Result<Vec<u8>, ErrorObject> {
+    use std::io::Read as _;
+
+    let from_stdin = file.is_none() || file == Some(Path::new("-"));
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    if from_stdin {
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read policy draft from standard input: {error}."),
+                )
+                .with_hint("Pass a readable JSON file path or pipe the policy document on stdin.")
+            })?;
+    } else {
+        let path = file.expect("checked non-stdin file");
+        let handle = std::fs::File::open(path).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not open {}: {error}.", path.display()),
+            )
+            .with_hint("Check the file path and permissions, or pass `-` to read from stdin.")
+        })?;
+        handle
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read {}: {error}.", path.display()),
+                )
+                .with_hint("Check that the path is a readable file.")
+            })?;
+    }
+    validate_policy_draft_raw_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+fn validate_policy_draft_raw_bytes(bytes: &[u8]) -> Result<(), ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The policy draft is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON policy document."));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The policy draft input is empty.",
+        )
+        .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
+    }
+    Ok(())
+}
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    let bytes = read_policy_draft_bytes(file)?;
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    validate_policy_draft_raw_bytes(bytes)?;
+    serde_json::from_slice::<Value>(bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The policy draft is not valid JSON: {error}."),
+        )
+        .with_hint("Fix the JSON syntax and run `latchet policy draft-check` again.")
+    })
+}
+
+fn read_offline_nodes_input(path: &Path) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    use std::io::Read as _;
+
+    let handle = std::fs::File::open(path).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not open {}: {error}.", path.display()),
+        )
+        .with_hint("Check the --nodes fixture file path and permissions.")
+    })?;
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    handle
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not read {}: {error}.", path.display()),
+            )
+            .with_hint("Check that the --nodes path is a readable file.")
+        })?;
+    parse_offline_nodes_bytes(&bytes)
+}
+
+fn parse_offline_nodes_bytes(bytes: &[u8]) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The offline nodes fixture is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON nodes fixture file."));
+    }
+    crate::policy::parse_offline_nodes(bytes)
+}
+
+fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
+    let verdict = match view.allowed {
+        Some(true) => "allowed",
+        Some(false) => "denied",
+        None => "unknown",
+    };
+    match view.direction.as_deref() {
+        Some(direction) => {
+            let _ = writeln!(out, "verdict: {verdict} ({direction})");
+        }
+        None => {
+            let _ = writeln!(out, "verdict: {verdict}");
+        }
+    }
+    let _ = writeln!(out, "query: {} -> {} {}", view.src, view.dst, view.port);
+    if let Some(published) = view.published {
+        let _ = writeln!(out, "published: {}", if published { "yes" } else { "no" });
+    }
+    if let Some(route) = view.route.as_deref() {
+        match view.via.as_deref() {
+            Some(via) => {
+                let _ = writeln!(out, "route: {route} (via {via})");
+            }
+            None => {
+                let _ = writeln!(out, "route: {route}");
+            }
+        }
+    }
+    let _ = writeln!(out, "reason: {}", view.reason);
+    let _ = writeln!(out, "map version: {}", view.map_version);
+    out
+}
+
+fn print_policy_explain(json: bool, view: &crate::policy::ExplainView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_explain(view));
+}
+
+fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
+    let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
+    let widening = match view.widening {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let _ = writeln!(out, "widening: {widening}");
+    let _ = writeln!(out, "scope: {}", view.diff.scope);
+    if !view.errors.is_empty() {
+        let _ = writeln!(out, "errors:");
+        for error in &view.errors {
+            let _ = writeln!(out, "  - {error}");
+        }
+    }
+    if !view.tests.is_empty() {
+        let passed = view
+            .tests
+            .iter()
+            .filter(|test| test.passed == Some(true) && test.pairs > 0)
+            .count();
+        let unmatched = view
+            .tests
+            .iter()
+            .filter(|test| test.passed.is_none() || test.pairs == 0)
+            .count();
+        if unmatched > 0 {
+            let _ = writeln!(
+                out,
+                "tests: {passed}/{} passed ({unmatched} matched no pair)",
+                view.tests.len()
+            );
+        } else {
+            let _ = writeln!(out, "tests: {passed}/{} passed", view.tests.len());
+        }
+        for test in &view.tests {
+            let status = match test.passed {
+                Some(true) if test.pairs > 0 => "pass",
+                Some(false) => "fail",
+                _ => "unmatched",
+            };
+            let _ = write!(
+                out,
+                "  [{status}] {} -> {} {} (expect {}, {} pairs)",
+                test.src, test.dst, test.port, test.expect, test.pairs
+            );
+            if let Some(note) = test.note.as_deref() {
+                let _ = write!(out, " -- {note}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    let truncated = if view.diff.truncated {
+        " (truncated)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "diff: +{} -{}{truncated}",
+        view.diff.added.len(),
+        view.diff.removed.len()
+    );
+    for entry in &view.diff.added {
+        let _ = writeln!(
+            out,
+            "  + {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    for entry in &view.diff.removed {
+        let _ = writeln!(
+            out,
+            "  - {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    if !view.routes.is_empty() {
+        let _ = writeln!(out, "routes:");
+        for route in &view.routes {
+            let _ = writeln!(out, "  - {route}");
+        }
+    }
+    if !view.endpoints.is_empty() {
+        let _ = writeln!(out, "endpoints:");
+        for endpoint in &view.endpoints {
+            let _ = writeln!(out, "  - {endpoint}");
+        }
+    }
+    if !view.notes.is_empty() {
+        let _ = writeln!(out, "notes:");
+        for note in &view.notes {
+            let _ = writeln!(out, "  - {note}");
+        }
+    }
+    out
+}
+
+fn print_policy_draft_check(json: bool, view: &crate::policy::DraftCheckView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_draft_check(view));
+}
+
 fn print_proxy(json: bool, view: &ProxyView) {
     if json {
         print_json(view);
@@ -8538,7 +9005,6 @@ mod tests {
         assert!(!limited.hint.contains("automatically"), "{}", limited.hint);
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn policy_subcommands_parse_explain_and_draft_check() {
         let explain = Cli::try_parse_from([
@@ -8665,10 +9131,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn offline_nodes_bytes_enforces_size_limit_and_schema() {
-        use super::policy::{parse_offline_nodes_bytes, MAX_POLICY_DRAFT_BYTES};
         let valid =
             parse_offline_nodes_bytes(br#"[{"name":"api","tags":["app"]}]"#).expect("valid nodes");
         assert_eq!(valid.len(), 1);
@@ -8682,10 +9146,8 @@ mod tests {
         assert_eq!(invalid.code, ErrorCode::InvalidArgument);
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn policy_draft_bytes_rejects_empty_invalid_and_oversized_inputs() {
-        use super::policy::{parse_policy_draft_bytes, MAX_POLICY_DRAFT_BYTES};
         let valid = parse_policy_draft_bytes(br#"{"rules":[]}"#).expect("valid json");
         assert_eq!(valid, json!({"rules": []}));
 
@@ -8700,10 +9162,8 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn policy_human_and_json_views_are_concise_and_stable() {
-        use super::policy::{format_policy_draft_check, format_policy_explain};
         let explain = crate::policy::ExplainView {
             src: String::from("api"),
             dst: String::from("db"),
@@ -8829,51 +9289,48 @@ mod tests {
 
     #[test]
     fn diagnostic_commands_accept_network_arg() {
-        #[cfg(feature = "policy")]
-        {
-            let explain = Cli::try_parse_from([
-                "latchet",
-                "policy",
-                "explain",
-                "self",
-                "db",
-                "tcp:5432",
-                "--network",
-                "staging",
-            ])
-            .expect("policy explain --network");
-            match explain.command {
-                Command::Policy {
-                    action: PolicyCommand::Explain { src, dst, port },
-                    network,
-                } => {
-                    assert_eq!(src, "self");
-                    assert_eq!(dst, "db");
-                    assert_eq!(port, "tcp:5432");
-                    assert_eq!(network.network.as_deref(), Some("staging"));
-                }
-                other => panic!("unexpected command: {other:?}"),
+        let explain = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "explain",
+            "self",
+            "db",
+            "tcp:5432",
+            "--network",
+            "staging",
+        ])
+        .expect("policy explain --network");
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+                network,
+            } => {
+                assert_eq!(src, "self");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+                assert_eq!(network.network.as_deref(), Some("staging"));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
-            let draft = Cli::try_parse_from([
-                "latchet",
-                "policy",
-                "--network",
-                "staging",
-                "draft-check",
-                "draft.json",
-            ])
-            .expect("policy --network draft-check");
-            match draft.command {
-                Command::Policy {
-                    action: PolicyCommand::DraftCheck { file, .. },
-                    network,
-                } => {
-                    assert_eq!(file.as_deref(), Some(Path::new("draft.json")));
-                    assert_eq!(network.network.as_deref(), Some("staging"));
-                }
-                other => panic!("unexpected command: {other:?}"),
+        let draft = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "--network",
+            "staging",
+            "draft-check",
+            "draft.json",
+        ])
+        .expect("policy --network draft-check");
+        match draft.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file, .. },
+                network,
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("draft.json")));
+                assert_eq!(network.network.as_deref(), Some("staging"));
             }
+            other => panic!("unexpected command: {other:?}"),
         }
 
         let stats = Cli::try_parse_from(["latchet", "admin", "stats", "--network", "staging"])
@@ -8944,10 +9401,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "policy")]
     #[test]
     fn policy_views_render_network_label_only_when_present() {
-        use super::policy::{format_policy_draft_check, format_policy_explain};
         let mut explain = crate::policy::ExplainView {
             src: String::from("self"),
             dst: String::from("db"),
@@ -9152,11 +9607,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        let expected_count = 24
-            + usize::from(cfg!(feature = "policy"))
-            + usize::from(cfg!(feature = "audit"))
-            + usize::from(cfg!(feature = "completions"));
-        assert_eq!(registered.len(), expected_count);
+        assert_eq!(registered.len(), 27);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -9395,7 +9846,6 @@ mod tests {
         assert!(text.contains("Summary: 1 ok, 0 warn, 0 fail.\n"), "{text}");
     }
 
-    #[cfg(feature = "completions")]
     #[test]
     fn completion_subcommand_parses_supported_shells_only() {
         for (arg, expected) in [
@@ -9421,10 +9871,8 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
-    #[cfg(feature = "completions")]
     #[test]
     fn completion_generates_non_empty_scripts_for_all_shells() {
-        use super::completion::{strip_hidden_args, write_completion};
         for (shell, marker) in [
             (CompletionShell::Bash, "_latchet()"),
             (CompletionShell::Zsh, "#compdef latchet"),
@@ -9500,10 +9948,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "completions")]
     #[test]
     fn completion_treats_broken_pipe_as_success_and_propagates_other_io_errors() {
-        use super::completion::write_completion;
         struct FailingWriter(std::io::ErrorKind);
         impl std::io::Write for FailingWriter {
             fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {

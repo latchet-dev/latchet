@@ -100,9 +100,8 @@ impl Machine {
                 }
             }
             for unit in units {
-                unit.inner
-                    .peer_relay_host
-                    .set_local_enabled(&unit.inner.node, on);
+                unit.inner.peer_relay_host.set_local_enabled(on);
+                unit.inner.node.set_peer_relay_offer_host(on);
             }
             *self.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));

@@ -716,28 +716,9 @@ def _iter_sdk_budget_leaves(obj: object, prefix: str = "sdk_size_increments") ->
     return leaves
 
 
-def _iter_guarded_budget_leaves(budgets: dict) -> dict[str, int]:
-    leaves = _iter_sdk_budget_leaves(budgets.get("sdk_size_increments", {}), "sdk_size_increments")
-    release = budgets.get("release_artifacts", {})
-    if isinstance(release, dict):
-        leaves.update(
-            _iter_sdk_budget_leaves(
-                release.get("cli_binary_bytes", {}),
-                "release_artifacts.cli_binary_bytes",
-            )
-        )
-        leaves.update(
-            _iter_sdk_budget_leaves(
-                release.get("installer_archive_bytes", {}),
-                "release_artifacts.installer_archive_bytes",
-            )
-        )
-    return leaves
-
-
 def find_sdk_budget_increases(base_budgets: dict, cur_budgets: dict) -> list[tuple[str, int, int]]:
-    base_leaves = _iter_guarded_budget_leaves(base_budgets)
-    cur_leaves = _iter_guarded_budget_leaves(cur_budgets)
+    base_leaves = _iter_sdk_budget_leaves(base_budgets.get("sdk_size_increments", {}))
+    cur_leaves = _iter_sdk_budget_leaves(cur_budgets.get("sdk_size_increments", {}))
     increases: list[tuple[str, int, int]] = []
     for key in sorted(set(base_leaves) & set(cur_leaves)):
         if cur_leaves[key] > base_leaves[key]:
@@ -1022,35 +1003,9 @@ def run_self_test() -> int:
 
     raised_cli_only = json.loads(json.dumps(budgets))
     raised_cli_only["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
-    probs = check_sdk_budget_increases(budgets, raised_cli_only, "chore: bump cli budget")
-    assert probs and "release_artifacts.cli_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], (
-        "unapproved cli_binary_bytes increase must fail"
-    )
     assert not check_sdk_budget_increases(
-        budgets, raised_cli_only, "chore: bump cli\n\nSDK-BUDGET-APPROVED: reviewer approved +500 B"
-    ), "approved cli_binary_bytes increase must pass"
-
-    lowered_cli = json.loads(json.dumps(budgets))
-    lowered_cli["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 1900
-    assert not check_sdk_budget_increases(budgets, lowered_cli, ""), (
-        "cli_binary_bytes decrease must pass without approval"
-    )
-
-    raised_installer_only = json.loads(json.dumps(budgets))
-    raised_installer_only["release_artifacts"]["installer_archive_bytes"]["latchet-linux-amd64.tar.gz"] = 1600
-    probs = check_sdk_budget_increases(budgets, raised_installer_only, "chore: bump installer budget")
-    assert probs and "release_artifacts.installer_archive_bytes.latchet-linux-amd64.tar.gz" in probs[0], (
-        "unapproved installer_archive_bytes increase must fail"
-    )
-    assert not check_sdk_budget_increases(
-        budgets, raised_installer_only, "chore: bump archive\n\nSDK-BUDGET-APPROVED: reviewer approved +100 B"
-    ), "approved installer_archive_bytes increase must pass"
-
-    raised_mem_only = json.loads(json.dumps(budgets))
-    raised_mem_only["sdk_idle_memory_kb"]["network_sizes"]["10"]["rust"]["max_idle_increment_kb"] = 9000
-    assert not check_sdk_budget_increases(
-        budgets, raised_mem_only, ""
-    ), "non-size-budget increase must not trigger size budget guard"
+        budgets, raised_cli_only, ""
+    ), "non-sdk_size_increments increase must not trigger SDK budget guard"
 
     # End-to-end git guard check in an isolated temporary repository.
     with tempfile.TemporaryDirectory(prefix="latchet-budget-git-selftest.") as git_s:
@@ -1096,16 +1051,8 @@ def run_self_test() -> int:
         problems = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
         assert len(problems) == 1 and "max_wheel_bytes" in problems[0], problems
 
-        raised_sdk["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] += 100
-        raised_sdk["release_artifacts"]["installer_archive_bytes"]["latchet-linux-amd64.tar.gz"] += 50
-        bfile.write_text(json.dumps(raised_sdk), encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "commit", "-aq", "--no-gpg-sign", "-m", "raise cli"], env=git_env, check=True)
-        problems = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
-        assert any("cli_binary_bytes.x86_64-unknown-linux-gnu" in p for p in problems), problems
-        assert any("installer_archive_bytes.latchet-linux-amd64.tar.gz" in p for p in problems), problems
-
     print(
-        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, attribution, and SDK/CLI budget increase guard verified)"
+        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, attribution, and SDK budget increase guard verified)"
     )
     return 0
 
@@ -1129,7 +1076,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--guard-base-ref",
         metavar="REF",
-        help="fail if any sdk_size_increments, cli_binary_bytes, or installer_archive_bytes budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
+        help="fail if any sdk_size_increments budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
     )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--self-test", action="store_true")

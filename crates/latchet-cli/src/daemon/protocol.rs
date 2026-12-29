@@ -967,7 +967,6 @@ mod tests {
     /// Daemons up to 0.2.6 answered `policy_draft_check` with `widening: false`
     /// where nothing was known, and did not list the declared routes. That
     /// answer must be refused, not shown as "not widening".
-    #[cfg(feature = "policy")]
     #[test]
     fn a_draft_check_answer_of_an_older_daemon_is_refused() {
         let mut answer = serde_json::json!({

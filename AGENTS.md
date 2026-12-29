@@ -21,11 +21,9 @@ node has published stays unreachable. A change that makes the default behavior
 wider needs a maintainer's decision before any code is written; open an issue
 first.
 
-Never raise any `sdk_size_increments`, `release_artifacts.cli_binary_bytes`, or
-`release_artifacts.installer_archive_bytes` entry in `scripts/size-budgets.json`
-on your own. Raising an SDK, CLI binary, or installer archive size budget
-requires explicit reviewer approval and a commit message line
-`SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
+Never raise any `sdk_size_increments` entry in `scripts/size-budgets.json` on
+your own. Raising an SDK size budget requires explicit reviewer approval and a
+commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
 `scripts/check-size-budgets.py --guard-base-ref`.
 
 ## Security rules

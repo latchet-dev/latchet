@@ -60,10 +60,8 @@ libc = "0.2"
 
 # Utilities.
 base64 = "0.22"
-# Public web CA roots for the operator; data only, no code.
+# Public web CA roots for the sign-in call of `latchet login`; data only, no code.
 webpki-roots = "1"
-# Host OS root CA trust store loader for `latchet login` HTTPS calls.
-rustls-native-certs = "0.8"
 hex = "0.4"
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 zeroize = { version = "1", features = ["derive"] }

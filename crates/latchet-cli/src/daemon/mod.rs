@@ -14,8 +14,6 @@ mod access;
 mod host;
 pub mod local_proxy;
 mod machine;
-mod peer_relay;
-mod policy_rpc;
 pub mod protocol;
 pub mod publications;
 pub mod saved;
@@ -2136,7 +2134,7 @@ struct StateInner {
     node: Node,
     network: NetworkId,
     networks: Arc<Networks>,
-    peer_relay_host: peer_relay::PeerRelaySlot,
+    peer_relay_host: Arc<crate::peer_relay::DaemonPeerRelayHost>,
     /// Where this network keeps its files.
     state_dir: PathBuf,
     publications: Mutex<Publications>,
@@ -2188,13 +2186,19 @@ impl DaemonState {
         machine: Arc<Machine>,
         networks: Arc<Networks>,
     ) -> Self {
-        let peer_relay_host = peer_relay::PeerRelaySlot::install(&node, relay);
+        let mut slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
+        node.install_peer_relay_host_with(|local_id, seed| {
+            let host = crate::peer_relay::DaemonPeerRelayHost::new(local_id, seed, relay);
+            slot = Some(Arc::clone(&host));
+            host
+        });
+        node.set_peer_relay_offer_host(relay);
         Self {
             inner: Arc::new(StateInner {
                 node,
                 network,
                 networks,
-                peer_relay_host,
+                peer_relay_host: slot.expect("daemon peer-relay host installed"),
                 state_dir,
                 publications: Mutex::new(Publications::default()),
                 restoring: Arc::default(),
@@ -2328,9 +2332,8 @@ impl DaemonState {
             };
             if let Some(on) = relay {
                 if self.inner.node.peer_relay_offer_host() != on {
-                    self.inner
-                        .peer_relay_host
-                        .set_local_enabled(&self.inner.node, on);
+                    self.inner.peer_relay_host.set_local_enabled(on);
+                    self.inner.node.set_peer_relay_offer_host(on);
                 }
             }
         }
@@ -2644,10 +2647,21 @@ impl DaemonState {
                 "The dial method requires a streaming daemon connection.",
             )),
             Method::PolicyExplain => {
+                let params: PolicyExplainParams = decode(params)?;
                 let publications = self.inner.publications.lock().expect("publications");
-                policy_rpc::explain(&self.inner.node, params, &publications)
+                crate::policy::explain(
+                    &self.inner.node,
+                    &params.src,
+                    &params.dst,
+                    &params.port,
+                    &publications.published_ports(),
+                    |port| publications.all_tcp().is_some_and(|all| all.covers(port)),
+                )
             }
-            Method::PolicyDraftCheck => policy_rpc::draft_check(&self.inner.node, params),
+            Method::PolicyDraftCheck => {
+                let params: PolicyDraftCheckParams = decode(params)?;
+                crate::policy::draft_check(&self.inner.node, &params.policy)
+            }
             Method::RequestAccess => {
                 let params: RequestAccessDaemonParams = decode(params)?;
                 self.request_access(params).await
@@ -4107,6 +4121,20 @@ struct DialParams {
 
 fn default_proto() -> String {
     Proto::Tcp.as_str().to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyExplainParams {
+    src: String,
+    dst: String,
+    port: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyDraftCheckParams {
+    policy: Value,
 }
 
 #[derive(Debug, Deserialize)]
