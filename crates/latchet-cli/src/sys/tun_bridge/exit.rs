@@ -765,11 +765,14 @@ struct Split {
     next_hop6: Option<NextHop6>,
     /// macOS: interface name of the original IPv6 default route.
     interface6: String,
+    /// macOS: interface name the daemon's transport is currently bound to.
+    bound_interface: String,
 }
 
 /// What changed in macOS' default routes while exit routing is installed.
 struct BsdChange {
     v4: Option<(NextHop, String)>,
+    v4_present: bool,
     v6: Option<Option<(NextHop6, String)>>,
 }
 
@@ -1084,9 +1087,12 @@ impl ExitRules {
         if self.tool != RouteTool::Bsd || !self.installed {
             return None;
         }
-        let v4 = self.original_route(runner).filter(|(next_hop, interface)| {
+        let current_v4 = self.original_route(runner);
+        let v4_present = current_v4.is_some();
+        let v4 = current_v4.filter(|(next_hop, interface)| {
             Some(next_hop) != self.split.next_hop.as_ref()
                 || *interface != self.split.interface
+                || *interface != self.split.bound_interface
                 || self.has_scoped(runner) == Some(false)
         });
         let v6 = if self.ipv6_installed {
@@ -1094,6 +1100,7 @@ impl ExitRules {
                 Some((next_hop6, interface6)) => {
                     let changed = Some(&next_hop6) != self.split.next_hop6.as_ref()
                         || interface6 != self.split.interface6
+                        || (!v4_present && interface6 != self.split.bound_interface)
                         || self.has_scoped6(runner) == Some(false);
                     changed.then_some(Some((next_hop6, interface6)))
                 }
@@ -1103,13 +1110,14 @@ impl ExitRules {
         } else {
             None
         };
-        (v4.is_some() || v6.is_some()).then_some(BsdChange { v4, v6 })
+        (v4.is_some() || v6.is_some()).then_some(BsdChange { v4, v4_present, v6 })
     }
 
     /// macOS: gives the transport its way through another default route. The
     /// halves into the device stay, so nothing else leaves outside meanwhile.
     fn follow_route(&mut self, change: BsdChange, runner: &dyn CommandRunner) {
         let v4_changed = change.v4.is_some();
+        let v6_changed = change.v6.is_some();
         if let Some((next_hop, interface)) = change.v4 {
             self.change_scoped(false, runner);
             self.split.interface = interface;
@@ -1131,8 +1139,16 @@ impl ExitRules {
             }
         }
         self.write_record();
-        if v4_changed {
-            if let Err(error) = (self.bind)(Some(&self.split.interface)) {
+        let rebind = if v4_changed {
+            Some(self.split.interface.clone())
+        } else if v6_changed && !change.v4_present && !self.split.interface6.is_empty() {
+            Some(self.split.interface6.clone())
+        } else {
+            None
+        };
+        if let Some(interface) = rebind {
+            self.split.bound_interface = interface;
+            if let Err(error) = (self.bind)(Some(&self.split.bound_interface)) {
                 warn!(%error, "the daemon's own traffic could not follow the default route; trying again");
             }
         }
@@ -1149,14 +1165,36 @@ impl ExitRules {
     /// Linux: gives a new address of this machine its rule and takes back the
     /// rule of one that is gone. Without a default route the rules stay: the
     /// link may come back with the same address.
+    ///
+    /// macOS/Windows: re-applies the bound transport interface if needed, and on
+    /// macOS retries installing IPv6 split halves when IPv6 is enabled and the
+    /// halves are missing.
     fn follow_addresses(&mut self, runner: &dyn CommandRunner) {
-        if matches!(self.tool, RouteTool::Bsd | RouteTool::Netsh)
-            && self.installed
-            && !self.split.interface.is_empty()
-        {
+        if self.tool == RouteTool::Bsd && self.installed {
+            if !self.split.bound_interface.is_empty() {
+                // An adapter that was unplugged comes back as another interface of
+                // the same name, or a previous bind attempt may now succeed.
+                let _ = (self.bind)(Some(&self.split.bound_interface));
+            }
+            if self.ipv6_enabled
+                && (!self.ipv6_installed || self.has_halves6(runner) == Some(false))
+            {
+                let quiet = !self.ipv6_installed;
+                self.install_split_ipv6(runner, quiet);
+                if self.ipv6_installed {
+                    info!(
+                        device = %self.device,
+                        "IPv6 exit routing is now installed"
+                    );
+                }
+            }
+            return;
+        }
+        if self.tool == RouteTool::Netsh && self.installed && !self.split.interface.is_empty() {
             // An adapter that was unplugged comes back as another interface of
             // the same name, or a previous bind attempt may now succeed.
             let _ = (self.bind)(Some(&self.split.interface));
+            return;
         }
         if self.tool != RouteTool::Ip || !self.installed {
             return;
@@ -1419,6 +1457,7 @@ impl ExitRules {
             ));
             return;
         }
+        self.split.bound_interface = interface.clone();
         self.split.interface = interface;
         self.split.next_hop = Some(next_hop);
         self.write_record();
@@ -1444,7 +1483,7 @@ impl ExitRules {
             latchet_core::routes::own_routes_changed();
         }
         if self.ipv6_enabled {
-            self.install_split_ipv6(runner);
+            self.install_split_ipv6(runner, false);
         } else {
             self.ipv6_installed = false;
         }
@@ -1457,40 +1496,61 @@ impl ExitRules {
         );
     }
 
-    fn install_split_ipv6(&mut self, runner: &dyn CommandRunner) {
+    fn install_split_ipv6(&mut self, runner: &dyn CommandRunner, quiet: bool) {
         for half in HALVES6 {
             if let Some(other) =
                 half_holder6(half, runner).filter(|interface| *interface != self.device)
             {
                 self.ipv6_installed = false;
-                warn!(
-                    %other,
-                    %half,
-                    "another VPN or proxy app already carries {half}; keeping IPv4 exit active"
-                );
+                if !quiet {
+                    warn!(
+                        %other,
+                        %half,
+                        "another VPN or proxy app already carries {half}; keeping IPv4 exit active"
+                    );
+                }
                 return;
             }
         }
         if let Some((next_hop6, interface6)) = self.original_route6(runner) {
-            self.split.interface6 = interface6;
-            self.split.next_hop6 = Some(next_hop6);
-            self.write_record();
-            self.change_scoped6(true, runner);
-            if self.has_scoped6(runner) != Some(true) {
-                warn!(
-                    "the IPv6 routes of the daemon's own traffic could not be installed; keeping IPv4 exit active"
-                );
-                self.remove_split_ipv6(runner, true);
-                return;
+            if Some(&next_hop6) != self.split.next_hop6.as_ref()
+                || interface6 != self.split.interface6
+            {
+                self.change_scoped6(false, runner);
+                self.split.interface6 = interface6;
+                self.split.next_hop6 = Some(next_hop6);
+                self.write_record();
             }
+            if self.has_scoped6(runner) != Some(true) {
+                self.change_scoped6(true, runner);
+                if self.has_scoped6(runner) != Some(true) {
+                    if !quiet {
+                        warn!(
+                            "the IPv6 routes of the daemon's own traffic could not be installed; keeping IPv4 exit active"
+                        );
+                    }
+                    self.remove_split_ipv6(runner, true);
+                    return;
+                }
+            }
+        } else if self.split.next_hop6.is_some() {
+            self.change_scoped6(false, runner);
+            self.split.next_hop6 = None;
+            self.split.interface6.clear();
+            self.write_record();
         }
         for half in HALVES6 {
+            if half_holder6(half, runner).as_ref() == Some(&self.device) {
+                continue;
+            }
             let added = run(runner, "route", &self.half_command6(half, true));
             if added.is_err() || half_holder6(half, runner).as_ref() != Some(&self.device) {
-                warn!(
-                    %half,
-                    "IPv6 exit routing could not be installed; keeping IPv4 exit active"
-                );
+                if !quiet {
+                    warn!(
+                        %half,
+                        "IPv6 exit routing could not be installed; keeping IPv4 exit active"
+                    );
+                }
                 self.remove_split_ipv6(runner, true);
                 return;
             }
@@ -1573,6 +1633,21 @@ impl ExitRules {
         }))
     }
 
+    /// Whether both unscoped IPv6 halves currently point into `self.device`, or
+    /// none when the routing table cannot be read.
+    fn has_halves6(&self, runner: &dyn CommandRunner) -> Option<bool> {
+        let table = runner
+            .run("netstat", &strings(&["-rn", "-f", "inet6"]))
+            .ok()
+            .filter(|table| table.success)?;
+        let routes = parse_netstat_routes6(&table.stdout);
+        Some(HALVES6.into_iter().all(|half| {
+            routes
+                .iter()
+                .any(|route| !route.scoped && route.prefix == half && route.device == self.device)
+        }))
+    }
+
     /// The next hop and interface of the default route, unless it already is
     /// this device.
     fn original_route(&self, runner: &dyn CommandRunner) -> Option<(NextHop, String)> {
@@ -1625,6 +1700,7 @@ impl ExitRules {
         }
         self.change_scoped(false, runner);
         self.split.next_hop = None;
+        self.split.bound_interface.clear();
         // Last, or the transport would enter the device that still has the
         // half routes.
         if let Err(error) = (self.bind)(None) {
@@ -3854,6 +3930,127 @@ mod tests {
         let calls = std::mem::take(&mut *off.calls.lock().expect("lock"));
         assert!(!calls.iter().any(|call| call.contains("-inet6")));
         let _ = std::fs::remove_file(&record_off);
+    }
+
+    #[test]
+    fn macos_rebinds_to_ipv6_interface_when_moving_to_ipv6_only_network() {
+        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push(interface.map(str::to_owned));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        let record = record_path("macos-v6-only-roam");
+        let mut recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            v6_lookups: vec![("default", DEFAULT_ROUTE6)],
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Bsd,
+            "utun5",
+            0,
+            record.clone(),
+            record_bind,
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(rules.installed() && rules.ipv6_installed);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("en0"))]
+        );
+        take(&recorder);
+
+        // Move to an IPv6-only network on en5 (no IPv4 default route).
+        recorder.lookups.clear();
+        recorder.v6_lookups[0].1 =
+            "destination: default\n    gateway: fe80::2%en5\n  interface: en5\n";
+        rules.set(true, &recorder);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("en5"))]
+        );
+
+        // Periodic follow_addresses keeps the transport bound to en5.
+        rules.follow_addresses(&recorder);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("en5"))]
+        );
+
+        // Returning to the original IPv4+IPv6 network on en0 rebinds back to en0.
+        recorder.lookups = vec![("default", DEFAULT_ROUTE)];
+        recorder.v6_lookups[0].1 = DEFAULT_ROUTE6;
+        rules.set(true, &recorder);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("en0"))]
+        );
+
+        rules.set(false, &recorder);
+        let _ = std::fs::remove_file(&record);
+    }
+
+    #[test]
+    fn macos_follow_addresses_recovers_missing_or_deferred_ipv6_halves() {
+        // Case 1: Another VPN holds ::/1 at start, then releases it.
+        let record = record_path("macos-v6-retry");
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            v6_lookups: vec![("default", DEFAULT_ROUTE6)],
+            ..Recorder::default()
+        };
+        recorder.route_half6("::/1", "utun7");
+        let calls = || std::mem::take(&mut *recorder.calls.lock().expect("lock"));
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        calls();
+
+        // While utun7 still holds ::/1, follow_addresses leaves it alone.
+        rules.follow_addresses(&recorder);
+        assert!(!rules.ipv6_installed);
+        assert!(calls().is_empty());
+
+        // Once utun7 releases ::/1, follow_addresses installs IPv6 halves and scoped6.
+        recorder.halves6.lock().expect("lock").remove("::/1");
+        rules.follow_addresses(&recorder);
+        assert!(rules.ipv6_installed);
+        assert_eq!(
+            calls(),
+            [
+                "route -n add -inet6 -ifscope en0 -net ::/1 fe80::1%en0",
+                "route -n add -inet6 -ifscope en0 -net 8000::/1 fe80::1%en0",
+                "route -n add -inet6 -net ::/1 -interface utun5",
+                "route -n add -inet6 -net 8000::/1 -interface utun5",
+            ]
+        );
+
+        // Once installed and present, follow_addresses does nothing.
+        rules.follow_addresses(&recorder);
+        assert!(calls().is_empty());
+
+        // Case 2: Another program removes ::/1 while ipv6_installed is true.
+        recorder.halves6.lock().expect("lock").remove("::/1");
+        rules.follow_addresses(&recorder);
+        assert!(rules.ipv6_installed);
+        assert_eq!(calls(), ["route -n add -inet6 -net ::/1 -interface utun5"]);
+
+        // Case 3: After withdraw_ipv6 (ipv6_enabled = false), follow_addresses does not reinstall.
+        rules.withdraw_ipv6(&recorder);
+        calls();
+        rules.follow_addresses(&recorder);
+        assert!(!rules.ipv6_installed);
+        assert!(calls().is_empty());
+
+        rules.set(false, &recorder);
+        let _ = std::fs::remove_file(&record);
     }
 
     /// Unbound, the transport would enter the tunnel it carries.

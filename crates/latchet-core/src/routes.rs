@@ -114,15 +114,30 @@ pub(crate) fn transport_enters_own_tunnel(to: SocketAddr) -> bool {
 fn enters_tunnel(to: SocketAddr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     match to.ip().to_canonical() {
         IpAddr::V4(ip) => !ip.is_loopback() && enters_device(ip, source),
-        IpAddr::V6(ip) => {
-            crate::path::in_reserved_ipv6(ip)
-                || OWN_IPV6
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .iter()
-                    .any(|own| own.octets()[..6] == ip.octets()[..6])
-        }
+        IpAddr::V6(ip) => !ip.is_loopback() && enters_device6(ip, source),
     }
+}
+
+#[cfg(feature = "daemon")]
+fn enters_device6(ip: std::net::Ipv6Addr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
+    if crate::path::in_reserved_ipv6(ip) {
+        return true;
+    }
+    let own = OWN_IPV6
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if own.is_empty() {
+        return false;
+    }
+    own.iter()
+        .any(|address| address.octets()[..6] == ip.octets()[..6])
+        || source(SocketAddr::from((ip, 9))).is_some_and(|src| {
+            matches!(
+                src.to_canonical(),
+                IpAddr::V6(src) if own.contains(&src) || crate::path::in_reserved_ipv6(src)
+            )
+        })
 }
 
 /// The addresses of this host's own TUN device in its networks, each of which
@@ -763,6 +778,9 @@ mod tests {
 
         #[cfg(feature = "daemon")]
         {
+            let _guard = OWN_IPV6_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let to = |text: &str| enters_own_tunnel(text.parse().unwrap());
             set_own_ipv6(vec!["fd12:3456:789a::1".parse().unwrap()]);
             let inside = (
@@ -775,6 +793,41 @@ mod tests {
             // Mapped names of any network have addresses in the fixed prefix.
             assert!(to("[fd81:a0f3:8d5a:1::5]:443"));
         }
+    }
+
+    #[cfg(feature = "daemon")]
+    static OWN_IPV6_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// With `::/1` and `8000::/1` routed into the TUN device (on macOS or
+    /// Windows), a public IPv6 server chooses this device's own IPv6 address
+    /// as its source. `enters_tunnel` must report that as entering the tunnel
+    /// so `bind_to_way` binds the daemon's socket to the transport interface
+    /// instead of the tunnel itself.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_tunnel_detects_public_ipv6_routed_via_own_ipv6_source() {
+        let _guard = OWN_IPV6_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        const OWN_V6: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 0, 0, 0, 0, 1);
+        const OTHER_V6: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 2);
+        let public_server: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let loopback: SocketAddr = "[::1]:443".parse().unwrap();
+
+        set_own_ipv6(vec![OWN_V6]);
+        let routed_via_tun = enters_tunnel(public_server, |_| Some(IpAddr::V6(OWN_V6)));
+        let routed_via_phys = enters_tunnel(public_server, |_| Some(IpAddr::V6(OTHER_V6)));
+        let no_route = enters_tunnel(public_server, |_| None);
+        let loopback_result = enters_tunnel(loopback, |_| Some(IpAddr::V6(OWN_V6)));
+        set_own_ipv6(Vec::new());
+
+        assert!(routed_via_tun);
+        assert!(!routed_via_phys);
+        assert!(!no_route);
+        assert!(!loopback_result);
+        assert!(!enters_tunnel(public_server, |_| Some(IpAddr::V6(OWN_V6))));
     }
 
     #[cfg(feature = "daemon")]

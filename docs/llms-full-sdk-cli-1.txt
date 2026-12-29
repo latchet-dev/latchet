@@ -1506,8 +1506,8 @@ Run `latchet exit-node list` to see the approved exit nodes, whether each is
 online and forwarding, and which one is active or pinned. When a specific exit
 node is chosen, the daemon keeps the exit rules installed if that router goes
 offline, stops forwarding, or loses its route so public traffic is blocked
-instead of failing over or leaving directly (on macOS, IPv6 is not covered; if
-TUN mode or socket marking fails at start, traffic goes out directly). `latchet
+instead of failing over or leaving directly (if TUN mode or socket marking
+fails at start, traffic goes out directly). `latchet
 proxy` also honors the chosen exit node. While `exit-node` is on, `latchet
 status` shows an `exit` line that names the router, or says why the exit node
 does not work. While it is off and such a route exists, `latchet routes` prints
