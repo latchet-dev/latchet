@@ -120,6 +120,8 @@ struct Device {
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
+    /// The address in the record on disk, and when this run wrote it.
+    address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,6 +133,7 @@ impl Device {
         Arc::new(Self {
             id: device_id(&spki),
             spki,
+            address_written: Mutex::new((record.address, None)),
             record: Mutex::new(record),
             kept: Kept::default(),
             sessions: Sessions::default(),
@@ -372,9 +375,9 @@ impl Gateway {
                 lock(&kept.node).take();
                 let _ = node.shutdown().await;
             }
-            // Neither passes by itself: the gateway was removed, or the server
-            // has another key and a person has to find out why.
-            if removed(error) || error == ErrorCode::ServerKeyChanged {
+            // That does not pass by itself. Another server key can: something
+            // else on the way may have answered for the server.
+            if removed(error) {
                 warn!(node = %owner.label(), code = error.as_str(), "the node is not started again");
                 return kept.cancelled().await;
             }
@@ -484,12 +487,20 @@ impl Gateway {
     }
 
     /// Records where a device connected from. An approval that is not finished
-    /// writes its record itself.
+    /// writes its record itself. A device that keeps moving does not make the
+    /// gateway write each time.
     fn keep_address(&self, device: &Device, address: IpAddr) {
         self.update_record(device, |record| {
-            let changed = record.address != Some(address);
             record.address = Some(address);
-            changed && record.status == Status::Active
+            let mut written = lock(&device.address_written);
+            let due = written
+                .1
+                .is_none_or(|at| at.elapsed() >= ADDRESS_WRITE_INTERVAL);
+            let write = written.0 != Some(address) && due && record.status == Status::Active;
+            if write {
+                *written = (Some(address), Some(Instant::now()));
+            }
+            write
         });
     }
 
@@ -1201,6 +1212,38 @@ mod tests {
             Ok(device) => panic!("approved {}", device.name()),
             Err(failure) => failure.code,
         }
+    }
+
+    #[test]
+    fn a_device_that_keeps_moving_is_written_once() {
+        let dir = std::env::temp_dir().join(format!("mcu-moving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        let spki = b"moving".to_vec();
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "sensor".to_owned(),
+            tags: Vec::new(),
+            ports: Vec::new(),
+            status: Status::Active,
+            key_id: None,
+            address: None,
+        };
+        let device = Device::new(spki, record);
+        let file = dir.join("devices").join(&device.id).join("device.json");
+        let [first, second] = [1, 2].map(|last| IpAddr::from([192, 0, 2, last]));
+
+        gateway.keep_address(&device, first);
+        let written = std::fs::read_to_string(&file).unwrap();
+        gateway.keep_address(&device, second);
+        assert_eq!(lock(&device.record).address, Some(second));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+        lock(&device.address_written).1 = None;
+        gateway.keep_address(&device, second);
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), written);
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

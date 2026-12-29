@@ -277,7 +277,7 @@ that address is at its limit, otherwise, when the gateway is at its limit, one
 chosen at random. The gateway chooses among addresses that are not the last
 address an approved device connected from, as long as there is one. It keeps
 that address in the device's record in its state directory, so it survives a
-restart.
+restart. It writes the address of one device at most once in 10 minutes.
 
 The time limit for unacknowledged bytes also applies to a device that stops
 reading for that long while the gateway has bytes for it.

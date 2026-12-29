@@ -1466,7 +1466,11 @@ impl ControlClient {
         {
             Ok(raw) => serde_json::from_str(raw.get()).map_err(|_| ConnectionError::Protocol)?,
             Err(error) => {
-                if is_permanent(error.code) {
+                // The key is used up for this client, so the next attempt would
+                // hear that the node is unknown instead of this reason.
+                let no_room =
+                    error.code == ErrorCode::ResourceLimit && params.join_secret.is_some();
+                if is_permanent(error.code) || no_room {
                     return Ok(Attempt::Permanent(error));
                 }
                 if error.code == ErrorCode::RateLimited {

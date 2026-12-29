@@ -677,13 +677,6 @@ async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice
 }
 
 /// Nothing connects for longer than the first waits between two attempts.
-async fn assert_no_new_attempts(control: &FakeControl) {
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let attempts = control.attempts();
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(control.attempts(), attempts);
-}
-
 async fn wait_for_gateway(fixture: &Fixture, wanted: Option<&str>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -697,7 +690,7 @@ async fn wait_for_gateway(fixture: &Fixture, wanted: Option<&str>) {
 }
 
 #[tokio::test]
-async fn the_gateway_node_is_built_again_unless_the_server_key_changed() {
+async fn the_gateway_node_is_built_again_after_a_failure() {
     let control = FakeControl::start().await;
     let dir = temporary("parent");
     sys::create_private_dir(&dir).unwrap();
@@ -720,11 +713,12 @@ async fn the_gateway_node_is_built_again_unless_the_server_key_changed() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    control.change_key();
+    // Something else answered for the server.
+    control.change_key(true);
     control.drop_connections();
     wait_for_gateway(&fixture, Some("server_key_changed")).await;
-    assert_no_new_attempts(&control).await;
-    wait_for_gateway(&fixture, Some("server_key_changed")).await;
+    control.change_key(false);
+    wait_for_gateway(&fixture, None).await;
     running.shutdown().await;
 }
 
@@ -881,14 +875,17 @@ async fn a_child_node_that_stops_is_shown_and_built_again() {
     .await;
     assert_eq!(control.live(child), 1);
 
-    control.change_key();
+    control.change_key(true);
     control.drop_connections();
-    let changed = |d: &ApprovedDevice| {
+    wait_for(&fixture, "changed key", |d| {
         d.state == "failed" && d.error.as_deref() == Some("server_key_changed")
-    };
-    wait_for(&fixture, "changed key", changed).await;
-    assert_no_new_attempts(&control).await;
-    wait_for(&fixture, "changed key", changed).await;
+    })
+    .await;
+    control.change_key(false);
+    wait_for(&fixture, "ready with the pinned key", |d| {
+        d.state == "ready" && d.error.is_none()
+    })
+    .await;
 
     assert_eq!(
         forget(&fixture, "sensor-2").await,

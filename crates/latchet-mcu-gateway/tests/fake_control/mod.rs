@@ -258,9 +258,9 @@ impl FakeControl {
         self.behaviour.lock().unwrap().attempts
     }
 
-    /// Presents another server key from now on.
-    pub fn change_key(&self) {
-        self.behaviour.lock().unwrap().seed = [8; 32];
+    /// Presents another server key from now on, or its own again.
+    pub fn change_key(&self, changed: bool) {
+        self.behaviour.lock().unwrap().seed = if changed { [8; 32] } else { SEED };
     }
 
     pub fn drop_connections(&self) {

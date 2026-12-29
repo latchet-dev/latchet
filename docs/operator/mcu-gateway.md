@@ -105,10 +105,10 @@ it, and it can reach nothing, until an access rule says so. For example, to let 
 
 `devices` shows `ready` for a device whose node runs. It shows `failed` with an
 error code for one whose node stopped. It also says when the gateway's own node
-is not running. The gateway tries again by itself, except after
-`server_key_changed`. That one means the server has another key, and you have to
-find out why. A node the server removed or let expire is not started again
-either.
+is not running. The gateway tries again by itself, except for a node the server
+removed or let expire. `server_key_changed` means that something with another
+key answered at the server's address. If it stays, find out why: the gateway
+connects only to a server with the key it knows.
 
 ## Remove a device
 

@@ -62,6 +62,8 @@ pub const MAX_LOCAL_ANSWER: usize = 1024 * 1024;
 pub const MAX_LOCAL_CONNECTIONS: usize = 8;
 /// Time a local command has to send its request.
 pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shortest time between two writes of a device's address to its record.
+pub const ADDRESS_WRITE_INTERVAL: Duration = Duration::from_secs(600);
 /// Largest device record file.
 pub const MAX_RECORD_FILE: usize = 4096;
 /// Open files the gateway needs when it serves as many devices as it can:
