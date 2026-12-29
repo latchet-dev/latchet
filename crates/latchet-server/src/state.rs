@@ -76,9 +76,9 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
-/// Expired or revoked child join keys kept so that their holder is told the
-/// key expired or was revoked, not that it is wrong. The newest are kept, for
-/// the whole network.
+/// Expired, revoked, or exhausted child join keys kept so that their holder is
+/// told why the key failed rather than that it is wrong. The newest are kept,
+/// for the whole network.
 const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
@@ -3645,31 +3645,11 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
-        // A delegated key can only admit a node before it expires or is
-        // revoked, and a node may mint and revoke any number of them, so only
-        // a bounded number of expired or revoked ones is kept. Operator keys
-        // are kept until the operator revokes them.
-        let mut inactive: Vec<u64> = state
-            .join_keys
-            .iter()
-            .filter(|record| {
-                record.parent.is_some()
-                    && (record.revoked
-                        || record
-                            .expires_at
-                            .is_some_and(|expires_at| now >= expires_at))
-            })
-            .map(|record| record.id)
-            .collect();
-        if inactive.len() > MAX_EXPIRED_CHILD_KEYS {
-            // Key ids only grow, so the smallest are the oldest.
-            inactive.sort_unstable();
-            inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
-            state
-                .join_keys
-                .retain(|record| inactive.binary_search(&record.id).is_err());
-            changes += inactive.len();
-        }
+        // A delegated key can only admit a node before it expires, is revoked,
+        // or exhausts its uses, and a node may mint and revoke any number of
+        // them, so only a bounded number of inactive child keys is kept.
+        // Operator keys are kept until the operator revokes them.
+        changes += prune_child_join_keys(state, now);
         let before = state.tombstones.len();
         state
             .tombstones
@@ -3883,6 +3863,7 @@ impl Server {
             )?;
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
+            prune_child_join_keys(state, now);
             Ok((record, secret))
         })?;
         // The key works and holds one of the parent's child slots. Without its
@@ -3959,6 +3940,7 @@ impl Server {
                 .find(|record| record.id == id && record.parent == Some(parent_id))
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
+            prune_child_join_keys(state, now);
             Ok(())
         })
     }
@@ -7206,6 +7188,30 @@ fn check_delegation(
     Ok(parent.expires_at)
 }
 
+/// Removes expired, revoked, or exhausted child join keys past
+/// [`MAX_EXPIRED_CHILD_KEYS`], keeping the newest by monotonic id.
+///
+/// Operator-created keys (`parent.is_none()`) are kept on purpose and never
+/// pruned here.
+fn prune_child_join_keys(state: &mut ServerState, now: u64) -> usize {
+    let mut inactive: Vec<u64> = state
+        .join_keys
+        .iter()
+        .filter(|record| record.parent.is_some() && record.check(now).is_err())
+        .map(|record| record.id)
+        .collect();
+    if inactive.len() <= MAX_EXPIRED_CHILD_KEYS {
+        return 0;
+    }
+    // Key ids only grow, so the smallest are the oldest.
+    inactive.sort_unstable();
+    inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
+    state
+        .join_keys
+        .retain(|record| inactive.binary_search(&record.id).is_err());
+    inactive.len()
+}
+
 fn trim_proposals(state: &mut ServerState) {
     let decided: Vec<usize> = state
         .proposals
@@ -9138,6 +9144,94 @@ mod tests {
             .count();
         assert_eq!(kept, MAX_EXPIRED_CHILD_KEYS);
         assert_eq!(register(&server), ErrorCode::JoinSecretInvalid);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn repeated_mint_and_revoke_cycles_bound_child_join_keys_without_touching_operator_keys() {
+        let (directory, _report) = initialized("child-churn-bound");
+        let server = Server::open(&directory).expect("open");
+
+        // Operator-created keys (even expired or revoked) must be left alone
+        // and must not share the MAX_EXPIRED_CHILD_KEYS bound with child keys.
+        let (revoked_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("revoked admin key");
+        server
+            .revoke_join_key(revoked_admin.id)
+            .expect("revoke admin key");
+        let (expired_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: Some(60),
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("expired admin key");
+        {
+            let mut guard = server.lock();
+            guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == expired_admin.id)
+                .expect("expired admin record")
+                .expires_at = Some(1);
+        }
+
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+
+        let cycles = MAX_EXPIRED_CHILD_KEYS + 40;
+        let mut last_id = 0u64;
+        for _ in 0..cycles {
+            let minted = server
+                .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+                .expect("mint");
+            let key_id = minted.key_id.expect("key_id");
+            let parsed = RevokeChildKeyParams {
+                key_id: key_id.clone(),
+            }
+            .parse_id()
+            .expect("parse id");
+            assert!(
+                parsed > last_id,
+                "join key ids must stay strictly monotonic"
+            );
+            last_id = parsed;
+            server
+                .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
+                .expect("revoke");
+        }
+
+        // Without calling reap(), mint/revoke pruning keeps child keys bounded
+        // while preserving all operator-created keys.
+        let keys = server.list_join_keys();
+        let child_keys = keys.iter().filter(|record| record.parent.is_some()).count();
+        assert_eq!(child_keys, MAX_EXPIRED_CHILD_KEYS);
+        assert!(
+            keys.iter().any(|record| record.id == revoked_admin.id),
+            "revoked operator key must not be pruned"
+        );
+        assert!(
+            keys.iter().any(|record| record.id == expired_admin.id),
+            "expired operator key must not be pruned"
+        );
+        assert!(server.lock().next_join_key_id > last_id);
+
+        // reap() also leaves operator keys untouched.
+        assert_eq!(server.reap().expect("reap"), 0);
+        let keys_after_reap = server.list_join_keys();
+        assert!(keys_after_reap.iter().any(|r| r.id == revoked_admin.id));
+        assert!(keys_after_reap.iter().any(|r| r.id == expired_admin.id));
         let _ = fs::remove_dir_all(&directory);
     }
 

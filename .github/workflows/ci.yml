@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -18,6 +19,9 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -150,6 +154,8 @@ jobs:
           python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
 
   kotlin-jvm:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Kotlin/JVM binding
     runs-on: ubuntu-latest
     steps:
@@ -181,6 +187,8 @@ jobs:
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test
 
   swift-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Swift binding (Linux)
     runs-on: ubuntu-latest
     steps:
@@ -196,6 +204,8 @@ jobs:
         run: swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/linux-x86_64"
 
   python-musl:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Python musllinux wheel (Alpine)
     runs-on: ubuntu-latest
     steps:
@@ -216,6 +226,8 @@ jobs:
             sh -c 'set -euo pipefail; pip install --no-cache-dir --no-deps /work/bindings/python/dist-musl/latchet-*.whl; python3 -c "import latchet; print(latchet.__version__, latchet.__commit__)"; pip install --no-cache-dir -q pytest; pytest bindings/python/tests/test_sdk_unit.py'
 
   windows-arm64:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Windows arm64
     runs-on: windows-11-arm
     steps:
@@ -410,6 +422,8 @@ jobs:
           }
 
   sdk-size:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: SDK size budget & attribution
     runs-on: ubuntu-latest
     steps:
