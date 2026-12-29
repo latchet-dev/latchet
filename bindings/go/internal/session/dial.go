@@ -63,6 +63,10 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 			s.mu.Unlock()
 			return nil, false, wire.NewError(wire.CodePeerUnreachable)
 		}
+		if err := s.admitPeer(peer); err != nil {
+			s.mu.Unlock()
+			return nil, false, err
+		}
 		r := s.rounds[peer]
 		if r == nil && !s.stopping {
 			r = &round{done: make(chan struct{})}
@@ -100,6 +104,9 @@ func (s *Session) dial(peer wire.NodeID) *wire.Error {
 	last := wire.NewError(wire.CodeTimeout)
 	for attempt := 0; ; attempt++ {
 		if _, err := s.usable(peer); err != nil {
+			return err
+		}
+		if err := s.admitPeer(peer); err != nil {
 			return err
 		}
 		addr := s.path.Addr(peer)

@@ -5,22 +5,21 @@
 //! are derived from the same compiled pair table, which means a proposal diff
 //! always describes exactly what the maps would change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use latchet_proto::identity::{NodeId, NodeName};
 use latchet_proto::limits::{MAX_ALLOW_ENTRIES, MAX_INGRESS_PER_GATEWAY};
 use latchet_proto::policy::{
-    AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, Rule, Selector,
+    AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, RouteSpec, Rule, Selector,
 };
 use latchet_proto::routes::{targets_cover, RouteTarget};
 
 use crate::model::{
-    contains_id, CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary,
-    NodeIndex, NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary,
-    RuleGroup, GATEWAY_TAG,
+    CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary, NodeIndex,
+    NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary, RuleGroup,
 };
 use crate::ranges::PortRanges;
-use crate::validate::{is_single_port, is_single_tcp_port};
+use crate::validate::{is_single_port, resolve_ingress_endpoint, MissingNode};
 use crate::PolicyError;
 
 /// Largest number of entries one proposal diff may contain.
@@ -38,23 +37,60 @@ pub const MAX_DIFF_ENTRIES: usize = 100_000;
 /// contributes exactly one implicit permission per active entry, gateway to
 /// target on the target port, as its own group. A group whose port union would
 /// exceed the per-pair entry bound is rejected, exactly as the pair form was.
+/// A shared destination always forms a group of its own, because its ports are
+/// cut down to what is shared.
 pub fn compile(
     document: &PolicyDocument,
     nodes: &[NodeInfo],
     now_unix: u64,
 ) -> Result<CompiledPolicy, PolicyError> {
+    compile_inner(document, nodes, now_unix, true)
+}
+
+/// Compiles an already-applied policy without enforcing the per-pair port-range
+/// entry bound.
+///
+/// Proposals and applies still use [`compile`], which rejects any pair above
+/// `MAX_ALLOW_ENTRIES`. This entry point exists for compiling a policy that was
+/// already stored before the bound counted the last overlapping group, so a
+/// server restart can still build network maps for unaffected nodes and an
+/// operator can propose and apply a replacement.
+pub fn compile_applied(
+    document: &PolicyDocument,
+    nodes: &[NodeInfo],
+    now_unix: u64,
+) -> Result<CompiledPolicy, PolicyError> {
+    compile_inner(document, nodes, now_unix, false)
+}
+
+fn compile_inner(
+    document: &PolicyDocument,
+    nodes: &[NodeInfo],
+    now_unix: u64,
+    enforce_port_bound: bool,
+) -> Result<CompiledPolicy, PolicyError> {
     let index = NodeIndex::new(nodes)?;
     let mut grouped: BTreeMap<(Vec<NodeId>, Vec<NodeId>), Vec<PortSpec>> = BTreeMap::new();
     for rule in &document.rules {
         let sources = index.resolve_rule(&rule.src)?;
-        let destinations = index.resolve_rule(&rule.dst)?;
-        if sources.is_empty() || destinations.is_empty() {
+        let (shared, destinations): (Vec<_>, Vec<_>) = index
+            .resolve_rule(&rule.dst)?
+            .into_iter()
+            .partition(|node| node.is_foreign());
+        if sources.is_empty() {
             continue;
         }
-        let key = (
-            sources.iter().map(|node| node.id).collect::<Vec<_>>(),
-            destinations.iter().map(|node| node.id).collect::<Vec<_>>(),
-        );
+        let sources: Vec<NodeId> = sources.iter().map(|node| node.id).collect();
+        for node in shared {
+            grouped
+                .entry((sources.clone(), vec![node.id]))
+                .or_default()
+                .extend_from_slice(&rule.ports);
+        }
+        if destinations.is_empty() {
+            continue;
+        }
+        let key = (sources, destinations.iter().map(|node| node.id).collect());
         grouped
             .entry(key)
             .or_default()
@@ -74,27 +110,56 @@ pub fn compile(
     }
     let routes = compile_routes(document, &index)?;
     let mut groups = Vec::with_capacity(grouped.len());
+    let mut unscoped_indices = Vec::new();
+    let mut unscoped_total_ports = 0usize;
+    let mut open_scope_ports: BTreeMap<NodeId, BTreeSet<PortSpec>> = BTreeMap::new();
     for ((sources, destinations), specs) in grouped {
-        let ports = AllowList::canonicalise(specs);
+        let mut ports = AllowList::canonicalise(specs);
+        let scope = match destinations.as_slice() {
+            [only] => index.by_id(*only).and_then(|node| node.scope.as_ref()),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            ports = PortRanges::from_allow_list(Some(&ports))
+                .intersect(&PortRanges::from_allow_list(Some(scope)))
+                .to_allow_list();
+        }
         if ports.is_empty() {
             continue;
         }
-        // The per-pair entry bound is enforced on the union of the groups that
-        // share a pair, which is what the pair form used to check: a pair the
-        // groups would allow with more ranges than the bound is refused with
-        // the same message. The scan is over the pairs the groups cover, never
-        // over the whole node set.
-        let over_pair = if ports.len() > MAX_ALLOW_ENTRIES {
-            first_self_pair(&sources, &destinations)
-        } else {
-            first_pair_over_bound(&sources, &destinations, &groups)
-        };
-        if let Some((src, dst)) = over_pair {
-            let source_name = name_of(&index, src)?;
-            let destination_name = name_of(&index, dst)?;
-            return Err(PolicyError::invalid(format!(
-                "{source_name} -> {destination_name} compiles to more than {MAX_ALLOW_ENTRIES} port ranges; merge the rules into larger ranges"
-            )));
+        // A scope of every port bounds nothing, and this network's rules end up
+        // in the map of a node in another network, which must stay valid
+        // whatever the policy says. No pair's list is longer than the number of
+        // different ranges in all rules for that node.
+        if let (Some(scope), [only]) = (scope, destinations.as_slice()) {
+            if scope.allows_all_tcp_udp() {
+                let known = open_scope_ports.entry(*only).or_default();
+                let added = ports
+                    .as_slice()
+                    .iter()
+                    .filter(|port| !known.contains(port))
+                    .count();
+                if known.len() + added > MAX_ALLOW_ENTRIES {
+                    if enforce_port_bound {
+                        if let Some((src, dst)) = first_non_self_pair(&sources, &destinations) {
+                            return Err(pair_over_bound_error(&index, src, dst)?);
+                        }
+                    }
+                    continue;
+                }
+                known.extend(ports.as_slice().iter().copied());
+            }
+        }
+        // Other foreign destinations stay bounded by their share scope, so
+        // only unscoped groups participate in the per-pair entry bound check.
+        if enforce_port_bound && scope.is_none() {
+            if ports.len() > MAX_ALLOW_ENTRIES {
+                if let Some((src, dst)) = first_non_self_pair(&sources, &destinations) {
+                    return Err(pair_over_bound_error(&index, src, dst)?);
+                }
+            }
+            unscoped_total_ports = unscoped_total_ports.saturating_add(ports.len());
+            unscoped_indices.push(groups.len());
         }
         groups.push(RuleGroup {
             sources,
@@ -102,16 +167,42 @@ pub fn compile(
             ports,
         });
     }
+    // Fast path: when the sum of port ranges across all unscoped groups is at
+    // most MAX_ALLOW_ENTRIES, no pair can exceed the bound regardless of how
+    // groups overlap. Otherwise, partition nodes into rule-membership
+    // equivalence classes and check each non-self class pair once.
+    if enforce_port_bound && unscoped_total_ports > MAX_ALLOW_ENTRIES {
+        if let Some((src, dst)) = first_class_pair_over_bound(&groups, &unscoped_indices) {
+            return Err(pair_over_bound_error(&index, src, dst)?);
+        }
+    }
     let compiled = CompiledPolicy::new(nodes, groups, ingress, routes);
     compiled.check_route_limits()?;
     Ok(compiled)
 }
 
-/// The first non-self pair of two node sets, for the message of a group whose
-/// own port list already exceeds the per-pair entry bound.
-fn first_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeId, NodeId)> {
-    for &source in sources {
-        for &destination in destinations {
+/// Formats the per-pair port-range limit error for an offending pair.
+fn pair_over_bound_error(
+    index: &NodeIndex<'_>,
+    src: NodeId,
+    dst: NodeId,
+) -> Result<PolicyError, PolicyError> {
+    let source_name = name_of(index, src)?;
+    let destination_name = name_of(index, dst)?;
+    Ok(PolicyError::invalid(format!(
+        "{source_name} -> {destination_name} compiles to more than {MAX_ALLOW_ENTRIES} port ranges; merge the rules into larger ranges"
+    )))
+}
+
+/// The lowest non-self pair of two sorted, unique node sets in `NodeId` order.
+///
+/// Checking at most the first two entries on each side suffices because the
+/// slices are strictly increasing: if `sources[0] == destinations[0]`, the
+/// smallest non-self pair is either `(sources[0], destinations[1])` or
+/// `(sources[1], destinations[0])`.
+fn first_non_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeId, NodeId)> {
+    for &source in sources.iter().take(2) {
+        for &destination in destinations.iter().take(2) {
             if source != destination {
                 return Some((source, destination));
             }
@@ -120,44 +211,182 @@ fn first_self_pair(sources: &[NodeId], destinations: &[NodeId]) -> Option<(NodeI
     None
 }
 
-/// One pair whose accumulated ports would exceed the per-pair entry bound.
+/// The lowest non-self pair in `NodeId` order whose accumulated ports across
+/// unscoped groups exceed the per-pair entry bound.
 ///
-/// The candidate pairs of a new group are its own sources crossed with its own
-/// destinations, intersected with the groups stored so far: a pair only exceeds
-/// the bound when several groups overlap on it, so the check visits each such
-/// pair once and stops at the first violation. A single group alone cannot
-/// exceed the bound because its ports are already canonical.
-fn first_pair_over_bound(
-    sources: &[NodeId],
-    destinations: &[NodeId],
-    stored: &[RuleGroup],
+/// Nodes that belong to the exact same set of unscoped groups on the source
+/// side (respectively destination side) experience identical port unions, so
+/// partitioning into source and destination equivalence classes evaluates the
+/// bound once per class pair instead of once per node pair.
+fn first_class_pair_over_bound(
+    groups: &[RuleGroup],
+    unscoped_indices: &[usize],
 ) -> Option<(NodeId, NodeId)> {
-    for &source in sources {
-        for &destination in destinations {
-            if source == destination {
-                // A node's access to its own services is not governed by
-                // policy, so a self pair never appears in a map.
+    // Intern identical canonical port lists across unscoped groups. Union is
+    // idempotent, so if the distinct port lists sum to at most
+    // MAX_ALLOW_ENTRIES, no pair can exceed the bound regardless of how many
+    // groups repeat them.
+    let mut port_list_ids: HashMap<&[PortSpec], usize> = HashMap::new();
+    let mut unique_ports: Vec<&[PortSpec]> = Vec::new();
+    let mut unique_total_ports = 0usize;
+    let mut group_port_ids: Vec<usize> = vec![0; groups.len()];
+    for &group_idx in unscoped_indices {
+        let ports = groups[group_idx].ports.as_slice();
+        let port_id = match port_list_ids.get(ports) {
+            Some(&id) => id,
+            None => {
+                let id = unique_ports.len();
+                port_list_ids.insert(ports, id);
+                unique_ports.push(ports);
+                unique_total_ports = unique_total_ports.saturating_add(ports.len());
+                id
+            }
+        };
+        group_port_ids[group_idx] = port_id;
+    }
+    if unique_total_ports <= MAX_ALLOW_ENTRIES {
+        return None;
+    }
+
+    let mut src_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    let mut dst_membership: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    for &group_idx in unscoped_indices {
+        let group = &groups[group_idx];
+        for &source in &group.sources {
+            src_membership.entry(source).or_default().push(group_idx);
+        }
+        for &destination in &group.destinations {
+            dst_membership
+                .entry(destination)
+                .or_default()
+                .push(group_idx);
+        }
+    }
+
+    // Iterating BTreeMap<NodeId, _> yields nodes in ascending NodeId order, so
+    // each class's node list is sorted and unique.
+    let mut src_by_groups: BTreeMap<Vec<usize>, Vec<NodeId>> = BTreeMap::new();
+    for (node, group_list) in src_membership {
+        src_by_groups.entry(group_list).or_default().push(node);
+    }
+    let mut dst_by_groups: BTreeMap<Vec<usize>, Vec<NodeId>> = BTreeMap::new();
+    for (node, group_list) in dst_membership {
+        dst_by_groups.entry(group_list).or_default().push(node);
+    }
+
+    let mut src_classes: Vec<(Vec<usize>, Vec<NodeId>)> = src_by_groups.into_iter().collect();
+    src_classes.sort_unstable_by_key(|(_, nodes)| nodes[0]);
+    let mut dst_classes: Vec<(Vec<usize>, Vec<NodeId>)> = dst_by_groups.into_iter().collect();
+    dst_classes.sort_unstable_by_key(|(_, nodes)| nodes[0]);
+
+    let mut seen_stamp: Vec<u64> = vec![0; unique_ports.len()];
+    let mut stamp: u64 = 0;
+    let mut matched_port_ids: Vec<usize> = Vec::new();
+    let mut best_witness: Option<(NodeId, NodeId)> = None;
+    for (src_groups, src_nodes) in &src_classes {
+        if best_witness.is_some_and(|(best_src, _)| src_nodes[0] > best_src) {
+            break;
+        }
+        for (dst_groups, dst_nodes) in &dst_classes {
+            let Some(witness) = first_non_self_pair(src_nodes, dst_nodes) else {
+                // Both sides are singletons holding the same NodeId; self pairs
+                // are not governed by policy.
+                continue;
+            };
+            if best_witness.is_some_and(|best| witness >= best) {
                 continue;
             }
-            let mut total = 0usize;
-            let mut over = false;
-            for group in stored {
-                if contains_id(&group.sources, source)
-                    && contains_id(&group.destinations, destination)
-                {
-                    total += group.ports.len();
-                    if total > MAX_ALLOW_ENTRIES {
-                        over = true;
-                        break;
-                    }
-                }
-            }
-            if over {
-                return Some((source, destination));
+            stamp += 1;
+            if class_pair_exceeds_bound(
+                &group_port_ids,
+                &unique_ports,
+                src_groups,
+                dst_groups,
+                &mut seen_stamp,
+                stamp,
+                &mut matched_port_ids,
+            ) {
+                best_witness = Some(witness);
             }
         }
     }
-    None
+    best_witness
+}
+
+/// True when the canonical union of ports across all unscoped groups shared by
+/// `src_groups` and `dst_groups` exceeds `MAX_ALLOW_ENTRIES`.
+///
+/// Identical port lists are skipped via `seen_stamp` so repeated rules with the
+/// same port set are merged at most once per class pair.
+fn class_pair_exceeds_bound(
+    group_port_ids: &[usize],
+    unique_ports: &[&[PortSpec]],
+    src_groups: &[usize],
+    dst_groups: &[usize],
+    seen_stamp: &mut [u64],
+    stamp: u64,
+    matched_port_ids: &mut Vec<usize>,
+) -> bool {
+    matched_port_ids.clear();
+    let mut raw_total = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < src_groups.len() && j < dst_groups.len() {
+        match src_groups[i].cmp(&dst_groups[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let port_id = group_port_ids[src_groups[i]];
+                if seen_stamp[port_id] != stamp {
+                    seen_stamp[port_id] = stamp;
+                    matched_port_ids.push(port_id);
+                    raw_total = raw_total.saturating_add(unique_ports[port_id].len());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if raw_total <= MAX_ALLOW_ENTRIES {
+        return false;
+    }
+    let mut specs = Vec::with_capacity(raw_total);
+    for &port_id in matched_port_ids.iter() {
+        specs.extend_from_slice(unique_ports[port_id]);
+    }
+    AllowList::canonicalise(specs).len() > MAX_ALLOW_ENTRIES
+}
+
+/// Refuses a route whose src names one of its own routers.
+///
+/// Only a node:<name> selector is a mistake here. `*` and tags match a router
+/// by accident, for example when the whole network uses one exit, and the
+/// compiler leaves it out of the sources.
+pub(crate) fn refuse_router_as_source(
+    route: &RouteSpec,
+    routers: &[&NodeInfo],
+) -> Result<(), PolicyError> {
+    let names: Vec<&NodeName> = routers.iter().map(|router| &router.name).collect();
+    refuse_router_as_source_names(route, &names)
+}
+
+/// Refuses a route whose src names one of its own routers by node name.
+pub(crate) fn refuse_router_as_source_names(
+    route: &RouteSpec,
+    routers: &[&NodeName],
+) -> Result<(), PolicyError> {
+    let named = routers.iter().find(|router| {
+        route
+            .src
+            .iter()
+            .any(|selector| matches!(selector, Selector::Node(name) if name == **router))
+    });
+    match named {
+        Some(router) => Err(PolicyError::invalid(format!(
+            "route {} would route node {} through itself",
+            route.name, router
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Compiles the routes of a document for every registered node.
@@ -165,8 +394,9 @@ fn first_pair_over_bound(
 /// A route is compiled as one entry: the router node, the source nodes that match
 /// its src selectors and the target list. A route whose src matches no node is
 /// left out (a document must be proposable before the first node with that tag
-/// joins), and a route that would route a node through itself is refused: it
-/// could only loop.
+/// joins). The routers of a route are never among its sources, because a node
+/// routed through itself could only loop: `*` and tags skip them, and a src that
+/// names one of them is refused.
 pub fn compile_routes(
     document: &PolicyDocument,
     index: &NodeIndex<'_>,
@@ -191,19 +421,15 @@ pub fn compile_routes(
         let Some(via) = routers.first().copied() else {
             continue;
         };
+        refuse_router_as_source(spec, &routers)?;
         let sources: Vec<NodeId> = index
             .resolve_rule(&spec.src)?
             .into_iter()
             .map(|node| node.id)
+            .filter(|id| routers.iter().all(|router| router.id != *id))
             .collect();
         if sources.is_empty() {
             continue;
-        }
-        if let Some(router) = routers.iter().find(|router| sources.contains(&router.id)) {
-            return Err(PolicyError::invalid(format!(
-                "route {} would route node {} through itself",
-                spec.name, router.name
-            )));
         }
         let mut targets: Vec<RouteTarget> = spec.targets.clone();
         targets.sort_unstable();
@@ -240,67 +466,20 @@ pub fn compile_ingress(
         if expires_at.is_some_and(|expires| expires <= now_unix) {
             continue;
         }
-        let gateway = match &endpoint.gateway {
-            // A gateway removed or expired after the policy was applied leaves
-            // the ingress inactive; it never moves to another node.
-            Selector::Node(name) => match index.by_name(name) {
-                Some(node) => node,
-                None => continue,
-            },
-            _ => {
-                return Err(PolicyError::endpoint(format!(
-                    "public ingress {} gateway must be a node:<name> selector",
-                    endpoint.name
-                )))
-            }
+        // A gateway or target removed or expired after the policy was applied
+        // leaves the ingress inactive; it never moves to another node.
+        let Some(resolved) = resolve_ingress_endpoint(endpoint, index, MissingNode::Skip)? else {
+            continue;
         };
-        if !gateway.has_tag(GATEWAY_TAG) {
-            return Err(PolicyError::endpoint(format!(
-                "public ingress {} gateway {} does not carry the {GATEWAY_TAG} tag",
-                endpoint.name, gateway.name
-            )));
-        }
-        let target = match &endpoint.target {
-            // A target removed or expired after the policy was applied leaves
-            // the ingress inactive; it never moves to another node.
-            Selector::Node(name) => match index.by_name(name) {
-                Some(node) => node,
-                None => continue,
-            },
-            _ => {
-                return Err(PolicyError::endpoint(format!(
-                    "public ingress {} target must be a node:<name> selector",
-                    endpoint.name
-                )))
-            }
-        };
-        if gateway.id == target.id {
-            return Err(PolicyError::endpoint(format!(
-                "public ingress {} targets its own gateway node {}",
-                endpoint.name, gateway.name
-            )));
-        }
-        let listen = single_tcp_port(endpoint.listen).ok_or_else(|| {
-            PolicyError::endpoint(format!(
-                "public ingress {} listen must be one tcp:<port>",
-                endpoint.name
-            ))
-        })?;
-        let port = single_tcp_port(endpoint.port).ok_or_else(|| {
-            PolicyError::endpoint(format!(
-                "public ingress {} port must be one tcp:<port>",
-                endpoint.name
-            ))
-        })?;
         per_gateway
-            .entry(gateway.id)
+            .entry(resolved.gateway.id)
             .or_default()
             .push(CompiledIngress {
                 name: endpoint.name.clone(),
-                gateway: gateway.id,
-                listen,
-                target: target.id,
-                port,
+                gateway: resolved.gateway.id,
+                listen: resolved.listen,
+                target: resolved.target.id,
+                port: resolved.port,
                 allow_cidrs: endpoint.allow_cidrs.clone(),
                 expires_at,
             });
@@ -368,7 +547,10 @@ pub fn diff(
     now_unix: u64,
 ) -> Result<PolicyDiff, PolicyError> {
     let index = NodeIndex::new(nodes)?;
-    let before = compile(before, nodes, now_unix)?;
+    // Skip the per-pair port bound on `before` so an already-stored over-limit
+    // policy (for example one accepted before the bound counted the last
+    // overlapping group) can still be diffed and replaced by a valid `after`.
+    let before = compile_applied(before, nodes, now_unix)?;
     let after = compile(after, nodes, now_unix)?;
     // The pairs are streamed source by source: for each source either document
     // mentions, the two destination walks are merged online in destination
@@ -629,8 +811,9 @@ fn route_summaries(
 
 /// Runs the document's self tests.
 ///
-/// Tests are evaluated against the rules only: publication and the implicit
-/// ingress permission are not part of what a test asserts. A test is strict so
+/// Tests are evaluated against the rules only: publication, the implicit
+/// ingress permission and the scope of a share are not part of what a test
+/// asserts. A test is strict so
 /// that it cannot hide half a policy: an allow test needs every matching pair
 /// to be allowed, a deny test needs every matching pair to be denied. Pairs of
 /// a node with itself are skipped because policy does not govern local access.
@@ -687,7 +870,7 @@ pub fn test_outcomes(
                 let allowed = document
                     .rules
                     .iter()
-                    .any(|rule| rule.matches(&source.ident(), &destination.ident(), proto, port));
+                    .any(|rule| source.may_reach(destination, rule, proto, port));
                 any_allowed |= allowed;
                 all_allowed &= allowed;
             }
@@ -763,14 +946,6 @@ fn single_port(spec: PortSpec) -> Option<(Proto, u16)> {
         PortSpec::Tcp { lo, hi } if lo == hi => Some((Proto::Tcp, lo)),
         PortSpec::Udp { lo, hi } if lo == hi => Some((Proto::Udp, lo)),
         _ => None,
-    }
-}
-
-fn single_tcp_port(spec: PortSpec) -> Option<u16> {
-    if is_single_tcp_port(spec) {
-        spec.range().map(|(port, _)| port)
-    } else {
-        None
     }
 }
 

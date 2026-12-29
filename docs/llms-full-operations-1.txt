@@ -1,4 +1,4 @@
-# Latchet: Operations, policy and security (part 1 of 3)
+# Latchet: Operations, policy and security (part 1 of 4)
 
 
 <!-- source: https://docs.latchet.dev/reference/browser-access.md -->
@@ -153,6 +153,9 @@ other's published ports right away. A network created through the hosted API
 starts with no rules. To tighten an open starting network, replace the document
 with least-privilege rules using the workflow below (or `admin policy propose`
 and `admin policy apply` under [Self-hosted](reference/policy-guide.md#self-hosted)).
+In the hosted panel, **Allow one by one** on the network's **Access** tab does
+this for you: it lists the access nodes have used, and only what you keep
+selected stays allowed.
 
 ## The document
 
@@ -238,17 +241,18 @@ alone changes nothing, and the role alone changes nothing either.
 
 Drafting a route:
 
-1. name the router the human deployed, and the exact targets and ports the
-   project really uses;
+1. name the router that is deployed, and the exact targets and ports the
+   service really uses;
 2. name the real sources, not `*`; a tag is only right when every node with that
    tag should have the access;
 3. prefer addresses or host name patterns that cover the service, not its whole
    subnet "for later";
-4. never add a catch-all exit route on your own initiative (next section);
-5. explain the route in the report: what becomes reachable, from which nodes,
-   through which router;
-6. add a standby router only when the human deployed a second router for the
-   same network; it is a widening change like the route itself.
+4. add a catch-all exit route only when internet egress through the router was
+   explicitly asked for (next section);
+5. state what becomes reachable, from which nodes, and through which router, so
+   the person approving it can check;
+6. add a standby router only when a second router is deployed for the same
+   network; it is a widening change like the route itself.
 
 ## Exit routes
 
@@ -256,11 +260,14 @@ A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
 source it names can reach arbitrary internet addresses through the router.
 Private, loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges stay
 refused under it unless another route names them explicitly, but the public
-internet does not. This is a separate security decision:
+internet does not.
 
-- Do not propose or draft an exit route unless the human explicitly asked for
-  egress through a router, and explain its consequence in the report.
-- Follow [Guardrails](reference/guardrails.md) for prompt-injection and widening rules.
+This is a separate security decision. Propose an exit route only when someone has
+explicitly asked for internet egress through a router, and check the widening
+report before it is approved.
+
+Explain its consequence in your report, and follow [Guardrails](reference/guardrails.md)
+for prompt-injection and widening rules.
 
 ## Widening
 
@@ -272,44 +279,47 @@ Removing access only is a narrowing and is not flagged.
 
 What that means in practice:
 
-- A draft that only removes access can still be applied only by the human; you
-  may recommend it.
-- A draft that adds access, adds or widens a route, or touches ingress is
-  widening. Show the human the added entries and the `widening: true` flag, and
-  wait for their decision. The proposal diff lists added, removed and changed
-  routes. It shows the whole route before and after a change so the human can
-  review the targets and sources together.
-- Never describe a widening draft as "safe" or "needed". State what it adds.
+- A change that only removes access still needs a person's approval.
+- Adding access, adding or widening a route, or touching ingress is widening.
+  The proposal diff lists added, removed and changed routes, with the whole
+  route before and after, so the targets and sources can be reviewed together.
+  A person decides whether to apply it.
+
+You may recommend a draft that only removes access. For a widening draft, show
+the human the added entries and the `widening: true` flag, and wait for their
+decision. Never describe it as "safe" or "needed". State what it adds.
 
 ## How to draft
 
 1. Find out which node runs what and who must reach whom, from the project: the
    service it publishes, the peers it dials, the ports. Use the project
-   detector, the [CLI peer and event lists](reference/cli.md), and the framework’s routes.
+   detector, the [CLI peer and event lists](reference/cli.md) and the framework’s routes.
 2. Write the smallest rules that cover exactly those accesses (if the service is
-   listed in [Service profiles](reference/profiles.md), start from `scripts/profile render` and
-   keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
-   only when the human tells you that every node with the tag should have the
-   access.
-3. Name the concrete ports, not ranges, unless the project really uses a range.
+   listed in [Service profiles](reference/profiles.md), start from its policy fragment,
+   which `scripts/profile render` prints, and keep all of its deny tests).
+   Prefer `node:` selectors; use a `tag:` selector only when every node with the
+   tag should have the access.
+3. Name the concrete ports, not ranges, unless the service really uses a range.
 4. Add one `expect: allow` test per important rule and at least one
    `expect: deny` test for a port that must stay closed.
-5. If the project must reach an off-network target, add a route as well (see
-   Routes above): the router, the real targets and ports, and the real sources.
-6. Leave `endpoints` exactly as the human's current intent requires; usually
-   `[]`.
-7. Submit `latchet-policy.json` as a proposal on the hosted service
-   (`https://app.latchet.dev`) using a `propose`-scoped API token (see
-   [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)), or
-   hand the file to the human to submit in the panel's **Access** tab.
-8. Wait for the human to review the reachability diff and `widening` report in
-   the panel and select **Approve and apply**. For self-hosted servers, see
+5. If a node must reach an off-network target, add a route as well (see
+   [Routes](reference/policy-guide.md#routes) above): the router, the real targets and ports, and the
+   real sources.
+6. Leave `endpoints` as `[]` unless public ingress was explicitly asked for. On
+   the hosted service it is always `[]`; public ingress is managed under
+   **Public ingress**.
+7. Submit `latchet-policy.json` as a proposal in the panel's **Access** tab
+   (`https://app.latchet.dev`) or through
+   `POST /api/v1/orgs/<org>/networks/<network>/proposals`. The API call needs an
+   API token with the `propose` scope (see
+   [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
+8. A person reviews the reachability diff and `widening` report in the panel and
+   selects **Approve and apply**. For self-hosted servers, see
    [Self-hosted](reference/policy-guide.md#self-hosted).
 
 ## Counter-examples
 
-Each of these is a draft that looks helpful and is wrong. Do not produce them.
-
+Each of these drafts looks reasonable and is wrong. Do not produce them.
 ```json
 {"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[]}
 ```
@@ -337,9 +347,9 @@ A range that covers a port the draft also denies is always a mistake.
  "endpoints":[{"name":"preview","gateway":"node:gw1","listen":"tcp:8443",
                "target":"node:api","port":"tcp:8000","allow_cidrs":["0.0.0.0/0"]}]}
 ```
-An ingress added because it was convenient to test, open to the internet, with no
-human request. Remove it and tell the human what you wanted to test.
-
+An ingress added because it was convenient to test, open to the whole internet,
+with nobody asking for it. Remove it. Tell the human what you wanted to
+test.
 ```json
 {"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
  "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
@@ -353,16 +363,16 @@ Missing a deny test (see [Guardrails](reference/guardrails.md)).
  "endpoints":[]}
 ```
 A tag rule the tests do not exercise. Either test the tag directly or use node
-selectors the human confirmed.
+selectors that are known to be right.
 
 ```json
 {"rules":[],"routes":[{"name":"internet","via":"node:connector1",
  "targets":["0.0.0.0/0"],"ports":["tcp:443"],"src":["tag:worker"]}],
  "tests":[],"endpoints":[]}
 ```
-An exit route added without being asked, with no test and no explanation. Even
-with a legitimate egress requirement this needs the human's explicit decision and
-its own warning; never slip it in beside an unrelated change.
+An exit route added without being asked for, with no test and no explanation.
+Even with a real need for egress it takes an explicit decision and its own
+warning; never slip it in beside an unrelated change.
 
 ```json
 {"rules":[],"routes":[{"name":"crm","via":"node:connector1",
@@ -376,13 +386,11 @@ policy is the first gate and it should already say no.
 ## If an access is denied
 
 `latchet doctor --json --connect <node>:<port>` names the failing check. On the
-hosted service (https://app.latchet.dev), the human can inspect recent denied
-connections under the network's **Activity** tab and active rules under
-**Access**. Read the reason before changing anything:
+hosted service (https://app.latchet.dev), recent denied connections
+are under the network's **Activity** tab and active rules under **Access**. Read the reason before changing anything:
 
-- `default_deny`: the policy has no rule for this triple. Ask the human for a
-  rule or a narrower draft.
-- `port_not_published`: the destination does not publish the port. Fix the
+- `default_deny`: the policy has no rule for this triple. The fix is a new rule
+  or a narrower draft, approved by a person. Ask the human for it.- `port_not_published`: the destination does not publish the port. Fix the
   destination, not the policy.
 - For a path or relay failure, see the [CLI self-check](reference/cli.md#doctor).
 
@@ -390,8 +398,8 @@ See [Guardrails](reference/guardrails.md) for denial handling rules.
 
 ## Self-hosted
 
-On a self-hosted `latchet-server`, set `SERVER_DATA_DIR` to the running
-server's data directory and run policy commands on the administration machine
+On a self-hosted `latchet-server`, the administrator sets `SERVER_DATA_DIR` to the running
+server's data directory and runs policy commands on the administration machine
 (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -420,101 +428,6 @@ policy:
 `allow_cidrs` is required; the whole internet must be written as `0.0.0.0/0`.
 `expires_at` is optional and must be in the future. A gateway public ingress
 entry adds one implicit permission (gateway → target port) and nothing else.
-
-
-<!-- source: https://docs.latchet.dev/reference/cold-standby.md -->
-
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
-# Running a standby control plane
-
-This page applies to **self-hosted** `latchet-server` deployments (hosted
-networks at `https://app.latchet.dev` manage control-plane availability for
-you). It describes **cold standby**: one primary `latchet-server` runs, a
-second machine holds a restored copy, and an operator switches them manually.
-
-**At most one control plane may serve a network at any time.** Running two
-servers from copies of the same data splits the network and causes peer and
-policy divergence. Confirm the primary is stopped before starting the standby.
-
-## The two commands
-
-- `latchet-server --data <dir> admin backup --out <file>`: creates one consistent
-  JSON backup bundle (mode `0600`) over the running server's local admin socket.
-  Protect it like `server.key`.
-- `latchet-server --data <dir> restore --from <file>`: restores the data directory
-  with the server stopped (pass `--force` to overwrite a non-empty directory).
-
-## Periodic backup
-
-Run on the primary while it serves:
-
-```sh
-latchet-server --data /srv/latchet admin backup --out /backups/latchet-backup.json
-```
-
-Store backups off-host with mode `0600` and keep multiple copies.
-
-## Restore on the standby machine
-
-Keep the standby on the same binary version as the primary and restore
-periodically:
-
-```sh
-# on the standby: nothing may be running from this directory
-latchet-server --data /srv/latchet-standby restore --from /backups/latchet-backup.json
-```
-
-Use an empty directory or `--force` so stale files do not remain.
-
-## Starting the standby after the primary fails
-
-1. **Confirm the primary is stopped.** Stop its service and verify nothing
-   listens on its control port.
-2. **Start the standby on the restored directory:**
-
-   ```sh
-   latchet-server --data /srv/latchet-standby run
-   ```
-
-3. **Wait for nodes to reconnect.** Registered nodes keep their identity and
-   try all advertised control addresses automatically. Check progress with
-   `latchet-server --data /srv/latchet-standby admin stats`.
-
-After the switch, point periodic backups at the new active server.
-
-## Bringing the old primary back
-
-1. Keep the old primary stopped and clear its data directory.
-2. Take a fresh backup on the currently serving standby:
-
-   ```sh
-   latchet-server --data /srv/latchet-standby admin backup --out /backups/latchet-now.json
-   ```
-
-3. Restore it onto the old primary:
-
-   ```sh
-   latchet-server --data /srv/latchet restore --from /backups/latchet-now.json
-   ```
-
-4. Either leave it as the new cold standby, or stop the current server before
-   starting the old primary.
-
-If startup logs a warning that the server is running on a different address than
-its state records, stop and confirm no other server is still running.
-
-## Advertising multiple control addresses
-
-Pass multiple `--advertise` flags when initializing so minted join keys carry
-both the primary and standby addresses:
-
-```sh
-latchet-server --data /srv/latchet init --advertise primary.example.net --advertise standby.example.net
-```
-
-For server setup and relay deployment, see
-[Operate a Latchet server](operator/server.md) and
-[Operate a Latchet relay](operator/relay.md).
 
 
 <!-- source: https://docs.latchet.dev/reference/profiles.md -->
@@ -630,7 +543,7 @@ Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server
 
 | Port | Protocol | Why |
 | --- | --- | --- |
-| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately. |
+| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and ask the administrator to approve that tag separately. |
 
 **Policy fragment:** generate with `scripts/profile render gitea --client node:app --server node:gitea`.
 
@@ -921,6 +834,10 @@ On Windows (PowerShell), compare the output of
 Each archive you downloaded must print `OK` or match its line in `SHA256SUMS`.
 `--ignore-missing` skips the archives for platforms you did not download.
 
+From 0.2.6, `latchet-<version>.cdx.json` is published and
+listed in `SHA256SUMS` too: a CycloneDX SBOM of the Rust dependencies, which you
+can download and check the same way.
+
 
 <!-- source: https://docs.latchet.dev/threat-model.md -->
 
@@ -981,7 +898,7 @@ an attacker gains by compromising one part of a deployment.
    into a pending list. Each device is a persistent child node whose Latchet key
    the gateway holds, so the gateway, not the device, is the end of the encrypted
    path into the network ([MCU gateway specification](spec/mcu-gateway.md); section
-   6.3).
+   6.4).
 
 ## 3. A compromised control plane
 
@@ -1151,34 +1068,39 @@ Without the network lock, a compromised node that can reach the control plane's
 join path can be admitted as a peer, so protect join keys and control-plane
 access.
 
-### 6.1 Memory one peer can make a node hold
+### 6.1 Memory peers can make a node hold
 
 A peer can send data on its streams that the receiving application does not
-read yet, or with gaps, so the node keeps it. What one peer can make a node keep
-this way is bounded:
+read yet, or with gaps, so the node keeps it. What peers can make a node keep
+this way is bounded, for one peer and for all of them together:
 
-- **Data.** At most 8 MiB per stream and 16 MiB across all of the peer's
-  streams, the QUIC receive windows.
-- **Receive buffers kept with the data.** Every received datagram is copied into
-  a buffer of its own, and kept data is counted at the size of the datagram it
-  came in, not the few bytes it may carry. Once what a stream keeps exceeds its
-  data by more than 32 KiB or by half again its data, whichever is larger, the
-  stream copies its data into exact-size buffers and lets the datagrams go. One
-  stream therefore keeps at most its data, plus that allowance, plus one
-  datagram (at most 1,472 bytes). Across one peer that is at most 40 MiB for
-  the data and its buffers and 34 MiB for the allowance of 1024 streams.
-- **Pieces.** Data split by gaps is kept as separate pieces, at most 1024 per
-  stream, or one per KiB held up to 8192; a frame beyond that closes the
-  connection. Tiny pieces cost about 200 KB of bookkeeping per stream at the
-  limit.
-- **Streams.** A peer can have 1024 streams open at once.
+- **Data.** The QUIC receive window of a connection is 32 KiB until it carries a
+  stream. The first four that do get 16 MiB each, the next four 8 MiB, the next
+  eight 4 MiB and so on, so each time the number of such peers doubles, 32 MiB
+  is added. Data of a connection that ended counts until the application lets go
+  of it: a peer with such connections gets half the window for each when it
+  connects again, so at most twice as much in all. One stream takes at most half
+  the window of its connection, or 320 KiB where that is more.
+- **What the data takes.** Every received datagram is copied into a buffer of
+  its own, and data split by gaps is kept as separate pieces. A connection counts
+  the buffers and the bookkeeping of all its streams. When they take more than
+  twice its window and 96 KiB, it copies the data into exact-size buffers, and
+  closes if that does not help. Between two counts the total can go half beyond
+  that.
+- **Streams.** A peer can have 1024 streams open at once. A stream whose header
+  is not complete after ten seconds is reset. At most 2048 streams of all peers
+  together are being opened at a time; the others wait and take nothing beyond
+  the window.
+- **Connections.** The Latchet daemon keeps at most 4,096 connections with the
+  nodes of one network, and fewer on a machine with less than 2 GB of memory. A
+  new peer takes the place of a connection that is not in use.
 
-Together that is at most about 280 MB for one peer in the worst case, most of
-it piece bookkeeping on 1024 streams, and reaching it takes about a million
-datagrams from the peer. In a measured attack where a peer sends one byte per
-burst of full datagrams on streams the application never reads, each stream
-made the node keep about 2.5 to 3.5 MB. Only a member of the network can do
-this, and closing the connection frees all of it.
+For one peer that is about 50 MiB in the worst case. Only a member of the
+network can do this, and closing the connection frees all of it.
+
+A control server cannot make a node work without end either: network maps are
+taken in with pauses, so that they get about a tenth of one processor, and only
+the newest of them waits.
 
 ### 6.2 A compromised delegating node
 
@@ -1212,7 +1134,35 @@ removal of the parent. Give a delegable key only to an orchestrator that must
 create sandboxes, and treat a compromise of that node as a compromise of every
 child it created.
 
-### 6.3 A compromised MCU gateway
+### 6.3 A node shared into another network
+
+An administrator can share chosen ports of one node with another network of the
+same control plane ([Sharing a node](spec/sharing.md)). What changes:
+
+- **Nodes of the other network become clients of those ports.** Which of them is
+  decided by the other network's policy, so a compromised node there reaches the
+  shared ports as if it were allowed by name. It reaches nothing else: not the
+  node's other ports, its routes, or another node of the network.
+- **The shared node cannot open anything in the other network**, even when it is
+  compromised. It learns the keys, names, online state and addresses of the
+  nodes that may reach it, and they learn its own.
+- **The mark, not the name, tells them apart.** A service that grants access by
+  peer name or by "any member of my network" has to check `shared` in the peer
+  information or TLV `0xE2` in the PROXY header.
+- **The other network chooses the names of its nodes.** The shared node keeps
+  them out of the hosts file, its resolver and the local proxy's rules, unless
+  it may connect to that node, so they cannot stand in for a real host.
+- **The end of a share is enforced by the shared node alone.** Without a
+  connection to the control plane it drops every node of another network when its
+  relay ticket expires, at most one hour later.
+- **A relay forwards between the two networks** only for a ticket that names the
+  other one. A relay that ignores this gains nothing: the node accepts a session
+  only from a key in its map.
+- **A compromised control plane** can share a node like it can add one
+  (section 3). A node of a locked network refuses a map that names a node of
+  another network.
+
+### 6.4 A compromised MCU gateway
 
 An MCU gateway ([specification](spec/mcu-gateway.md)) is a node that stands in for
 microcontrollers on its local network. It holds a delegable key with a
@@ -1268,6 +1218,13 @@ number of devices, and remove the gateway as soon as you suspect it.
   no authority: a program that copies one to another machine reaches nothing or a
   different peer. Each machine picks its block of addresses from a fixed list and
   moves to another block when other software takes it.
+- **Publishing every TCP port.** `latchet expose add all` opens each TCP service on
+  the machine to the nodes the policy allows, including services that listen only on
+  `127.0.0.1` and skip authentication for that reason (a database without a
+  password, a container engine's API). It is off until someone who controls the node
+  runs it. The ports of the node's own forwards and proxies are left out, so a peer
+  cannot connect through them under this node's identity. A program that other
+  software runs as a proxy on `127.0.0.1` is an ordinary service and is not left out.
 - **When TUN mode cannot start.** Without permission, a free block of addresses
   or a TUN device, the node does not exit: it opens the local proxy on a loopback
   address and stays online. Policy applies the same way, the proxy accepts only
@@ -1288,7 +1245,9 @@ A public client is outside every trust boundary above. It gets exactly one TCP
 port on the gateway, restricted to the source ranges in the policy entry, until
 the entry expires. It cannot address other in-network ports through the
 gateway, and its connection reaches the target as a normal network connection
-subject to the target's policy and publish check. The target sees the
+subject to the target's policy and publish check. The gateway forwards only to a
+port the target published by name; a port open only through
+`latchet expose add all` is refused. The target sees the
 connection as coming from the gateway node, and the gateway records the public
 source address in its connection events.
 
@@ -1574,3 +1533,272 @@ offline customer (CAK) and vendor (VAK) keys pinned on the connector: control
 planes cannot create, widen, or renew authorizations, revocations travel via the
 customer's file channel, and the connector sees traffic and enforces expiry and
 revocations on its local clock.
+
+
+<!-- source: https://docs.latchet.dev/changelog.md -->
+
+# Changelog
+
+What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
+
+## Unreleased
+
+### New
+
+- `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
+  Set `NO_COLOR=1` to turn it off.
+- `latchet policy draft-check --offline` validates policy drafts without a
+  running daemon, with optional `--nodes <file>` fixtures for self tests.
+- One device can be in several networks at once: run `latchet login` again to
+  add one. See [Several networks](reference/cli.md#several-networks).
+- `latchet completion bash|zsh|fish|powershell` prints a completion script for
+  your shell.
+- `--join -` reads a join key from standard input, so it is not on the command
+  line.
+- `latchet cross-org draft`, `inspect` and `revoke` write, show and withdraw
+  authorizations for cross-organization access.
+- `latchet ping <node> -c N` repeats the ping `N` times, `--until-direct` stops
+  once the connection is direct, and `--timeout` limits each ping.
+- `latchet doctor` lists every relay with its reachability and round trip.
+- The installer shows download progress and says when the node starts.
+- Commands that only read, such as `latchet status`, run again through `sudo`
+  when a system install needs it.
+- SDKs: path events report why traffic goes through a relay (`fallbackReason` in
+  Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
+  Go).
+- SDKs: Python and Node.js can now serve as a subnet router and toggle the
+  router role while running (`set_router` / `setRouter`).
+- SDKs: a node can revoke a join key it made for a child node. This needs a
+  server of the same version.
+- Kotlin and the C ABI can ping another node, and Rust and Kotlin list the ports
+  each peer published.
+- Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
+  one interface.
+- `latchet exit-node list` shows the exit nodes you may use, and
+  `latchet set exit-node <name>` keeps to one of them. While that one is offline,
+  internet traffic is blocked instead of leaving directly.
+- Windows devices can use an exit node too. IPv6 traffic to the internet is
+  blocked while it is on.
+- `latchet nc <node> <port>` connects standard input and output to a port of a
+  node, for example as the `ProxyCommand` of SSH.
+- `latchet up` starts the installed service again after `latchet down`.
+- `latchet update` on an installation made by Homebrew or WinGet shows the command
+  of that package manager.
+
+### Changed
+
+- On macOS with an exit node on, traffic of other programs to the addresses of
+  the server, the relays and other nodes goes through the exit node too.
+- A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
+  ports did not count the UDP ports from start options or a config file.
+- The daemon asks the system for room for more open files. The nodes of one
+  network can hold at most a quarter of it, and 16,384 connections, to the ports a
+  device publishes and through its routes together.
+- Networks share the memory and the processor time of the daemon more evenly:
+  connections that are in use divide a fixed amount of buffer memory, a daemon
+  keeps at most 4,096 connections with nodes of one network, fewer on a machine
+  with less than 2 GB of memory, and updates of a very large network are taken in
+  with pauses.
+- A node whose server has another key than before keeps trying and says so in
+  `latchet status`.
+
+### Fixed
+
+- A self-hosted server whose disk fails in the middle of a save no longer answers
+  from older data than it has on disk.
+- A connection through a subnet route no longer stalls for a few seconds right
+  after it starts, or again later. This happened when the router's own address
+  was inside the subnet it routes.
+- A device that its network removed and that joins another network no longer
+  brings its saved ports, forwards, router role and exit node setting along.
+- With the TUN device, TCP connections to a private network behind a router node
+  end before the route to it is removed, also when the other side has already
+  closed or the router node has just left.
+
+### Before you upgrade
+
+- A custom name or a route for exactly the host of the control server is no longer
+  used: a node has to find its server without the network. A wildcard around that
+  host still covers it.
+- On Windows, commands only talk to a node that runs as the system service, as
+  an administrator or as the same user.
+- `latchet login` on a device that is already joined now adds a network. With
+  `LATCHET_JOIN` still set from an earlier setup, it uses that key.
+- An older version runs only the first network, and starts as not joined if you
+  left that one. Before uninstalling with an older version, leave the further
+  networks, or their keys stay in the `networks` folder of the state directory.
+  It also leaves `claims.json` behind, which lists names and routes but no keys.
+- A node that was joined to one network stops with `netmap_invalid` when its
+  server says it is in another one.
+- An older version does not use an exit node of a further network. That choice
+  comes back with the next upgrade; switch it off first if you do not want it.
+- Building the Rust crates from source needs Rust 1.91.
+- A router no longer passes on what it reaches through Latchet itself: other
+  subnet routes, an exit node, or a port it forwards for its own user. If nodes
+  reached a network through two routers in a row, give them the second route
+  directly.
+- A published port no longer leads to a target that this device itself reaches
+  through Latchet. Publish the port on the node that has the service.
+- `latchet set exit-node on` now also works on a node started with
+  `--exit-node`, and saves the setting: the exit node stays on when you remove
+  the flag.
+- After replacing only the program file, restart the daemon: until then,
+  commands other than `latchet down` report that its version differs.
+- On macOS, while an exit node is on, nodes behind another interface or another
+  VPN are reached through a relay instead of directly.
+- `latchet doctor --report` no longer prints the report as well as writing the
+  file. Use `latchet doctor --report -` to print it.
+- The `packet-extension` build takes a network map of up to 1 MiB, about 2,000
+  devices. Several networks share that room equally. A node with a larger map
+  fails with `netmap_too_large`.
+
+## 0.2.7 (2026-12-26)
+
+### Fixed
+
+- Switching an exit node on or off on macOS no longer interrupts relay connections.
+- A node that a busy server turned away on its first attempt joins again with the
+  same key, instead of saying it was removed.
+- The control server uses less memory on hosts with many cores.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.6 and 0.2.7 work together, so you can upgrade
+them in any order. Install 0.2.7 with the installer once more; after that,
+`latchet update` does it.
+
+- **`latchet update`.** It checks the signature of the new release before it
+  changes anything. `latchet status` says when a newer release is available. See
+  [Update](reference/cli.md#update).
+- **Windows system install.** The node's state moves from
+  `%ProgramFiles%\Latchet\state` to `%ProgramData%\Latchet\state` during the
+  upgrade. Change scripts and backups that use the old path.
+- **Exit node on Linux.** While a machine uses an exit node, its public IPv6
+  traffic is refused instead of leaving past the exit node. Latchet addresses
+  and incoming connections still work. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Go, Kotlin and Swift SDKs.** They now offer the node's events and routes. In
+  Kotlin and Swift, `status.code` says why a node failed, for example because an
+  administrator removed it.
+
+## 0.2.6 (2026-12-25)
+
+### New
+
+- `latchet expose add all` publishes every TCP port of this machine, to the nodes
+  the policy allows.
+- A node can be shared into another network.
+- The network's name can differ from its DNS suffix, and nodes show both.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.5 and 0.2.6 work together, so you can upgrade
+them in any order. Nothing has to change in your setup.
+
+- **Exit node.** `latchet set exit-node on` and `off` switch it while the node
+  runs. A node started with `--exit-node` keeps the option on and refuses the
+  command; remove the option from the start command to switch it this way. See
+  [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+- **Stalled transfers in TUN mode.** A connection no longer stops when both
+  sides send at once and one of them is slow to read. Upgrade the machines that
+  run TUN mode.
+- **Self-hosted server.** The embedded relay now keeps its key in the data
+  directory. Before, it made a new one at every start.
+
+## 0.2.5 (2026-12-23)
+
+### Upgrading
+
+0.2.5 fixes security problems in the node, the server, the relay, the installers
+and the Kubernetes operator. Upgrade all of them. Nodes, servers and relays of
+0.2.4 and 0.2.5 work together, so you can upgrade them in any order.
+
+- **Kubernetes operator.** A Service of type `ExternalName` can no longer be
+  published. If you published one, the operator removes its proxy. Publish the
+  Service that selects the Pods instead.
+- **Routed host names.** An address that a name resolves to now has to pass the
+  same checks as that address itself. A private address needs a route that covers
+  it, even when another route opens the same port next to an exit route.
+- **macOS system service.** It runs from `/Library/Latchet`. Run the install
+  command again to move an existing service.
+
+## 0.2.4 (2026-12-23)
+
+### New
+
+- The Go SDK also works without cgo.
+- A route can name standby routers, which take over when the first is offline.
+- A Terraform module and a guide for [connecting an AWS VPC](operator/aws-vpc.md).
+
+### Fixed
+
+- Two nodes that dial each other at the same moment both get their connection.
+- A node reconnects to a relay that came back with a new key.
+- C library: data that arrives for a closed stream no longer ends the program.
+
+### Upgrading
+
+Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade
+them in any order.
+
+- **Docker Compose files have project names.** `compose-node.yml` and
+  `compose-sidecar.yml` start a new node with an empty volume if you started them
+  before with an older copy of the file. To keep the node, add `-p docker` to
+  every command (or the name of the directory that held the file).
+- **Kubernetes operator.** Helm does not update CRDs. Run
+  `kubectl apply -f crds/connectors.yaml` from the new chart before
+  `helm upgrade`.
+- **The Go SDK needs Go 1.24**, with cgo as well.
+- **`latchet set tun on` fails when the device cannot start**, and the node keeps
+  its old settings. Before, it went on without TUN mode.
+
+## 0.2.3 (2026-12-22)
+
+### Fixed
+
+- The Windows installer puts `latchet` on `PATH`.
+
+## 0.2.2 (2026-12-21)
+
+### Upgrading
+
+Give each persistent SDK node its own state directory. Stop the daemon
+before starting an SDK node with the same directory.
+
+Check the return value of `latchet_stream_wait_closed`. It now reports
+send failures instead of returning success.
+
+## 0.2.0 (2026-12-16)
+
+### Upgrading from 0.1
+
+Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
+
+- **Nodes have no IPv4 address from the network.** Reach a node by its name or its node ID. Every node
+  still has an `ip6` address, but you can dial it only in TUN mode; the SDKs, the
+  local proxy and `forward` accept names and node IDs, not IP addresses. In TUN
+  mode each machine picks its own local addresses for names. They differ from
+  host to host, so never copy one to another machine. If a script or a
+  configuration file holds a node's old IPv4 address, replace it with the node's
+  name.
+- **These fields and options are gone.** Use `ip6`, or the name, instead.
+  - The `ip` field of the protocol, and the network range that came with it.
+  - SDK status and peers: `status.ip` and `peer.ip` in the Rust, Python, Node.js, Go, Kotlin and Swift SDKs. The peer identity that the SDKs report for an incoming connection carries `ip6` instead of `ip`.
+  - The dial target that was a node IPv4 address (`Target::Ip` in Rust).
+  - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is `tun.ip6_prefix`).
+  - C ABI JSON: the `ip` member of the status, the peers and the peer identity.
+  - `latchet-server init --overlay`.
+- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 server and the
+  other way round. Upgrade the server, the relays and every node together.
+  Stop each old daemon first, then start the new one; run the install script
+  again on each machine to do both.
+- **A network at its node limit refuses further nodes with `node_limit`.**
+  Version 0.1 could tell such a node it was removed (`node_removed`). Handle the
+  code in programs that join nodes, and see the [error code table](spec/errors.md)
+  for the hint.
+- **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
+  the Swift package or the Kotlin library against the new `latchet.h`. The
+  official bindings compare the version for you. A plain C program does not:
+  call `latchet_abi_version()` yourself and compare it with
+  `LATCHET_ABI_VERSION` before any other call. A program built against version 1
+  that skips this check can misread the new JSON.

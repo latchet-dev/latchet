@@ -1,5 +1,7 @@
 # Add Latchet to a project
 
+> **AI agent skill reference.** This page is part of the Latchet Agent Skill and describes the integration workflow for AI agents. For a developer walkthrough, start with the [Quick start](<DOCS_URL>/quickstart.md) and [Policy guide](policy-guide.md).
+
 The full workflow for putting a project on a Latchet network: probe, choose the
 integration, edit, draft a policy, verify and report. Read it when the task is
 "add Latchet to this project". For one command or one API call, use the
@@ -109,11 +111,28 @@ the project root. Minimum for an acceptable draft:
 
 ### Check the draft
 
-You cannot check a draft against the live network yourself. On the hosted
-service, submitting the draft as a proposal (see section 5) validates it against
-the current policy and shows the human the added and removed reachability and
-whether the change widens access. For self-hosted servers, see
-[Self-hosted](#self-hosted).
+Run a read-only local check against the running daemon's network map before submitting a proposal:
+
+```sh
+latchet policy draft-check latchet-policy.json --json
+```
+
+In CI jobs or environments without a running daemon, pass `--offline` to validate raw policy bytes locally with `latchet-policy` (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), and add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` fixtures) to also check `node:` selector existence, gateway `gateway` tags, and embedded self tests:
+
+```sh
+latchet policy draft-check --offline latchet-policy.json --json
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json
+```
+
+Offline mode skips live network-map diffing and reports `widening: unknown` (and without `--nodes`, skips node-dependent checks and self tests).
+
+Pass `-` (or omit the file path) to read the draft from standard input. The check parses the document, runs its embedded self tests against visible peers (or fixture nodes in `--offline` mode), and reports the local reachability diff, declared routes and endpoints, and whether widening was observed locally (`unknown` when nothing widening is visible from this node or when running offline). You can also explain why a specific pair and port is allowed or denied with:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port> --json
+```
+
+Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access. For self-hosted servers, see [Self-hosted](#self-hosted).
 
 ### Routes, only when the task needs them
 

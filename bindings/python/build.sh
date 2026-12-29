@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Latchet Python wheel.
 #
-# Usage: bindings/python/build.sh [--debug] [--target <triple>]... [--all] [extra maturin arguments...]
+# Usage: bindings/python/build.sh [--debug] [--check] [--target <triple>]... [--all] [extra maturin arguments...]
 #
 # Without --target the wheel is built for the host and gets the manylinux tag
 # auditwheel derives from the host glibc. Each --target cross builds one target;
@@ -39,12 +39,17 @@ fi
 
 targets=()
 all=false
+check=false
 out_dir=dist
 extra=()
 while (($#)); do
   case "$1" in
     --all)
       all=true
+      shift
+      ;;
+    --check)
+      check=true
       shift
       ;;
     --target)
@@ -65,6 +70,15 @@ while (($#)); do
       ;;
   esac
 done
+
+if $check; then
+  command -v cargo >/dev/null || {
+    echo "cargo is required for --check" >&2
+    exit 1
+  }
+  cargo fmt --check
+  cargo clippy --all-targets -- -D warnings
+fi
 
 # Every platform the SDK supports: Linux (glibc manylinux and musl musllinux
 # wheels), macOS and Windows for the SDKs.
@@ -181,7 +195,7 @@ build_for() {
     local host_triple
     host_triple="$(rustc -vV | sed -n 's/^host: //p')"
     if [[ "$host_triple" != *-linux-musl ]]; then
-      echo "build.sh: $eff_target requires a musl host (for example rust:1.89-alpine) to build a musllinux wheel" >&2
+      echo "build.sh: $eff_target requires a musl host (for example rust:1.91-alpine) to build a musllinux wheel" >&2
       return 1
     fi
     # musl links statically by default, which cannot produce a Python cdylib;

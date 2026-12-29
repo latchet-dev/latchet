@@ -421,6 +421,20 @@ func ffiDialUDP(id uint64, target string, port uint16, timeoutMS int32) (uint64,
 	return addHandle(socket), nil
 }
 
+func ffiDialUDPVia(id uint64, router, target string, port uint16, timeoutMS int32) (uint64, *Error) {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return 0, failure
+	}
+	socket, failure := within(timeoutMS, defaultTimeout, "Opening the routed UDP association", func(ctx context.Context) (*engine.UDPSocket, *wire.Error) {
+		return node.DialUDPVia(ctx, router, target, port)
+	})
+	if failure != nil {
+		return 0, failure
+	}
+	return addHandle(socket), nil
+}
+
 func ffiUDPSocketClose(id uint64) *Error {
 	if socket, ok := takeHandle[*engine.UDPSocket](id); ok {
 		socket.Close()
@@ -527,6 +541,44 @@ func ffiStatus(id uint64) (string, *Error) {
 	return jsonText(node.Status()), nil
 }
 
+func ffiRoutes(id uint64) (string, *Error) {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return "", failure
+	}
+	return jsonText(node.Routes()), nil
+}
+
+func ffiEventsSubscribe(id uint64) (uint64, *Error) {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return 0, failure
+	}
+	return addHandle(node.SubscribeEvents()), nil
+}
+
+func ffiEventsNext(id uint64, timeoutMS int32) (string, bool, *Error) {
+	stream, failure := handle[*engine.EventStream](id, "event stream")
+	if failure != nil {
+		return "", false, failure
+	}
+	ended := false
+	payload, failure := within(timeoutMS, defaultTimeout, "Waiting for a node event", func(ctx context.Context) (payload string, failure *wire.Error) {
+		payload, ended, failure = stream.Next(ctx)
+		return payload, failure
+	})
+	return payload, ended, failure
+}
+
+func ffiEventsClose(id uint64) *Error {
+	if stream, ok := takeHandle[*engine.EventStream](id); ok {
+		stream.Close()
+	}
+	return nil
+}
+
+func ffiEventsFree(id uint64) { _ = ffiEventsClose(id) }
+
 const (
 	powerForeground = 1
 	powerBackground = 2
@@ -553,7 +605,7 @@ func ffiSetPowerMode(id uint64, mode int32) *Error {
 	return nil
 }
 
-func ffiMint(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
+func ffiMintChildKey(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
 	node, failure := nodeOf(id)
 	if failure != nil {
 		return "", failure
@@ -562,7 +614,22 @@ func ffiMint(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS i
 	if err := json.Unmarshal([]byte(tagsJSON), &tags); err != nil {
 		return "", invalidArgument("The tags are not a list of strings.", "Pass plain tag strings.")
 	}
-	return within(timeoutMS, defaultTimeout, "Minting a join key", func(ctx context.Context) (string, *wire.Error) {
-		return node.Mint(ctx, tags, ttlSeconds, maxUses)
+	key, failure := within(timeoutMS, defaultTimeout, "Minting a join key", func(ctx context.Context) (engine.ChildKey, *wire.Error) {
+		return node.MintChildKey(ctx, tags, ttlSeconds, maxUses)
 	})
+	if failure != nil {
+		return "", failure
+	}
+	return jsonText(key), nil
+}
+
+func ffiRevokeChildKey(id uint64, keyID string, timeoutMS int32) *Error {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return failure
+	}
+	_, failure = within(timeoutMS, defaultTimeout, "Revoking a child join key", func(ctx context.Context) (struct{}, *wire.Error) {
+		return struct{}{}, node.RevokeChildKey(ctx, keyID)
+	})
+	return failure
 }

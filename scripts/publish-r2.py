@@ -5,6 +5,7 @@ Usage:
   python3 scripts/publish-r2.py --installer-dir DIR --version VERSION [--sdk-dir DIR]
       [--bucket BUCKET] [--endpoint URL] [--dry-run]
   python3 scripts/publish-r2.py --docs-dir DIR [--bucket BUCKET] [--endpoint URL] [--dry-run]
+  python3 scripts/publish-r2.py --android-apk FILE [--dry-run]
   python3 scripts/publish-r2.py --self-test
 
 Upload ordering and cache policy for download buckets:
@@ -38,6 +39,7 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
 import socketserver
 import sys
 import tempfile
@@ -59,6 +61,15 @@ REQUIRED_ARCHIVES = (
 
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 SHORT_CACHE = "public, max-age=60"
+
+
+# `latchet update` runs the one under /<version>/ after checking its checksum.
+INSTALLERS = ("get.sh", "get.ps1")
+
+
+def release_files(version: str) -> tuple[str, ...]:
+    """Everything SHA256SUMS lists for one release."""
+    return (*REQUIRED_ARCHIVES, f"latchet-{version}.cdx.json", *INSTALLERS)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -90,6 +101,8 @@ def content_type_for(key: str) -> str:
         return "application/gzip"
     if name.endswith(".zip") or name.endswith(".whl") or name.endswith(".aar"):
         return "application/zip"
+    if name.endswith(".apk"):
+        return "application/vnd.android.package-archive"
     if name.endswith(".txt") or name.endswith(".md"):
         return "text/plain; charset=utf-8"
     guessed, _ = mimetypes.guess_type(name)
@@ -256,7 +269,7 @@ class S3Client:
 
 def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
     missing = []
-    for name in REQUIRED_ARCHIVES:
+    for name in release_files(version):
         p = installer_dir / name
         if not p.is_file() or p.stat().st_size == 0:
             missing.append(name)
@@ -264,7 +277,7 @@ def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
         raise SystemExit(
             f"publish-r2: refusing to publish incomplete installer set; missing: {', '.join(missing)}"
         )
-    for req in ("SHA256SUMS", "SHA256SUMS.sig", "get.sh", "get.ps1", "k8s.yaml"):
+    for req in ("SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
         p = installer_dir / req
         if not p.is_file() or p.stat().st_size == 0:
             raise SystemExit(f"publish-r2: missing required finalized file {p}")
@@ -274,19 +287,107 @@ def validate_installer_dir(installer_dir: pathlib.Path, version: str) -> None:
         if line.strip()
     ]
     listed = {line.split()[-1] for line in sums_lines}
-    if listed != set(REQUIRED_ARCHIVES):
+    if listed != set(release_files(version)):
         raise SystemExit(
-            f"publish-r2: SHA256SUMS entries {sorted(listed)} do not match the required archives"
+            f"publish-r2: SHA256SUMS entries {sorted(listed)} do not match the required files"
         )
     ver_dir = installer_dir / version
     if not ver_dir.is_dir():
         raise SystemExit(
             f"publish-r2: missing versioned directory {ver_dir}; finalize with INSTALLER_VERSIONED=1"
         )
-    for name in (*REQUIRED_ARCHIVES, "SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
+    for name in (*release_files(version), "SHA256SUMS", "SHA256SUMS.sig", "k8s.yaml"):
         p = ver_dir / name
         if not p.is_file() or p.stat().st_size == 0:
             raise SystemExit(f"publish-r2: missing versioned file {p}")
+
+
+_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+(\S+)$")
+
+
+def validate_sdk_dir(sdk_dir: pathlib.Path, version: str) -> list[str]:
+    """Validate flat SDK root and versioned directories against SHA256SUMS."""
+    if not sdk_dir.is_dir():
+        raise SystemExit(f"publish-r2: sdk dir does not exist: {sdk_dir}")
+    ver_dir = sdk_dir / version
+    if ver_dir.is_symlink() or not ver_dir.is_dir():
+        raise SystemExit(f"publish-r2: missing or invalid versioned SDK directory {ver_dir}")
+
+    for folder in (sdk_dir, ver_dir):
+        for req in ("SHA256SUMS", "SHA256SUMS.sig"):
+            p = folder / req
+            if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
+                raise SystemExit(f"publish-r2: missing required SDK file {p}")
+
+    root_sums_bytes = (sdk_dir / "SHA256SUMS").read_bytes()
+    ver_sums_bytes = (ver_dir / "SHA256SUMS").read_bytes()
+    if root_sums_bytes != ver_sums_bytes:
+        raise SystemExit("publish-r2: root and versioned SDK SHA256SUMS differ")
+
+    root_sig_bytes = (sdk_dir / "SHA256SUMS.sig").read_bytes()
+    ver_sig_bytes = (ver_dir / "SHA256SUMS.sig").read_bytes()
+    if root_sig_bytes != ver_sig_bytes:
+        raise SystemExit("publish-r2: root and versioned SDK SHA256SUMS.sig differ")
+
+    expected_digests: dict[str, str] = {}
+    for raw_line in root_sums_bytes.decode("utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _SHA256SUM_LINE_RE.match(line)
+        if not match:
+            raise SystemExit(f"publish-r2: malformed entry in SDK SHA256SUMS: {line!r}")
+        digest_hex, name = match.group(1).lower(), match.group(2)
+        if (
+            "/" in name
+            or "\\" in name
+            or name.startswith(".")
+            or name in {".", "..", "SHA256SUMS", "SHA256SUMS.sig", version}
+        ):
+            raise SystemExit(f"publish-r2: invalid SDK filename in SHA256SUMS: {name!r}")
+        if name in expected_digests:
+            raise SystemExit(f"publish-r2: duplicate SDK filename in SHA256SUMS: {name!r}")
+        expected_digests[name] = digest_hex
+
+    if not expected_digests:
+        raise SystemExit(f"publish-r2: SDK SHA256SUMS has no entries: {sdk_dir / 'SHA256SUMS'}")
+
+    allowed_files = set(expected_digests) | {"SHA256SUMS", "SHA256SUMS.sig"}
+    for folder, allow_version_dir in ((sdk_dir, True), (ver_dir, False)):
+        present: set[str] = set()
+        for entry in sorted(folder.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                raise SystemExit(f"publish-r2: refusing symlink in SDK directory: {entry}")
+            if entry.is_dir():
+                if allow_version_dir and entry.name == version:
+                    continue
+                raise SystemExit(f"publish-r2: unexpected subdirectory in SDK directory: {entry}")
+            if not entry.is_file():
+                raise SystemExit(f"publish-r2: unexpected non-file entry in SDK directory: {entry}")
+            if entry.name.startswith("."):
+                raise SystemExit(f"publish-r2: unexpected hidden file in SDK directory: {entry}")
+            if entry.name not in allowed_files:
+                raise SystemExit(f"publish-r2: unexpected unlisted file in SDK directory: {entry}")
+            if entry.name not in {"SHA256SUMS", "SHA256SUMS.sig"}:
+                present.add(entry.name)
+
+        missing = sorted(set(expected_digests) - present)
+        if missing:
+            raise SystemExit(
+                f"publish-r2: missing SDK file(s) listed in SHA256SUMS under {folder}: {', '.join(missing)}"
+            )
+        for name, expected_hex in sorted(expected_digests.items()):
+            p = folder / name
+            if p.stat().st_size == 0:
+                raise SystemExit(f"publish-r2: empty SDK file {p}")
+            actual_hex, _ = sha256_file(p)
+            if actual_hex != expected_hex:
+                raise SystemExit(
+                    f"publish-r2: SDK checksum mismatch for {p} "
+                    f"(expected {expected_hex}, got {actual_hex})"
+                )
+
+    return sorted(expected_digests)
 
 
 def build_installer_plan(
@@ -314,28 +415,44 @@ def build_installer_plan(
         )
 
     if sdk_dir is not None:
-        if not sdk_dir.is_dir():
-            raise SystemExit(f"publish-r2: sdk dir does not exist: {sdk_dir}")
-        for path in sorted(p for p in sdk_dir.rglob("*") if p.is_file() and not p.name.startswith(".")):
-            rel_sdk = path.relative_to(sdk_dir).as_posix()
-            key = f"sdk/{rel_sdk}"
-            is_versioned = rel_sdk.startswith(f"{version}/")
-            digest, size = sha256_file(path)
+        sdk_files = validate_sdk_dir(sdk_dir, version)
+        # Schedule only manifest-listed SDK files plus SHA256SUMS and SHA256SUMS.sig.
+        for name in (*sdk_files, "SHA256SUMS", "SHA256SUMS.sig"):
+            ver_path = sdk_dir / version / name
+            ver_key = f"sdk/{version}/{name}"
+            ver_digest, ver_size = sha256_file(ver_path)
             plan.append(
                 {
-                    "phase": 1 if is_versioned else 2,
-                    "key": key,
-                    "path": path,
-                    "append_only": is_versioned,
-                    "cache_control": IMMUTABLE_CACHE if is_versioned else SHORT_CACHE,
-                    "content_type": content_type_for(key),
-                    "sha256": digest,
-                    "size": size,
+                    "phase": 1,
+                    "key": ver_key,
+                    "path": ver_path,
+                    "append_only": True,
+                    "cache_control": IMMUTABLE_CACHE,
+                    "content_type": content_type_for(ver_key),
+                    "sha256": ver_digest,
+                    "size": ver_size,
+                }
+            )
+            root_path = sdk_dir / name
+            root_key = f"sdk/{name}"
+            root_digest, root_size = sha256_file(root_path)
+            plan.append(
+                {
+                    "phase": 2,
+                    "key": root_key,
+                    "path": root_path,
+                    "append_only": False,
+                    "cache_control": SHORT_CACHE,
+                    "content_type": content_type_for(root_key),
+                    "sha256": root_digest,
+                    "size": root_size,
                 }
             )
 
     # Phase 2: unversioned archives and metadata (before entrypoints flip).
-    for name in (*REQUIRED_ARCHIVES, "provenance.json", "VERSION"):
+    for name in (*release_files(version), "provenance.json", "VERSION"):
+        if name in INSTALLERS:
+            continue
         path = installer_dir / name
         if path.is_file():
             digest, size = sha256_file(path)
@@ -417,6 +534,25 @@ def build_docs_plan(docs_dir: pathlib.Path) -> list[dict]:
         plan.append({**item, "key": item["key"].split("/", 1)[0]})
     plan.sort(key=lambda item: (item["phase"], item["key"]))
     return plan
+
+
+def build_android_plan(apk: pathlib.Path) -> list[dict]:
+    if not apk.is_file():
+        raise SystemExit(f"publish-r2: APK does not exist: {apk}")
+    digest, size = sha256_file(apk)
+    key = "android/latchet.apk"
+    return [
+        {
+            "phase": 1,
+            "key": key,
+            "path": apk,
+            "append_only": False,
+            "cache_control": SHORT_CACHE,
+            "content_type": content_type_for(key),
+            "sha256": digest,
+            "size": size,
+        }
+    ]
 
 
 def execute_plan(plan: list[dict], client: S3Client | None, dry_run: bool) -> dict:
@@ -562,7 +698,7 @@ def run_self_test() -> int:
             ver = "0.1.0-rc.1"
             (root / ver).mkdir()
             sums = []
-            for name in REQUIRED_ARCHIVES:
+            for name in release_files(ver):
                 payload = f"binary-{name}".encode("utf-8")
                 (root / name).write_bytes(payload)
                 (root / ver / name).write_bytes(payload)
@@ -571,8 +707,6 @@ def run_self_test() -> int:
             for rel, content in [
                 ("SHA256SUMS", sums_txt),
                 ("SHA256SUMS.sig", "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n"),
-                ("get.sh", "#!/bin/sh\n"),
-                ("get.ps1", "# ps1\n"),
                 ("k8s.yaml", "apiVersion: v1\n"),
                 ("provenance.json", json.dumps({"version": ver})),
                 ("VERSION", f"version {ver}\n"),
@@ -635,6 +769,120 @@ def run_self_test() -> int:
                 "content_type": "application/gzip",
             }
 
+            # Verify the APK lands under its stable key and a newer one replaces it.
+            for payload in (b"apk-1", b"apk-2"):
+                apk = root / "latchet-universal.apk"
+                apk.write_bytes(payload)
+                execute_plan(build_android_plan(apk), client, dry_run=False)
+                assert store["/latchet-get/android/latchet.apk"]["body"] == payload
+            assert store["/latchet-get/android/latchet.apk"]["content_type"] == "application/vnd.android.package-archive"
+            assert store["/latchet-get/android/latchet.apk"]["cache_control"] == SHORT_CACHE
+
+            # Verify SDK allowlist upload and fail-closed rejection on stray files/subdirs.
+            sdk_root = root / "sdk-dist"
+            (sdk_root / ver).mkdir(parents=True)
+            sdk_payloads = {
+                f"latchet-{ver}-py3-none-any.whl": b"wheel-payload",
+                f"latchet-go-{ver}.tar.gz": b"go-sdk-payload",
+            }
+            sdk_sums_lines = []
+            for sdk_name, sdk_bytes in sorted(sdk_payloads.items()):
+                (sdk_root / sdk_name).write_bytes(sdk_bytes)
+                (sdk_root / ver / sdk_name).write_bytes(sdk_bytes)
+                sdk_sums_lines.append(f"{sha256_bytes(sdk_bytes)}  {sdk_name}")
+            sdk_sums_txt = "\n".join(sdk_sums_lines) + "\n"
+            sdk_sig_txt = "-----BEGIN SSH SIGNATURE-----\nsdk-test\n-----END SSH SIGNATURE-----\n"
+            for folder in (sdk_root, sdk_root / ver):
+                (folder / "SHA256SUMS").write_text(sdk_sums_txt, encoding="utf-8")
+                (folder / "SHA256SUMS.sig").write_text(sdk_sig_txt, encoding="utf-8")
+
+            assert validate_sdk_dir(sdk_root, ver) == sorted(sdk_payloads)
+            sdk_plan = build_installer_plan(root, ver, sdk_root)
+            sdk_keys = {item["key"] for item in sdk_plan if item["key"].startswith("sdk/")}
+            expected_sdk_keys = {
+                *(f"sdk/{ver}/{n}" for n in (*sdk_payloads, "SHA256SUMS", "SHA256SUMS.sig")),
+                *(f"sdk/{n}" for n in (*sdk_payloads, "SHA256SUMS", "SHA256SUMS.sig")),
+            }
+            assert sdk_keys == expected_sdk_keys, (sdk_keys, expected_sdk_keys)
+            execute_plan(sdk_plan, client, dry_run=False)
+            assert put_if_none_match[f"/latchet-get/sdk/{ver}/latchet-{ver}-py3-none-any.whl"] == "*"
+            assert put_if_none_match[f"/latchet-get/sdk/latchet-{ver}-py3-none-any.whl"] is None
+            assert store[f"/latchet-get/sdk/{ver}/SHA256SUMS"]["cache_control"] == IMMUTABLE_CACHE
+            assert store["/latchet-get/sdk/SHA256SUMS"]["cache_control"] == SHORT_CACHE
+
+            # Stray root SDK file must be rejected.
+            stray_root = sdk_root / "stray-root.whl"
+            stray_root.write_bytes(b"unlisted")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected stray root SDK file failure")
+            except SystemExit as exc:
+                assert "stray-root.whl" in str(exc)
+            stray_root.unlink()
+
+            # Stray versioned SDK file must be rejected.
+            stray_ver = sdk_root / ver / "stray-ver.whl"
+            stray_ver.write_bytes(b"unlisted")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected stray versioned SDK file failure")
+            except SystemExit as exc:
+                assert "stray-ver.whl" in str(exc)
+            stray_ver.unlink()
+
+            # Unexpected root subdirectory in SDK dir must be rejected.
+            extra_dir = sdk_root / "extra-subdir"
+            extra_dir.mkdir()
+            (extra_dir / "hidden-payload.whl").write_bytes(b"unlisted")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected unexpected root SDK subdirectory failure")
+            except SystemExit as exc:
+                assert "extra-subdir" in str(exc)
+            (extra_dir / "hidden-payload.whl").unlink()
+            extra_dir.rmdir()
+
+            # Unexpected nested subdirectory in versioned SDK dir must be rejected.
+            nested_dir = sdk_root / ver / "nested-subdir"
+            nested_dir.mkdir()
+            (nested_dir / "hidden-payload.whl").write_bytes(b"unlisted")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected unexpected versioned SDK subdirectory failure")
+            except SystemExit as exc:
+                assert "nested-subdir" in str(exc)
+            (nested_dir / "hidden-payload.whl").unlink()
+            nested_dir.rmdir()
+
+            # Hidden file in SDK dir must be rejected.
+            hidden_sdk = sdk_root / ".hidden"
+            hidden_sdk.write_bytes(b"hidden")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected hidden SDK file failure")
+            except SystemExit as exc:
+                assert ".hidden" in str(exc)
+            hidden_sdk.unlink()
+
+            # Symlink in SDK dir must be rejected.
+            symlink_sdk = sdk_root / "link.whl"
+            symlink_sdk.symlink_to(sdk_root / "SHA256SUMS")
+            try:
+                build_installer_plan(root, ver, sdk_root)
+                raise AssertionError("expected symlink SDK file failure")
+            except SystemExit as exc:
+                assert "link.whl" in str(exc)
+            symlink_sdk.unlink()
+
+            # Mismatched root/versioned SDK SHA256SUMS.sig must be rejected.
+            (sdk_root / ver / "SHA256SUMS.sig").write_text("different-sig\n", encoding="utf-8")
+            try:
+                validate_sdk_dir(sdk_root, ver)
+                raise AssertionError("expected mismatched SDK SHA256SUMS.sig failure")
+            except SystemExit as exc:
+                assert "SHA256SUMS.sig differ" in str(exc)
+            (sdk_root / ver / "SHA256SUMS.sig").write_text(sdk_sig_txt, encoding="utf-8")
+
             # Verify append-only refusal when a versioned object is mutated.
             (root / ver / "latchet-darwin-arm64.tar.gz").write_bytes(b"tampered")
             plan_tampered = build_installer_plan(root, ver, None)
@@ -643,6 +891,15 @@ def run_self_test() -> int:
                 raise AssertionError("expected append-only refusal")
             except SystemExit as exc:
                 assert "refusing to overwrite append-only object" in str(exc)
+
+            # Verify fail-closed rejection when the SBOM is missing.
+            (root / f"latchet-{ver}.cdx.json").unlink()
+            try:
+                validate_installer_dir(root, ver)
+                raise AssertionError("expected missing SBOM failure")
+            except SystemExit as exc:
+                assert f"latchet-{ver}.cdx.json" in str(exc)
+            (root / f"latchet-{ver}.cdx.json").write_bytes(b"sbom")
 
             # Verify fail-closed rejection when one platform is missing.
             (root / "latchet-darwin-arm64.tar.gz").unlink()
@@ -663,6 +920,7 @@ def main() -> int:
     parser.add_argument("--installer-dir", type=pathlib.Path)
     parser.add_argument("--sdk-dir", type=pathlib.Path)
     parser.add_argument("--docs-dir", type=pathlib.Path)
+    parser.add_argument("--android-apk", type=pathlib.Path)
     parser.add_argument("--version", default="")
     parser.add_argument("--bucket", default=os.environ.get("R2_BUCKET", ""))
     parser.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT", ""))
@@ -674,14 +932,18 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if bool(args.installer_dir) == bool(args.docs_dir):
-        parser.error("pass exactly one of --installer-dir or --docs-dir")
+    if sum(map(bool, (args.installer_dir, args.docs_dir, args.android_apk))) != 1:
+        parser.error("pass exactly one of --installer-dir, --docs-dir or --android-apk")
 
     if args.installer_dir:
         if not args.version:
             parser.error("--version is required with --installer-dir")
         validate_installer_dir(args.installer_dir, args.version)
+        if args.sdk_dir is not None:
+            validate_sdk_dir(args.sdk_dir, args.version)
         plan = build_installer_plan(args.installer_dir, args.version, args.sdk_dir)
+    elif args.android_apk:
+        plan = build_android_plan(args.android_apk)
     else:
         plan = build_docs_plan(args.docs_dir)
 

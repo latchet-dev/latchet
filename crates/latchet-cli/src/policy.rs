@@ -17,7 +17,7 @@ use latchet_proto::policy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::view::ServiceView;
+use crate::daemon::view::{NetworkView, ServiceView};
 
 /// Most entries the draft difference lists before it stops.
 const MAX_DIFF_ENTRIES: usize = 256;
@@ -49,6 +49,9 @@ pub struct ExplainView {
     pub via: Option<String>,
     /// Version of the network map the answer used.
     pub map_version: u64,
+    /// Network the answer was evaluated against, when the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
 }
 
 /// One self test of a draft.
@@ -64,8 +67,9 @@ pub struct DraftTestView {
     pub port: String,
     /// allow or deny.
     pub expect: String,
-    /// Whether the draft satisfies the expectation.
-    pub passed: bool,
+    /// Whether the draft satisfies the expectation, or null when no visible
+    /// node pair matched the test selectors.
+    pub passed: Option<bool>,
     /// How many visible node pairs the query matched.
     pub pairs: usize,
     /// Extra detail, such as a selector no visible node matches.
@@ -108,12 +112,21 @@ pub struct DraftCheckView {
     pub tests: Vec<DraftTestView>,
     /// The reachability difference from this node's point of view.
     pub diff: DraftDiffView,
-    /// True when the draft adds reachable access or declares public ingress.
-    pub widening: bool,
+    /// True when this node observes added local access, or a declared route or
+    /// public ingress that affects this node and is not already in force. Null
+    /// (`unknown`) otherwise, including when a declared route or public ingress
+    /// does not affect this node or is already in force.
+    pub widening: Option<bool>,
+    /// Routes the draft declares. Required, so that the answer of an older
+    /// daemon, which reported unknown widening as false, is not accepted.
+    pub routes: Vec<String>,
     /// Public ingress the draft declares.
     pub endpoints: Vec<String>,
     /// What the answer does and does not cover.
     pub notes: Vec<String>,
+    /// Network the draft was evaluated against, when the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
 }
 
 /// Explains one access from this node's point of view.
@@ -123,6 +136,7 @@ pub fn explain(
     dst: &str,
     port: &str,
     local_ports: &[ServiceView],
+    in_all_tcp: impl Fn(u16) -> bool,
 ) -> Result<serde_json::Value, ErrorObject> {
     let query_port = parse_explain_port(port)?;
     let map = node.netmap().ok_or_else(no_netmap)?;
@@ -149,10 +163,17 @@ pub fn explain(
             ),
             ExplainPort::Port(proto, number) => {
                 let allows = peer.allow_in.allows(proto, number);
-                let published = local_ports
+                let listed = local_ports
                     .iter()
                     .any(|service| service.proto == proto.as_str() && service.port == number);
-                let mut reason = if allows {
+                let published = listed || (proto == Proto::Tcp && in_all_tcp(number));
+                let mut reason = if peer.shared {
+                    format!(
+                        "{} is a node of another network, which {} reach this node on {port} through the share.",
+                        peer.name,
+                        if allows { "may" } else { "may not" }
+                    )
+                } else if allows {
                     format!(
                         "The network policy lets {} reach this node on {port}.",
                         peer.name
@@ -167,6 +188,11 @@ pub fn explain(
                     reason.push_str(
                         " This node does not publish that port, so the connection would still be refused.",
                     );
+                }
+                if allows && published && !listed {
+                    reason.push_str(&format!(
+                        " This node publishes all its TCP ports, so the connection works while a service answers on 127.0.0.1:{number}."
+                    ));
                 }
                 (Some(allows), Some(String::from("in")), Some(published), reason)
             }
@@ -219,34 +245,52 @@ pub fn explain(
             // route covers; that is the question an operator asks when a routed
             // service is unreachable.
             if destination.is_none() {
-                if let Some((route, via, outcome)) = route_for(&map, src, dst, query_port) {
-                    let (allowed, reason) = match outcome {
-                        RouteExplainOutcome::Allowed => (
+                if let Some(outcome) = route_for(&map, src, dst, query_port) {
+                    let (allowed, route_name, via_name, reason) = match outcome {
+                        RouteExplainOutcome::Allowed(route, via) => (
                             true,
+                            Some(route.name.clone()),
+                            Some(via.clone()),
                             format!(
                                 "Route {} through {via} covers {dst} on {port}, so the connection is allowed when the router serves it.",
                                 route.name
                             ),
                         ),
-                        RouteExplainOutcome::MissingIcmp => (
+                        RouteExplainOutcome::MissingIcmp(route, via) => (
                             false,
+                            Some(route.name.clone()),
+                            Some(via.clone()),
                             format!(
                                 "Route {} through {via} covers {dst}, but its ports list does not include icmp.",
                                 route.name
                             ),
                         ),
-                        RouteExplainOutcome::PortDenied => (
+                        RouteExplainOutcome::PortDenied(route, via) => (
                             false,
+                            Some(route.name.clone()),
+                            Some(via.clone()),
                             format!(
                                 "Route {} through {via} covers {dst}, but its ports list does not include {port}.",
                                 route.name
                             ),
                         ),
-                        RouteExplainOutcome::TargetDenied => (
+                        RouteExplainOutcome::OnlyRouteTargetDenied(route, via) => (
                             false,
+                            Some(route.name.clone()),
+                            Some(via.clone()),
                             format!(
                                 "Route {} through {via} is the only route this node may use, but it does not allow {dst} on {port}.",
                                 route.name
+                            ),
+                        ),
+                        RouteExplainOutcome::NoMatchingRoute { names } => (
+                            false,
+                            None,
+                            None,
+                            format!(
+                                "None of the {} routes this node may use ({}) covers {dst} on {port}.",
+                                names.len(),
+                                names.join(", ")
                             ),
                         ),
                     };
@@ -258,9 +302,10 @@ pub fn explain(
                         direction: Some(String::from("route")),
                         published: None,
                         reason,
-                        route: Some(route.name.clone()),
-                        via: Some(via),
+                        route: route_name,
+                        via: via_name,
                         map_version: map.version,
+                        network: None,
                     };
                     return Ok(serde_json::to_value(view).expect("explain view encodes"));
                 }
@@ -294,6 +339,7 @@ pub fn explain(
         route: None,
         via: None,
         map_version: map.version,
+        network: None,
     })
     .expect("explain view encodes"))
 }
@@ -304,12 +350,13 @@ enum ExplainPort {
     Icmp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RouteExplainOutcome {
-    Allowed,
-    MissingIcmp,
-    PortDenied,
-    TargetDenied,
+    Allowed(latchet_proto::routes::RouteOut, String),
+    MissingIcmp(latchet_proto::routes::RouteOut, String),
+    PortDenied(latchet_proto::routes::RouteOut, String),
+    OnlyRouteTargetDenied(latchet_proto::routes::RouteOut, String),
+    NoMatchingRoute { names: Vec<String> },
 }
 
 /// Finds the route that covers an off-network destination and whether it allows
@@ -318,12 +365,7 @@ enum RouteExplainOutcome {
 /// The source must be this node: a node only knows the routes it may use. The
 /// target is matched with the same checks the data path uses, so the answer
 /// agrees with what a connection attempt would do.
-fn route_for(
-    map: &Netmap,
-    src: &str,
-    dst: &str,
-    port: ExplainPort,
-) -> Option<(latchet_proto::routes::RouteOut, String, RouteExplainOutcome)> {
+fn route_for(map: &Netmap, src: &str, dst: &str, port: ExplainPort) -> Option<RouteExplainOutcome> {
     let target = latchet_proto::routes::ViaTarget::parse_text(dst).ok()?;
     if !matches!(source_name(map, src), SourceSide::SelfNode) {
         return None;
@@ -378,7 +420,7 @@ fn route_for(
             }
         };
         if covered {
-            return Some((route.clone(), via, RouteExplainOutcome::Allowed));
+            return Some(RouteExplainOutcome::Allowed(route.clone(), via));
         }
         if target_only.is_none() {
             let target_matches = match &target {
@@ -399,20 +441,21 @@ fn route_for(
         }
     }
     if let Some((route, via)) = target_only {
-        let outcome = match port {
-            ExplainPort::Icmp => RouteExplainOutcome::MissingIcmp,
-            ExplainPort::Port(_, _) => RouteExplainOutcome::PortDenied,
-        };
-        return Some((route, via, outcome));
+        return Some(match port {
+            ExplainPort::Icmp => RouteExplainOutcome::MissingIcmp(route, via),
+            ExplainPort::Port(_, _) => RouteExplainOutcome::PortDenied(route, via),
+        });
     }
-    // No route covers the target; name the first one as the reason when there is one.
-    routes.first().map(|route| {
-        (
-            route.clone(),
-            router_name(route.via),
-            RouteExplainOutcome::TargetDenied,
-        )
-    })
+    match routes {
+        [] => None,
+        [only] => Some(RouteExplainOutcome::OnlyRouteTargetDenied(
+            only.clone(),
+            router_name(only.via),
+        )),
+        many => Some(RouteExplainOutcome::NoMatchingRoute {
+            names: many.iter().map(|route| route.name.clone()).collect(),
+        }),
+    }
 }
 
 /// Which side of the query names this node.
@@ -429,6 +472,51 @@ fn source_name(map: &Netmap, src: &str) -> SourceSide {
     } else {
         SourceSide::Other
     }
+}
+
+/// One node fixture for offline `policy draft-check --offline --nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineNode {
+    /// Node name, validated with `NodeName`.
+    pub name: NodeName,
+    /// Optional tags granted to the node, validated with `Tag`.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+}
+
+/// Parses a JSON array of node fixtures for offline self tests.
+pub fn parse_offline_nodes(bytes: &[u8]) -> Result<Vec<OfflineNode>, ErrorObject> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The offline nodes fixture input is empty.",
+        )
+        .with_hint("Pass a JSON array of node objects, such as [{\"name\": \"api\", \"tags\": [\"app\"]}]."));
+    }
+    let nodes: Vec<OfflineNode> = serde_json::from_slice(bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The offline nodes fixture is not valid: {error}."),
+        )
+        .with_hint(
+            "Pass a JSON array of objects with `name` (lowercase DNS label) and optional `tags` (list of lowercase tag names).",
+        )
+    })?;
+    let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+    for node in &nodes {
+        if !seen.insert(node.name.as_str()) {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Duplicate node name `{}` in the offline nodes fixture.",
+                    node.name
+                ),
+            )
+            .with_hint("Give each fixture node a unique `name`."));
+        }
+    }
+    Ok(nodes)
 }
 
 /// Validates a policy draft and diffs it against this node's view.
@@ -457,23 +545,241 @@ pub fn draft_check(
                     removed: Vec::new(),
                     truncated: false,
                 },
-                widening: false,
+                widening: None,
+                routes: Vec::new(),
                 endpoints: Vec::new(),
                 notes: vec![String::from(
                     "The document did not parse or validate, so no reachability difference was computed.",
                 )],
+                network: None,
             })
             .expect("draft view encodes"));
         }
     };
 
     let map = node.netmap().ok_or_else(no_netmap)?;
-    let nodes = visible_nodes(&map);
+    let view = evaluate_draft(&document, &map);
+    Ok(serde_json::to_value(view).expect("draft view encodes"))
+}
+
+/// Validates a policy draft locally without a running daemon or live network map.
+///
+/// Parses the raw JSON bytes with `PolicyDocument::parse_json` (rejecting
+/// duplicate JSON keys and wire-profile violations the same way the server
+/// does) and validates the document with `latchet-policy`.
+pub fn draft_check_offline(
+    bytes: &[u8],
+    fixture_nodes: Option<&[OfflineNode]>,
+) -> Result<DraftCheckView, ErrorObject> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    draft_check_offline_at(bytes, fixture_nodes, now_unix)
+}
+
+fn draft_check_offline_at(
+    bytes: &[u8],
+    fixture_nodes: Option<&[OfflineNode]>,
+    now_unix: u64,
+) -> Result<DraftCheckView, ErrorObject> {
+    let scope = offline_scope(fixture_nodes);
+    let document = match PolicyDocument::parse_json(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            let message = match error {
+                latchet_proto::policy::PolicyError::InvalidJson => {
+                    match latchet_proto::json::validate(bytes) {
+                        Err(json_error) => {
+                            format!("{}: {json_error}", latchet_policy::PolicyError::from(error))
+                        }
+                        Ok(()) => latchet_policy::PolicyError::from(error).to_string(),
+                    }
+                }
+                other => latchet_policy::PolicyError::from(other).to_string(),
+            };
+            return Ok(DraftCheckView {
+                valid: false,
+                errors: vec![message],
+                tests: Vec::new(),
+                diff: DraftDiffView {
+                    scope,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    truncated: false,
+                },
+                widening: None,
+                routes: Vec::new(),
+                endpoints: Vec::new(),
+                notes: vec![
+                    String::from(
+                        "The document did not parse or validate, so no self tests were run and live netmap diffing was skipped.",
+                    ),
+                    default_endpoint_port_range_note(),
+                ],
+                network: None,
+            });
+        }
+    };
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let limits = latchet_policy::PolicyLimits {
+        inactive_shares: collect_shared_names(&document),
+        ..Default::default()
+    };
+    let has_shared = !limits.inactive_shares.is_empty();
+    if let Some(nodes) = fixture_nodes {
+        let node_infos = offline_node_infos(nodes);
+        match latchet_policy::validate_apply(&document, &node_infos, &limits, now_unix) {
+            Ok(validation) => {
+                warnings = validation.warnings;
+                if let Err(error) = latchet_policy::compile(&document, &node_infos, now_unix) {
+                    errors.push(error.to_string());
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+    } else if let Err(error) =
+        latchet_policy::validate_apply_without_nodes(&document, &limits, now_unix)
+    {
+        errors.push(error.to_string());
+    }
+
+    let visible: Vec<VisibleNode> = fixture_nodes
+        .unwrap_or(&[])
+        .iter()
+        .map(|node| VisibleNode {
+            name: node.name.clone(),
+            tags: node.tags.clone(),
+        })
+        .collect();
+    let unmatched_note = if fixture_nodes.is_some() {
+        "No fixture node matches one of the selectors, so the test was not checked here."
+    } else {
+        "No fixture nodes were provided; pass --nodes <FILE> to run self tests offline."
+    };
+    let tests = evaluate_tests(&document, &visible, unmatched_note, &mut errors);
+    let routes = summarize_routes(&document);
+    let endpoints = summarize_endpoints(&document);
+    let mut notes = vec![
+        String::from(
+            "Offline mode: syntax, schema, and policy rules were validated locally; live netmap diffing and widening checks were skipped.",
+        ),
+        default_endpoint_port_range_note(),
+    ];
+    let unmatched_tests = tests.iter().filter(|test| test.pairs == 0).count();
+    if fixture_nodes.is_none() {
+        notes.push(if unmatched_tests > 0 {
+            String::from(
+                "No --nodes fixture was provided, so node: selector existence, gateway tags, compiled per-pair limits, and self tests were not checked; pass --nodes <FILE> to check them offline.",
+            )
+        } else {
+            String::from(
+                "No --nodes fixture was provided, so node: selector existence, gateway tags, and compiled per-pair limits were not checked; pass --nodes <FILE> to check them offline.",
+            )
+        });
+    } else if unmatched_tests > 0 {
+        notes.push(if unmatched_tests == 1 {
+            String::from("1 self test matched no fixture node pair and was not checked here.")
+        } else {
+            format!(
+                "{unmatched_tests} self tests matched no fixture node pair and were not checked here."
+            )
+        });
+    }
+    if has_shared {
+        notes.push(String::from(
+            "Offline fixtures cannot describe shared machines, so shared: destinations were treated as inactive shares and were not checked against live shares.",
+        ));
+    }
+    for warning in warnings {
+        notes.push(warning.message);
+    }
+    if !routes.is_empty() {
+        notes.push(String::from(
+            "This draft declares routes; show it to a person before it is proposed.",
+        ));
+    }
+    if !endpoints.is_empty() {
+        notes.push(String::from(
+            "This draft changes the public exposure of the network; show it to a person before it is proposed.",
+        ));
+    }
+    Ok(DraftCheckView {
+        valid: errors.is_empty(),
+        errors,
+        tests,
+        diff: DraftDiffView {
+            scope,
+            added: Vec::new(),
+            removed: Vec::new(),
+            truncated: false,
+        },
+        widening: None,
+        routes,
+        endpoints,
+        notes,
+        network: None,
+    })
+}
+
+fn collect_shared_names(document: &PolicyDocument) -> std::collections::BTreeSet<NodeName> {
+    document
+        .rules
+        .iter()
+        .flat_map(|rule| rule.dst.iter())
+        .chain(document.tests.iter().map(|test| &test.dst))
+        .filter_map(|selector| match selector {
+            Selector::Shared(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn default_endpoint_port_range_note() -> String {
+    format!(
+        "Endpoint listen ports are checked against the default range ({}..={}); a server may be configured with another range.",
+        latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN,
+        latchet_proto::policy::DEFAULT_INGRESS_PORT_MAX,
+    )
+}
+
+fn offline_node_infos(nodes: &[OfflineNode]) -> Vec<latchet_policy::NodeInfo> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            latchet_policy::NodeInfo::new(
+                latchet_proto::identity::NodeId::from_bytes(raw),
+                node.name.clone(),
+                node.tags.clone(),
+            )
+        })
+        .collect()
+}
+
+fn offline_scope(fixture_nodes: Option<&[OfflineNode]>) -> String {
+    if fixture_nodes.is_some() {
+        String::from("offline (fixture nodes; live netmap diff skipped)")
+    } else {
+        String::from("offline (no live netmap; diff skipped)")
+    }
+}
+
+fn evaluate_tests(
+    document: &PolicyDocument,
+    nodes: &[VisibleNode],
+    unmatched_note: &str,
+    errors: &mut Vec<String>,
+) -> Vec<DraftTestView> {
     let mut tests = Vec::new();
     for (index, test) in document.tests.iter().enumerate() {
-        match run_test(&document, &nodes, index, test) {
+        match run_test(document, nodes, index, test, unmatched_note) {
             Ok(view) => {
-                if !view.passed {
+                if view.passed == Some(false) {
                     errors.push(format!(
                         "test {index} expected {} for {} -> {} {} but the draft does not satisfy it",
                         view.expect, view.src, view.dst, view.port
@@ -484,9 +790,49 @@ pub fn draft_check(
             Err(message) => errors.push(message),
         }
     }
+    tests
+}
 
-    let diff = diff_against_netmap(&document, &map, &nodes);
-    let endpoints = document
+fn summarize_routes(document: &PolicyDocument) -> Vec<String> {
+    document
+        .routes
+        .iter()
+        .map(|route| {
+            let via = route
+                .via
+                .as_slice()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let src = route
+                .src
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let targets = route
+                .targets
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ports = route
+                .ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{}: via {via}, src [{src}], targets [{targets}], ports [{ports}]",
+                route.name
+            )
+        })
+        .collect()
+}
+
+fn summarize_endpoints(document: &PolicyDocument) -> Vec<String> {
+    document
         .endpoints
         .iter()
         .map(|endpoint| {
@@ -495,31 +841,70 @@ pub fn draft_check(
                 endpoint.name, endpoint.gateway, endpoint.listen, endpoint.target, endpoint.port
             )
         })
-        .collect::<Vec<_>>();
-    let widening = !diff.added.is_empty() || !endpoints.is_empty();
+        .collect()
+}
+
+fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
+    let mut errors = Vec::new();
+    let nodes = visible_nodes(map);
+    let tests = evaluate_tests(
+        document,
+        &nodes,
+        "No visible node matches one of the selectors, so the test was not checked here.",
+        &mut errors,
+    );
+
+    let diff = diff_against_netmap(document, map, &nodes);
+    let routes = summarize_routes(document);
+    let endpoints = summarize_endpoints(document);
+    let route_widens = document
+        .routes
+        .iter()
+        .any(|route| route_widens_for_self(route, map, &nodes));
+    let endpoint_widens = document
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint_widens_for_self(endpoint, map, &nodes));
+    let widening = (!diff.added.is_empty() || route_widens || endpoint_widens).then_some(true);
     let mut notes = vec![
         String::from(
-            "The difference covers the node pairs this node can see and the rules that involve this node; the control plane computes the authoritative difference over the whole network when a proposal is created.",
+            "The difference covers only this node against peers already in its network map. Widening is unknown unless this node observes added access, or a declared route or public ingress that affects this node and is not already in force; a route or public ingress that does not affect this node or is already in force reports unknown.",
         ),
         String::from(
-            "A public ingress declaration always widens exposure and needs an administrator's approval.",
+            "A new or widened route or public ingress declaration widens exposure and needs an administrator's approval.",
         ),
     ];
+    let unmatched_tests = tests.iter().filter(|test| test.pairs == 0).count();
+    if unmatched_tests > 0 {
+        notes.push(if unmatched_tests == 1 {
+            String::from("1 self test matched no visible node pair and was not checked here.")
+        } else {
+            format!(
+                "{unmatched_tests} self tests matched no visible node pair and were not checked here."
+            )
+        });
+    }
+    if !routes.is_empty() {
+        notes.push(String::from(
+            "This draft declares routes; show it to a person before it is proposed.",
+        ));
+    }
     if !endpoints.is_empty() {
         notes.push(String::from(
             "This draft changes the public exposure of the network; show it to a person before it is proposed.",
         ));
     }
-    Ok(serde_json::to_value(DraftCheckView {
+    DraftCheckView {
         valid: errors.is_empty(),
         errors,
         tests,
         diff,
         widening,
+        routes,
         endpoints,
         notes,
-    })
-    .expect("draft view encodes"))
+        network: None,
+    }
 }
 
 // --- draft evaluation -------------------------------------------------------
@@ -539,13 +924,19 @@ impl VisibleNode {
     }
 }
 
+/// The peers this network's policy is about. What a node of another network may
+/// reach here is that network's policy within the ports this node shares.
+fn own_peers(map: &Netmap) -> impl Iterator<Item = &Peer> {
+    map.peers.iter().filter(|peer| !peer.shared)
+}
+
 fn visible_nodes(map: &Netmap) -> Vec<VisibleNode> {
     let mut nodes = Vec::with_capacity(map.peers.len() + 1);
     nodes.push(VisibleNode {
         name: map.self_node.name.clone(),
         tags: map.self_node.tags.clone(),
     });
-    for peer in &map.peers {
+    for peer in own_peers(map) {
         nodes.push(VisibleNode {
             name: peer.name.clone(),
             tags: peer.tags.clone(),
@@ -559,6 +950,7 @@ fn run_test(
     nodes: &[VisibleNode],
     index: usize,
     test: &latchet_proto::policy::PolicyTest,
+    unmatched_note: &str,
 ) -> Result<DraftTestView, String> {
     let (proto, port) = single_port(&test.port.to_string()).map_err(|_| {
         format!(
@@ -587,20 +979,18 @@ fn run_test(
             all_allowed &= allowed;
         }
     }
-    let actual = match test.expect {
-        Expect::Allow => all_allowed,
-        Expect::Deny => any_allowed,
-    };
-    let passed = match test.expect {
-        Expect::Allow => actual,
-        Expect::Deny => !actual,
-    };
-    let note = if pairs == 0 {
-        Some(String::from(
-            "No visible node matches one of the selectors, so the test cannot fail here.",
-        ))
+    let (passed, note) = if pairs == 0 {
+        (None, Some(unmatched_note.to_owned()))
     } else {
-        None
+        let actual = match test.expect {
+            Expect::Allow => all_allowed,
+            Expect::Deny => any_allowed,
+        };
+        let passed = match test.expect {
+            Expect::Allow => actual,
+            Expect::Deny => !actual,
+        };
+        (Some(passed), None)
     };
     Ok(DraftTestView {
         index,
@@ -626,6 +1016,148 @@ fn resolve_selector(selector: &Selector, nodes: &[VisibleNode]) -> Vec<usize> {
         .collect()
 }
 
+fn resolve_single_node_id(selector: &Selector, map: &Netmap) -> Option<NodeId> {
+    let self_ident = NodeIdent {
+        name: &map.self_node.name,
+        tags: &map.self_node.tags,
+    };
+    if selector.matches(&self_ident) {
+        return Some(map.self_node.key);
+    }
+    own_peers(map)
+        .find(|peer| {
+            selector.matches(&NodeIdent {
+                name: &peer.name,
+                tags: &peer.tags,
+            })
+        })
+        .map(|peer| peer.key)
+}
+
+fn allow_list_covers(existing: &AllowList, wanted: &[PortSpec]) -> bool {
+    let wanted_icmp = wanted.iter().any(|spec| matches!(spec, PortSpec::Icmp));
+    if wanted_icmp && !existing.allows_icmp() {
+        return false;
+    }
+    let wanted_ranges = normalise(ranges_of_specs(wanted));
+    let existing_ranges = ranges_of_allow_list(existing);
+    subtract(&wanted_ranges, &existing_ranges).is_empty()
+}
+
+fn cidr_covers(known: latchet_proto::ip::Ipv4Cidr, wanted: latchet_proto::ip::Ipv4Cidr) -> bool {
+    known.prefix() <= wanted.prefix() && known.contains(wanted.network())
+}
+
+/// True when this node can observe that `route` is new or widens a route
+/// already in force for this node (as source or as router).
+fn route_widens_for_self(
+    route: &latchet_proto::policy::RouteSpec,
+    map: &Netmap,
+    nodes: &[VisibleNode],
+) -> bool {
+    let self_ident = nodes[0].ident();
+    let self_is_src = route
+        .src
+        .iter()
+        .any(|selector| selector.matches(&self_ident));
+    if self_is_src {
+        let existing = map
+            .self_node
+            .routes_out
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.name == route.name);
+        let Some(existing) = existing else {
+            return true;
+        };
+        let all_routers_known = route.via.as_slice().iter().all(|selector| {
+            resolve_single_node_id(selector, map)
+                .is_some_and(|router_id| existing.served_by(router_id))
+        });
+        if !all_routers_known
+            || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || !allow_list_covers(&existing.ports, &route.ports)
+        {
+            return true;
+        }
+    }
+
+    let self_is_via = route
+        .via
+        .as_slice()
+        .iter()
+        .any(|selector| selector.matches(&self_ident));
+    if self_is_via {
+        let existing = map
+            .self_node
+            .routes_in
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.name == route.name);
+        let Some(existing) = existing else {
+            return true;
+        };
+        let all_visible_sources_known = own_peers(map).all(|peer| {
+            let ident = NodeIdent {
+                name: &peer.name,
+                tags: &peer.tags,
+            };
+            let matches_draft = route.src.iter().any(|selector| selector.matches(&ident));
+            !matches_draft || existing.src.contains(&peer.key)
+        });
+        if !all_visible_sources_known
+            || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || !allow_list_covers(&existing.ports, &route.ports)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// True when this node is the gateway for `endpoint` and can observe that
+/// `endpoint` is new or widens the ingress already in force on this gateway.
+fn endpoint_widens_for_self(
+    endpoint: &latchet_proto::policy::IngressEndpointSpec,
+    map: &Netmap,
+    nodes: &[VisibleNode],
+) -> bool {
+    let self_ident = nodes[0].ident();
+    if !endpoint.gateway.matches(&self_ident) {
+        return false;
+    }
+    let Some(existing) = map
+        .endpoints
+        .iter()
+        .find(|entry| entry.name == endpoint.name.as_str())
+    else {
+        return true;
+    };
+    if existing.listen != endpoint.listen || existing.port != endpoint.port {
+        return true;
+    }
+    if resolve_single_node_id(&endpoint.target, map) != Some(existing.target) {
+        return true;
+    }
+    let cidrs_covered = endpoint.allow_cidrs.iter().all(|wanted| {
+        existing
+            .allow_cidrs
+            .iter()
+            .any(|known| cidr_covers(*known, *wanted))
+    });
+    if !cidrs_covered {
+        return true;
+    }
+    match (existing.expires_at, endpoint.expires_at) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(current), Some(wanted)) => wanted.unix() > current,
+    }
+}
+
 fn diff_against_netmap(
     document: &PolicyDocument,
     map: &Netmap,
@@ -635,7 +1167,7 @@ fn diff_against_netmap(
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut truncated = false;
-    for (index, peer) in map.peers.iter().enumerate() {
+    for (index, peer) in own_peers(map).enumerate() {
         let peer_index = index + 1;
         let peer_name = peer.name.as_str().to_owned();
         let self_name = map.self_node.name.as_str().to_owned();
@@ -903,6 +1435,73 @@ mod tests {
         assert_eq!(merged, vec![(Proto::Tcp, 100, 300), (Proto::Udp, 53, 53)]);
     }
 
+    /// `*` in a draft means the nodes of this network. A node this one is
+    /// shared with is neither tested nor listed as a change.
+    #[test]
+    fn a_draft_says_nothing_about_nodes_of_other_networks() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let peer = |seed: u8, name: &str, shared: bool| Peer {
+            key: NodeId::from_bytes([seed; 32]),
+            name: NodeName::parse(name).unwrap(),
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_bytes([seed; 32])),
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            home_relay: None,
+            endpoints: Vec::new(),
+            services: Vec::new(),
+            allow_in: AllowList::canonicalise(vec![PortSpec::tcp(5432)]),
+            allow_out: AllowList::default(),
+            lock: None,
+            offers: Default::default(),
+            shared,
+        };
+        let own = NodeId::from_bytes([1u8; 32]);
+        let map = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: own,
+                name: NodeName::parse("db").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &own),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![peer(2, "app-lab", true), peer(3, "web", false)],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: Vec::new(),
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let document = PolicyDocument::parse_json(
+            br#"{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["tcp:22"]}], "tests": [], "endpoints": [], "routes": []}"#,
+        )
+        .unwrap();
+        let nodes = visible_nodes(&map);
+        assert_eq!(nodes.len(), 2);
+        let diff = diff_against_netmap(&document, &map, &nodes);
+        let named = |entries: &[DiffEntryView]| {
+            entries
+                .iter()
+                .map(|entry| format!("{} {}", entry.src, entry.dst))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named(&diff.added), ["db web", "web db"]);
+        assert_eq!(named(&diff.removed), ["web db"]);
+    }
+
     #[test]
     fn a_removed_range_splits_the_remaining_one() {
         let ranges = subtract(&[(Proto::Tcp, 8000, 8100)], &[(Proto::Tcp, 8050, 8060)]);
@@ -1010,6 +1609,7 @@ mod tests {
                 allow_out: AllowList::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
@@ -1025,27 +1625,847 @@ mod tests {
         };
 
         let without_icmp = make_map(vec![PortSpec::tcp(443)]);
-        let (_, _, outcome) =
+        let outcome =
             route_for(&without_icmp, "client", "203.0.113.9", ExplainPort::Icmp).expect("route");
-        assert_eq!(outcome, RouteExplainOutcome::MissingIcmp);
+        assert!(matches!(outcome, RouteExplainOutcome::MissingIcmp(_, _)));
 
         let with_wildcard_only = make_map(vec![PortSpec::Any]);
-        let (_, _, outcome) = route_for(
+        let outcome = route_for(
             &with_wildcard_only,
             "client",
             "203.0.113.9",
             ExplainPort::Icmp,
         )
         .expect("route");
-        assert_eq!(
-            outcome,
-            RouteExplainOutcome::MissingIcmp,
+        assert!(
+            matches!(outcome, RouteExplainOutcome::MissingIcmp(_, _)),
             "* must not allow icmp"
         );
 
         let with_icmp = make_map(vec![PortSpec::tcp(443), PortSpec::Icmp]);
-        let (_, _, outcome) =
+        let outcome =
             route_for(&with_icmp, "client", "203.0.113.9", ExplainPort::Icmp).expect("route");
-        assert_eq!(outcome, RouteExplainOutcome::Allowed);
+        assert!(matches!(outcome, RouteExplainOutcome::Allowed(_, _)));
+    }
+
+    #[test]
+    fn route_for_distinguishes_single_and_multiple_unmatched_routes() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let self_key = NodeId::from_bytes([1u8; 32]);
+        let router_key = NodeId::from_bytes([2u8; 32]);
+        let make_route = |name: &str, cidr: &str| latchet_proto::routes::RouteOut {
+            name: String::from(name),
+            via: router_key,
+            targets: vec![latchet_proto::routes::RouteTarget::parse(cidr).unwrap()],
+            ports: AllowList::canonicalise(vec![PortSpec::tcp(443)]),
+            standby: Vec::new(),
+        };
+        let make_map = |routes_out: Vec<latchet_proto::routes::RouteOut>| Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: self_key,
+                name: NodeName::parse("client").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &self_key),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: Some(routes_out),
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: router_key,
+                name: NodeName::parse("router").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &router_key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                home_relay: None,
+                endpoints: Vec::new(),
+                services: Vec::new(),
+                allow_in: AllowList::default(),
+                allow_out: AllowList::default(),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: Vec::new(),
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        let one = make_map(vec![make_route("corp", "10.0.0.0/8")]);
+        let outcome = route_for(
+            &one,
+            "client",
+            "203.0.113.9",
+            ExplainPort::Port(Proto::Tcp, 443),
+        )
+        .expect("single route outcome");
+        assert!(matches!(
+            outcome,
+            RouteExplainOutcome::OnlyRouteTargetDenied(ref route, ref via)
+                if route.name == "corp" && via == "router"
+        ));
+
+        let two = make_map(vec![
+            make_route("corp", "10.0.0.0/8"),
+            make_route("staging", "192.0.2.0/24"),
+        ]);
+        let outcome = route_for(
+            &two,
+            "client",
+            "203.0.113.9",
+            ExplainPort::Port(Proto::Tcp, 443),
+        )
+        .expect("multi route outcome");
+        assert_eq!(
+            outcome,
+            RouteExplainOutcome::NoMatchingRoute {
+                names: vec![String::from("corp"), String::from("staging")],
+            }
+        );
+    }
+
+    #[test]
+    fn draft_check_reports_unknown_widening_counts_routes_and_flags_unmatched_tests() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let own = NodeId::from_bytes([1u8; 32]);
+        let peer_key = NodeId::from_bytes([2u8; 32]);
+        let map = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: own,
+                name: NodeName::parse("web").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &own),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: peer_key,
+                name: NodeName::parse("api").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &peer_key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                home_relay: None,
+                endpoints: Vec::new(),
+                services: Vec::new(),
+                allow_in: AllowList::default(),
+                allow_out: AllowList::canonicalise(vec![PortSpec::tcp(8080)]),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: Vec::new(),
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        // Draft adds a rule between two nodes this node cannot compare, plus an
+        // unmatched test: widening must be unknown (None), not false.
+        let hidden_widening = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]},
+                    {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+                ],
+                "tests": [
+                    {"src": "node:api", "dst": "node:db", "port": "tcp:5432", "expect": "allow"}
+                ],
+                "endpoints": [],
+                "routes": []
+            }"#,
+        )
+        .unwrap();
+        let view = evaluate_draft(&hidden_widening, &map);
+        assert!(view.valid);
+        assert_eq!(view.widening, None);
+        assert!(view.routes.is_empty());
+        assert_eq!(view.tests.len(), 1);
+        assert_eq!(view.tests[0].pairs, 0);
+        assert_eq!(view.tests[0].passed, None);
+        assert!(view.tests[0].note.is_some());
+        assert!(view
+            .notes
+            .iter()
+            .any(|note| note.contains("matched no visible node pair")));
+
+        // Draft declaring a route must count routes and report widening = Some(true).
+        let with_route = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [],
+                "routes": [
+                    {
+                        "name": "corp",
+                        "via": "node:api",
+                        "targets": ["10.0.0.0/8"],
+                        "ports": ["tcp:443"],
+                        "src": ["node:web"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let route_view = evaluate_draft(&with_route, &map);
+        assert!(route_view.valid);
+        assert_eq!(route_view.widening, Some(true));
+        assert_eq!(route_view.routes.len(), 1);
+        assert!(route_view.routes[0].contains("corp"));
+    }
+
+    #[test]
+    fn draft_check_does_not_mark_in_force_routes_and_endpoints_as_widening() {
+        let network = latchet_proto::identity::NetworkId::from_bytes([9u8; 16]);
+        let own = NodeId::from_bytes([1u8; 32]);
+        let api_key = NodeId::from_bytes([2u8; 32]);
+        let map = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: network,
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: own,
+                name: NodeName::parse("web").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &own),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: Some(vec![latchet_proto::routes::RouteOut {
+                    name: String::from("corp"),
+                    via: api_key,
+                    targets: vec![latchet_proto::routes::RouteTarget::parse("10.0.0.0/8").unwrap()],
+                    ports: AllowList::canonicalise(vec![PortSpec::tcp(443)]),
+                    standby: Vec::new(),
+                }]),
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: api_key,
+                name: NodeName::parse("api").unwrap(),
+                ip6: latchet_proto::names::node_ip6(&network, &api_key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                home_relay: None,
+                endpoints: Vec::new(),
+                services: Vec::new(),
+                allow_in: AllowList::default(),
+                allow_out: AllowList::canonicalise(vec![PortSpec::tcp(8080)]),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: vec![latchet_proto::netmap::IngressEndpoint {
+                name: String::from("public-api"),
+                listen: PortSpec::tcp(8443),
+                target: api_key,
+                port: PortSpec::tcp(8080),
+                allow_cidrs: vec![latchet_proto::ip::Ipv4Cidr::parse("203.0.113.0/24").unwrap()],
+                expires_at: Some(
+                    latchet_proto::policy::UtcTimestamp::parse("2030-03-18T00:00:00Z")
+                        .unwrap()
+                        .unix(),
+                ),
+            }],
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        // Draft matches the route and public ingress already in force:
+        // widening must be None (unknown), not Some(true) (yes).
+        let in_force = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [
+                    {
+                        "name": "public-api",
+                        "gateway": "node:web",
+                        "listen": "tcp:8443",
+                        "target": "node:api",
+                        "port": "tcp:8080",
+                        "allow_cidrs": ["203.0.113.0/24"],
+                        "expires_at": "2030-03-18T00:00:00Z"
+                    }
+                ],
+                "routes": [
+                    {
+                        "name": "corp",
+                        "via": "node:api",
+                        "targets": ["10.0.0.0/8"],
+                        "ports": ["tcp:443"],
+                        "src": ["node:web"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let view = evaluate_draft(&in_force, &map);
+        assert!(view.valid);
+        assert_eq!(view.widening, None);
+        assert_eq!(view.routes.len(), 1);
+        assert_eq!(view.endpoints.len(), 1);
+
+        // Adding a port to the existing route widens it -> widening = Some(true).
+        let widened_route = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [],
+                "routes": [
+                    {
+                        "name": "corp",
+                        "via": "node:api",
+                        "targets": ["10.0.0.0/8"],
+                        "ports": ["tcp:443", "tcp:8443"],
+                        "src": ["node:web"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate_draft(&widened_route, &map).widening, Some(true));
+
+        // Widening the existing endpoint's allow_cidrs -> widening = Some(true).
+        let widened_endpoint = PolicyDocument::parse_json(
+            br#"{
+                "rules": [
+                    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8080"]}
+                ],
+                "tests": [],
+                "endpoints": [
+                    {
+                        "name": "public-api",
+                        "gateway": "node:web",
+                        "listen": "tcp:8443",
+                        "target": "node:api",
+                        "port": "tcp:8080",
+                        "allow_cidrs": ["203.0.113.0/24", "198.51.100.0/24"],
+                        "expires_at": "2030-03-18T00:00:00Z"
+                    }
+                ],
+                "routes": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(evaluate_draft(&widened_endpoint, &map).widening, Some(true));
+    }
+
+    #[test]
+    fn draft_check_offline_validates_without_nodes_and_reports_unmatched_tests() {
+        let draft = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+                {"src": "node:web", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": [
+                {
+                    "name": "corp",
+                    "via": "node:router",
+                    "targets": ["10.0.0.0/8"],
+                    "ports": ["tcp:443"],
+                    "src": ["node:api"]
+                }
+            ]
+        }"#;
+
+        let view = draft_check_offline(draft, None).expect("offline view");
+        assert!(view.valid);
+        assert!(view.errors.is_empty());
+        assert_eq!(view.widening, None);
+        assert!(view.diff.added.is_empty());
+        assert!(view.diff.removed.is_empty());
+        assert!(!view.diff.truncated);
+        assert!(view.diff.scope.contains("offline"), "{}", view.diff.scope);
+        assert_eq!(view.routes.len(), 1);
+        assert!(view.routes[0].contains("corp"));
+        assert_eq!(view.tests.len(), 2);
+        for test in &view.tests {
+            assert_eq!(test.passed, None);
+            assert_eq!(test.pairs, 0);
+            assert!(
+                test.note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("--nodes")),
+                "{:?}",
+                test.note
+            );
+        }
+        assert!(view
+            .notes
+            .iter()
+            .any(|note| note.contains("live netmap diffing")));
+        assert!(view.notes.iter().any(|note| note.contains("--nodes")));
+        assert!(view
+            .notes
+            .iter()
+            .any(|note| note.contains("default range (1024..=65535)")));
+    }
+
+    #[test]
+    fn draft_check_offline_rejects_invalid_document_and_malformed_test_port() {
+        let invalid_schema = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["not-a-port"]}
+            ],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let view = draft_check_offline(invalid_schema, None).expect("invalid view");
+        assert!(!view.valid);
+        assert!(!view.errors.is_empty());
+        assert_eq!(view.widening, None);
+        assert!(view.diff.scope.contains("offline"));
+
+        let bad_test_port = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "node:db", "port": "tcp:8000-8001", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let bad_port_view = draft_check_offline(bad_test_port, None).expect("bad port view");
+        assert!(!bad_port_view.valid);
+        assert!(
+            !bad_port_view.errors.is_empty(),
+            "expected malformed test port error"
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_runs_allow_and_deny_tests_with_fixture_nodes() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]},
+                {"name": "web", "tags": ["frontend"]},
+                {"name": "db", "tags": ["data"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+
+        let passing = br#"{
+            "rules": [
+                {"src": ["tag:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "tag:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+                {"src": "tag:frontend", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let pass_view = draft_check_offline(passing, Some(&nodes)).expect("passing offline");
+        assert!(pass_view.valid);
+        assert!(pass_view.errors.is_empty());
+        assert_eq!(pass_view.widening, None);
+        assert!(pass_view.diff.scope.contains("fixture nodes"));
+        assert_eq!(pass_view.tests.len(), 2);
+        assert_eq!(pass_view.tests[0].passed, Some(true));
+        assert_eq!(pass_view.tests[0].pairs, 1);
+        assert_eq!(pass_view.tests[1].passed, Some(true));
+        assert_eq!(pass_view.tests[1].pairs, 1);
+
+        let failing_deny = br#"{
+            "rules": [
+                {"src": ["*"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "tag:frontend", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let fail_view =
+            draft_check_offline(failing_deny, Some(&nodes)).expect("failing deny offline");
+        assert!(!fail_view.valid);
+        assert_eq!(fail_view.tests[0].passed, Some(false));
+        assert_eq!(fail_view.tests[0].pairs, 1);
+        assert!(fail_view
+            .errors
+            .iter()
+            .any(|err| err.contains("expected deny")));
+    }
+
+    #[test]
+    fn draft_check_offline_rejects_expired_endpoint() {
+        let expired = br#"{
+            "rules": [],
+            "tests": [],
+            "endpoints": [
+                {
+                    "name": "public-api",
+                    "gateway": "node:gw",
+                    "listen": "tcp:8443",
+                    "target": "node:api",
+                    "port": "tcp:8080",
+                    "allow_cidrs": ["203.0.113.0/24"],
+                    "expires_at": "2020-01-01T00:00:00Z"
+                }
+            ],
+            "routes": []
+        }"#;
+        let now = 1_760_000_000;
+
+        let without_nodes =
+            draft_check_offline_at(expired, None, now).expect("expired without nodes");
+        assert!(!without_nodes.valid);
+        assert!(
+            without_nodes
+                .errors
+                .iter()
+                .any(|err| err.contains("expired")),
+            "{:?}",
+            without_nodes.errors
+        );
+
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "gw", "tags": ["gateway"]},
+                {"name": "api", "tags": ["app"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+        let with_nodes =
+            draft_check_offline_at(expired, Some(&nodes), now).expect("expired with nodes");
+        assert!(!with_nodes.valid);
+        assert!(
+            with_nodes.errors.iter().any(|err| err.contains("expired")),
+            "{:?}",
+            with_nodes.errors
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_rejects_route_naming_own_router_as_src() {
+        let looping_route = br#"{
+            "rules": [],
+            "tests": [],
+            "endpoints": [],
+            "routes": [
+                {
+                    "name": "corp",
+                    "via": "node:router",
+                    "targets": ["10.0.0.0/8"],
+                    "ports": ["tcp:443"],
+                    "src": ["node:router"]
+                }
+            ]
+        }"#;
+        let now = 1_760_000_000;
+
+        let without_nodes =
+            draft_check_offline_at(looping_route, None, now).expect("looping route without nodes");
+        assert!(!without_nodes.valid);
+        assert!(
+            without_nodes
+                .errors
+                .iter()
+                .any(|err| err.contains("through itself")),
+            "{:?}",
+            without_nodes.errors
+        );
+
+        let nodes =
+            parse_offline_nodes(br#"[{"name": "router", "tags": []}]"#).expect("valid fixtures");
+        let with_nodes = draft_check_offline_at(looping_route, Some(&nodes), now)
+            .expect("looping route with nodes");
+        assert!(!with_nodes.valid);
+        assert!(
+            with_nodes
+                .errors
+                .iter()
+                .any(|err| err.contains("through itself")),
+            "{:?}",
+            with_nodes.errors
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_rejects_duplicate_json_keys() {
+        let duplicate_rules = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+            ],
+            "rules": [],
+            "tests": [],
+            "endpoints": []
+        }"#;
+        let view = draft_check_offline(duplicate_rules, None).expect("duplicate key view");
+        assert!(!view.valid);
+        assert!(
+            view.errors
+                .iter()
+                .any(|err| err.contains("duplicate json member name")),
+            "{:?}",
+            view.errors
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_with_nodes_rejects_unknown_node_and_missing_gateway_tag() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "gw", "tags": ["edge"]},
+                {"name": "api", "tags": ["app"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+        let now = 1_760_000_000;
+
+        // Unknown node: selector in rule
+        let unknown_node = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["node:missing"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let unknown_view =
+            draft_check_offline_at(unknown_node, Some(&nodes), now).expect("unknown node view");
+        assert!(!unknown_view.valid);
+        assert!(
+            unknown_view
+                .errors
+                .iter()
+                .any(|err| err.contains("node:missing") && err.contains("not registered")),
+            "{:?}",
+            unknown_view.errors
+        );
+
+        // Endpoint gateway without the `gateway` tag
+        let untagged_gateway = br#"{
+            "rules": [],
+            "tests": [],
+            "endpoints": [
+                {
+                    "name": "public-api",
+                    "gateway": "node:gw",
+                    "listen": "tcp:8443",
+                    "target": "node:api",
+                    "port": "tcp:8080",
+                    "allow_cidrs": ["203.0.113.0/24"]
+                }
+            ],
+            "routes": []
+        }"#;
+        let untagged_view = draft_check_offline_at(untagged_gateway, Some(&nodes), now)
+            .expect("untagged gateway view");
+        assert!(!untagged_view.valid);
+        assert!(
+            untagged_view
+                .errors
+                .iter()
+                .any(|err| err.contains("gateway tag")),
+            "{:?}",
+            untagged_view.errors
+        );
+
+        // Same endpoint passes once the gateway carries the `gateway` tag
+        let tagged_nodes = parse_offline_nodes(
+            br#"[
+                {"name": "gw", "tags": ["gateway"]},
+                {"name": "api", "tags": ["app"]}
+            ]"#,
+        )
+        .expect("tagged fixtures");
+        let tagged_view = draft_check_offline_at(untagged_gateway, Some(&tagged_nodes), now)
+            .expect("tagged gateway view");
+        assert!(tagged_view.valid, "{:?}", tagged_view.errors);
+    }
+
+    #[test]
+    fn draft_check_offline_plural_unmatched_tests_note_uses_were() {
+        let nodes =
+            parse_offline_nodes(br#"[{"name": "api", "tags": ["app"]}]"#).expect("valid fixtures");
+        let draft = br#"{
+            "rules": [],
+            "tests": [
+                {"src": "tag:missing-a", "dst": "node:api", "port": "tcp:5432", "expect": "deny"},
+                {"src": "tag:missing-b", "dst": "node:api", "port": "tcp:5432", "expect": "deny"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+        let view = draft_check_offline(draft, Some(&nodes)).expect("unmatched tests view");
+        assert!(view.valid, "{:?}", view.errors);
+        assert!(
+            view.notes.iter().any(|note| note
+                .contains("2 self tests matched no fixture node pair and were not checked here.")),
+            "{:?}",
+            view.notes
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_with_nodes_rejects_compiled_port_range_overflow() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]},
+                {"name": "db", "tags": ["data"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+
+        // Five rules for the same source and destination, each with 64 separate
+        // non-adjacent ports (320 distinct ranges > 256 MAX_ALLOW_ENTRIES).
+        let rules: Vec<serde_json::Value> = (0..5)
+            .map(|rule_idx| {
+                let ports: Vec<String> = (0..64)
+                    .map(|i| format!("tcp:{}", 1000 + (rule_idx * 64 + i) * 2))
+                    .collect();
+                serde_json::json!({
+                    "src": ["node:api"],
+                    "dst": ["node:db"],
+                    "ports": ports,
+                })
+            })
+            .collect();
+        let draft = serde_json::to_vec(&serde_json::json!({
+            "rules": rules,
+            "tests": [],
+            "endpoints": [],
+            "routes": [],
+        }))
+        .expect("encode draft");
+
+        let view = draft_check_offline_at(&draft, Some(&nodes), 1_760_000_000)
+            .expect("compile overflow view");
+        assert!(!view.valid, "expected >256 compiled ranges to fail");
+        assert!(
+            view.errors
+                .iter()
+                .any(|err| err.contains("more than 256 port ranges")),
+            "{:?}",
+            view.errors
+        );
+    }
+
+    #[test]
+    fn draft_check_offline_allows_shared_destinations_as_inactive_shares() {
+        let nodes = parse_offline_nodes(
+            br#"[
+                {"name": "api", "tags": ["app"]}
+            ]"#,
+        )
+        .expect("valid fixtures");
+        let draft = br#"{
+            "rules": [
+                {"src": ["node:api"], "dst": ["shared:partner-db"], "ports": ["tcp:5432"]}
+            ],
+            "tests": [
+                {"src": "node:api", "dst": "shared:partner-db", "port": "tcp:5432", "expect": "allow"}
+            ],
+            "endpoints": [],
+            "routes": []
+        }"#;
+
+        let with_nodes = draft_check_offline_at(draft, Some(&nodes), 1_760_000_000)
+            .expect("shared dst with nodes");
+        assert!(with_nodes.valid, "{:?}", with_nodes.errors);
+        assert!(with_nodes.errors.is_empty());
+        assert_eq!(with_nodes.tests.len(), 1);
+        assert_eq!(with_nodes.tests[0].passed, None);
+        assert_eq!(with_nodes.tests[0].pairs, 0);
+        assert!(
+            with_nodes
+                .notes
+                .iter()
+                .any(|note| note.contains("shared:") && note.contains("inactive shares")),
+            "{:?}",
+            with_nodes.notes
+        );
+
+        let without_nodes =
+            draft_check_offline_at(draft, None, 1_760_000_000).expect("shared dst without nodes");
+        assert!(without_nodes.valid, "{:?}", without_nodes.errors);
+        assert!(
+            without_nodes
+                .notes
+                .iter()
+                .any(|note| note.contains("shared:") && note.contains("inactive shares")),
+            "{:?}",
+            without_nodes.notes
+        );
+    }
+
+    #[test]
+    fn parse_offline_nodes_rejects_invalid_fixture_schemas() {
+        // Non-array JSON
+        let err = parse_offline_nodes(br#"{"name": "api"}"#).expect_err("non-array");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Empty input
+        let err = parse_offline_nodes(b"   ").expect_err("empty");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Unknown field
+        let err = parse_offline_nodes(br#"[{"name": "api", "tag": ["app"]}]"#)
+            .expect_err("unknown field");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Invalid NodeName (uppercase)
+        let err = parse_offline_nodes(br#"[{"name": "API", "tags": []}]"#)
+            .expect_err("invalid node name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Invalid Tag (contains colon)
+        let err = parse_offline_nodes(br#"[{"name": "api", "tags": ["tag:app"]}]"#)
+            .expect_err("invalid tag");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Duplicate node names
+        let err = parse_offline_nodes(br#"[{"name": "api"}, {"name": "api", "tags": ["app"]}]"#)
+            .expect_err("duplicate node name");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }

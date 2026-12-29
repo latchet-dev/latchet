@@ -18,17 +18,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::{
-    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult, RegisterResult,
-    RequestAccessParams, RequestAccessResult,
+    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult,
+    MintChildKeyResult, RegisterResult, RequestAccessParams, RequestAccessResult,
+    RevokeChildKeyParams,
 };
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::identity::{ControlEndpoint, JoinToken, NetworkId, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
-use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, RelayId, Service};
+use latchet_proto::netmap::{
+    Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
+};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
 use serde::{Deserialize, Serialize};
@@ -44,6 +47,7 @@ use crate::gateway::{Gateway, IngressConnection};
 pub use crate::path::ProbeTransportMode;
 use crate::path::{self, PathLayer};
 use crate::proxy::ProxySettings;
+use crate::runtime::boxed;
 use crate::server_key::{NextServerKey, ServerKeyTrust};
 #[cfg(feature = "daemon")]
 use crate::services::ExposeOptions;
@@ -59,6 +63,9 @@ use crate::tls::Identity;
 use crate::transport::udp::PeerSocket;
 use crate::udp::{UdpListener, UdpSocket};
 
+/// How long a publication waits for the control connection that replaces a lost one.
+/// The first attempt to connect again comes within five seconds.
+const REPLACED_CONNECTION_WAIT: Duration = Duration::from_secs(6);
 /// How long [Node::start] waits for the first registration and network map
 /// before it gives up and reports a timeout.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -216,6 +223,9 @@ pub enum NodeEvent {
         path: Option<PathKind>,
         /// Smoothed round trip time of the selected path, when measured.
         rtt_ms: Option<u32>,
+        /// Why traffic is using a relay instead of a direct UDP path; `None`
+        /// when `path` is direct or no path is established.
+        fallback_reason: Option<FallbackReason>,
     },
     /// A connection attempt this node observed.
     Connection(ConnectionEvent),
@@ -264,6 +274,8 @@ pub struct PeerStatus {
     pub path: Option<PathInfo>,
     /// Key exchange group of the live session with the peer, when there is one.
     pub kx: Option<String>,
+    /// Ports the peer published, in netmap order.
+    pub services: Vec<Service>,
 }
 
 /// A snapshot of the node, cheap to build and safe to hold.
@@ -281,12 +293,16 @@ pub struct Status {
     pub ip6: Option<std::net::Ipv6Addr>,
     /// The network this node joined, once registered.
     pub network: Option<Network>,
+    /// What people call the network, when the control plane keeps a name for it.
+    pub network_name: Option<String>,
     /// Version of the network map in force, zero before the first map.
     pub map_version: u64,
     /// Key exchange group of the current control connection.
     pub control_kx: Option<String>,
     /// A line from the control plane for the person running the node.
     pub notice: Option<String>,
+    /// A release newer than this one that the control plane suggests.
+    pub update_available: Option<String>,
     /// Visible peers, in network map order.
     pub peers: Vec<PeerStatus>,
 }
@@ -556,6 +572,8 @@ pub struct NodeConfig {
     /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
     /// directory so CLI commands can tell them apart from a stopped daemon.
     pub daemon: bool,
+    /// See [NodeConfig::with_network].
+    pub network: Option<NetworkId>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -600,12 +618,21 @@ impl NodeConfig {
             data_plane_thread: false,
             hostname: None,
             daemon: false,
+            network: None,
         }
     }
 
     /// Marks this node as owned by the CLI daemon rather than an embedded SDK.
     pub fn with_daemon(mut self, daemon: bool) -> Self {
         self.daemon = daemon;
+        self
+    }
+
+    /// Names the network the saved identity belongs to. A server that says the
+    /// node is in another one is refused, so it cannot pass itself off as a
+    /// different network the device is in.
+    pub fn with_network(mut self, network: NetworkId) -> Self {
+        self.network = Some(network);
         self
     }
 
@@ -792,6 +819,7 @@ impl Join {
 }
 
 struct Inner {
+    _map: crate::netmap_view::MapHolder,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -838,6 +866,8 @@ struct Inner {
     cross_org_dir: Option<PathBuf>,
     /// True when the first registration of this key still needs the join key.
     initial_secret: bool,
+    /// The network the saved identity belongs to, when the caller named it.
+    joined: Option<NetworkId>,
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
@@ -845,6 +875,7 @@ struct Inner {
     access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
+    foreign: Arc<crate::foreign::ForeignPeers>,
     applied: AtomicU64,
     map_version: watch::Sender<u64>,
     control: Mutex<Option<ControlHandle>>,
@@ -864,6 +895,9 @@ struct Inner {
     data_plane: RwLock<Option<Arc<crate::dataplane::DataPlane>>>,
     /// The local service helpers, created when the peer network starts.
     service_helpers: OnceLock<Arc<Services>>,
+    /// Explicitly pinned exit router for default-route traffic (shared with
+    /// the loopback proxy so `latchet proxy` honors the chosen exit).
+    pinned_exit: RwLock<Option<NodeId>>,
     /// Whether the packet path runs on a dedicated thread.
     data_plane_thread: bool,
     /// Shutdown hook for the public ingress gateway, when started in gateway mode.
@@ -1040,6 +1074,10 @@ impl ServiceHost for ServiceNode {
     fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
         self.inner.upgrade().map(|inner| inner.silent.subscribe())
     }
+
+    fn pinned_exit(&self) -> Option<NodeId> {
+        self.node().ok().and_then(|node| node.pinned_exit())
+    }
 }
 
 /// Something that must see every applied network map.
@@ -1105,14 +1143,15 @@ fn report_path_changes(
                 known.remove(peer.key.as_bytes());
             }
         }
-        let (kind, rtt_ms) = match info {
-            Some(info) => (Some(info.kind), info.rtt_ms),
-            None => (None, None),
+        let (kind, rtt_ms, fallback_reason) = match info {
+            Some(info) => (Some(info.kind), info.rtt_ms, info.fallback_reason),
+            None => (None, None, None),
         };
         inner.emit(NodeEvent::PathChanged {
             peer: peer.key,
             path: kind,
             rtt_ms,
+            fallback_reason,
         });
     }
 }
@@ -1219,6 +1258,9 @@ async fn resolve_short_key(
         }
     }
     let proxy = proxy_settings(config)?;
+    if let Some(proxy) = &proxy {
+        proxy.reserve(&[]);
+    }
     crate::discovery::resolve(key, proxy.as_ref())
         .await
         .map(Some)
@@ -1442,6 +1484,9 @@ impl Node {
         // same proxy and a malformed setting fails the start instead of one
         // reconnect attempt.
         let proxy = proxy_settings(&config)?.map(Arc::new);
+        if let Some(proxy) = &proxy {
+            proxy.reserve(&lock(&join.endpoints));
+        }
 
         if let Some(hostname) = &config.hostname {
             if hostname.is_empty()
@@ -1456,6 +1501,13 @@ impl Node {
             }
         }
 
+        // A node that comes back without a join key can only be in the network
+        // it joined. Its server must not hand it the place of another one.
+        let joined = config.network.or_else(|| {
+            let saved = saved.as_ref().filter(|_| config.token.is_none())?;
+            Some(saved.network.id)
+        });
+
         let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
@@ -1466,6 +1518,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
+                _map: crate::netmap_view::MapHolder::default(),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,
@@ -1493,9 +1546,11 @@ impl Node {
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
                 initial_secret: saved.is_none(),
+                joined,
                 connection,
                 registered: RwLock::new(None),
                 netmap: RwLock::new(None),
+                foreign: Arc::default(),
                 applied: AtomicU64::new(0),
                 map_version,
                 control: Mutex::new(None),
@@ -1513,6 +1568,7 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
+                pinned_exit: RwLock::new(None),
                 gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
@@ -1530,10 +1586,13 @@ impl Node {
         };
 
         let tasks = vec![
-            tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
-            tokio::spawn(report_loop(node.inner.clone(), report_rx)),
-            tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
-            tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
+            tokio::spawn(boxed(dispatch_loop(node.inner.clone(), control_rx))),
+            tokio::spawn(boxed(report_loop(node.inner.clone(), report_rx))),
+            tokio::spawn(boxed(publish_loop(node.inner.clone(), dirty_rx))),
+            tokio::spawn(boxed(control_supervisor(
+                node.inner.clone(),
+                control_events,
+            ))),
         ];
         lock(&node.inner.tasks).extend(tasks);
 
@@ -1605,6 +1664,13 @@ impl Node {
                 .as_ref()
                 .map(|result| result.network.clone())
         })
+    }
+
+    /// What people call the network, when the control plane keeps a name for it.
+    pub fn network_name(&self) -> Option<String> {
+        read(&self.inner.registered)
+            .as_ref()
+            .and_then(RegisterResult::display_network_name)
     }
 
     /// The network map in force, if one has been applied.
@@ -1698,6 +1764,7 @@ impl Node {
                             .as_ref()
                             .and_then(|session| session.path_info(peer.key))
                             .and_then(|path| path.kx),
+                        services: peer.services.clone(),
                     })
                     .collect()
             })
@@ -1714,7 +1781,13 @@ impl Node {
             network,
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
+            network_name: registered
+                .as_ref()
+                .and_then(RegisterResult::display_network_name),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
+            update_available: registered
+                .as_ref()
+                .and_then(|result| result.newer_version(latchet_proto::naming::PRODUCT_VERSION)),
             peers,
         }
     }
@@ -1922,6 +1995,7 @@ impl Node {
     pub fn events(&self) -> EventStream {
         EventStream {
             receiver: self.inner.events.subscribe(),
+            connection: self.inner.connection.subscribe(),
         }
     }
 
@@ -2112,7 +2186,7 @@ impl Node {
     /// Publishes this node's candidates and home relay, and reports path changes.
     fn spawn_endpoint_publisher(&self, path: Arc<PathLayer>) {
         let inner = self.inner.clone();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(boxed(async move {
             let mut relays = path.home_relay_watch();
             let mut silent = inner.silent.subscribe();
             let mut states = inner.connection.subscribe();
@@ -2187,7 +2261,7 @@ impl Node {
                     }
                 }
             }
-        });
+        }));
         lock(&self.inner.tasks).push(task);
     }
 
@@ -2255,6 +2329,7 @@ impl Node {
             receiver,
             read(&self.inner.data_plane).clone(),
             self.inner.session_admission.clone(),
+            Some(self.inner.foreign.clone()),
         )
         .map_err(session_error)?;
         let node = self.downgrade();
@@ -2266,9 +2341,9 @@ impl Node {
         self.add_netmap_sink(Arc::new(SessionSink { sender }));
         let events = session.connection_events();
         let inner = self.inner.clone();
-        lock(&self.inner.tasks).push(tokio::spawn(async move {
-            forward_connection_events(inner, events).await;
-        }));
+        lock(&self.inner.tasks).push(tokio::spawn(boxed(forward_connection_events(
+            inner, events,
+        ))));
         *write(&self.inner.network) = Some(session);
         Ok(())
     }
@@ -2308,6 +2383,18 @@ impl Node {
     /// Sends the current published port list and waits for the acknowledgement.
     async fn flush_services(&self) -> Result<(), ErrorObject> {
         let mut attempts = 0u32;
+        // The connection is replaced when the way to the server changes, which is
+        // common right after a join. What is published meanwhile waits for the next
+        // one. A node that has been offline for longer says so at once.
+        let replaced = match &*self.inner.connection.borrow() {
+            ConnectionState::Registered => true,
+            ConnectionState::Connecting => read(&self.inner.registered).is_some(),
+            ConnectionState::Reconnecting { attempt, .. } => {
+                *attempt <= 2 && read(&self.inner.registered).is_some()
+            }
+            _ => false,
+        };
+        let again_until = replaced.then(|| Instant::now() + REPLACED_CONNECTION_WAIT);
         loop {
             let Some(handle) = self.inner.control_handle() else {
                 return Err(ErrorObject::new(
@@ -2323,6 +2410,12 @@ impl Node {
                 Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error)
+                    if error.code == ErrorCode::ControlUnavailable
+                        && again_until.is_some_and(|until| Instant::now() < until) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -2391,6 +2484,22 @@ impl Node {
             .map_err(session_error)
     }
 
+    /// Opens a TCP connection to an external target through an explicit list of
+    /// routers in order, running `via_failover` when multiple routers are given.
+    pub async fn dial_tcp_via_routers(
+        &self,
+        routers: &[NodeId],
+        target: &str,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .dial_tcp_via_routers(routers, target, port)
+            .await
+            .map_err(session_error)
+    }
+
     /// Opens a UDP association to an external target through a router node.
     ///
     /// The association is one flow: every datagram goes to the first address the
@@ -2422,8 +2531,25 @@ impl Node {
             .map_err(session_error)
     }
 
+    /// Opens a UDP association to an external target through an explicit list of
+    /// routers in order, running `via_failover` when multiple routers are given.
+    pub async fn dial_udp_via_routers(
+        &self,
+        routers: &[NodeId],
+        target: &str,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .associate_udp_via_routers(routers, target, port)
+            .await
+            .map(UdpSocket::new)
+            .map_err(session_error)
+    }
+
     /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_echo_via(
         &self,
         router: impl Into<Target>,
@@ -2436,7 +2562,27 @@ impl Node {
             .await
     }
 
-    #[cfg(feature = "daemon")]
+    /// Sends one unprivileged ICMPv4 echo to an external target through an
+    /// explicit list of routers in order, running `via_failover` when multiple
+    /// routers are given.
+    #[cfg(feature = "routed-icmp")]
+    pub async fn icmp_echo_via_routers(
+        &self,
+        routers: &[NodeId],
+        target: &str,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .icmp_echo_via_routers(routers, target, id, seq, payload)
+            .await
+            .map_err(session_error)
+    }
+
+    #[cfg(feature = "routed-icmp")]
     #[inline(never)]
     async fn icmp_echo_via_target(
         &self,
@@ -2461,7 +2607,7 @@ impl Node {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_probe_via(
         &self,
         router: impl Into<Target>,
@@ -2475,7 +2621,7 @@ impl Node {
             .await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     #[inline(never)]
     async fn icmp_probe_via_target(
         &self,
@@ -2622,7 +2768,7 @@ impl Node {
     }
 
     /// The local service helpers of this node, created lazily once its peer network is running.
-    fn services(&self) -> Result<Arc<Services>, ErrorObject> {
+    pub(crate) fn services(&self) -> Result<Arc<Services>, ErrorObject> {
         if let Some(services) = self.inner.service_helpers.get() {
             return Ok(Arc::clone(services));
         }
@@ -2692,6 +2838,20 @@ impl Node {
         let services = self.services()?;
         let listener = self.publish_listener(port, Some(local.clone())).await?;
         Ok(services.expose_tcp_options(listener, port, local, options))
+    }
+
+    /// Publishes every TCP port of this machine that is not published on its own,
+    /// each forwarded to the same port of 127.0.0.1.
+    ///
+    /// The network policy still applies. A port nothing listens on is refused
+    /// like an unpublished one, and so are the ports this node's own forwards and
+    /// proxies listen on. The ports do not appear in the network map: a peer has
+    /// to know the port it wants.
+    #[cfg(feature = "daemon")]
+    pub fn expose_all_tcp(&self) -> Result<crate::services::ExposeAllHandle, ErrorObject> {
+        let services = self.services()?;
+        let listener = self.session()?.listen_any_tcp().map_err(session_error)?;
+        Ok(services.expose_all_tcp(listener))
     }
 
     /// Listens on a local address and forwards every connection into the network.
@@ -2794,6 +2954,24 @@ impl Node {
         self.services()?.proxy().await
     }
 
+    /// Sets or clears the explicitly pinned exit router for default-route traffic.
+    pub fn set_pinned_exit(&self, router: Option<NodeId>) {
+        *self
+            .inner
+            .pinned_exit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = router;
+    }
+
+    /// Returns the explicitly pinned exit router, if one is set.
+    pub fn pinned_exit(&self) -> Option<NodeId> {
+        *self
+            .inner
+            .pinned_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Starts the token protected proxy on a chosen port and token; see
     /// [`crate::services::Services::proxy_with`].
     #[cfg(feature = "daemon")]
@@ -2803,21 +2981,6 @@ impl Node {
         token: Option<String>,
     ) -> Result<crate::services::ProxyUrl, ErrorObject> {
         self.services()?.proxy_with(port, token).await
-    }
-
-    /// Starts the no-credential proxy for a browser or proxy application on
-    /// this machine.
-    ///
-    /// `addr` must be a loopback address. The host decides which destinations
-    /// the proxy may reach and which documents its port serves; see
-    /// [crate::local_proxy]. Dropping the value stops the proxy.
-    #[cfg(feature = "daemon")]
-    pub async fn local_proxy(
-        &self,
-        addr: SocketAddr,
-        host: std::sync::Arc<dyn crate::local_proxy::LocalProxyHost>,
-    ) -> Result<crate::local_proxy::LocalProxy, ErrorObject> {
-        self.services()?.local_proxy(addr, host).await
     }
 
     /// Maps the local source address of an exposed connection to its peer.
@@ -2866,17 +3029,18 @@ impl Node {
         session.ping(peer).await.map_err(session_error)
     }
 
-    /// Mints a narrower, shorter lived join key for a child node.
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// its token, optional parent-scoped `key_id`, and optional `expires_at`.
     ///
     /// A node can mint only when it joined with a delegable key, and only inside
     /// the scope a human set on that key. The server enforces the scope and
     /// refuses the call in a locked network.
-    pub async fn mint_join_token(
+    pub async fn mint_child_key(
         &self,
         tags: &[&str],
         ttl: Duration,
         max_uses: u32,
-    ) -> Result<String, ErrorObject> {
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         self.mint_child(tags, ttl, max_uses, false).await
     }
 
@@ -2888,11 +3052,11 @@ impl Node {
     /// to be used, not how long the child lives. The parent's key must carry a
     /// persistent delegation scope; the server refuses the call otherwise and
     /// in a locked network.
-    pub async fn mint_persistent_child_token(
+    pub async fn mint_persistent_child_key(
         &self,
         tags: &[&str],
         admission: Duration,
-    ) -> Result<String, ErrorObject> {
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         self.mint_child(tags, admission, 1, true).await
     }
 
@@ -2902,7 +3066,7 @@ impl Node {
         ttl: Duration,
         max_uses: u32,
         persistent: bool,
-    ) -> Result<String, ErrorObject> {
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         if self.netmap().is_none() {
             return Err(ErrorObject::new(
                 ErrorCode::PeerUnreachable,
@@ -2949,10 +3113,56 @@ impl Node {
                 "The control client is not running.",
             )
         })?;
-        let result = handle
+        handle
             .mint_child_key(parsed, ttl_secs, max_uses, persistent)
-            .await?;
-        Ok(result.token)
+            .await
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node.
+    ///
+    /// A node can mint only when it joined with a delegable key, and only inside
+    /// the scope a human set on that key. The server enforces the scope and
+    /// refuses the call in a locked network.
+    pub async fn mint_join_token(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<String, ErrorObject> {
+        self.mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(|result| result.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and frees its unused
+    /// delegation slot immediately; child nodes that already joined remain
+    /// connected.
+    pub async fn revoke_child_key(&self, key_id: &str) -> Result<(), ErrorObject> {
+        let params = RevokeChildKeyParams {
+            key_id: key_id.to_owned(),
+        };
+        if params.validate().is_err() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Invalid child key identifier.",
+            )
+            .with_hint("Pass the key_id returned by mint_child_key, for example \"k42\"."));
+        }
+        if self.netmap().is_none() {
+            return Err(ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "This node has no network map yet.",
+            ));
+        }
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.revoke_child_key(params.key_id).await
     }
 
     /// Submits an access request to the control plane for administrator review.
@@ -2999,7 +3209,7 @@ impl Node {
         )
     }
 
-    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+    pub(crate) fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         self.check_running()?;
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
@@ -3179,6 +3389,8 @@ impl Node {
         if let Some(stop_gateway) = stop_gateway {
             stop_gateway();
         }
+        self.inner
+            .emit(NodeEvent::Control(ConnectionState::Stopped));
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
         if logout {
@@ -3246,6 +3458,9 @@ fn startup_timeout_error(
         )
         .with_hint("Wait a minute and start the node again.");
     }
+    if last == Some(ErrorCode::ServerKeyChanged) {
+        return crate::control::server_key_changed();
+    }
     let unreached = matches!(
         last,
         None | Some(ErrorCode::ControlUnavailable | ErrorCode::Timeout)
@@ -3303,6 +3518,7 @@ fn stopped_before_ready() -> ErrorObject {
 /// [Node::status].
 pub struct EventStream {
     receiver: broadcast::Receiver<NodeEvent>,
+    connection: watch::Receiver<ConnectionState>,
 }
 
 impl EventStream {
@@ -3322,12 +3538,34 @@ impl EventStream {
     /// Waits for the next event, or for the news that events were dropped.
     ///
     /// `Err(n)` says the receiver fell behind and the oldest `n` events are
-    /// gone. Returns `None` once the node is gone.
+    /// gone. Returns `None` once the node has stopped and all buffered events
+    /// have been drained.
     pub async fn recv_or_lag(&mut self) -> Option<Result<NodeEvent, u64>> {
-        match self.receiver.recv().await {
-            Ok(event) => Some(Ok(event)),
-            Err(broadcast::error::RecvError::Lagged(skipped)) => Some(Err(skipped)),
-            Err(broadcast::error::RecvError::Closed) => None,
+        match self.receiver.try_recv() {
+            Ok(event) => return Some(Ok(event)),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => return Some(Err(skipped)),
+            Err(broadcast::error::TryRecvError::Closed) => return None,
+            Err(broadcast::error::TryRecvError::Empty) => {}
+        }
+        if matches!(*self.connection.borrow(), ConnectionState::Stopped) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            result = self.receiver.recv() => match result {
+                Ok(event) => Some(Ok(event)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Some(Err(skipped)),
+                Err(broadcast::error::RecvError::Closed) => None,
+            },
+            _ = self.connection.wait_for(|state| matches!(state, ConnectionState::Stopped)) => {
+                match self.receiver.try_recv() {
+                    Ok(event) => Some(Ok(event)),
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => Some(Err(skipped)),
+                    Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                        None
+                    }
+                }
+            }
         }
     }
 }
@@ -3339,16 +3577,45 @@ impl fmt::Debug for EventStream {
 }
 
 /// Applies what the control client produces to the node's shared state.
-async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
-    while let Some(event) = events.recv().await {
+///
+/// The node may keep running after the control client ended for good, so the
+/// time of foreign peers is watched until they are gone.
+async fn dispatch_loop(inner: Arc<Inner>, events: mpsc::Receiver<ControlEvent>) {
+    dispatch_events(&inner, events).await;
+    while let Some(wait) = inner.foreign.next_check() {
         if inner.is_stopped() {
             return;
         }
+        tokio::time::sleep(wait).await;
+        drop_expired_peers(&inner);
+    }
+}
+
+async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
+    let mut pace = crate::pace::Pace::default();
+    loop {
+        let check = inner.foreign.next_check();
+        let event = tokio::select! {
+            event = async { pace.wait().await; events.recv().await } => event,
+            () = tokio::time::sleep(check.unwrap_or_default()), if check.is_some() => {
+                drop_expired_peers(inner);
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            return;
+        };
+        if inner.is_stopped() {
+            return;
+        }
+        let start = tokio::time::Instant::now();
+        // Its time goes into writing the state file, and it comes once per connection.
+        let registered = matches!(event, ControlEvent::Identity(_));
         match event {
-            ControlEvent::State(state) => on_control_state(&inner, state),
+            ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
-                if let Err(error) = on_registered(&inner, &result) {
+                if let Err(error) = on_registered(inner, &result) {
                     if let Some(admission) = &inner.session_admission {
                         admission.pause();
                     }
@@ -3356,11 +3623,11 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => on_netmap(&inner, map),
+            ControlEvent::Netmap(map) => on_netmap(inner, map),
             ControlEvent::NetmapRejected(error) => {
-                on_netmap_rejected(&inner, error);
+                on_netmap_rejected(inner, error);
             }
-            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
+            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
                 let update = *update;
@@ -3386,6 +3653,9 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
                     path.on_peer_relay_punch_event(*event);
                 }
             }
+        }
+        if !registered {
+            pace.count(start);
         }
     }
 }
@@ -3448,6 +3718,29 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
 }
 
 fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    let known = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id)
+        .or(inner.joined);
+    if result.network.id == NetworkId::NONE {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server sent a network ID that is not valid.",
+        ));
+    }
+    if known.is_some_and(|id| id != result.network.id) {
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The server put this node in another network than the one it joined.",
+        ));
+    }
+    latchet_proto::names::parse_suffix(&result.network.suffix).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            format!("The server sent a network suffix that is not valid: {error}."),
+        )
+    })?;
+    let reached = lock(&inner.join.endpoints).first().cloned();
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }
@@ -3459,6 +3752,12 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         &lock(&inner.join.endpoints),
         primary.as_ref(),
     );
+    state.control_address = reached
+        .as_ref()
+        .and_then(|endpoint| crate::egress::proven_control(inner.node_id(), endpoint.host()));
+    state.control_reached = reached
+        .map(|endpoint| endpoint.to_string())
+        .filter(|reached| *reached != state.control);
     // Only the first registration of a new identity asks for a name, and a
     // network that is not locked may hand out another one when it is taken.
     if inner.initial_secret && read(&inner.registered).is_none() {
@@ -3506,6 +3805,14 @@ pub(crate) fn verify_locked_netmap(
     admission: &crate::session::SessionAdmission,
     map: &mut Netmap,
 ) -> Result<(), ErrorObject> {
+    // The lock cannot vouch for a node that its admission key never signed.
+    if crate::foreign::has_foreign(map) {
+        admission.pause();
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The network map of a locked network names a node of another network.",
+        ));
+    }
     lock.apply_to_map(map, unix_now()).map_err(|reject| {
         admission.pause();
         reject.to_error()
@@ -3514,9 +3821,26 @@ pub(crate) fn verify_locked_netmap(
 
 fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     let version = map.version;
-    if version <= inner.applied.load(Ordering::Acquire) {
+    let applied = inner.applied.load(Ordering::Acquire);
+    // Foreign peers that were dropped come back with the next map, which has
+    // the same version when nothing changed in the meantime.
+    if version < applied || (version == applied && !inner.foreign.dropped()) {
         debug!(version, "ignoring a network map that is not newer");
         return;
+    }
+    // Only the suffix of a network can change. The id says which network this
+    // is, so another one would take what a different network has here.
+    let id = read(&inner.registered)
+        .as_ref()
+        .map(|registered| registered.network.id);
+    if id.is_some_and(|id| id != map.network.id) {
+        return on_netmap_rejected(
+            inner,
+            ErrorObject::new(
+                ErrorCode::NetmapInvalid,
+                "The network map is of another network than the one this node joined.",
+            ),
+        );
     }
     // A locked node verifies the signed policy and every peer proof chain and
     // replaces the control plane's compiled view with its own before anything
@@ -3565,12 +3889,8 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             );
         }
     }
-    // The sink list is cloned so that a sink cannot deadlock the node by
-    // registering another sink while it is being called.
-    let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
-    for sink in sinks {
-        sink.apply_netmap(&map);
-    }
+    let map = inner.foreign.admit(map);
+    feed_sinks(inner, &map);
     // Keep cached registration metadata and saved node state in sync when a
     // network-wide setting such as the domain suffix changes while online.
     let updated_registration = {
@@ -3587,15 +3907,9 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         }
     };
     if let Some(registered) = updated_registration {
-        let mut state = NodeState::from_registration(
-            inner.node_id(),
-            inner.server_keys.pinned(),
-            &registered,
-            &lock(&inner.join.endpoints),
-        );
-        state.lock_required = inner.session_admission.is_some();
-        if let Err(error) = state::save(&inner.location, &state) {
-            warn!(%error, "the updated network suffix could not be saved");
+        if !inner.is_stopped() {
+            let locked = inner.session_admission.is_some();
+            save_network(&inner.location, registered.network, locked);
         }
     }
     *write(&inner.netmap) = Some(map);
@@ -3607,6 +3921,53 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         admission.resume_after(version, lock);
     }
     drop(network_lock);
+    inner.map_version.send_replace(version);
+    inner.emit(NodeEvent::NetmapApplied { version });
+}
+
+/// Keeps what the server says about the network. The endpoint that proved to
+/// have the server key is known from the registration alone and has to stay.
+///
+/// Without a saved state the node was logged out meanwhile: a file written now
+/// would bring back a membership whose key is gone.
+fn save_network(location: &StateLocation, network: latchet_proto::netmap::Network, locked: bool) {
+    let Some(mut state) = state::load(location).ok().flatten() else {
+        return;
+    };
+    state.network = network;
+    state.lock_required = locked;
+    if let Err(error) = state::save(location, &state) {
+        warn!(%error, "the updated network suffix could not be saved");
+    }
+}
+
+fn feed_sinks(inner: &Inner, map: &Arc<Netmap>) {
+    // The sink list is cloned so that a sink cannot deadlock the node by
+    // registering another sink while it is being called.
+    let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
+    for sink in sinks {
+        sink.apply_netmap(map);
+    }
+}
+
+/// Takes the peers of other networks out of the applied map when their time is
+/// over. The version stays: this is not a change the control plane made.
+fn drop_expired_peers(inner: &Arc<Inner>) {
+    // Held as in `on_netmap`, so a sink added meanwhile sees the result.
+    let _lock = write(&inner.lock);
+    let Some(applied) = read(&inner.netmap).clone() else {
+        return;
+    };
+    let Some(map) = inner.foreign.expire(&applied) else {
+        return;
+    };
+    let version = map.version;
+    warn!(
+        version,
+        "no network map arrived before the relay ticket expired; dropping the peers of other networks"
+    );
+    feed_sinks(inner, &map);
+    *write(&inner.netmap) = Some(map);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
 }
@@ -3627,7 +3988,10 @@ fn secret_flip(code: ErrorCode, send_secret: bool, flips: u32) -> Option<bool> {
         ErrorCode::InvalidParams => false,
         _ => return None,
     };
-    (wanted != send_secret).then_some(wanted)
+    // The control client sends its join key once, and a server that was too busy
+    // to admit the node then does not know the next attempt. So a node that
+    // needs its key is started with it again even if it already had it.
+    (wanted || send_secret).then_some(wanted)
 }
 
 /// Runs the control client and restarts it when the registration mode has to
@@ -4284,6 +4648,32 @@ impl Node {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {
+        let dir = std::env::temp_dir().join(format!("latchet-late-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let location = StateLocation::directory(&dir);
+        let state: NodeState = serde_json::from_value(serde_json::json!({
+            "version": state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "control.example:443",
+        }))
+        .unwrap();
+        state::save(&location, &state).unwrap();
+        let mut network = state.network.clone();
+        network.suffix = "beta-owl".to_owned();
+        save_network(&location, network.clone(), false);
+        let saved = state::load(&location).unwrap().unwrap();
+        assert_eq!(saved.network.suffix, "beta-owl");
+        state::clear_registration(&location).unwrap();
+        save_network(&location, network, false);
+        assert!(state::load(&location).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn one_dial_reaches_the_next_online_replica_after_backend_refusal() {
         let first = NodeId::from_bytes([1; 32]);
@@ -4348,6 +4738,7 @@ mod tests {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         };
         let mut map = Netmap {
             version: 1,
@@ -4446,6 +4837,7 @@ mod tests {
                     },
                     lock: None,
                     offers: Default::default(),
+                    shared: false,
                 })
                 .collect(),
             relays: vec![],
@@ -4609,6 +5001,17 @@ mod tests {
             );
             assert!(!error.hint.contains("join key"), "{}", error.hint);
         }
+    }
+
+    #[test]
+    fn a_start_that_met_another_server_key_says_so() {
+        let error = startup_timeout_error(
+            Some(ErrorCode::ServerKeyChanged),
+            None,
+            Some("s.example:7300"),
+        );
+        assert_eq!(error.code, ErrorCode::ServerKeyChanged);
+        assert!(error.message.contains("key"), "{}", error.message);
     }
 
     #[test]

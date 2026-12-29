@@ -77,4 +77,36 @@ final class NativeTests: XCTestCase {
             }
         }
     }
+
+    func testRoutesDialUdpViaAndEventsReportUnknownNode() async {
+        let node = Node(handle: 0x7fff_fff0, defaultTimeout: 1)
+        do {
+            _ = try await node.routes()
+            XCTFail("expected invalid_argument")
+        } catch let error as LatchetError {
+            XCTAssertEqual(error.code, "invalid_argument")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+
+        do {
+            _ = try await node.dialUdpVia(router: "gw", target: "10.0.0.1", port: 53, timeout: 1)
+            XCTFail("expected invalid_argument")
+        } catch let error as LatchetError {
+            XCTAssertEqual(error.code, "invalid_argument")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+
+        do {
+            for try await _ in node.events() {
+                XCTFail("expected invalid_argument")
+            }
+            XCTFail("expected invalid_argument")
+        } catch let error as LatchetError {
+            XCTAssertEqual(error.code, "invalid_argument")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+    }
 }

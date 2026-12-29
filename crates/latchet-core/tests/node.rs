@@ -67,6 +67,8 @@ fn registration(name: &str) -> RegisterResult {
         expires_at: None,
         notice: None,
         control_endpoints: None,
+        network_name: None,
+        latest_version: None,
     }
 }
 
@@ -364,6 +366,7 @@ fn sample_netmap() -> Netmap {
             allow_out: AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: RelayTicket {

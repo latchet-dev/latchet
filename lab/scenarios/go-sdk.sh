@@ -37,6 +37,7 @@ LISTENER_PORT=9314
 CLI_EXPOSE_PORT=9315
 PYTHON_ECHO_PORT=9316
 NODE_ECHO_PORT=9317
+ROUTE_UDP_PORT=9318
 FORWARD_LOCAL_PORT=15432
 CLI_FORWARD_ECHO_PORT=18080
 CLI_FORWARD_HTTP_PORT=18081
@@ -69,6 +70,7 @@ cleanup() {
         docker rm -f "$name" >/dev/null 2>&1 || true
     done
     lab_compose exec -T node_c pkill -9 -f '[s]ocat TCP-LISTEN:7000' >/dev/null 2>&1 || true
+    lab_compose exec -T node_c pkill -9 -f '[s]16-udp-echo' >/dev/null 2>&1 || true
     lab_compose exec -T node_c "$BIN/latchet" down --state-dir /tmp/s16-cli >/dev/null 2>&1 || true
     lab_stop_helpers node_a
     lab_stop_helpers node_b
@@ -359,10 +361,20 @@ else
 fi
 
 cli_ready=false
+route_udp=""
 lab_compose exec -T node_c sh -c 'rm -rf /tmp/s16-cli /tmp/s16-cli.out /tmp/s16-cli.log' >/dev/null 2>&1 || true
 lab_compose exec -T node_c pkill -9 -f '[s]ocat TCP-LISTEN:7000' >/dev/null 2>&1 || true
+lab_compose exec -T node_c pkill -9 -f '[s]16-udp-echo' >/dev/null 2>&1 || true
 lab_compose exec -T -d node_c sh -c 'socat TCP-LISTEN:7000,fork,reuseaddr EXEC:/bin/cat >/tmp/s16-socat.log 2>&1'
-lab_exec_detached node_c sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) exec $BIN/latchet up --state-dir /tmp/s16-cli --name clinode --json >/tmp/s16-cli.out 2>/tmp/s16-cli.log"
+lab_exec_detached node_c python3 -u -c '
+import socket, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", int(sys.argv[1])))
+while True:
+    data, addr = sock.recvfrom(65535)
+    sock.sendto(data, addr)
+' "$ROUTE_UDP_PORT" s16-udp-echo
+lab_exec_detached node_c sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) exec $BIN/latchet up --state-dir /tmp/s16-cli --name clinode --router --json >/tmp/s16-cli.out 2>/tmp/s16-cli.log"
 for _ in $(seq 1 80); do
     if lab_check node_c test -S /tmp/s16-cli/daemon.sock; then
         cli_state="$(lab_compose exec -T node_c "$BIN/latchet" status --json --state-dir /tmp/s16-cli 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("control",{}).get("state",""))' 2>/dev/null)"
@@ -380,6 +392,21 @@ if [ "$cli_ready" = true ]; then
         pass_step "cli-echo"
     else
         fail_step "cli-echo" "$(printf '%s' "$expose_out" | tail -1)"
+    fi
+    cat > "$SECRETS/s16-policy.json" <<JSON
+{"rules": [{"src": ["*"], "dst": ["*"], "ports": ["*"]}],
+ "tests": [], "endpoints": [],
+ "routes": [{"name": "go-route-udp", "via": "node:clinode",
+             "targets": ["127.0.0.1"], "ports": ["udp:$ROUTE_UDP_PORT"], "src": ["*"]}]}
+JSON
+    mapfile -t lock_args < <(lab_lock_args)
+    route_proposal="$(lab_control_policy_propose /lab-secrets/s16-policy.json 2>&1)"
+    route_pid="$(printf '%s' "$route_proposal" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)"
+    if [ -n "$route_pid" ] && lab_control_policy_apply "$route_pid" "${lock_args[@]}" >/dev/null 2>&1; then
+        route_udp="clinode:127.0.0.1:$ROUTE_UDP_PORT"
+        pass_step "route-udp-policy"
+    else
+        fail_step "route-udp-policy" "$(printf '%s' "$route_proposal" | tail -1)"
     fi
 else
     fail_step "cli-echo" "the CLI daemon did not register"
@@ -408,6 +435,7 @@ go_suite() {
         -e LATCHET_TRANSFER_BYTES="$TRANSFER_BYTES" \
         -e LATCHET_LEAK_CYCLES=1000 \
         -e LATCHET_PEERS="$peers" \
+        -e LATCHET_ROUTE_UDP="$route_udp" \
         "$GO_IMAGE" bash -c 'LATCHET_JOIN="$(cat /lab-secrets/join.token)" CGO_ENABLED=1 go test -race -count=1 -v '"$*"' ./...' \
         >"$log" 2>&1; then
         go_status=0

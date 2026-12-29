@@ -233,8 +233,9 @@ lab_apply_nft() {
 # is treated by this control plane. OLD_NODE_BINARY names a binary to use
 # instead of 0.1.1; otherwise the published linux archive is downloaded once
 # into target/old-release and checked against the release's SHA256SUMS.
-# Nothing is published or installed.
-# Usage: lab_old_node_binary [RELEASE]
+# Nothing is published or installed. ARCHIVE picks another build of the same
+# release, such as latchet-linux-amd64-musl.tar.gz.
+# Usage: lab_old_node_binary [RELEASE [ARCHIVE]]
 lab_old_node_binary() {
     local release="${1:-0.1.1}"
     if [ -z "${1:-}" ] && [ -n "${OLD_NODE_BINARY:-}" ]; then
@@ -244,6 +245,12 @@ lab_old_node_binary() {
     local dir="$ROOT_DIR/target/old-release/$release"
     local base="${LATCHET_DOWNLOAD_BASE:-https://get.latchet.dev}/$release"
     local archive=latchet-linux-amd64.tar.gz
+    if [ -n "${2:-}" ]; then
+        # Its own directory: a scenario that fetched the default build of this
+        # release must not be handed to one that asked for another.
+        archive="$2"
+        dir="$dir/${2%.tar.gz}"
+    fi
     if [ ! -x "$dir/latchet" ]; then
         mkdir -p "$dir" || return 1
         curl -fsSL "$base/$archive" -o "$dir/$archive" || return 1

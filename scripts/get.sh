@@ -289,6 +289,10 @@ latchet_word() {
         printf 'latchet'
     fi
 }
+# networks.json: the node left its first network and is in others.
+is_joined() {
+    state_run test -f "$state_dir/state.json" || state_run test -f "$state_dir/networks.json"
+}
 registered=false
 network_name=
 # What the options turn on is a setting of the node, saved in its state
@@ -297,19 +301,28 @@ set_tun=$tun
 set_local_proxy=$local_proxy
 set_router=$router
 set_gateway=$gateway
-if [ "$ephemeral" = false ] && state_run test -f "$state_dir/state.json"; then
+if [ "$ephemeral" = false ] && is_joined; then
     registered=true
     if [ -n "$join_key" ]; then
         # state.json stores the assigned identity even when the daemon is stopped.
-        name=$(state_run sed -nE 's/^  "name": "([^"]*)",?$/\1/p' "$state_dir/state.json")
+        name=$(state_run sed -nE 's/^  "name": "([^"]*)",?$/\1/p' "$state_dir/state.json" 2>/dev/null) || name=
         logout="sudo $(latchet_word) logout --state-dir /var/lib/latchet"
+        login="sudo $(latchet_word) login --join -"
         if [ "$user_mode" = true ]; then
             logout="$(quoted "$bin_dir/latchet") logout --state-dir $(quoted "$state_dir")"
+            login="$(quoted "$bin_dir/latchet") login --join -"
+        fi
+        rejoin='To rejoin with a new key, run this first:'
+        # In several networks a plain logout is refused.
+        if state_run test -f "$state_dir/networks.json"; then
+            logout="$logout --all"
+            rejoin='To leave every network and rejoin with a new key, run this first:'
         fi
         who='a node'
         if [ -n "$name" ]; then who="the node $name"; fi
         fail "This machine is already $who." '' \
-            'To rejoin with a new key, run this first:' '' "    $logout"
+            "$rejoin" '' "    $logout" '' \
+            'To join another network and stay in this one, run:' '' "    $login"
     fi
 fi
 # On a fresh system install, default to TUN. Re-runs keep existing settings.
@@ -405,8 +418,15 @@ download() {
     cat "$work/curl.err" >&2
     fail "Could not download $download_base/$1." 'Check the network connection, then run the installer again.'
 }
-download "$archive"
+para 'Downloading Latchet...'
+# The list comes first, so an unknown version is reported before the bar starts.
 download SHA256SUMS
+if [ -t 2 ]; then
+    curl -fL --progress-bar "$download_base/$archive" -o "$work/$archive" ||
+        fail "Could not download $download_base/$archive." 'Check the network connection, then run the installer again.'
+else
+    download "$archive"
+fi
 # ssh-keygen 8.2 or newer can check the release signature; older ones do not
 # know `-Y verify` and answer with an option error.
 can_verify_signature() {
@@ -436,8 +456,21 @@ verify_release_signature() {
     ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
         -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" >/dev/null 2>&1 || return 1
 }
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum "$1")
+    else
+        sum=$(shasum -a 256 "$1")
+    fi
+    printf '%s\n' "${sum%% *}"
+}
 signature_checked=false
-if can_verify_signature; then
+if [ -n "${LATCHET_VERIFIED_LIST:-}" ]; then
+    # latchet update checked the signature of the list with this checksum.
+    [ "$(sha256_of "$work/SHA256SUMS")" = "$LATCHET_VERIFIED_LIST" ] ||
+        fail 'The release changed during the update. Run latchet update again.'
+    signature_checked=true
+elif can_verify_signature; then
     sig_status=0
     verify_release_signature || sig_status=$?
     case $sig_status in
@@ -449,12 +482,7 @@ fi
 expected=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$work/SHA256SUMS")
 case "$expected" in *[!0-9a-fA-F]*) fail 'The release checksum is invalid.' ;; esac
 [ "${#expected}" -eq 64 ] || fail 'The release checksum is missing or invalid.'
-if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$work/$archive")
-else
-    actual=$(shasum -a 256 "$work/$archive")
-fi
-[ "${actual%% *}" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
+[ "$(sha256_of "$work/$archive")" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
 if [ "$signature_checked" = false ]; then
     para 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify release signatures.'
 fi
@@ -595,6 +623,9 @@ new_version=$(version_of "$work/latchet")
 # stop it before its binary is replaced: first through its service manager,
 # then by signal for one started by hand or by an older installer in the
 # background. A node of the same release keeps running through the upgrade.
+# This session may run through that node and end with it; the node has to come
+# back all the same.
+trap '' HUP
 if [ "$configured" = true ] && [ -n "$old_version" ] && [ "$old_version" != "$new_version" ]; then
     case "$mode" in
         systemd) as_root systemctl stop latchet.service >/dev/null 2>&1 || true ;;
@@ -1173,6 +1204,7 @@ if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = fals
         esac
     fi
 fi
+if [ "$configured" = true ]; then para 'Starting Latchet...'; fi
 start_service
 
 if [ "$configured" = false ]; then
@@ -1269,7 +1301,7 @@ redact_log() {
 stop_unjoined_node() {
     stopped_note=
     [ "$registered" = false ] || return 0
-    ! state_run test -f "$state_dir/state.json" || return 0
+    ! is_joined || return 0
     stop_service_for_login
     if [ "$mode" = background ]; then stop_old_daemon; fi
     case "$mode" in
@@ -1339,7 +1371,10 @@ run_wait_for_status() {
     kill "$watchdog" 2>/dev/null || true
 }
 run_wait_for_status
-if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ]; then
+# In several networks the daemon handles a removal itself: the status names every
+# network, and one that says node_removed is not the first one's identity.
+if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ] &&
+    ! state_run test -f "$state_dir/networks.json"; then
     removed_on_server=false
     if [ -s "$work/failed" ]; then
         case "$(cat "$work/failed" 2>/dev/null || true)" in
@@ -1347,7 +1382,7 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
                 removed_on_server=true ;;
         esac
     fi
-    if [ "$removed_on_server" = false ] && ! state_run test -f "$state_dir/state.json"; then
+    if [ "$removed_on_server" = false ] && ! is_joined; then
         removed_on_server=true
     fi
     if [ "$removed_on_server" = true ]; then
@@ -1356,6 +1391,10 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
         # in case wait_for_status observed node_removed before the daemon finished
         # cleaning them itself.
         stop_service_for_login
+        # Without the note the daemon leaves, the settings would be taken for
+        # those of whatever network comes next.
+        state_run test -e "$state_dir/former-network.json" ||
+            printf '{}\n' | state_run tee "$state_dir/former-network.json" >/dev/null || true
         state_run rm -f -- \
             "$state_dir/state.json" \
             "$state_dir/node.key" \

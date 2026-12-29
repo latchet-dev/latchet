@@ -97,7 +97,7 @@ connector.
 
 - Do not publish the MCP server on a public port or add a public ingress so a
   hosted MCP client can reach it. A hosted client that cannot run a node needs a
-  different deployment, and that is the human's decision.
+  different deployment<!-- agent-only -->, and that is the human's decision<!-- /agent-only -->.
 - The forward listens on loopback only. Do not bind it to `0.0.0.0`.
 - Keep the join key out of the host's JSON configuration; the node reads
   `LATCHET_JOIN` from its own environment.

@@ -8,7 +8,7 @@
 //! "unsupported" and the callers report the check as not made.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use crate::tun_check::{HostFacts, LocalRoute, Subnet};
 const MAX_LINES: usize = 4096;
 
 /// Reads interface subnets, main-table routes, default gateways, the system
-/// name servers and the addresses of the control plane host.
+/// name servers and the addresses of the control plane hosts.
 ///
 /// `own_adapter` is the address of the adapter this process runs, once it
 /// exists. Windows names the interface of a route by its address, so that is
@@ -31,7 +31,7 @@ const MAX_LINES: usize = 4096;
 /// An error means the host cannot be inspected here.
 pub fn gather(
     resolv_conf: &Path,
-    control_host: Option<&str>,
+    control_hosts: &[String],
     own_adapter: Option<Ipv4Addr>,
     probe: FakeIp<'_>,
 ) -> io::Result<HostFacts> {
@@ -64,8 +64,9 @@ pub fn gather(
     } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
-    if let Some(host) = control_host {
-        facts.control = resolve_ipv4(host);
+    facts.control_of = lookup_all(control_hosts, LOOKUP_WAIT, resolve_ipv4);
+    for host in control_hosts {
+        facts.control.extend(&facts.control_of[host]);
     }
     facts.fake_ip = match probe {
         FakeIp::Probe => fake_ip_probe().flatten(),
@@ -78,6 +79,47 @@ pub fn gather(
         FakeIp::Skip => None,
     };
     Ok(facts)
+}
+
+/// How long one reading waits for the control servers' names. A name server
+/// belongs to one network, and the start of the others waits for it.
+const LOOKUP_WAIT: Duration = Duration::from_secs(3);
+
+/// Looks every host up at once and returns what was found in time, with an
+/// entry for each host. A lookup that takes longer is dropped when it is done.
+///
+/// An address of this device itself is left out: a route of a network can cover
+/// the name of its own server.
+fn lookup_all(
+    hosts: &[String],
+    wait: Duration,
+    lookup: fn(&str) -> Vec<Ipv4Addr>,
+) -> std::collections::HashMap<String, Vec<Ipv4Addr>> {
+    let mut found: std::collections::HashMap<_, _> = hosts
+        .iter()
+        .map(|host| (host.clone(), Vec::new()))
+        .collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut open = 0;
+    for host in found.keys().cloned() {
+        let sender = sender.clone();
+        let thread = std::thread::Builder::new().name(String::from("control-lookup"));
+        let started = thread.spawn(move || {
+            let addresses = lookup(&host);
+            let _ = sender.send((host, addresses));
+        });
+        open += usize::from(started.is_ok());
+    }
+    let until = std::time::Instant::now() + wait;
+    for _ in 0..open {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let Ok((host, mut addresses)) = receiver.recv_timeout(left) else {
+            break;
+        };
+        addresses.retain(|address| !latchet_core::routes::is_own_address((*address).into()));
+        found.insert(host, addresses);
+    }
+    found
 }
 
 /// How a reading of the host learns whether the system resolver hands out
@@ -250,38 +292,217 @@ pub fn link_is_up(text: &str) -> bool {
 /// `Ok(None)` means the kernel has no route. Platforms without the tool return
 /// an `Unsupported` error.
 pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
-    if cfg!(target_os = "macos") {
-        return bsd_route_get(&["-n", "get", "-inet", &address.to_string()]);
+    #[cfg(target_os = "windows")]
+    {
+        windows_best_interface(std::net::IpAddr::V4(address))
     }
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            return bsd_route_get(&["-n", "get", "-inet", &address.to_string()]);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let output = crate::sys::tool::command("ip")
+            .args(["-4", "route", "get", &address.to_string()])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
     }
-    let output = crate::sys::tool::command("ip")
-        .args(["-4", "route", "get", &address.to_string()])
-        .output()
-        .map_err(unsupported_when_missing)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Asks the kernel which interface it would send an IPv6 packet for `address` through.
 pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
-    if cfg!(target_os = "macos") {
-        return bsd_route_get(&["-n", "get", "-inet6", &address.to_string()]);
+    #[cfg(target_os = "windows")]
+    {
+        windows_best_interface(std::net::IpAddr::V6(address))
     }
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            return bsd_route_get(&["-n", "get", "-inet6", &address.to_string()]);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let output = crate::sys::tool::command("ip")
+            .args(["-6", "route", "get", &address.to_string()])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
     }
-    let output = crate::sys::tool::command("ip")
-        .args(["-6", "route", "get", &address.to_string()])
-        .output()
-        .map_err(unsupported_when_missing)?;
-    if !output.status.success() {
+}
+
+/// Public IPv6 unicast address probed on Linux and Windows to verify default
+/// IPv6 egress is blocked while exit-node mode is active.
+pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// Checks on Linux and Windows whether an unmarked socket connecting to
+/// [PUBLIC_IPV6_PROBE] would leave through an interface other than `device`
+/// (the TUN device).
+///
+/// Connecting an unmarked IPv6 UDP socket triggers OS source address selection
+/// without sending any packet: on Linux the subsequent `ip -6 route get ...
+/// from <local>` reflects the actual second-pass route lookup, and on Windows
+/// `GetBestInterfaceEx` returns the egress interface for [PUBLIC_IPV6_PROBE].
+///
+/// Returns `Ok(Some(iface))` when public IPv6 would leave through `iface`
+/// (`iface != device`), `Ok(None)` when routed into `device`, blocked,
+/// unreachable, or IPv6 is disabled, and `Err(Unsupported)` on other platforms.
+pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return Ok(None);
+        };
+        if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+            return Ok(None);
+        }
+        Ok(
+            windows_best_interface(std::net::IpAddr::V6(PUBLIC_IPV6_PROBE))?
+                .filter(|iface| iface != device),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return Ok(None);
+        };
+        if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+            return Ok(None);
+        }
+        let local = match socket.local_addr() {
+            Ok(std::net::SocketAddr::V6(addr)) => *addr.ip(),
+            _ => return Ok(None),
+        };
+        let output = crate::sys::tool::command("ip")
+            .args([
+                "-6",
+                "route",
+                "get",
+                &PUBLIC_IPV6_PROBE.to_string(),
+                "from",
+                &local.to_string(),
+            ])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(
+            parse_route_get_egress(&String::from_utf8_lossy(&output.stdout))
+                .filter(|iface| iface != device),
+        )
+    }
+}
+
+/// Asks Windows which non-loopback interface alias carries packets to `address`.
+#[cfg(target_os = "windows")]
+fn windows_best_interface(address: std::net::IpAddr) -> io::Result<Option<String>> {
+    use std::net::IpAddr;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias, GetBestInterfaceEx,
+        IF_TYPE_SOFTWARE_LOOPBACK,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_IN6_0,
+    };
+
+    let mut index: u32 = 0;
+    let status = match address {
+        IpAddr::V4(v4) => {
+            let addr = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `addr` is a valid initialized `SOCKADDR_IN` whose first
+            // field is `sa_family = AF_INET`, and `index` is a writable u32.
+            unsafe {
+                GetBestInterfaceEx((&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(), &mut index)
+            }
+        }
+        IpAddr::V6(v6) => {
+            let addr = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: v6.octets() },
+                },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+            };
+            // SAFETY: `addr` is a valid initialized `SOCKADDR_IN6` whose first
+            // field is `sa_family = AF_INET6`, and `index` is a writable u32.
+            unsafe {
+                GetBestInterfaceEx(
+                    (&addr as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
+                    &mut index,
+                )
+            }
+        }
+    };
+    if status != NO_ERROR {
         return Ok(None);
     }
-    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `luid` is a writable `NET_LUID_LH`.
+    if unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != NO_ERROR {
+        return Ok(None);
+    }
+    // SAFETY: `luid` was initialized by `ConvertInterfaceIndexToLuid`; the top
+    // 16 bits of `NET_LUID_LH.Value` hold `IfType`.
+    if ((unsafe { luid.Value } >> 48) as u32) == IF_TYPE_SOFTWARE_LOOPBACK {
+        return Ok(None);
+    }
+    let mut alias = vec![0u16; IF_MAX_STRING_SIZE as usize + 1];
+    // SAFETY: `luid` is initialized and `alias` is a writable UTF-16 buffer of
+    // length `alias.len()`.
+    if unsafe { ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) } != NO_ERROR {
+        return Ok(None);
+    }
+    let end = alias
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(alias.len());
+    let name = String::from_utf16_lossy(&alias[..end]);
+    Ok((!name.is_empty()).then_some(name))
+}
+
+/// Parses `ip route get` output for an active non-loopback egress interface,
+/// ignoring blackhole, unreachable, prohibit, throw, and loopback routes.
+pub fn parse_route_get_egress(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    if matches!(
+        tokens.first(),
+        Some(&"blackhole" | &"unreachable" | &"prohibit" | &"throw")
+    ) {
+        return None;
+    }
+    let at = tokens.iter().position(|token| *token == "dev")?;
+    tokens
+        .get(at + 1)
+        .filter(|device| **device != "lo" && **device != "lo0")
+        .map(|device| (*device).to_owned())
 }
 
 /// The interface of the route for exactly `network/prefix`, when the main
@@ -369,6 +590,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
 }
 
 /// Runs `route` with the arguments of one lookup and returns the interface.
+#[cfg(not(target_os = "windows"))]
 fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
     let output = crate::sys::tool::command("route")
         .args(args)
@@ -563,6 +785,181 @@ pub fn parse_route_print(
         });
     }
     (interfaces, (routes, gateways))
+}
+
+/// One active IPv4 route from Windows `netsh interface ipv4 show route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetshRoute {
+    pub cidr: Ipv4Cidr,
+    pub metric: u32,
+    /// Windows interface index (`Idx`), accepted by `netsh interface ipv4 add|delete route`.
+    pub interface: u32,
+    /// Gateway IPv4 address when routed through a next hop; `None` when on-link.
+    pub gateway: Option<Ipv4Addr>,
+    /// Interface name when the route is on-link and Windows printed the alias.
+    pub interface_name: Option<String>,
+}
+
+/// Parses Windows `netsh interface ipv4 show route` in a locale-safe way.
+///
+/// The headings and the first two columns (`Publish`, `Type`) are translated on
+/// localised systems and may vary in word count, so each row is anchored on its
+/// `a.b.c.d/p` prefix column: the token before it is the metric, the token
+/// after it is the interface index, and the trimmed remainder is either the
+/// gateway address or the interface alias.
+pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
+    let mut routes = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let mut tokens: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0;
+        for part in line.split_whitespace() {
+            let start = line[offset..]
+                .find(part)
+                .map(|at| offset + at)
+                .unwrap_or(offset);
+            tokens.push((start, part));
+            offset = start + part.len();
+        }
+        let Some(cidr_pos) = tokens
+            .iter()
+            .position(|(_, token)| parse_ipv4_cidr_strict(token).is_some())
+        else {
+            continue;
+        };
+        if cidr_pos == 0 || cidr_pos + 1 >= tokens.len() {
+            continue;
+        }
+        let Some(cidr) = parse_ipv4_cidr_strict(tokens[cidr_pos].1) else {
+            continue;
+        };
+        let Ok(metric) = tokens[cidr_pos - 1].1.parse::<u32>() else {
+            continue;
+        };
+        let (idx_start, idx_str) = tokens[cidr_pos + 1];
+        let Ok(interface) = idx_str.parse::<u32>() else {
+            continue;
+        };
+        let tail = line[idx_start + idx_str.len()..].trim();
+        let (gateway, interface_name) = if tail.is_empty() {
+            (None, None)
+        } else if let Ok(address) = tail.parse::<Ipv4Addr>() {
+            if address.is_unspecified() {
+                (None, None)
+            } else {
+                (Some(address), None)
+            }
+        } else {
+            (None, Some(tail.to_owned()))
+        };
+        routes.push(NetshRoute {
+            cidr,
+            metric,
+            interface,
+            gateway,
+            interface_name,
+        });
+    }
+    routes
+}
+
+fn parse_ipv4_cidr_strict(text: &str) -> Option<Ipv4Cidr> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 32).then(|| Ipv4Cidr::new(addr, prefix))
+}
+
+/// One active IPv6 route from Windows `netsh interface ipv6 show route`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetshRoute6 {
+    /// Canonical `addr/prefix` string (e.g. `::/1`, `8000::/1`).
+    pub prefix: String,
+    /// Windows interface index (`Idx`).
+    pub interface: u32,
+    /// Interface name when the route is on-link and Windows printed the alias.
+    pub interface_name: Option<String>,
+}
+
+/// Parses Windows `netsh interface ipv6 show route` in a locale-safe way.
+///
+/// Mirrors [parse_netsh_routes]: each row is anchored on its `ipv6/prefix`
+/// column, with the metric immediately before it and the interface index
+/// immediately after it.
+pub fn parse_netsh_routes6(text: &str) -> Vec<NetshRoute6> {
+    let mut routes = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let mut tokens: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0;
+        for part in line.split_whitespace() {
+            let start = line[offset..]
+                .find(part)
+                .map(|at| offset + at)
+                .unwrap_or(offset);
+            tokens.push((start, part));
+            offset = start + part.len();
+        }
+        let Some((cidr_pos, prefix)) = tokens
+            .iter()
+            .enumerate()
+            .find_map(|(pos, (_, token))| parse_ipv6_cidr_strict(token).map(|p| (pos, p)))
+        else {
+            continue;
+        };
+        if cidr_pos == 0 || cidr_pos + 1 >= tokens.len() {
+            continue;
+        }
+        if tokens[cidr_pos - 1].1.parse::<u32>().is_err() {
+            continue;
+        }
+        let (idx_start, idx_str) = tokens[cidr_pos + 1];
+        let Ok(interface) = idx_str.parse::<u32>() else {
+            continue;
+        };
+        let tail = line[idx_start + idx_str.len()..].trim();
+        let interface_name = if tail.is_empty() || tail.parse::<Ipv6Addr>().is_ok() {
+            None
+        } else {
+            Some(tail.to_owned())
+        };
+        routes.push(NetshRoute6 {
+            prefix,
+            interface,
+            interface_name,
+        });
+    }
+    routes
+}
+
+fn parse_ipv6_cidr_strict(text: &str) -> Option<String> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 128).then(|| format!("{addr}/{prefix}"))
+}
+
+/// Parses Windows `netsh interface ipv4 show interfaces` in a locale-safe way,
+/// returning a map of interface index (`Idx`) to interface metric (`Met`).
+///
+/// Windows selects routes by `route metric + interface metric`. Every data row
+/// starts with three unsigned integers (`Idx`, `Met`, `MTU`) regardless of
+/// system locale, followed by the localized state and interface alias.
+pub fn parse_netsh_interface_metrics(text: &str) -> std::collections::HashMap<u32, u32> {
+    let mut metrics = std::collections::HashMap::new();
+    for line in text.lines().take(MAX_LINES) {
+        let mut words = line.split_whitespace();
+        let (Some(idx), Some(metric), Some(mtu)) = (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        if let (Ok(idx), Ok(metric), Ok(_mtu)) = (
+            idx.parse::<u32>(),
+            metric.parse::<u32>(),
+            mtu.parse::<u32>(),
+        ) {
+            metrics.insert(idx, metric);
+        }
+    }
+    metrics
 }
 
 /// Parses the name servers of a resolver file.
@@ -766,6 +1163,9 @@ pub struct BsdRoute {
     pub gateway: Option<String>,
     /// The interface the packet would leave through.
     pub interface: Option<String>,
+    /// The system made this host route itself from a wider one, for an address
+    /// that is in use. It goes away when the wider route changes.
+    pub cloned: bool,
 }
 
 impl BsdRoute {
@@ -784,6 +1184,12 @@ impl BsdRoute {
                 "destination" => route.destination = value.to_owned(),
                 "gateway" => route.gateway = Some(value.to_owned()),
                 "interface" => route.interface = Some(value.to_owned()),
+                "flags" => {
+                    route.cloned = value
+                        .trim_matches(['<', '>'])
+                        .split(',')
+                        .any(|flag| flag == "WASCLONED");
+                }
                 _ => {}
             }
         }
@@ -805,6 +1211,22 @@ fn parse_destination(text: &str) -> Option<Ipv4Cidr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_server_that_does_not_answer_holds_up_no_other_lookup() {
+        let lookup = |host: &str| {
+            if host == "slow" {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            vec![Ipv4Addr::new(192, 0, 2, 1)]
+        };
+        let hosts = ["slow", "quick"].map(String::from);
+        let begun = std::time::Instant::now();
+        let found = lookup_all(&hosts, Duration::from_millis(500), lookup);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert!(found["slow"].is_empty());
+        assert_eq!(found["quick"], [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
 
     /// The probe runs at the first reading and again only after the name
     /// servers or the default gateways changed, or the answer got old; in
@@ -1165,6 +1587,108 @@ Ständige Routen:
     }
 
     #[test]
+    fn windows_netsh_show_route_parses_localised_and_half_routes() {
+        let text = "\
+Veröff.  Typ       Met  Präfix                    Idx  Gateway/Schnittstellenname
+-------  --------  ---  ------------------------  ---  --------------------------
+Nein     Manuell   25   0.0.0.0/0                  15  10.20.2.1
+Nein     Manuell   0    0.0.0.0/0                  12  10.20.1.1
+Nein     Manuell   5    0.0.0.0/1                  19  latchet0
+Nein     Manuell   5    128.0.0.0/1                19  latchet0
+Nein     System    256  10.20.1.0/24               12  Ethernet 2
+Nein     System    256  127.0.0.0/8                 1  Loopback Pseudo-Interface 1
+";
+        let routes = parse_netsh_routes(text);
+        assert_eq!(routes.len(), 6);
+        assert_eq!(
+            routes[0],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+                metric: 25,
+                interface: 15,
+                gateway: Some(Ipv4Addr::new(10, 20, 2, 1)),
+                interface_name: None,
+            }
+        );
+        assert_eq!(
+            routes[1],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+                metric: 0,
+                interface: 12,
+                gateway: Some(Ipv4Addr::new(10, 20, 1, 1)),
+                interface_name: None,
+            }
+        );
+        assert_eq!(
+            routes[2],
+            NetshRoute {
+                cidr: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 1),
+                metric: 5,
+                interface: 19,
+                gateway: None,
+                interface_name: Some(String::from("latchet0")),
+            }
+        );
+        assert_eq!(
+            routes[4].interface_name.as_deref(),
+            Some("Ethernet 2"),
+            "spaces in interface names are kept"
+        );
+        assert_eq!(
+            routes[5].interface_name.as_deref(),
+            Some("Loopback Pseudo-Interface 1")
+        );
+    }
+
+    #[test]
+    fn parses_netsh_interface_metrics_regardless_of_locale() {
+        let text = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+  1          75  4294967295  connected     Loopback Pseudo-Interface 1
+ 12          25        1500  Verbunden     Ethernet
+ 15          50        1500  connecté      Wi-Fi
+ 19           5        1280  connected     latchet0
+";
+        let metrics = parse_netsh_interface_metrics(text);
+        assert_eq!(metrics.get(&1), Some(&75));
+        assert_eq!(metrics.get(&12), Some(&25));
+        assert_eq!(metrics.get(&15), Some(&50));
+        assert_eq!(metrics.get(&19), Some(&5));
+        assert_eq!(metrics.len(), 4);
+    }
+
+    #[test]
+    fn netsh_ipv6_routes_are_parsed_regardless_of_locale() {
+        let text = "\
+Veröffentl.  Typ      Met  Präfix                    Idx  Gateway/Schnittstellenname
+-----------  -------  ---  ------------------------  ---  --------------------------
+Nein         Manuell  5    ::/1                       19  latchet0
+Nein         Manuell  5    8000::/1                   19  latchet0
+Nein         Manuell  1    ::/0                       12  fe80::1
+";
+        let routes = parse_netsh_routes6(text);
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].prefix, "::/1");
+        assert_eq!(routes[0].interface, 19);
+        assert_eq!(routes[0].interface_name.as_deref(), Some("latchet0"));
+        assert_eq!(routes[1].prefix, "8000::/1");
+        assert_eq!(routes[1].interface, 19);
+        assert_eq!(routes[1].interface_name.as_deref(), Some("latchet0"));
+        assert_eq!(routes[2].prefix, "::/0");
+        assert_eq!(routes[2].interface, 12);
+        assert_eq!(routes[2].interface_name, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_route_get_resolves_default_interface_alias() {
+        let iface = route_get(Ipv4Addr::new(1, 1, 1, 1)).expect("route_get");
+        assert!(iface.is_some_and(|name| !name.is_empty()));
+    }
+
+    #[test]
     fn ipv6_disabled_detects_missing_tree_and_sysctl_flags() {
         let root = std::env::temp_dir().join(format!(
             "latchet-ipv6-sysctl-{}-{}",
@@ -1196,5 +1720,33 @@ Ständige Routen:
         assert!(ipv6_disabled_at(&root, Some("latchet0")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn route_get_egress_ignores_unreachable_blackhole_and_loopback() {
+        assert_eq!(
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from 2001:db8::2 via fe80::1 dev eth0 table main\n"
+            ),
+            Some(String::from("eth0"))
+        );
+        assert_eq!(
+            parse_route_get_egress(
+                "2606:4700:4700::1111 from fd88:833a:6602::1 dev latchet0 table 19540\n"
+            ),
+            Some(String::from("latchet0"))
+        );
+        assert_eq!(
+            parse_route_get_egress("unreachable 2606:4700:4700::1111 dev lo table 19540\n"),
+            None
+        );
+        assert_eq!(
+            parse_route_get_egress("blackhole 2606:4700:4700::1111 dev lo table 19540\n"),
+            None
+        );
+        assert_eq!(
+            parse_route_get_egress("2606:4700:4700::1111 dev lo src ::1\n"),
+            None
+        );
     }
 }

@@ -1,17 +1,27 @@
 # The gate every push and pull request must pass: make check (license split,
 # public-content lint and secret scan, docs site, formatting, clippy, dependency
-# policy, tests, Windows cross-build) plus the Python, Node.js and Go bindings.
+# policy, tests, Windows cross-build) plus the Python, Node.js, Go, Kotlin/JVM
+# and Swift bindings.
 name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -25,6 +35,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: bindings/node/package-lock.json
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -36,7 +48,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2" pytest
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
@@ -50,6 +62,34 @@ jobs:
       - run: make check
       - name: Test the install script
         run: bash scripts/test-get-sh.sh
+      - name: Test release verification scripts
+        run: sh scripts/test-verify-release.sh
+      - name: Test hosted API examples
+        run: python3 scripts/test-api-examples.py
+      - name: Test install guide examples
+        run: python3 scripts/test-install-examples.py
+      - name: Validate Helm charts and Kubernetes manifest
+        run: |
+          set -euo pipefail
+          HELM_IMAGE="${LATCHET_HELM_IMAGE:-alpine/helm:3.17.3}"
+          run_helm() {
+            if command -v helm >/dev/null 2>&1; then
+              helm "$@"
+            elif command -v docker >/dev/null 2>&1; then
+              docker run --rm -v "$PWD:/work:ro" -w /work "$HELM_IMAGE" "$@"
+            else
+              echo "error: neither helm nor docker is available to validate Helm charts" >&2
+              return 1
+            fi
+          }
+          run_helm lint --strict packaging/helm/latchet
+          run_helm lint --strict packaging/helm/latchet-operator
+          run_helm template latchet packaging/helm/latchet --namespace latchet >/dev/null
+          run_helm template latchet packaging/helm/latchet --namespace latchet --set state.mode=secret >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
+          bash scripts/render-k8s-manifest.sh --check
       - name: Guard against unapproved SDK budget increases
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -88,19 +128,115 @@ jobs:
           fi
       - name: Python binding
         run: |
-          bindings/python/build.sh
+          bindings/python/build.sh --check
           pip install --no-deps --force-reinstall bindings/python/dist/latchet-*.whl
           pytest bindings/python/tests/test_sdk_unit.py
       - name: Node.js binding
-        run: bindings/node/build.sh --check
+        run: |
+          npm --prefix bindings/node ci
+          bindings/node/build.sh --check
       - name: Go binding
         run: |
           bindings/go/build.sh
           cd bindings/go
           go vet ./...
           CGO_ENABLED=1 go test -race -count=1 ./...
+      - name: Go and Rust source archives stay within their size limits
+        run: scripts/build-sdk-packages.sh --only go,rust --out "$RUNNER_TEMP/sdk-archives"
+      - name: The Go source archive builds on its own
+        run: |
+          mkdir "$RUNNER_TEMP/go-archive"
+          tar -xzf "$RUNNER_TEMP"/sdk-archives/latchet-go-*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/go-archive"
+          cargo check --manifest-path "$RUNNER_TEMP/go-archive/native/Cargo.toml" -p latchet-ffi --features packet
+      - name: The agent skill archive stays within its size limit
+        run: |
+          INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill
+          python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
+
+  site-browser:
+    name: Docs site browser checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install Playwright and axe-core
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/site-browser-tools"
+          mkdir -p "$TOOLS"
+          npm --prefix "$TOOLS" install --no-save playwright-core@1.65.1 axe-core@4.14.1
+          npx --prefix "$TOOLS" playwright-core install --with-deps chromium
+          echo "PLAYWRIGHT_CORE=$TOOLS/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
+          echo "AXE_CORE=$TOOLS/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
+      - name: Run docs site browser checks
+        run: make site-browser
+
+  kotlin-jvm:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    name: Kotlin/JVM binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            bindings/kotlin/build.gradle.kts
+            bindings/kotlin/settings.gradle.kts
+            bindings/kotlin/jvm/build.gradle.kts
+            bindings/kotlin/gradle.properties
+      - name: Install Gradle 8.10.2
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION=8.10.2
+          GRADLE_SHA256=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26
+          BASE="$RUNNER_TOOL_CACHE/gradle"
+          mkdir -p "$BASE"
+          if [ ! -x "$BASE/gradle-$GRADLE_VERSION/bin/gradle" ]; then
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+            echo "$GRADLE_SHA256  $work/gradle.zip" | sha256sum -c -
+            unzip -q "$work/gradle.zip" -d "$BASE"
+          fi
+          echo "$BASE/gradle-$GRADLE_VERSION/bin" >> "$GITHUB_PATH"
+      - name: Build Kotlin/JVM JNI library
+        run: bindings/kotlin/build.sh --jvm --debug
+      - name: Run Kotlin/JVM offline tests
+        run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test
+
+  swift-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    name: Swift binding (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Swift comes with the runner image.
+      - run: swift --version
+      - name: Build Swift native library
+        run: bindings/swift/build.sh --debug
+      - name: Run Swift offline tests
+        working-directory: bindings/swift
+        run: swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/linux-x86_64"
 
   python-musl:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Python musllinux wheel (Alpine)
     runs-on: ubuntu-latest
     steps:
@@ -108,8 +244,8 @@ jobs:
       - name: Build musllinux_1_2 x86_64 wheel
         run: |
           set -euo pipefail
-          docker run --rm -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
-            rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+          docker run --rm -e RUSTUP_TOOLCHAIN=1.91.0 -e CARGO_TARGET_DIR=/tmp/cargo-target -v "$PWD:/work" -w /work/bindings/python \
+            rust:1.91-alpine@sha256:45c1c35cd364b8055e9e86f8ecd3e8c874b2dcb658d8a4f94b5d111aa0d651a2 \
             sh -c 'set -euo pipefail; apk add --no-cache -q bash musl-dev gcc python3 py3-pip patchelf; python3 -m venv /tmp/build-venv; /tmp/build-venv/bin/pip install --no-cache-dir -q "maturin>=1.16,<2"; PATH="/tmp/build-venv/bin:$PATH" bash build.sh --target x86_64-unknown-linux-musl --out-dir dist-musl --compatibility musllinux_1_2'
           sudo chown -R "$(id -u):$(id -g)" bindings/python/dist-musl
           ls -1 bindings/python/dist-musl | grep -Eq -- '-cp39-abi3-musllinux_1_2_x86_64\.whl$'
@@ -121,19 +257,21 @@ jobs:
             sh -c 'set -euo pipefail; pip install --no-cache-dir --no-deps /work/bindings/python/dist-musl/latchet-*.whl; python3 -c "import latchet; print(latchet.__version__, latchet.__commit__)"; pip install --no-cache-dir -q pytest; pytest bindings/python/tests/test_sdk_unit.py'
 
   windows-arm64:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Windows arm64
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           components: clippy
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy Windows ARM64 crates
-        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli --all-targets -- -D warnings
+        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun --all-targets -- -D warnings
       - name: Test Windows ARM64 crates
-        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
       - name: Build release installer zip and smoke-test get.ps1 -User
         shell: pwsh
         run: |
@@ -272,8 +410,8 @@ jobs:
               if ($candidate.code) { $entry = $candidate }
             }
             if (-not $entry -or $entry.code -ne $expectedCode) { throw "Expected the daemon to fail with $expectedCode, got: $($entry.code)" }
-            # Every non-blank output line must come from that one error.
-            $allowed = @($entry.message, $entry.hint) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
+            # Every non-blank output line must be a progress line or come from that one error.
+            $allowed = @('Downloading Latchet...', 'Starting Latchet...', $entry.message, $entry.hint) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
             $stray = @($run.Text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($allowed -notcontains $_) })
             if ($stray.Count -ne 0) { throw "Unexpected installer output besides the join error: $($stray -join ' | ')" }
             if ($allowed.Count -eq 0 -or -not ($run.Text.Contains($allowed[0]))) { throw 'The join error did not reach the installer output.' }
@@ -315,6 +453,8 @@ jobs:
           }
 
   sdk-size:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: SDK size budget & attribution
     runs-on: ubuntu-latest
     steps:
@@ -337,7 +477,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Measure current SDK sizes & crate attribution
         run: |

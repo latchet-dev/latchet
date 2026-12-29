@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import pathlib
+import typing
 
 import pytest
 
@@ -17,6 +18,7 @@ import latchet
 PACKAGE = pathlib.Path(latchet.__file__).parent
 
 PUBLIC_NAMES = [
+    "ChildKey",
     "Conn",
     "ConnReader",
     "ConnWriter",
@@ -73,6 +75,7 @@ def test_type_stubs_are_valid_python_syntax():
 def test_stub_declares_the_public_classes():
     stub = (PACKAGE / "_latchet.pyi").read_text(encoding="utf-8")
     for name in (
+        "class ChildKey",
         "class Node",
         "class Listener",
         "class Conn",
@@ -90,6 +93,10 @@ def test_stub_declares_the_public_classes():
         "async def dial_via(",
         "async def dial_udp_via(",
         "def routes(",
+        "def is_router(",
+        "def set_router(",
+        "async def mint_child_key(",
+        "async def revoke_child_key(",
         "UDP_MAX_PAYLOAD: int",
     ):
         assert name in stub, f"{name} is missing from the stubs"
@@ -211,6 +218,15 @@ def test_asgi_middleware_skips_non_http_scopes():
     scope = {"type": "lifespan"}
     result = asyncio.run(_run_middleware(_Node(_Peer("client")), scope))
     assert "state" not in result
+
+
+def test_asgi_middleware_type_hints_resolve():
+    init_hints = typing.get_type_hints(latchet.PeerMiddleware.__init__)
+    call_hints = typing.get_type_hints(latchet.PeerMiddleware.__call__)
+    peer_hints = typing.get_type_hints(latchet.PeerMiddleware.peer)
+    assert "app" in init_hints
+    assert {"scope", "receive", "send", "return"} <= set(call_hints)
+    assert {"scope", "return"} <= set(peer_hints)
 
 
 class _AsyncProxyNode:
@@ -342,5 +358,16 @@ def test_sync_module_mirrors_the_api():
     ):
         assert hasattr(latchet.sync, name), f"latchet.sync.{name} is missing"
     assert callable(latchet.sync.up)
-    for method in ("dial_via", "dial_udp_via", "routes"):
+    for method in ("dial_via", "dial_udp_via", "routes", "is_router", "set_router"):
         assert hasattr(latchet.sync.Node, method), f"latchet.sync.Node.{method} is missing"
+    for method in ("is_router", "set_router"):
+        assert hasattr(latchet.Node, method), f"latchet.Node.{method} is missing"
+
+
+def test_up_accepts_router_keyword_argument():
+    with pytest.raises(latchet.LatchetError) as raised:
+        asyncio.run(latchet.up(join="not-a-join-token", ephemeral=True, router=True))
+    assert raised.value.code == "invalid_join_token"
+    with pytest.raises(latchet.LatchetError) as raised:
+        latchet.sync.up(join="not-a-join-token", ephemeral=True, router=True)
+    assert raised.value.code == "invalid_join_token"

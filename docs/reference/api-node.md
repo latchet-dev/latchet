@@ -15,6 +15,7 @@ import { up } from 'latchet'
 const node = await up({ stateDir: './latchet-state' })   // reads LATCHET_JOIN
 // const node = await up({ name: 'api', stateDir: './latchet-state' })
 // const node = await up({ ephemeral: true })   // key in memory: tests, CI, sandboxes
+// const node = await up({ stateDir: './latchet-state', router: true })   // opt-in router role
 ```
 
 A node has to be told where its key lives. `stateDir` keeps the key and the
@@ -128,15 +129,29 @@ also have its router role on.
 const stream = await node.dialVia('connector1', '10.20.0.5', 5432)
 const socket = await node.dialUdpVia('connector1', '10.20.0.7', 9300)
 console.log(node.routes())   // [{ name, via, targets, ports }]
+
+node.setRouter(true)         // turn the router role on while running (default false)
+console.log(node.isRouter())
 ```
 
 A routed target is an IPv4 address or a host name, never a member name. A name is
 resolved by the router once and the connection uses that address. A target no
-route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](cli.md#settings)).
+route covers fails locally with `policy_denied`; a node whose router role is off
+refuses the stream. Turn the role on at startup with `up({ ..., router: true })`,
+at runtime with `node.setRouter(true)`, or on a CLI daemon with
+`latchet set router on` (see [Settings](cli.md#settings)). With `stateDir`,
+`router: true` is saved across restarts: a later start without `router` or with
+`router: false` keeps the role on; call `node.setRouter(false)` to turn it off.
 
 ## Delegation
 
 ```js
+const key = await node.mintChildKey(['agent'], 300, 1)
+if (key.keyId !== null) {
+  await node.revokeChildKey(key.keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 const token = await node.mintJoinToken(['agent'], 300, 1)
 ```
 
@@ -145,7 +160,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in seconds and
 may not exceed the scope, and the number of live children is bounded. The child is
 ephemeral, cannot delegate further and disappears with this node. The token is a
 credential: pass it in the child's environment or a secret store, never on a
-command line, in a log or in a commit.
+command line, in a log or in a commit. `String(key)` and `util.inspect(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 
@@ -167,5 +184,5 @@ See [Handling errors](error-codes.md). TUN mode is not part of this SDK.
 ## Size and memory
 
 <!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.2.7` memory): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:node -->

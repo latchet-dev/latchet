@@ -6,9 +6,9 @@ resolver = "2"
 [package]
 name = "latchet-python"
 description = "Python bindings for Latchet"
-version = "0.2.5"
+version = "0.2.7"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 authors = ["Latchet contributors"]
 repository = "https://github.com/latchet-dev/latchet"
 homepage = "https://latchet.dev"
@@ -22,7 +22,9 @@ name = "_latchet"
 crate-type = ["cdylib"]
 
 [features]
-default = []
+default = ["router"]
+# Enables serving routed VIA requests (up(router=True) and Node.set_router).
+router = ["latchet/router"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped wheels.
 track-alloc = ["latchet/track-alloc"]
 

@@ -212,6 +212,9 @@ impl From<ProtoPolicyError> for PolicyError {
             P::DuplicateEntry { index, field } => {
                 Self::invalid(format!("rule {index} has a duplicate entry in its {field} list"))
             }
+            P::SharedSelector { place, index } => Self::invalid(format!(
+                "{place} {index} uses a shared:<name> selector in src; a shared node can only be a destination"
+            )),
             P::TestPortNotSingle { index } => Self::invalid(format!(
                 "test {index} port must be one tcp:<port> or udp:<port>, ranges and * are not allowed"
             )),

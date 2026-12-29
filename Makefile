@@ -3,8 +3,8 @@
 #   make all        build everything and run every test
 #   make check      the full gate a pull request must pass: license split,
 #                   public-content lint, docs site, vendored crates, size
-#                   budgets, versions, formatting, clippy, dependency policy,
-#                   tests, Windows cross-build
+#                   budgets, versions, script self-tests, formatting, clippy,
+#                   dependency policy, tests, Windows cross-build
 #   make windows    cross-build the Windows targets (needs cargo-xwin)
 #   make android    cross-build the Android targets (needs the NDK; see
 #                   scripts/android-build.sh)
@@ -35,7 +35,7 @@ test:
 	$(CARGO) test -p latchet --features track-alloc
 	$(CARGO) test -p latchet-ffi --features track-alloc
 
-check: licenses site lint-public third-party size-budgets versions fmt-check clippy deny ffi-base test windows
+check: licenses site lint-public third-party size-budgets versions script-self-tests fmt-check clippy deny ffi-base test windows
 
 # The AGPL-3.0 server and relay stay apart from the Apache-2.0 crates.
 .PHONY: licenses
@@ -56,6 +56,14 @@ size-budgets:
 versions:
 	python3 scripts/check-versions.py
 
+.PHONY: script-self-tests
+script-self-tests:
+	bash scripts/publish-r2.sh --self-test
+	python3 scripts/gen-pkg-manifests.py --self-test
+	bash scripts/xwin.sh --self-test
+	python3 lab/lib/summarize.py --self-test
+	bash scripts/test-ci-scope.sh
+
 # The documentation site: sync the sources, build with Astro Starlight (Node 22,
 # npm ci --ignore-scripts when site/node_modules is missing), then check the
 # output. CLOUD_DOCS=<dir> also mounts the hosted-service pages.
@@ -66,6 +74,12 @@ site:
 	bash scripts/site.sh $(if $(CLOUD_DOCS),--cloud $(CLOUD_DOCS))
 	python3 scripts/test-site.py
 	python3 scripts/check-site-urls.py $(if $(CLOUD_DOCS),--cloud)
+
+# Browser checks against the built site (Playwright + axe-core). Not part of
+# `make check` because it needs Chromium; CI runs it in the site-browser job.
+.PHONY: site-browser
+site-browser:
+	bash scripts/test-site-browser.sh
 
 # Lints the generated site too, so it runs after the site is built.
 .PHONY: lint-public
@@ -103,9 +117,9 @@ windows:
 	$(CARGO) xwin build --target x86_64-pc-windows-msvc \
 		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 	CARGO=$(CARGO) bash scripts/xwin.sh clippy --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -- -D warnings
+		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
 	CARGO=$(CARGO) bash scripts/xwin.sh build --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli
+		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 
 android:
 	scripts/android-build.sh

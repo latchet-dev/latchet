@@ -8,7 +8,7 @@
 # runtime library exception), Rust (MIT or Apache-2.0), nftables (GPL-2.0).
 #
 # Built by the Swift SDK lab scenario; nothing is published.
-FROM rust:1.89.0-bookworm AS rust
+FROM rust:1.91.0-bookworm AS rust
 FROM swift:6.0-jammy
 
 RUN apt-get update \

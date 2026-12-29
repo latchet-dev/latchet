@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,10 @@ type Peer struct {
 	Name string   `json:"name"`
 	Tags []string `json:"tags"`
 	IP6  string   `json:"ip6"`
+	// Shared is true when the peer is a node of another network that this node
+	// is shared with. Check this instead of the name. Only the cgo build can be
+	// shared; in the pure Go build it is always false.
+	Shared bool `json:"shared"`
 }
 
 // ErrorObject is a failure as the node reports it, without the local status.
@@ -122,6 +127,62 @@ type Status struct {
 	Error *ErrorObject `json:"error"`
 }
 
+// RouteInfo is a route this node may use to reach a target outside the network.
+type RouteInfo struct {
+	Name    string   `json:"name"`
+	Via     string   `json:"via"`
+	Targets []string `json:"targets"`
+	Ports   []string `json:"ports"`
+	Standby []string `json:"standby"`
+}
+
+// NodeEvent is one live event delivered by Node.Events.
+//
+// Kind identifies the event variant: "netmap", "netmap_rejected", "control",
+// "path", "connection", "udp_drop", "ingress", "shutdown_incomplete", "lagged",
+// or "unknown". Fields not belonging to Kind remain at their zero value.
+type NodeEvent struct {
+	Kind string `json:"kind"`
+
+	// netmap
+	Version uint64 `json:"version,omitempty"`
+
+	// control
+	State   string  `json:"state,omitempty"`
+	Attempt int     `json:"attempt,omitempty"`
+	DelayMS uint64  `json:"delay_ms,omitempty"`
+	Code    *string `json:"code,omitempty"`
+	Message string  `json:"message,omitempty"`
+	Hint    string  `json:"hint,omitempty"`
+
+	// path, connection, udp_drop
+	Peer           *string `json:"peer,omitempty"`
+	Path           *string `json:"path,omitempty"`
+	RTTMs          *uint32 `json:"rtt_ms,omitempty"`
+	FallbackReason *string `json:"fallback_reason,omitempty"`
+
+	// connection, ingress
+	Proto  string `json:"proto,omitempty"`
+	Port   *uint16 `json:"port,omitempty"`
+	Result string `json:"result,omitempty"`
+	TS     uint64 `json:"ts,omitempty"`
+
+	// udp_drop
+	Reason string `json:"reason,omitempty"`
+
+	// ingress
+	Ingress string `json:"ingress,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Target  string `json:"target,omitempty"`
+
+	// shutdown_incomplete
+	UndeliveredBytes uint64 `json:"undelivered_bytes,omitempty"`
+	Streams          uint64 `json:"streams,omitempty"`
+
+	// lagged
+	Missed uint64 `json:"missed,omitempty"`
+}
+
 // Node is a running member of a network.
 //
 // A Node is safe to use from several goroutines. Close stops it and releases
@@ -143,6 +204,11 @@ type Node struct {
 	udpMu        sync.Mutex
 	udpListeners map[*UDPListener]struct{}
 	udpSockets   map[*UDPSocket]struct{}
+
+	eventsMu     sync.Mutex
+	eventStreams map[uint64]struct{}
+	closedCh     chan struct{}
+	closedChDone bool
 
 	nameMu    sync.Mutex
 	localName string
@@ -296,12 +362,15 @@ func (n *Node) Close() error {
 	// below waits for the same shutdown a little longer before it releases the
 	// handle. Neither wait running out stops the shutdown itself, but an
 	// internal error (such as a caught panic) is never swallowed as success.
+	// Run shutdown before signalling event streams so unread events (including
+	// shutdown_incomplete and stopped) are delivered before the stream ends.
 	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
 		recordErr(failure)
 	}
 	if failure := ffiNodeClose(n.handle); failure != nil {
 		recordErr(failure)
 	}
+	n.signalClosed()
 	return n.closeErr
 }
 
@@ -521,40 +590,95 @@ func (n *Node) ProxyURLs() (httpURL, socks5URL string, err error) {
 	return httpURL, socks5URL, nil
 }
 
-// MintJoinToken asks the network for a shorter lived, narrower join key.
+// ChildKey is a delegated join key minted by a parent node.
 //
-// Only a node whose join key carries a delegation scope can mint, and only
-// inside that scope: the tags must be a non-empty subset of the allowed tags,
-// the lifetime must not exceed the allowed maximum and the node must stay below
-// its child limit. The child token is ephemeral and cannot be delegated further.
-// The token is a credential: keep it out of logs and source code, and pass it to
-// the child through an environment variable or a secret store.
-func (n *Node) MintJoinToken(tags []string, ttl time.Duration, maxUses int) (string, error) {
+// Token is a credential: keep it out of logs and source code, and pass it to
+// the child through an environment variable or a secret store. String and
+// GoString redact Token so formatting a ChildKey does not leak it.
+type ChildKey struct {
+	Token     string `json:"token"`
+	KeyID     string `json:"key_id,omitempty"`
+	ExpiresAt *int64 `json:"expires_at,omitempty"`
+}
+
+// String formats the key metadata while redacting the secret token.
+func (k ChildKey) String() string {
+	expires := "nil"
+	if k.ExpiresAt != nil {
+		expires = strconv.FormatInt(*k.ExpiresAt, 10)
+	}
+	return fmt.Sprintf("ChildKey{Token:<redacted>, KeyID:%q, ExpiresAt:%s}", k.KeyID, expires)
+}
+
+// GoString formats the key metadata while redacting the secret token.
+func (k ChildKey) GoString() string {
+	return k.String()
+}
+
+// MintChildKey asks the network for a shorter lived, narrower join key and
+// returns its token, optional KeyID, and optional ExpiresAt.
+//
+// Store KeyID (for example "k42") to revoke an unused child key with
+// RevokeChildKey if the child fails to boot or is cancelled. Token is a
+// credential: keep it out of logs and source code, and pass it to the child
+// through an environment variable or a secret store.
+func (n *Node) MintChildKey(tags []string, ttl time.Duration, maxUses int) (ChildKey, error) {
 	if err := n.checkOpen(); err != nil {
-		return "", err
+		return ChildKey{}, err
 	}
 	if len(tags) == 0 {
-		return "", invalidArgument("At least one tag is required.", "Pass the tags the child node should get.")
+		return ChildKey{}, invalidArgument("At least one tag is required.", "Pass the tags the child node should get.")
 	}
 	if ttl <= 0 {
-		return "", invalidArgument("The lifetime must be positive.", "Pass the lifetime of the child node, for example 10*time.Minute.")
+		return ChildKey{}, invalidArgument("The lifetime must be positive.", "Pass the lifetime of the child node, for example 10*time.Minute.")
 	}
 	if maxUses < 1 {
-		return "", invalidArgument("maxUses must be at least 1.", "Pass 1 unless the token should be shared.")
+		return ChildKey{}, invalidArgument("maxUses must be at least 1.", "Pass 1 unless the token should be shared.")
 	}
 	encoded, err := json.Marshal(tags)
 	if err != nil {
-		return "", invalidArgument("The tags could not be encoded.", "Pass plain tag strings.")
+		return ChildKey{}, invalidArgument("The tags could not be encoded.", "Pass plain tag strings.")
 	}
 	seconds := uint32(ttl / time.Second)
 	if seconds == 0 {
 		seconds = 1
 	}
-	token, failure := ffiMint(n.handle, string(encoded), seconds, uint32(maxUses), int32(defaultTimeout.Milliseconds()))
+	raw, failure := ffiMintChildKey(n.handle, string(encoded), seconds, uint32(maxUses), int32(defaultTimeout.Milliseconds()))
 	if failure != nil {
-		return "", failure
+		return ChildKey{}, failure
 	}
-	return token, nil
+	var key ChildKey
+	if err := json.Unmarshal([]byte(raw), &key); err != nil {
+		return ChildKey{}, &Error{Code: "internal", Message: "The minted child key was not readable.", Hint: "Retry; report the version if it persists."}
+	}
+	return key, nil
+}
+
+// MintJoinToken asks the network for a shorter lived, narrower join key.
+//
+// Prefer MintChildKey when you need KeyID for revocation or ExpiresAt for
+// lifecycle tracking.
+func (n *Node) MintJoinToken(tags []string, ttl time.Duration, maxUses int) (string, error) {
+	key, err := n.MintChildKey(tags, ttl, maxUses)
+	if err != nil {
+		return "", err
+	}
+	return key.Token, nil
+}
+
+// RevokeChildKey revokes an unused child join key previously minted by this node.
+//
+// Revoking a key blocks further joins with that key and immediately frees its
+// unused delegation slot. Child nodes that already joined remain connected.
+// Calling RevokeChildKey more than once for the same keyID succeeds idempotently.
+func (n *Node) RevokeChildKey(keyID string) error {
+	if err := n.checkOpen(); err != nil {
+		return err
+	}
+	if failure := ffiRevokeChildKey(n.handle, keyID, int32(defaultTimeout.Milliseconds())); failure != nil {
+		return failure
+	}
+	return nil
 }
 
 // Whois finds the member behind a local address of an exposed connection.
@@ -629,6 +753,147 @@ func (n *Node) Peers() ([]PeerStatus, error) {
 		return nil, err
 	}
 	return status.Peers, nil
+}
+
+// Routes returns the routes this node may use, as the network map compiled them.
+func (n *Node) Routes() ([]RouteInfo, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	text, failure := ffiRoutes(n.handle)
+	if failure != nil {
+		return nil, failure
+	}
+	var routes []RouteInfo
+	if err := json.Unmarshal([]byte(text), &routes); err != nil {
+		return nil, fmt.Errorf("latchet: decoding the node routes: %w", err)
+	}
+	if routes == nil {
+		routes = []RouteInfo{}
+	}
+	return routes, nil
+}
+
+// Events subscribes to the node's bounded event stream.
+//
+// The returned channel receives live NodeEvent values until ctx is cancelled,
+// the node closes, or the stream ends, at which point the channel is closed.
+// A slow consumer receives a NodeEvent with Kind == "lagged" and Missed > 0.
+func (n *Node) Events(ctx context.Context) (<-chan NodeEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	handle, failure := ffiEventsSubscribe(n.handle)
+	if failure != nil {
+		return nil, failure
+	}
+	n.eventsMu.Lock()
+	if n.closed.Load() {
+		n.eventsMu.Unlock()
+		ffiEventsFree(handle)
+		return nil, ErrClosed
+	}
+	if n.eventStreams == nil {
+		n.eventStreams = make(map[uint64]struct{})
+	}
+	n.eventStreams[handle] = struct{}{}
+	n.eventsMu.Unlock()
+
+	var closeOnce sync.Once
+	closeStream := func() {
+		closeOnce.Do(func() {
+			n.eventsMu.Lock()
+			delete(n.eventStreams, handle)
+			n.eventsMu.Unlock()
+			ffiEventsFree(handle)
+		})
+	}
+
+	out := make(chan NodeEvent, 16)
+	done := make(chan struct{})
+	closedCh := n.closedSignal()
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeStream()
+		case <-done:
+		}
+	}()
+	go func() {
+		defer close(done)
+		defer closeStream()
+		defer close(out)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			payload, ended, failure := ffiEventsNext(handle, int32(maxTimeout.Milliseconds()))
+			if failure != nil {
+				if failure.Timeout() {
+					continue
+				}
+				return
+			}
+			if ended {
+				return
+			}
+			var event NodeEvent
+			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+				event = NodeEvent{Kind: "unknown"}
+			}
+			select {
+			case out <- event:
+				continue
+			default:
+			}
+			select {
+			case out <- event:
+			case <-ctx.Done():
+				return
+			case <-closedCh:
+				// The node has stopped and out is full. Give an active reader a
+				// brief grace window to drain buffered events (including stopped),
+				// without blocking forever if the reader stopped reading.
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case out <- event:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (n *Node) closedSignal() <-chan struct{} {
+	n.eventsMu.Lock()
+	defer n.eventsMu.Unlock()
+	if n.closedCh == nil {
+		n.closedCh = make(chan struct{})
+		if n.closedChDone {
+			close(n.closedCh)
+		}
+	}
+	return n.closedCh
+}
+
+func (n *Node) signalClosed() {
+	n.eventsMu.Lock()
+	if !n.closedChDone {
+		n.closedChDone = true
+		if n.closedCh != nil {
+			close(n.closedCh)
+		}
+	}
+	n.eventsMu.Unlock()
 }
 
 // Name returns the name the network assigned to this node.

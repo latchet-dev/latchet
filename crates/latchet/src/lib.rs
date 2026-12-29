@@ -98,9 +98,10 @@ pub use io::{
     UdpListener, UdpSocket,
 };
 pub use types::{
-    ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, IngressConnection,
-    IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo, PathKind, PeerInfo,
-    PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
+    ChildKey, ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
+    IngressConnection, IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo,
+    PathKind, PeerInfo, PeerService, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target,
+    UdpDropReason,
 };
 
 /// The environment variable a node reads its join key from.
@@ -162,7 +163,10 @@ impl Node {
 
     /// The network this node joined, once it is registered.
     pub fn network(&self) -> Option<NetworkInfo> {
-        self.inner.network().map(NetworkInfo::from_core)
+        let name = self.inner.network_name();
+        self.inner
+            .network()
+            .map(|network| NetworkInfo::from_core(network, name))
     }
 
     /// Publish a TCP port to the network and accept connections on it.
@@ -639,21 +643,54 @@ impl Node {
     /// # use latchet::Node;
     /// # async fn example(node: &Node) -> Result<(), latchet::Error> {
     /// // The orchestrator's key allows the agent and sandbox tags for ten minutes.
-    /// let token = node
-    ///     .mint_join_token(&["agent"], Duration::from_secs(600), 1)
+    /// let key = node
+    ///     .mint_child_key(&["agent"], Duration::from_secs(600), 1)
     ///     .await?;
-    /// println!("hand this to the child: {token}");
+    /// if let Some(key_id) = key.key_id.as_deref() {
+    ///     // If the child fails to boot, revoke the unused key to reclaim the slot.
+    ///     node.revoke_child_key(key_id).await?;
+    /// }
     /// # Ok(())
     /// # }
     /// ```
+    pub async fn mint_child_key(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<ChildKey, Error> {
+        self.inner
+            .mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(ChildKey::from_core)
+            .map_err(Error::from_core)
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// only the token string.
+    ///
+    /// Prefer [`Node::mint_child_key`] when you need `key_id` for revocation or
+    /// `expires_at` for lifecycle tracking.
     pub async fn mint_join_token(
         &self,
         tags: &[&str],
         ttl: Duration,
         max_uses: u32,
     ) -> Result<String, Error> {
+        self.mint_child_key(tags, ttl, max_uses)
+            .await
+            .map(|key| key.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and immediately frees
+    /// its unused delegation slot under `max_children`. Child nodes that
+    /// already joined remain connected. Repeating the call for an already
+    /// revoked key succeeds idempotently.
+    pub async fn revoke_child_key(&self, key_id: &str) -> Result<(), Error> {
         self.inner
-            .mint_join_token(tags, ttl, max_uses)
+            .revoke_child_key(key_id)
             .await
             .map_err(Error::from_core)
     }
@@ -914,8 +951,11 @@ impl Builder {
     ///
     /// This is the node's own consent, saved in the state directory like
     /// [Node::set_router]: an approved route through this node is still needed.
-    /// Without consent every routed request is answered with status 2, so a
-    /// node the policy routes through grants nothing by itself.
+    /// With a state directory, `router(true)` stays on across restarts even if
+    /// a later start omits it or passes `router(false)`; call
+    /// `node.set_router(false)` to turn it off. Without consent every routed
+    /// request is answered with status 2, so a node the policy routes through
+    /// grants nothing by itself.
     pub fn router(mut self, router: bool) -> Self {
         self.router = router;
         #[cfg(feature = "router")]
@@ -1101,8 +1141,9 @@ mod tests {
     /// Environment variables are process global, so the test that touches one
     /// takes this lock against the other tests in this binary.
     fn data_plane_env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(std::sync::Mutex::default)
+        static LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+            std::sync::LazyLock::new(std::sync::Mutex::default);
+        &LOCK
     }
 
     #[test]

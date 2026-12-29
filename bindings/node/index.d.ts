@@ -25,6 +25,11 @@ export interface PeerInfo {
   readonly tags: readonly string[]
   /** The peer's network address (IPv6), for display only. */
   readonly ip6: string
+  /**
+   * True when the peer is a node of another network that this node is shared
+   * with. Check this instead of the name.
+   */
+  readonly shared: boolean
 }
 
 /** State of the control connection. */
@@ -79,6 +84,16 @@ export interface NodeStatus {
   readonly peers: readonly PeerStatus[]
 }
 
+/** A delegated child join key minted by a parent node. */
+export interface ChildKey {
+  /** The complete join key for the child node. */
+  readonly token: string
+  /** Parent-scoped identifier for this child key (for example "k42"), or null if omitted by an older server. */
+  readonly keyId: string | null
+  /** UNIX timestamp in seconds when the child node expires, or null when it does not expire. */
+  readonly expiresAt: number | null
+}
+
 /** UDP drop counters since the node started. */
 export interface NodeStats {
   readonly udpReassemblyTimeout: number
@@ -94,6 +109,15 @@ export type UdpDropReason =
   | 'udp_invalid_fragment'
   | 'udp_send_dropped'
   | 'udp_receive_dropped'
+
+/** Why traffic to a peer is using a relay instead of a direct UDP path. */
+export type FallbackReason =
+  | 'udp_blocked'
+  | 'direct_blackhole'
+  | 'direct_send_error'
+  | 'hole_punch_timeout'
+  | 'no_direct_candidates'
+  | 'initial_probing'
 
 /** The protocol error object carried by a failure. */
 export interface NodeErrorInfo {
@@ -137,6 +161,8 @@ export type NodeEvent =
       /** Same values as PeerStatus.path, including "peer-relay:r1" and "peer-relay-chained:r1". */
       readonly path: string | null
       readonly rttMs: number | null
+      /** Why traffic is using a relay instead of a direct UDP path; omitted when direct or unknown. */
+      readonly fallbackReason?: FallbackReason
     }
   | {
       /** A connection attempt this node observed. */
@@ -219,6 +245,13 @@ export interface UpOptions {
    * the deadline.
    */
   readonly shutdownTimeoutMs?: number
+  /**
+   * Opt this node into serving administrator-approved subnet routes.
+   * Defaults to false. With stateDir, turning it on persists across restarts
+   * even if a later start omits router or passes false; call
+   * node.setRouter(false) to turn it off.
+   */
+  readonly router?: boolean
 }
 
 /** A failure reported by the SDK. */
@@ -413,6 +446,15 @@ export declare class Node {
    */
   routes(): RouteInfo[]
   /**
+   * Switches the router role on or off while the node runs.
+   *
+   * This is this node's own opt-in; an administrator-approved route through
+   * this node is still required before any traffic is forwarded.
+   */
+  setRouter(enabled: boolean): void
+  /** True when this node currently has the router role enabled. */
+  isRouter(): boolean
+  /**
    * Opens an encrypted connection to a service another node published.
    *
    * The target may be a node name ("db"), a name with the network suffix
@@ -443,19 +485,38 @@ export declare class Node {
    */
   proxy(): Promise<string>
   /**
+   * Mints a narrower, shorter lived join key for a child node and returns its
+   * token, optional keyId, and optional expiresAt.
+   *
+   * Store keyId (for example "k42") to revoke an unused child key with
+   * revokeChildKey() if the child fails to boot or is cancelled. The token is
+   * a credential: keep it out of logs and commits.
+   */
+  mintChildKey(
+    tags: string[],
+    ttlSeconds: number,
+    maxUses?: number,
+  ): Promise<ChildKey>
+  /**
    * Mints a narrower, shorter lived join key for a child node.
    *
-   * Only a node whose join key carries a delegation scope can mint, and only
-   * inside that scope: the tags must be a non-empty subset of the allowed tags,
-   * ttlSeconds must not exceed the allowed lifetime and the node must stay
-   * below its child limit. The child token is ephemeral and cannot be delegated
-   * further. The token is a credential: keep it out of logs and commits.
+   * Prefer mintChildKey() when you need keyId for revocation or expiresAt for
+   * lifecycle tracking.
    */
   mintJoinToken(
     tags: string[],
     ttlSeconds: number,
     maxUses?: number,
   ): Promise<string>
+  /**
+   * Revokes an unused child join key previously minted by this node.
+   *
+   * Revoking a key blocks further joins with that key and frees its unused
+   * delegation slot immediately. Child nodes that already joined remain
+   * connected. Calling revokeChildKey() more than once for the same keyId
+   * succeeds idempotently.
+   */
+  revokeChildKey(keyId: string): Promise<void>
   /**
    * Maps the local source address of an exposed connection back to its peer.
    *

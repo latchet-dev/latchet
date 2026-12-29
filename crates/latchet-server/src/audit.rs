@@ -27,7 +27,7 @@ use latchet_audit::{
     encode_leaves_file, leaf_entry, leaf_hash, parse_leaves_file, root_hash, sign_checkpoint,
     verify_checkpoint, Leaf, MerkleAccumulator, LEAVES_FILE_PREFIX, MAX_LEAVES,
 };
-use latchet_core::sys::write_atomic_private;
+use latchet_core::sys::{sync_parent, write_atomic_private};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::naming;
 use ring::rand::SystemRandom;
@@ -265,6 +265,13 @@ impl AuditLog {
                     "The approval log does not match the active policy.",
                 ));
             }
+            // The state file may have been replaced without its directory being
+            // flushed. An entry ahead of the state that a crash brings back
+            // would keep the server from starting.
+            let leaves = self.data_dir.join(naming::AUDIT_LEAVES_FILE);
+            sync_parent(&leaves).map_err(|error| {
+                io_error(format!("The data directory could not be flushed: {error}."))
+            })?;
             return self.append(leaf);
         }
         if latest.is_some_and(|last| {

@@ -29,6 +29,10 @@ UMask=0077
 
 ExecStart=/usr/local/bin/latchet-server --data /var/lib/latchet-server run
 
+# glibc keeps freed memory in up to eight arenas per core. Two are enough for
+# a control server and keep its resident memory low on hosts with many cores.
+Environment=MALLOC_ARENA_MAX=2
+
 # Join key for first registration (optional, see the daemon unit):
 #   LATCHET_JOIN=latchet1...
 EnvironmentFile=-/etc/latchet/server.env

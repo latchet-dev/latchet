@@ -10,14 +10,14 @@ from pathlib import Path
 scenarios = {p.stem for p in Path("lab/scenarios").glob("*.sh")} - {"nat-matrix", "roam-matrix"}
 docs = {"quickstart", "release-signature", "selfhost-compose", "agent-kit", "agent-kit-evals",
         "get-script", "docker-sidecar", "docker-tun", "kubernetes", "kubernetes-operator"}
-installer = {"get-script", "get-upgrade", "reinstall", "uninstall", "quickstart", "systemd",
-             "state-rc1", "up-guard", "token-brand", "profiles"}
+installer = {"get-script", "get-upgrade", "reinstall", "uninstall", "update", "quickstart", "systemd",
+             "state-rc1", "up-guard", "token-brand", "profiles", "exit-node-service"}
 bindings = {
     "python": {"python-sdk", "node-sdk", "go-sdk", "sandbox", "sandbox-delegation",
                "shutdown-delivery", "agent-kit", "agent-kit-evals", "udp-languages"},
     "node": {"node-sdk", "go-sdk", "router", "shutdown-delivery", "agent-kit",
              "agent-kit-evals", "udp-languages", "subagent-delegation"},
-    "go": {"go-sdk", "go-pure", "udp-languages", "agent-kit", "agent-kit-evals"},
+    "go": {"go-sdk", "go-pure", "go-pure-lock", "udp-languages", "agent-kit", "agent-kit-evals"},
     "swift": {"sdk-swift"},
     "kotlin": {"sdk-kotlin"},
 }

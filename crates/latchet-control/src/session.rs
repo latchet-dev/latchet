@@ -62,8 +62,6 @@ pub(super) struct Session {
     set_endpoints_limit: RateLimiter,
     /// Bounds `set_services` requests from this connection.
     set_services_limit: RateLimiter,
-    /// Bounds `mint_child_key` requests from this connection.
-    mint_child_key_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -75,6 +73,12 @@ pub(super) struct Session {
     /// True once the node asked for standby routers: only such a node accepts
     /// the `standby` member in its route list.
     pub(super) route_standby: bool,
+    /// True once the node declared `accept_shared_peers`, whether or not the
+    /// server could record it.
+    shared_peers_declared: bool,
+    /// True once the server recorded that declaration: only such a node
+    /// accepts a peer or a relay marked as shared.
+    shared_peers: bool,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -162,15 +166,13 @@ impl Session {
                 super::limits::SET_SERVICES_BURST,
                 super::limits::SET_PUBLICATION_INTERVAL,
             ),
-            mint_child_key_limit: RateLimiter::new(
-                super::limits::MINT_CHILD_KEY_BURST,
-                super::limits::MINT_CHILD_KEY_INTERVAL,
-            ),
             set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
             wake_limit: crate::peer_relay::WakeRateLimiter::default(),
             peer_relay_capable: false,
             route_standby: false,
+            shared_peers_declared: false,
+            shared_peers: false,
             force_full: false,
             stages: Stages::new(),
         }
@@ -283,6 +285,7 @@ impl<H: Handler> ControlServer<H> {
         };
 
         let mut netmap_version = self.handler.subscribe(&network);
+        let mut lead = NodeLead::new(self.handler.subscribe_node(&network, session.key));
         let mut access_updates = self
             .handler
             .subscribe_access_requests(&network, session.key);
@@ -290,14 +293,21 @@ impl<H: Handler> ControlServer<H> {
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
+        // A failed build has used up the notification that asked for it.
+        let mut retry_at: Option<Instant> = None;
+        let mut failed_builds = 0u32;
         loop {
             if session.map_requested && building.is_none() {
-                let wanted = *netmap_version.borrow_and_update();
+                if session.shared_peers && lead.updates.is_none() {
+                    lead.updates = self.handler.subscribe_node(&network, session.key);
+                }
+                let wanted = *netmap_version.borrow_and_update() + lead.current();
                 let wants_map = session.watching || session.force_full;
                 let request = NetmapRequest {
                     first_map: wants_map && session.first_map,
                     force_full: session.force_full,
                     route_standby: session.route_standby,
+                    shared_peers: session.shared_peers,
                     // Until the node watches, check membership without sending a map.
                     last_version: if wants_map {
                         session.last_sent_netmap
@@ -319,6 +329,7 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = false;
                 session.force_full = false;
                 push_at = None;
+                retry_at = None;
             }
             // Complete frames are handled before waiting for more input.
             match session.decoder.next_frame() {
@@ -371,6 +382,12 @@ impl<H: Handler> ControlServer<H> {
                     building = None;
                     let (push, wanted, first_map, force_full) = result;
                     let version = push.as_ref().ok().and_then(|push| push.as_ref()).map(|push| push.version);
+                    if push.is_err() {
+                        retry_at = Some(Instant::now() + build_retry_delay(&session.key, failed_builds));
+                        failed_builds = failed_builds.saturating_add(1);
+                    } else {
+                        failed_builds = 0;
+                    }
                     self.write_netmap(session, push).await?;
                     if network_closed {
                         return Err(ConnectionError::Closed);
@@ -390,13 +407,14 @@ impl<H: Handler> ControlServer<H> {
                     }
                 }
                 _ = async {
-                    match push_at {
+                    match push_at.into_iter().chain(retry_at).min() {
                         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                         None => wait_forever().await,
                     }
                 } => {
                     debug!(node = %short_key(&session.key), "map push timer fired");
                     push_at = None;
+                    retry_at = None;
                     session.map_requested = true;
                 }
                 changed = netmap_version.changed(), if !network_closed => {
@@ -405,8 +423,9 @@ impl<H: Handler> ControlServer<H> {
                         network_closed = true;
                         building = None;
                         session.map_requested = true;
-                    } else if {
-                        let seen = *netmap_version.borrow_and_update();
+                    } else {
+                        let lead_before = lead.value;
+                        let seen = *netmap_version.borrow_and_update() + lead.current();
                         debug!(
                             node = %short_key(&session.key),
                             version = seen,
@@ -416,18 +435,25 @@ impl<H: Handler> ControlServer<H> {
                             building = building.is_some(),
                             "map version changed"
                         );
-                        seen > session.last_sent_netmap
-                    } && push_at.is_none() && !session.map_requested
-                    {
-                        // Wait for a burst of changes without holding up control replies.
-                        let connections = self.connections.lock().map(|map| map.len()).unwrap_or(0);
-                        push_at = Some(Instant::now()
-                            + self.config.netmap_push_delay_for(
-                                connections,
-                                self.handler.netmap_build_estimate(),
-                                self.handler.netmap_build_workers(),
-                            ));
+                        if session.map_requested {
+                            // The map about to be built carries the change.
+                        } else if lead.value > lead_before {
+                            // Reading the lead here takes its wake as well.
+                            push_at = Some(self.push_soon(push_at));
+                        } else if seen > session.last_sent_netmap && push_at.is_none() {
+                            // Wait for a burst of changes without holding up control replies.
+                            let connections = self.connections.lock().map(|map| map.len()).unwrap_or(0);
+                            push_at = Some(Instant::now()
+                                + self.config.netmap_push_delay_for(
+                                    connections,
+                                    self.handler.netmap_build_estimate(),
+                                    self.handler.netmap_build_workers(),
+                                ));
+                        }
                     }
+                }
+                () = lead.raised(), if !network_closed && !session.map_requested => {
+                    push_at = Some(self.push_soon(push_at));
                 }
                 // Only push access_request_update after watch_netmap has been answered,
                 // because 0.2.x nodes reject push events arriving before watch_netmap.
@@ -463,6 +489,15 @@ impl<H: Handler> ControlServer<H> {
                 }
             }
         }
+    }
+
+    /// When to push after this one node was woken, given a push already due.
+    ///
+    /// That is often to take access away, so the window that spares a whole
+    /// network is not used.
+    fn push_soon(&self, due: Option<Instant>) -> Instant {
+        let soon = Instant::now() + self.config.netmap_push_delay;
+        due.map_or(soon, |at| at.min(soon))
     }
 
     async fn handle_register(
@@ -768,12 +803,38 @@ impl<H: Handler> ControlServer<H> {
                 session.respond(Response::ok(id)).await?;
                 Ok(())
             }
+            Method::AcceptSharedPeers => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                session.shared_peers_declared = true;
+                match self.handler.set_shared_peers(session.key, true).await {
+                    Ok(()) => {
+                        session.shared_peers = true;
+                        session.respond(Response::ok(id)).await?;
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
             Method::WatchNetmap => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session
                         .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
                         .await?;
                     return Ok(());
+                }
+                if !session.shared_peers {
+                    // A declaration that could not be recorded gets a second
+                    // try: the node sends it once, and taking it for a missing
+                    // one would withdraw the node's shares. A failure to clear
+                    // only delays what other networks see.
+                    let declared = session.shared_peers_declared;
+                    let recorded = self.handler.set_shared_peers(session.key, declared).await;
+                    session.shared_peers = declared && recorded.is_ok();
                 }
                 session.watching = true;
                 if session.stages.watch.is_none() {
@@ -863,7 +924,7 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
-                        if !session.mint_child_key_limit.try_acquire(Instant::now()) {
+                        if !self.try_acquire_mint_child_key(session.key) {
                             session
                                 .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
                                 .await?;
@@ -875,6 +936,28 @@ impl<H: Handler> ControlServer<H> {
                                     .map_err(|_| ConnectionError::Encoding)?;
                                 session.respond(response).await?;
                             }
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::RevokeChildKey => {
+                match request.decode_params::<latchet_proto::control::RevokeChildKeyParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        if !self.try_acquire_revoke_child_key(session.key) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
+                            return Ok(());
+                        }
+                        match self.handler.revoke_child_key(session.key, params).await {
+                            Ok(()) => session.respond(Response::ok(id)).await?,
                             Err(error) => session.respond_error(id, error).await?,
                         }
                     }
@@ -1139,6 +1222,44 @@ impl<H: Handler> ControlServer<H> {
     }
 }
 
+/// How far one node's map versions are ahead of its network's.
+struct NodeLead {
+    updates: Option<tokio::sync::watch::Receiver<u64>>,
+    /// The highest lead seen. Kept when the sender goes away: the versions
+    /// already sent do not become smaller.
+    value: u64,
+}
+
+impl NodeLead {
+    fn new(updates: Option<tokio::sync::watch::Receiver<u64>>) -> Self {
+        Self { updates, value: 0 }
+    }
+
+    fn current(&mut self) -> u64 {
+        if let Some(updates) = &mut self.updates {
+            self.value = self.value.max(*updates.borrow_and_update());
+        }
+        self.value
+    }
+
+    /// Waits until the lead grows.
+    async fn raised(&mut self) {
+        loop {
+            let before = self.value;
+            let open = match &mut self.updates {
+                Some(updates) => updates.changed().await.is_ok(),
+                None => false,
+            };
+            if !open {
+                wait_forever::<()>().await;
+            }
+            if self.current() > before {
+                return;
+            }
+        }
+    }
+}
+
 /// How many times one push waits for a snapshot the node is not in yet.
 ///
 /// The map build serves a snapshot that may be a little older than the newest
@@ -1150,6 +1271,14 @@ const PUSH_RETRIES: u32 = 3;
 /// Wait between two attempts of one push.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
 
+/// Wait before a build that failed is tried again: one second at first, a
+/// minute at most, and up to half as long again, by node, so that the nodes of
+/// a server whose database was away do not all come back in the same moment.
+pub(super) fn build_retry_delay(key: &NodeKey, failures: u32) -> Duration {
+    let base = Duration::from_secs(60.min(1 << failures.min(6)));
+    base + base * u32::from(key[0]) / 512
+}
+
 /// A burst/refill rate limiter.
 pub(super) struct RateLimiter {
     tokens: u32,
@@ -1160,26 +1289,140 @@ pub(super) struct RateLimiter {
 
 impl RateLimiter {
     pub(super) fn new(burst: u32, refill: Duration) -> Self {
+        Self::with_now(burst, refill, Instant::now())
+    }
+
+    pub(super) fn with_now(burst: u32, refill: Duration, now: Instant) -> Self {
         Self {
             tokens: burst,
             burst,
             refill,
-            last: Instant::now(),
+            last: now,
         }
     }
 
+    fn refilled_tokens(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.last);
+        let steps = elapsed.as_nanos() / self.refill.as_nanos().max(1);
+        u32::try_from(steps).unwrap_or(u32::MAX)
+    }
+
     pub(super) fn try_acquire(&mut self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.last);
-        let refilled = (elapsed.as_nanos() / self.refill.as_nanos().max(1)) as u32;
+        let refilled = self.refilled_tokens(now);
         if refilled > 0 {
-            self.tokens = (self.tokens + refilled).min(self.burst);
-            self.last += self.refill * refilled;
+            self.tokens = self.tokens.saturating_add(refilled).min(self.burst);
+            self.last = if self.tokens == self.burst {
+                now
+            } else {
+                self.last + self.refill * refilled
+            };
         }
         if self.tokens == 0 {
             return false;
         }
         self.tokens -= 1;
         true
+    }
+
+    pub(super) fn is_full(&self, now: Instant) -> bool {
+        if self.tokens >= self.burst {
+            return true;
+        }
+        self.tokens.saturating_add(self.refilled_tokens(now)) >= self.burst
+    }
+}
+
+/// Minimum spacing between periodic idle-entry sweeps of [`DelegationLimitMap`].
+const DELEGATION_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+/// Map size above which [`DelegationLimitMap`] sweeps idle entries immediately.
+const MAX_DELEGATION_LIMIT_ENTRIES: usize = 4096;
+
+/// Per-node token buckets for `mint_child_key` and `revoke_child_key`.
+struct DelegationRateLimiters {
+    mint: RateLimiter,
+    revoke: RateLimiter,
+}
+
+impl DelegationRateLimiters {
+    fn new(now: Instant) -> Self {
+        Self {
+            mint: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+            revoke: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+        }
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.mint.is_full(now) && self.revoke.is_full(now)
+    }
+}
+
+/// Per-node delegation rate limiters kept across reconnects, with idle eviction.
+pub(crate) struct DelegationLimitMap {
+    entries: std::collections::HashMap<NodeKey, DelegationRateLimiters>,
+    last_prune: Instant,
+}
+
+impl DelegationLimitMap {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            last_prune: now,
+        }
+    }
+
+    pub(crate) fn evict_idle(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| !entry.is_idle(now));
+        self.last_prune = now;
+    }
+
+    fn maybe_evict_idle(&mut self, now: Instant) {
+        if self.entries.len() > MAX_DELEGATION_LIMIT_ENTRIES
+            || now.saturating_duration_since(self.last_prune) >= DELEGATION_LIMIT_PRUNE_INTERVAL
+        {
+            self.evict_idle(now);
+        }
+    }
+
+    pub(crate) fn try_acquire_mint(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .mint
+            .try_acquire(now)
+    }
+
+    pub(crate) fn try_acquire_revoke(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .revoke
+            .try_acquire(now)
+    }
+}
+
+impl<H: Handler> ControlServer<H> {
+    fn try_acquire_mint_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_mint(key, Instant::now())
+    }
+
+    fn try_acquire_revoke_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_revoke(key, Instant::now())
     }
 }
 
@@ -1342,5 +1585,65 @@ mod reconnect_budget_tests {
         );
         assert!(!charges_reconnect_budget(true, false, false));
         assert!(!charges_reconnect_budget(false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delegation_limit_tests {
+    use super::{DelegationLimitMap, DELEGATION_LIMIT_PRUNE_INTERVAL};
+    use crate::limits::{MINT_CHILD_KEY_BURST, MINT_CHILD_KEY_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_delegation_limit_entries_are_evicted_after_full_refill() {
+        let t0 = Instant::now();
+        let mut map = DelegationLimitMap::new(t0);
+        let node_a = [1u8; 32];
+        let node_b = [2u8; 32];
+        let node_c = [3u8; 32];
+
+        assert!(map.try_acquire_mint(node_a, t0));
+        for _ in 0..3 {
+            assert!(map.try_acquire_revoke(node_b, t0));
+        }
+        assert_eq!(map.entries.len(), 2);
+
+        // After one refill interval, node_a is back to full capacity while
+        // node_b still has tokens missing. Another node's call sweeps node_a.
+        let t1 = t0 + MINT_CHILD_KEY_INTERVAL.max(DELEGATION_LIMIT_PRUNE_INTERVAL);
+        assert!(map.try_acquire_mint(node_c, t1));
+        assert!(
+            !map.entries.contains_key(&node_a),
+            "refilled node_a entry must be evicted"
+        );
+        assert!(
+            map.entries.contains_key(&node_b),
+            "partially refilled node_b entry must be retained"
+        );
+        assert!(map.entries.contains_key(&node_c));
+
+        // Exhaust node_b's full burst and verify it stays tracked until the
+        // entire burst has refilled.
+        for _ in 0..MINT_CHILD_KEY_BURST {
+            map.try_acquire_mint(node_b, t1);
+        }
+        let half_refill = t1 + MINT_CHILD_KEY_INTERVAL * (MINT_CHILD_KEY_BURST / 2);
+        map.evict_idle(half_refill);
+        assert!(
+            map.entries.contains_key(&node_b),
+            "node_b must stay tracked while still below full burst"
+        );
+        assert!(
+            !map.entries.contains_key(&node_c),
+            "refilled node_c entry must be evicted"
+        );
+
+        let full_refill =
+            t1 + MINT_CHILD_KEY_INTERVAL * MINT_CHILD_KEY_BURST + Duration::from_secs(1);
+        map.evict_idle(full_refill);
+        assert!(
+            map.entries.is_empty(),
+            "all entries must be evicted once their buckets refill to full capacity"
+        );
     }
 }

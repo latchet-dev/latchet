@@ -17,6 +17,7 @@ import threading
 from typing import Any, Optional, Union
 
 from ._latchet import (
+    ChildKey,
     Conn as _Conn,
     EventStream as _EventStream,
     ExposeHandle,
@@ -391,17 +392,45 @@ class Node:
         """The routes this node may use, as the network map compiled them."""
         return self._node.routes()
 
+    def is_router(self) -> bool:
+        """True when this node currently has the router role enabled."""
+        return self._node.is_router()
+
+    def set_router(self, enabled: bool) -> None:
+        """Switches the router role on or off while the node runs."""
+        self._node.set_router(enabled)
+
+    def mint_child_key(
+        self, tags: list[str], ttl: int, max_uses: int = 1
+    ) -> ChildKey:
+        """Mints a narrower, shorter lived join key for a child node and returns
+        its token, optional key_id, and optional expires_at.
+
+        Store key_id (for example "k42") to revoke an unused child key with
+        revoke_child_key if the child fails to boot or is cancelled. The token
+        is a credential: pass it to the child in an environment variable or a
+        secret store, never through a log.
+        """
+        return self._loop.call(self._node.mint_child_key, tags, ttl, max_uses)
+
     def mint_join_token(
         self, tags: list[str], ttl: int, max_uses: int = 1
     ) -> str:
         """Mints a narrower, shorter lived join key for a child node.
 
-        Only a node whose join key carries a delegation scope can mint, and only
-        inside that scope. The child token is ephemeral and cannot be delegated
-        further. The token is a credential: pass it to the child in an
-        environment variable or a secret store, never through a log.
+        Prefer mint_child_key when you need key_id for revocation or expires_at
+        for lifecycle tracking.
         """
-        return self._loop.call(self._node.mint_join_token, tags, ttl, max_uses)
+        return self.mint_child_key(tags, ttl, max_uses).token
+
+    def revoke_child_key(self, key_id: str) -> None:
+        """Revokes an unused child join key previously minted by this node.
+
+        Revoking a key blocks further joins with that key and frees its unused
+        delegation slot immediately. Child nodes that already joined remain
+        connected. Calling this twice for the same key_id succeeds idempotently.
+        """
+        self._loop.call(self._node.revoke_child_key, key_id)
 
     def proxy(self) -> str:
         """Returns the HTTP CONNECT proxy URL, including its token."""
@@ -460,13 +489,18 @@ def up(
     ephemeral: Optional[bool] = None,
     state_dir: Optional[str] = None,
     shutdown_timeout: Optional[float] = None,
+    router: Optional[bool] = None,
 ) -> Node:
     """Joins the network and returns a blocking node.
 
     Like the asyncio API, the node has to be told where its key lives: pass
     `state_dir` to keep it across runs or `ephemeral=True` to keep it in memory.
     `shutdown_timeout` bounds how long shutdown() waits for the peer to
-    acknowledge in-flight data (default 2 seconds).
+    acknowledge in-flight data (default 2 seconds). `router=True` opts this
+    node into serving administrator-approved subnet routes (default False).
+    With `state_dir`, turning it on persists across restarts even if a later
+    start omits `router` or passes `router=False`; call `node.set_router(False)`
+    to turn it off.
     """
     from . import up as _up
 
@@ -479,6 +513,7 @@ def up(
             ephemeral=ephemeral,
             state_dir=state_dir,
             shutdown_timeout=shutdown_timeout,
+            router=router,
         )
     except BaseException:
         loop.stop()

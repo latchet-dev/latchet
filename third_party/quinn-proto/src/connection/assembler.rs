@@ -34,10 +34,9 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
+        // The chunk heap is released, not kept: a slot reused by many streams would otherwise
+        // hold the largest heap any of them needed for the life of the connection
         *self = Self::default();
-        self.data = old_data;
-        self.data.clear();
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
@@ -257,6 +256,22 @@ impl Assembler {
         Ok(())
     }
 
+    /// Estimated memory kept for the data buffered, bookkeeping included
+    pub(super) fn retained(&self) -> usize {
+        self.allocated
+            + self.data.len() * CHUNK_OVERHEAD
+            + self.data.capacity() * mem::size_of::<Buffer>()
+    }
+
+    /// Let go of whatever the data buffered doesn't need
+    pub(super) fn compact(&mut self) {
+        let start = match self.state {
+            State::Ordered => self.bytes_read,
+            State::Unordered { .. } => 0,
+        };
+        self.defragment(start);
+    }
+
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -389,6 +404,10 @@ pub struct IllegalOrderedRead;
 /// Error indicating that too many chunks are buffered due to maliciously small/gapped frames
 #[derive(Debug)]
 pub(crate) struct TooManyChunks;
+
+/// Memory a chunk takes besides its bytes and its entry in the heap: the control block of the
+/// shared buffer and what the allocator adds to two small allocations
+const CHUNK_OVERHEAD: usize = 96;
 
 /// Bound on the number of disjoint spans kept for a stream with `buffered` bytes
 ///

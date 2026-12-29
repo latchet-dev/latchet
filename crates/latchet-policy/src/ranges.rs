@@ -64,6 +64,23 @@ impl PortRanges {
         }
     }
 
+    /// Returns the ranges that are in both sets.
+    pub(crate) fn intersect(&self, other: &Self) -> Self {
+        self.subtract(&self.subtract(other))
+    }
+
+    /// The set as a canonical allow list.
+    pub(crate) fn to_allow_list(&self) -> AllowList {
+        AllowList::canonicalise(
+            self.entries()
+                .map(|(proto, lo, hi)| match proto {
+                    Proto::Tcp => PortSpec::Tcp { lo, hi },
+                    Proto::Udp => PortSpec::Udp { lo, hi },
+                })
+                .collect(),
+        )
+    }
+
     /// Iterates the ranges in canonical order: TCP before UDP, ascending.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (Proto, u16, u16)> + '_ {
         let tcp = self.tcp.iter().map(|&(lo, hi)| (Proto::Tcp, lo, hi));

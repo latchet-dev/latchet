@@ -31,16 +31,23 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
-    ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    InitializeSecurityDescriptor, IsWellKnownSid, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+    TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Security::{CheckTokenMembership, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -50,6 +57,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_DATA};
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -338,6 +347,38 @@ fn set_private_acl(path: &Path, inherit: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether SYSTEM or the Administrators group owns `path`.
+///
+/// Any account can create folders in the shared application data folder, so a
+/// system folder there is only trusted when an administrator made it.
+pub fn owned_by_administrators(path: &Path) -> io::Result<bool> {
+    let path = wide_name(path.as_os_str())?;
+    let mut owner: PSID = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: The path is NUL-terminated by wide_name and both out parameters
+    // are writable. On success owner points into the returned descriptor, which
+    // is read before LocalFree releases it.
+    unsafe {
+        let result = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let trusted = IsWellKnownSid(owner, WinLocalSystemSid) != 0
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+        LocalFree(descriptor.cast());
+        Ok(trusted)
+    }
+}
+
 /// Creates a local-only daemon pipe with a protected DACL.
 ///
 /// A daemon running as SYSTEM also grants `operator`, the account that
@@ -359,6 +400,47 @@ pub fn create_private_pipe(
             )
         }
     })
+}
+
+/// Whether the client of a pipe runs with administrator rights.
+///
+/// Call it after a request was read: the system only tells who the client is
+/// once it has sent something.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn pipe_client_is_administrator(pipe: &NamedPipeServer) -> io::Result<bool> {
+    let mut administrators = [0u32; SID_WORDS];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    // SAFETY: The buffer is aligned, writable and as large as `length` says.
+    unsafe {
+        check_bool(CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            administrators.as_mut_ptr().cast(),
+            &mut length,
+        ))?;
+    }
+    // SAFETY: The pipe handle is live. No await point and no early return lie
+    // between taking the identity of the client on this thread and giving it
+    // back, and the check only reads the SID.
+    unsafe {
+        check_bool(ImpersonateNamedPipeClient(pipe.as_raw_handle()))?;
+        let mut member = 0;
+        // Without a token it checks the one this thread has now. An account
+        // that is an administrator but runs without those rights has the group
+        // for refusals only, which does not count.
+        let checked =
+            CheckTokenMembership(null_mut(), administrators.as_mut_ptr().cast(), &mut member);
+        let error = io::Error::last_os_error();
+        if RevertToSelf() == 0 {
+            // The thread would go on with the rights of the client.
+            std::process::abort();
+        }
+        if checked == 0 {
+            return Err(error);
+        }
+        Ok(member != 0)
+    }
 }
 
 /// Opens a daemon pipe as a client.
@@ -384,7 +466,50 @@ fn open_pipe_handle(name: &str) -> io::Result<OwnedHandle> {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(OwnedHandle::from_raw_handle(handle))
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if !served_by_daemon(&handle)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "another account serves the pipe of this daemon",
+            ));
+        }
+        Ok(handle)
+    }
+}
+
+/// Whether SYSTEM, an administrator or this account created a pipe.
+///
+/// Any account can create a pipe of any name while no daemon has it, and would
+/// be sent join keys. Nobody can make an account the owner that is not theirs.
+#[cfg(feature = "daemon")]
+fn served_by_daemon(pipe: &OwnedHandle) -> io::Result<bool> {
+    let mut owner: PSID = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: The handle is live and was opened with READ_CONTROL, which
+    // GENERIC_READ has, and both out parameters are writable. On success owner
+    // points into the returned descriptor, which is read before LocalFree
+    // releases it.
+    unsafe {
+        let result = GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let trusted = with_private_sids(|user, _| {
+            Ok(IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(owner, user) != 0)
+        });
+        LocalFree(descriptor.cast());
+        trusted
     }
 }
 
@@ -467,6 +592,92 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
         io::ErrorKind::Unsupported,
         "socket marks are only supported on Linux",
     ))
+}
+
+/// Whether [bind_to_interface] works here.
+#[cfg(feature = "daemon")]
+pub(crate) const BINDS_TO_INTERFACE: bool = true;
+
+/// Keeps what a socket sends on one interface, whatever the routing table says;
+/// index zero undoes it.
+///
+/// Windows uses `IP_UNICAST_IF` (interface index in network byte order) for
+/// IPv4 and `IPV6_UNICAST_IF` (interface index in host byte order) for IPv6.
+/// Dual-stack IPv6 sockets (`IPV6_V6ONLY == 0`) get both so IPv4-mapped sends
+/// also follow the bound interface. The socket family is read via
+/// `SO_PROTOCOL_INFOW` rather than `getsockname`, because `getsockname` fails
+/// on unbound `TcpSocket`s on Windows.
+#[cfg(feature = "daemon")]
+pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
+    socket: &S,
+    index: u32,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
+        IPV6_V6ONLY, IP_UNICAST_IF, SOCKET, SOL_SOCKET, SO_PROTOCOL_INFOW, WSAPROTOCOL_INFOW,
+    };
+
+    fn set_u32(raw: SOCKET, level: i32, option: i32, value: u32) -> io::Result<()> {
+        // SAFETY: `raw` is a live socket owned by the caller for this call, and
+        // `value` is a readable 4-byte DWORD that Winsock copies synchronously.
+        let result = unsafe {
+            setsockopt(
+                raw,
+                level,
+                option,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    let raw = socket.as_socket().as_raw_socket() as SOCKET;
+    let mut info = std::mem::MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
+    let mut info_len = size_of::<WSAPROTOCOL_INFOW>() as i32;
+    // SAFETY: `raw` is a live socket and `info` is a writable buffer of size
+    // `info_len` for `SO_PROTOCOL_INFOW`.
+    let result = unsafe {
+        getsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            info.as_mut_ptr().cast(),
+            &mut info_len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `getsockopt` succeeded and initialized `WSAPROTOCOL_INFOW`.
+    let family = unsafe { info.assume_init() }.iAddressFamily;
+    if family == i32::from(AF_INET) {
+        set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    } else if family == i32::from(AF_INET6) {
+        set_u32(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, index)?;
+        let mut v6only: u32 = 1;
+        let mut opt_len = size_of::<u32>() as i32;
+        // SAFETY: `raw` is a live IPv6 socket and `v6only` is a writable DWORD.
+        let got = unsafe {
+            getsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&mut v6only as *mut u32).cast(),
+                &mut opt_len,
+            )
+        };
+        if got == 0 && v6only == 0 {
+            set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index.to_be())?;
+        }
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Checks whether Windows unprivileged ICMP (`IcmpCreateFile`) is available.
@@ -689,10 +900,20 @@ pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Replaces a file atomically: temporary file, flush, rename.
-///
-/// A directory handle cannot be opened for flushing on Windows, so the rename is
-/// as durable as the file system makes it; the data itself is flushed first.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Does nothing: a directory handle cannot be opened for flushing on Windows,
+/// so a rename is as durable as the file system makes it.
+pub fn sync_parent(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The first half of [`write_atomic_private`]: an error means that `path` still
+/// has its old contents. The data itself is flushed before the rename.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path);
     // The temporary file gets the private access list from its first open, the
     // same as a new key, instead of whatever the folder passes on. A leftover
@@ -1228,5 +1449,90 @@ mod tests {
         server.write_all(b"pong").await.expect("server write");
         client.read_exact(&mut buffer).await.expect("client read");
         assert_eq!(&buffer, b"pong");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_socket_of_either_family_is_bound_to_an_interface_and_unbound() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            getsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET,
+        };
+
+        fn read_u32(raw: SOCKET, level: i32, option: i32) -> u32 {
+            let mut value: u32 = 0;
+            let mut len = size_of::<u32>() as i32;
+            let result = unsafe {
+                getsockopt(
+                    raw,
+                    level,
+                    option,
+                    (&mut value as *mut u32).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(
+                result,
+                0,
+                "getsockopt failed: {}",
+                io::Error::last_os_error()
+            );
+            value
+        }
+
+        let index = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find(|interface| interface.is_loopback())
+            .and_then(|interface| interface.index)
+            .expect("loopback index");
+
+        let v4 = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind v4");
+        let raw_v4 = v4.as_raw_socket() as SOCKET;
+        bind_to_interface(&v4, index).expect("bind v4 to interface");
+        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&v4, 0).expect("unbind v4");
+        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), 0);
+
+        let v6 = std::net::UdpSocket::bind("[::]:0").expect("bind v6");
+        let raw_v6 = v6.as_raw_socket() as SOCKET;
+        bind_to_interface(&v6, index).expect("bind v6 to interface");
+        assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        bind_to_interface(&v6, 0).expect("unbind v6");
+        assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+
+        // Dual-stack IPv6 UDP socket must set both IPV6_UNICAST_IF and IP_UNICAST_IF.
+        let dual = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("dual socket");
+        dual.set_only_v6(false).expect("dual stack");
+        let raw_dual = dual.as_raw_socket() as SOCKET;
+        bind_to_interface(&dual, index).expect("bind dual");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&dual, 0).expect("unbind dual");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
+
+        // Unbound TCP sockets (as created by egress::connect_one) must bind cleanly.
+        let tcp_v4 = tokio::net::TcpSocket::new_v4().expect("tcp v4");
+        bind_to_interface(&tcp_v4, index).expect("bind unbound tcp v4");
+        assert_eq!(
+            read_u32(tcp_v4.as_raw_socket() as SOCKET, IPPROTO_IP, IP_UNICAST_IF),
+            index
+        );
+        let tcp_v6 = tokio::net::TcpSocket::new_v6().expect("tcp v6");
+        bind_to_interface(&tcp_v6, index).expect("bind unbound tcp v6");
+        assert_eq!(
+            read_u32(
+                tcp_v6.as_raw_socket() as SOCKET,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF
+            ),
+            index
+        );
     }
 }

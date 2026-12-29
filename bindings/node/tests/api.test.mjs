@@ -425,9 +425,9 @@ test('routes returns the compiled routes of the node', () => {
 test('mintJoinToken validates its arguments before minting', async () => {
   const calls = []
   const node = new Node({
-    mintJoinToken: async (tags, ttlSeconds, maxUses) => {
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
       calls.push({ tags, ttlSeconds, maxUses })
-      return 'latchet1.minted'
+      return { token: 'latchet1.minted', keyId: 'k1', expiresAt: 1700000000 }
     },
   })
   const token = await node.mintJoinToken(['db'], 60)
@@ -446,6 +446,46 @@ test('mintJoinToken validates its arguments before minting', async () => {
     (error) => error.code === 'invalid_argument',
   )
   assert.equal(calls.length, 1)
+})
+
+test('mintChildKey redacts token and revokeChildKey forwards keyId to native', async () => {
+  const mintedCalls = []
+  const revokedCalls = []
+  const node = new Node({
+    mintChildKey: async (tags, ttlSeconds, maxUses) => {
+      mintedCalls.push({ tags, ttlSeconds, maxUses })
+      return { token: 'latchet1.super-secret', keyId: 'k42', expiresAt: 1700000000 }
+    },
+    revokeChildKey: async (keyId) => {
+      revokedCalls.push(keyId)
+    },
+  })
+
+  const key = await node.mintChildKey(['agent'], 300)
+  assert.equal(key.token, 'latchet1.super-secret')
+  assert.equal(key.keyId, 'k42')
+  assert.equal(key.expiresAt, 1700000000)
+  assert.ok(!String(key).includes('super-secret'))
+  assert.ok(String(key).includes('<redacted>'))
+  assert.ok(String(key).includes('k42'))
+
+  // mintJoinToken delegates to mintChildKey.
+  const token = await node.mintJoinToken(['agent'], 300, 1)
+  assert.equal(token, 'latchet1.super-secret')
+  assert.equal(mintedCalls.length, 2)
+
+  // String keyId reaches native revokeChildKey (format validated in latchet-core).
+  await node.revokeChildKey('k42')
+  assert.deepEqual(revokedCalls, ['k42'])
+
+  // Non-string keyId is rejected before native call.
+  for (const bad of [null, undefined, 42]) {
+    await assert.rejects(
+      node.revokeChildKey(bad),
+      (error) => error.code === 'invalid_argument',
+    )
+  }
+  assert.deepEqual(revokedCalls, ['k42'])
 })
 
 test('withDeadline rejects when a phase stalls and passes a live one', async () => {
@@ -517,4 +557,90 @@ test('the type declarations type nothing as any', () => {
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/.*$/gm, '')
   assert.ok(!/\bany\b/.test(text), 'index.d.ts must not use any')
+})
+
+test('events map path_changed fallbackReason, udp_drop peer/port, and shutdown_incomplete bytes', async () => {
+  const peerKey = 'ab'.repeat(32)
+  const queue = [
+    { kind: 'path_changed', peer: peerKey, path: 'direct', rttMs: 6, fallbackReason: null },
+    { kind: 'path_changed', peer: peerKey, path: 'relay-tcp:r1', rttMs: 28, fallbackReason: 'udp_blocked' },
+    { kind: 'udp_drop', reason: 'udp_receive_dropped', peer: peerKey, port: 5353, ts: 1700000001 },
+    { kind: 'shutdown_incomplete', undeliveredBytes: 2048, streams: 1 },
+  ]
+  let idx = 0
+  const nativeEvents = {
+    next: () => Promise.resolve(idx < queue.length ? queue[idx++] : null),
+    close: () => Promise.resolve(),
+  }
+  const node = new Node({
+    events: () => nativeEvents,
+    shutdown: async () => {},
+  })
+
+  const received = []
+  for await (const event of node.events()) {
+    received.push(event)
+  }
+
+  assert.equal(received.length, 4)
+  assert.deepEqual(received[0], {
+    type: 'path_changed',
+    peer: peerKey,
+    path: 'direct',
+    rttMs: 6,
+  })
+  assert.equal('fallbackReason' in received[0], false)
+
+  assert.deepEqual(received[1], {
+    type: 'path_changed',
+    peer: peerKey,
+    path: 'relay-tcp:r1',
+    rttMs: 28,
+    fallbackReason: 'udp_blocked',
+  })
+
+  assert.deepEqual(received[2], {
+    type: 'udp_drop',
+    reason: 'udp_receive_dropped',
+    peer: peerKey,
+    port: 5353,
+    ts: 1700000001,
+  })
+
+  assert.deepEqual(received[3], {
+    type: 'shutdown_incomplete',
+    undeliveredBytes: 2048,
+    streams: 1,
+  })
+})
+
+test('up() validates router option and Node exposes setRouter/isRouter', async () => {
+  const bad = await rejected(up({ ephemeral: true, router: 'yes' }))
+  assert.ok(bad instanceof LatchetError)
+  assert.equal(bad.code, 'invalid_argument')
+
+  let routerEnabled = false
+  const node = new Node({
+    isRouter: () => routerEnabled,
+    setRouter: (enabled) => {
+      routerEnabled = enabled
+    },
+    shutdown: async () => {},
+  })
+  assert.equal(node.isRouter(), false)
+  node.setRouter(true)
+  assert.equal(node.isRouter(), true)
+  node.setRouter(false)
+  assert.equal(node.isRouter(), false)
+
+  assert.throws(
+    () => node.setRouter('true'),
+    (error) => error instanceof LatchetError && error.code === 'invalid_argument',
+  )
+
+  await node.shutdown()
+  assert.throws(
+    () => node.setRouter(true),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
 })

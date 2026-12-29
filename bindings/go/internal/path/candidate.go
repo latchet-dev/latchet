@@ -72,9 +72,20 @@ func scopeRank(ip netip.Addr, temporary map[netip.Addr]bool) int {
 	}
 }
 
+// addrHints is what the system says about the local addresses, to choose which
+// ones to publish.
+type addrHints struct {
+	temporary map[netip.Addr]bool
+	// outgoing holds the addresses the host sends from by default. They come
+	// first among addresses of the same scope: on a host with many container
+	// networks the bridge addresses would otherwise push out the one its LAN
+	// can reach.
+	outgoing []netip.Addr
+}
+
 // boundCandidates drops unusable and duplicate addresses and keeps the best
 // ones, with a few places reserved for each address family.
-func boundCandidates(endpoints []wire.Candidate, temporary map[netip.Addr]bool) []wire.Candidate {
+func boundCandidates(endpoints []wire.Candidate, hints addrHints) []wire.Candidate {
 	var unique []wire.Candidate
 	for _, endpoint := range endpoints {
 		if !usable(endpoint.Addr) {
@@ -91,8 +102,15 @@ func boundCandidates(endpoints []wire.Candidate, temporary map[netip.Addr]bool) 
 		if d := publishRank(a.Kind) - publishRank(b.Kind); d != 0 {
 			return d
 		}
-		if d := scopeRank(a.Addr.Addr(), temporary) - scopeRank(b.Addr.Addr(), temporary); d != 0 {
+		if d := scopeRank(a.Addr.Addr(), hints.temporary) - scopeRank(b.Addr.Addr(), hints.temporary); d != 0 {
 			return d
+		}
+		first := slices.Contains(hints.outgoing, a.Addr.Addr())
+		if first != slices.Contains(hints.outgoing, b.Addr.Addr()) {
+			if first {
+				return -1
+			}
+			return 1
 		}
 		return a.Addr.Compare(b.Addr)
 	})
@@ -130,22 +148,55 @@ func boundCandidates(endpoints []wire.Candidate, temporary map[netip.Addr]bool) 
 
 // host is what the machine looks like from the network's side.
 type host struct {
-	addrs     []netip.Addr
-	temporary map[netip.Addr]bool
+	addrs []netip.Addr
+	hints addrHints
 	// routes names the source address used towards each relay.
 	routes map[netip.AddrPort]netip.Addr
 }
 
+// differs reports whether the host's default outgoing address changed, a relay
+// that both snapshots know is now routed from another local address (or not at
+// all), or — when neither snapshot has a default route or a routed common
+// relay — an existing address disappeared or the first address appeared.
+//
+// Adding or removing an address that does not affect any relay or default
+// route (such as a container bridge) is not a network change, so relay
+// sessions stay up. Relays that appear or disappear with a map are also not a
+// change.
 func (h *host) differs(next *host) bool {
-	if !slices.Equal(h.addrs, next.addrs) {
+	if !slices.Equal(h.hints.outgoing, next.hints.outgoing) {
 		return true
 	}
+	routed := len(h.hints.outgoing) > 0
 	for relay, source := range h.routes {
-		if other, ok := next.routes[relay]; ok && other != source {
+		if other, ok := next.routes[relay]; ok {
+			if other != source {
+				return true
+			}
+			if source.IsValid() {
+				routed = true
+			}
+		}
+	}
+	if routed {
+		return false
+	}
+	if len(h.addrs) == 0 && len(next.addrs) > 0 {
+		return true
+	}
+	for _, addr := range h.addrs {
+		if !slices.Contains(next.addrs, addr) {
 			return true
 		}
 	}
 	return false
+}
+
+// anyDestination holds destinations only the default route covers: the
+// documentation prefixes.
+var anyDestination = []netip.AddrPort{
+	netip.MustParseAddrPort("192.0.2.1:9"),
+	netip.MustParseAddrPort("[2001:db8::1]:9"),
 }
 
 func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
@@ -154,7 +205,7 @@ func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
 		return nil, false
 	}
 	unusable, temporary := ipv6Flags()
-	h := &host{temporary: temporary, routes: map[netip.AddrPort]netip.Addr{}}
+	h := &host{hints: addrHints{temporary: temporary}, routes: map[netip.AddrPort]netip.Addr{}}
 	for _, addr := range addrs {
 		network, ok := addr.(*net.IPNet)
 		if !ok {
@@ -177,6 +228,11 @@ func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
 	slices.SortFunc(h.addrs, netip.Addr.Compare)
 	for _, relay := range relays[:min(len(relays), maxRouteChecks)] {
 		h.routes[relay] = routeSource(relay)
+	}
+	for _, any := range anyDestination {
+		if source := routeSource(any); source.IsValid() {
+			h.hints.outgoing = append(h.hints.outgoing, source)
+		}
 	}
 	return h, true
 }

@@ -187,7 +187,7 @@ function Invoke-LatchetElevated {
         $table = '@{' + (@($pairs) -join ';') + '}'
         # The window does not get this session's environment either. These are
         # the settings the installer reads from it besides the key.
-        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER') {
+        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER', 'LATCHET_UPDATE_PID', 'LATCHET_VERIFIED_LIST') {
             $value = [Environment]::GetEnvironmentVariable($name)
             if ($value) { '    $env:' + $name + ' = ' + (ConvertTo-LatchetLiteral $value) }
         }
@@ -268,6 +268,7 @@ if (-not $User) {
             Write-Output 'The installer finished in the administrator window.'
         } else {
             $Host.UI.WriteErrorLine(('The installer failed in the administrator window (exit code {0}). Its messages were shown there.' -f $code))
+            $global:LatchetFailed = $true
         }
         $global:LASTEXITCODE = $code
         if ($runAsFile) { exit $code }
@@ -275,10 +276,24 @@ if (-not $User) {
     }
 }
 
+# A system install keeps the program in Program Files and its state in
+# ProgramData. Releases before 0.2.7 kept both in Program Files and look for the
+# state there; this run moves it when it installs a later one.
 $state = Join-Path $installDir 'state'
+$machineState = ''
+$stateNeedsName = $false
+if (-not $User) {
+    $machineState = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Latchet\state'
+    $looksInProgramFiles = $Version -match '\Av?0\.(1\.|2\.[0-6](\D|\z))'
+    if (Test-Path -LiteralPath $machineState) { $state = $machineState; $stateNeedsName = $looksInProgramFiles }
+    elseif ($looksInProgramFiles) { $machineState = '' }
+    elseif (-not (Test-Path -LiteralPath $state)) { $state = $machineState }
+}
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
-$registered = Test-Path -LiteralPath $stateFile -PathType Leaf
+# networks.json: the node left its first network and is in others.
+$registered = (Test-Path -LiteralPath $stateFile -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf)
 $hadInitialJoinKey = [bool]$Key
 $networkName = ''
 $oldVersion = ''
@@ -286,14 +301,22 @@ $newVersion = ''
 if ($registered) {
     if ($Key) {
         $logout = '& "{0}" logout --state-dir "{1}"' -f $exe, $state
+        $login = '& "{0}" login --join -' -f $exe
+        $rejoin = 'To rejoin with a new key, run this first:'
+        # In several networks a plain logout is refused.
+        if (Test-Path -LiteralPath (Join-Path $state 'networks.json') -PathType Leaf) {
+            $logout += ' --all'
+            $rejoin = 'To leave every network and rejoin with a new key, run this first:'
+        }
+        $next = "$rejoin`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
         try { $identity = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
         if ($identity) {
-            throw "This machine is already the node $($identity.name).`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+            throw "This machine is already the node $($identity.name).`n`n$next"
         }
-        throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+        throw "This machine is already a node.`n`n$next"
     }
 }
 # Whether the node serves the local proxy and runs TUN after this run, for the
@@ -442,6 +465,22 @@ function Write-LatchetCommand {
     Write-Output ('    ' + $Command)
 }
 
+# The command to show a person: "latchet ..." when that runs this install, and
+# the full path and state folder when PATH finds another copy, or none, or when
+# a second install on this machine could answer instead.
+function Get-LatchetCommandText {
+    param([string]$Arguments)
+    $otherRoot = [Environment]::GetFolderPath($(if ($User) { 'ProgramFiles' } else { 'LocalApplicationData' }))
+    $other = $otherRoot -and (Test-Path -LiteralPath (Join-Path $otherRoot 'Latchet\latchet.exe') -PathType Leaf)
+    $found = (Get-Command latchet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    # The administrator window closes after the install; the window the person
+    # returns to has the new PATH, although this one does not.
+    $onPath = if ($found) { $found -ieq $exe } else { [bool]$global:LatchetElevated }
+    # Releases before 0.2.7 do not look for the state in ProgramData.
+    if ($onPath -and -not $other -and -not $stateNeedsName) { return "latchet $Arguments" }
+    return '& "{0}" {1} --state-dir "{2}"' -f $exe, $Arguments, $state
+}
+
 function Get-LatchetProxyNote {
     $ErrorActionPreference = 'Continue'
     $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
@@ -460,14 +499,14 @@ function Write-LatchetProxyHint {
             Write-LatchetParagraph $proxyNote
         } else {
             Write-LatchetParagraph 'Check browser proxy status and addresses:'
-            Write-LatchetCommand ('& "{0}" local-proxy --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'local-proxy')
         }
     }
     if ($Access.mode -eq 'tun') {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
         Write-LatchetParagraph 'Publish a port so others can reach it:'
-        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'expose add PORT')
     }
 }
 
@@ -493,6 +532,23 @@ function Write-LatchetResult {
         Write-Output ('The name {0} was taken, so this node got {1}.' -f $nodeName, $Status.name)
     }
     Write-LatchetProxyHint $Status.access
+}
+
+# Puts the new program in place. Windows does not let a running program be
+# overwritten, and "latchet update" runs from the very file it replaces, but it
+# lets one be renamed. The old file goes away now or at the next update.
+function Install-LatchetProgram {
+    param([string]$Source, [string]$Destination)
+    $old = "$Destination.old"
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) { Move-Item -LiteralPath $Destination -Destination $old -Force }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    } catch {
+        if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $Destination -Force }
+        throw
+    }
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
 }
 
 # One copy of the function serves the installer and the launcher it writes
@@ -552,6 +608,48 @@ function Initialize-LatchetMachineDirectory {
         $acl.AddAccessRule($rule)
     }
     Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# Creates the ProgramData folder that holds the state. Any account may create
+# folders there, so it is made with its permissions in one step, and one that is
+# already there is used only when an administrator made it that way: another
+# account could have prepared it, contents included.
+function Initialize-LatchetDataDirectory {
+    param([string]$Path)
+    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($administrators)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $system, $administrators) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if ($PSVersionTable.PSVersion.Major -eq 5) {
+            [void][IO.Directory]::CreateDirectory($Path, $acl)
+        } else {
+            [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl)
+        }
+    }
+    $current = Get-Acl -LiteralPath $Path
+    $owner = $current.GetOwner([Security.Principal.SecurityIdentifier])
+    if (((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($owner -ne $administrators -and $owner -ne $system) -or -not $current.AreAccessRulesProtected) {
+        throw "The folder $Path was not created by the Latchet installer, so nothing was put in it. Rename or delete it, then run the installer again."
+    }
+}
+
+function Move-LatchetState {
+    param([string]$From, [string]$To)
+    if ([IO.Path]::GetPathRoot($From) -ne [IO.Path]::GetPathRoot($To)) {
+        # Another drive needs a copy, which gets its final name once complete.
+        Remove-Item -LiteralPath "$To.new" -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $From -Destination "$To.new" -Recurse
+        [IO.Directory]::Move("$To.new", $To)
+        Remove-Item -LiteralPath $From -Recurse -Force
+        return
+    }
+    [IO.Directory]::Move($From, $To)
 }
 
 function Invoke-LatchetTaskCommand {
@@ -791,6 +889,12 @@ function Write-LatchetPathNote {
 # node and the installer is signing in again to rejoin.
 function Clear-LatchetStaleIdentity {
     param([string]$StateDir)
+    # Without the note the daemon leaves, the settings would be taken for those
+    # of whatever network comes next.
+    $former = Join-Path $StateDir 'former-network.json'
+    if (-not (Test-Path -LiteralPath $former)) {
+        Set-Content -LiteralPath $former -Value '{}' -Encoding ascii -ErrorAction SilentlyContinue
+    }
     foreach ($name in 'state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json') {
         Remove-Item -LiteralPath (Join-Path $StateDir $name) -Force -ErrorAction SilentlyContinue
     }
@@ -804,6 +908,9 @@ function Test-LatchetRemovedOnServer {
         [string]$StateDir,
         [string]$FailedCode = ''
     )
+    # In several networks the daemon handles a removal itself: what says
+    # node_removed may be another network than the first.
+    if ($StateDir -and (Test-Path -LiteralPath (Join-Path $StateDir 'networks.json') -PathType Leaf)) { return $false }
     if ($FailedCode -in @('node_removed', 'node_expired')) { return $true }
     if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
         foreach ($line in (Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue)) {
@@ -828,14 +935,14 @@ function Write-LatchetOtherDaemonWarning {
         [string]$SelectedStateDir = $state,
         [string]$LocalAppData = [Environment]::GetFolderPath('LocalApplicationData'),
         [string]$CallerLocalAppData = $(if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { '' }),
-        [string]$ProgramFilesDir = [Environment]::GetFolderPath('ProgramFiles'),
+        [string]$ProgramDataDir = [Environment]::GetFolderPath('CommonApplicationData'),
         [scriptblock]$Probe = $null
     )
     if ($IsEphemeral) { return }
     $candidates = @()
     if ($IsUser) {
         if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
-        if ($ProgramFilesDir) { $candidates += @{ Dir = (Join-Path (Join-Path $ProgramFilesDir 'Latchet') 'state'); Admin = $true } }
+        if ($ProgramDataDir) { $candidates += @{ Dir = (Join-Path (Join-Path $ProgramDataDir 'Latchet') 'state'); Admin = $true } }
     } else {
         if ($CallerLocalAppData) { $candidates += @{ Dir = (Join-Path $CallerLocalAppData 'latchet'); Admin = $false } }
         if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
@@ -920,7 +1027,7 @@ $launcherSource = @'
 param([string]$Operation = 'Start', [string]$ResultPath)
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'latchet.exe'
-$state = Join-Path $PSScriptRoot 'state'
+$state = '#STATE#'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
 $logFile = Join-Path $PSScriptRoot 'daemon.log'
 $firstStartFile = Join-Path $PSScriptRoot 'first-start'
@@ -973,7 +1080,9 @@ switch ($Operation) {
             # --json puts errors on stdout. Both streams are appended to
             # daemon.log, which the installer reads when the node exits at once.
             $arguments = @('--json', 'up', '--state-dir', $state)
-            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
+            # networks.json: the node left its first network and is in others.
+            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+                -not (Test-Path -LiteralPath (Join-Path $state 'networks.json'))) {
                 if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
                 $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
                 $env:LATCHET_JOIN = $join.key
@@ -1016,6 +1125,7 @@ switch ($Operation) {
     }
     'Status' {
         if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+            -not (Test-Path -LiteralPath (Join-Path $state 'networks.json')) -and
             -not (Test-Path -LiteralPath $joinFile)) {
             $result = '{"configured":false}'
             break
@@ -1027,7 +1137,9 @@ switch ($Operation) {
             $json = & $exe status --state-dir $state --json 2>$null
             if ($LASTEXITCODE -eq 0) {
                 $status = $json | ConvertFrom-Json
-                if ($status.control.state -eq 'registered') {
+                # networks: only there when the device is in several.
+                $states = @($status) + @($status.networks | Where-Object { $_ }) | ForEach-Object { $_.control.state }
+                if ($states -contains 'registered') {
                     $result = @{ configured = $true; connected = $true; name = $status.name; access = $status.access } | ConvertTo-Json -Compress
                     break
                 }
@@ -1076,6 +1188,7 @@ try {
     }
     $sums = Join-Path $download 'SHA256SUMS'
     $zip = Join-Path $download $archive
+    Write-LatchetParagraph 'Downloading Latchet...'
     Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
     # ssh-keygen 8.2 or newer can check the release signature; older ones do
     # not know `-Y verify` and answer with an option error.
@@ -1091,7 +1204,12 @@ try {
         $sshKeygen = if ($found) { $found.Source } else { $null }
     }
     $canVerify = $false
-    if ($sshKeygen) {
+    if ($env:LATCHET_VERIFIED_LIST) {
+        # latchet update checked the signature of the list with this checksum.
+        if ((Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash -ne $env:LATCHET_VERIFIED_LIST) {
+            throw 'The release changed during the update. Run latchet update again.'
+        }
+    } elseif ($sshKeygen) {
         $nullFile = Join-Path $download 'empty'
         [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
         $probeErr = Join-Path $download 'probe.err'
@@ -1108,7 +1226,7 @@ try {
             'unsupported' { $canVerify = $false }
         }
     }
-    if (-not $canVerify) {
+    if (-not $canVerify -and -not $env:LATCHET_VERIFIED_LIST) {
         Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
     }
     $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'
@@ -1169,7 +1287,7 @@ try {
 
     if ($User) {
         [void][IO.Directory]::CreateDirectory($installDir)
-        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $exe)
+        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and "$($_.Id)" -ne $env:LATCHET_UPDATE_PID })
         if ($running) {
             $downOutput = & $exe down --state-dir $state --json 2>&1 | Out-String
             if ($LASTEXITCODE -ne 0) {
@@ -1180,9 +1298,10 @@ try {
             }
             $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
         }
-        Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+        Install-LatchetProgram -Source $verifiedExe -Destination $exe
         if (-not $Ephemeral) { Update-LatchetPath $installDir User,Process }
         Set-LatchetSettings
+        Write-LatchetParagraph 'Starting Latchet...'
         $daemonLog = Join-Path $installDir 'daemon.log'
         $status = $null
         for ($attempt = 0; $attempt -lt 2; $attempt++) {
@@ -1210,6 +1329,8 @@ try {
                 if ($attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)) {
                     Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
                     Clear-LatchetStaleIdentity -StateDir $state
+                    # Once more: what was set before is for the network that removed the node.
+                    Set-LatchetSettings
                     $registered = $false
                     $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                     $Key = $login.Key
@@ -1226,11 +1347,14 @@ try {
         Write-LatchetPathNote
         Write-LatchetOtherDaemonWarning
         Write-LatchetParagraph 'The node runs in the background. To stop it:'
-        Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+        Write-LatchetCommand (Get-LatchetCommandText 'down')
+        $global:LASTEXITCODE = 0
         return
     }
 
     Initialize-LatchetMachineDirectory $installDir
+    # Before the running node is stopped, so a refusal leaves it running.
+    if ($machineState) { Initialize-LatchetDataDirectory (Split-Path -Parent $machineState) }
     $taskName = 'Latchet'
     $launcher = Join-Path $installDir 'daemon.ps1'
     $joinFile = Join-Path $installDir 'join.env'
@@ -1247,7 +1371,19 @@ try {
             Start-Sleep -Milliseconds 250
         }
     }
-    Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+    if ($machineState -and $state -ne $machineState) {
+        try {
+            Move-LatchetState $state $machineState
+        } catch {
+            if ($previous) { Start-ScheduledTask -TaskName $taskName -TaskPath '\' }
+            throw "The saved state of this node could not be moved to ${machineState}: $($_.Exception.Message) Run the installer again."
+        }
+        $state = $machineState
+        $stateFile = Join-Path $state 'state.json'
+        # If this run ends early, the task still finds the node at the next start.
+        [IO.File]::WriteAllText($launcher, $launcherSource.Replace('#STATE#', $state.Replace("'", "''")))
+    }
+    Install-LatchetProgram -Source $verifiedExe -Destination $exe
     # PowerShell needs to search the folder and run the CLI without granting access to state or join keys.
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     foreach ($path in $installDir, $exe) {
@@ -1269,13 +1405,14 @@ try {
     # PowerShell: the daemon lets it use its pipe, and nothing in the state
     # folder. Other accounts still need administrator rights. An install run
     # as SYSTEM, by a deployment tool, has no account to record and keeps the
-    # one recorded before.
+    # one recorded before. So does `latchet update`, whoever runs it.
     $operatorSid = if ($global:LatchetCallerSid) { [string]$global:LatchetCallerSid } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
-    if (Test-LatchetAccountSid $operatorSid) {
+    $operatorFile = Join-Path $state 'operator.sid'
+    if ((Test-LatchetAccountSid $operatorSid) -and -not ($env:LATCHET_UPDATE_PID -and (Test-Path -LiteralPath $operatorFile))) {
         [void][IO.Directory]::CreateDirectory($state)
-        [IO.File]::WriteAllText((Join-Path $state 'operator.sid'), $operatorSid)
+        [IO.File]::WriteAllText($operatorFile, $operatorSid)
     }
-    [IO.File]::WriteAllText($launcher, $launcherSource)
+    [IO.File]::WriteAllText($launcher, $launcherSource.Replace('#STATE#', $state.Replace("'", "''")))
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -1289,6 +1426,7 @@ try {
         $firstStart = Join-Path $installDir 'first-start'
         [IO.File]::WriteAllText($firstStart, '')
         try {
+            Write-LatchetParagraph 'Starting Latchet...'
             Start-ScheduledTask -TaskName $taskName -TaskPath '\'
         } catch {
             Remove-Item -LiteralPath $firstStart -Force -ErrorAction SilentlyContinue
@@ -1306,6 +1444,7 @@ try {
                     Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
                 }
                 Clear-LatchetStaleIdentity -StateDir $state
+                Set-LatchetSettings -DeferProxy:$deferProxy
                 $registered = $false
                 $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
                 $Key = $login.Key
@@ -1338,7 +1477,7 @@ try {
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
-            Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+            Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
@@ -1358,3 +1497,5 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
     Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
 }
+# The checks above leave the exit code of their last command behind.
+$global:LASTEXITCODE = 0

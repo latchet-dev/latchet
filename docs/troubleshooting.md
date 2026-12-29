@@ -27,6 +27,9 @@ Two commands answer most questions:
 * `latchet status --json`: shows node state (`control.state` is `connecting`,
   `registered`, `reconnecting`, `paused`, `failed`, or `stopped`).
 
+On the hosted service, <https://status.latchet.dev> shows whether something is down
+on our side.
+
 See [Error codes](spec/errors.md) for the normative code table.
 
 ## Common problems
@@ -38,7 +41,7 @@ Run `latchet doctor` (with `sudo` for a system install) or
 
 * **`control`**: reached the control server and registered. Failures
   (`control_unavailable`, `timeout`, `proxy`) mean outbound TCP/TLS is blocked or
-  intercepted.
+  intercepted (see [Firewall ports and NAT traversal](reference/firewall-ports.md)).
 * **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
 * **`path`**: direct or relayed peer path.
 * **`connect:<peer>:<port>`**: dials the target service on another peer and reports the error code
@@ -51,11 +54,20 @@ Run `latchet doctor` (with `sudo` for a system install) or
 ### Stuck on relay instead of a direct connection
 
 Run `latchet doctor` and check **`path`** and **`relay`**, or run `latchet peers`
-and check the `path` column (`relay:...` instead of `direct`).
+and check the `path` column (`relay:...` or `relay-tcp:...` instead of `direct`).
+`path` emits a `warn` whenever an established peer remains on a managed relay
+past `initial_probing` (nodes using an outbound proxy stay `ok` as long as the
+relay answers).
 
-Relayed traffic is still end-to-end encrypted. Staying on a relay usually means
-a firewall or symmetric NAT blocks UDP hole punching. Allowing outbound UDP and
-avoiding double NAT lets Latchet upgrade to `direct`.
+To see why direct UDP failed, inspect `fallback_reasons` on the `path` check in
+`latchet doctor --json` or `paths[*].fallback_reason` in
+`latchet doctor --report`. Relayed traffic is still end-to-end encrypted.
+Staying on a relay usually means a firewall or symmetric NAT blocks UDP hole
+punching (`udp_blocked`, `hole_punch_timeout`, `direct_blackhole`, or
+`direct_send_error`); allowing outbound UDP and avoiding double NAT lets
+Latchet upgrade to `direct` (see [Firewall ports and NAT traversal](reference/firewall-ports.md)). If the reason is `no_direct_candidates`, the peer
+has not published a direct address: run `latchet doctor` on that peer to check
+its network.
 
 ### A name does not resolve
 
@@ -189,9 +201,10 @@ Run `latchet doctor --connect <peer>:<port>` and check:
   rule connects to this node is not listed, and reports `not_found`.
   **`services`** counts
   the ports the policy denies and fails only for the other errors.
+* Run `latchet policy explain <src> <dst> tcp:<port>` (add `--json` for structured output) to inspect the allow verdict, port publication status, route details, and reason from this node's network map. This check is advisory and covers only peers and routes visible to this node.
 * Check the active policy rules on the **Access** tab of the panel at
   <https://app.latchet.dev> (or, on a self-hosted control host, run
-  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
+  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`). To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
 
 ### Join key expired, invalid, or already used
 
@@ -203,7 +216,8 @@ Run `latchet doctor` and check **`token`**:
 * `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
   its `latchet1.` or `latchet1_` prefix, without extra whitespace.
 * To rejoin an already registered host with a new key, run `latchet logout`
-  first (with `sudo` for a system install).
+  first (with `sudo` for a system install). To add another network and stay in
+  this one, see [Several networks](reference/cli.md#several-networks).
 
 ### How to uninstall Latchet
 
@@ -219,14 +233,16 @@ latchet doctor --report
 ```
 
 Pass a path to override the default `latchet-doctor-report.json` (for example
-`latchet doctor --report /tmp/latchet-diag.json`).
+`latchet doctor --report /tmp/latchet-diag.json`), or `-` to print the report
+JSON to stdout without writing a file (for a system install,
+`sudo latchet doctor --report - > latchet-doctor-report.json`).
 
 * **Includes:** CLI and daemon versions, OS and architecture, control and peer
-  path state (peer names and RTT), doctor check verdicts/codes/hints, and
-  recent non-allowed error codes.
+  path state (node and peer names, peer IPv6 addresses, and RTT), doctor check
+  verdicts/codes/hints, and recent non-allowed error codes.
 * **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
   (`lct_`), PEM blocks, URL passwords, and home directory usernames.
-* **Local only:** printed to stdout before writing, written with mode `0600` (owner-readable only), never sent over the network,
+* **Local only:** prints the human summary and writes the report with mode `0600` (owner-readable only), never sent over the network,
   and capped at 256 KiB.
 
 ## Protocol and request errors
@@ -286,11 +302,12 @@ available from a node or an SDK.
 not one access path. This is a network-side decision that no local setting
 changes.
 
-**How to confirm.** Run `latchet doctor --json` and `latchet events --json`, and
-check the network's rules on the **Access** tab of the panel (or, on a
-self-hosted server, ask the operator to run
-`latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>` for the access you
-meant).
+**How to confirm.** Run `latchet doctor --json`, `latchet events --json`, and
+`latchet policy explain <src> <dst> tcp:<port> --json` (advisory for this node's
+local network map). For the authoritative network-wide view, check the network's
+rules on the **Access** tab of the panel (or, on a self-hosted server, ask the
+operator to run `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`
+for the access you meant).
 
 **What to do.** Ask an administrator whether the network allows that operation
 for this node. Do not work around a denial by opening a local port or a tunnel.
@@ -328,6 +345,18 @@ nodes that still hold the name. In a locked network, ask the operator for a join
 key whose grant carries another name. In an unlocked network, read `node.name`
 (or `latchet status --json`) after startup to see the name the network actually
 assigned.
+
+### `node_key_in_use`
+
+**When it appears.** A node joined a hosted network while its saved node key is
+still registered in a different network. A self-hosted server holds one network
+and never sends this code.
+
+**How to confirm.** The node has a `node.key` in its state directory from an
+earlier join. The error from the failed start carries the code.
+
+**What to do.** Remove the node from the other network, or delete `state.json`
+and `node.key` from the state directory and join again with a new join key.
 
 ### `version_unsupported`
 
@@ -613,8 +642,9 @@ administrator for one), or create the child join key directly in the panel.
 
 ### `delegation_tag_denied`
 
-**When it appears.** A minted token asks for tags outside the delegation scope,
-or for no tags.
+**When it appears.** A minted token asks for tags outside the delegation scope.
+An empty tag list fails earlier with `invalid_argument` in SDK clients or
+`invalid_params` on direct control requests.
 
 **How to confirm.** Check the parent join key's allowed tags on the **Join keys**
 tab of the panel (or, on a self-hosted server, run
@@ -652,20 +682,44 @@ limit of the delegable key.
 **When it appears.** The policy does not allow this source, destination and port,
 and another rule or route makes the destination visible to the source (otherwise
 the dial reports [`not_found`](#not_found)). A routed dial also reports it when no route of this node covers the target and
-port.
+port. A cross-organization connector also returns `policy_denied` when its gate
+refuses a routed request: no valid doubly signed authorization covers the source
+node's key, target and port (including when the file has not been delivered or
+was ignored because of an invalid structure, signature, network id or version),
+the authorization's `not_after` has passed (enforced on the connector's own
+clock with no grace window), one side published a revocation covering the
+authorization or vendor node key, the authorization's concurrent stream limit
+(`max_streams`) or new-stream rate limit (`max_new_streams_per_sec`) is
+exhausted, or the request is UDP to a routed address.
 
 **How to confirm.** Run `latchet events --json`; denied accesses appear with
 result `denied`. Check the active rules on the **Access** tab of the panel (or,
 on a self-hosted server, run
 `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
-`latchet doctor --json` reports a policy that relates this node to no peer.
+`latchet doctor --json` reports a policy that relates this node to no peer. For
+a cross-organization connector, run it with `RUST_LOG=debug` to log gate
+refusals: the debug line reports the reason as `Subject` or `Limit` with no
+authorization id, and does not distinguish missing, expired or revoked. Check
+the authorization files in the connector's directory, compare each `not_after`
+with the connector's current time, and inspect the revocation lists in the
+connector's `customer/` and `vendor/` subdirectories and their `list_version`
+against `cross-org-state.json`.
 
 **What to do.** A standalone `doctor` check stops its node when it finishes.
 Ask an administrator for access. If the node that needs access runs a daemon,
 you can request access there with
 `latchet request <node>:<port> --reason "<why>" --json` (add `--udp` for UDP).
 Check the outcome with `latchet request --list --json`. Never widen the bind,
-open a port or add a tunnel to get around it.
+open a port or add a tunnel to get around it. For a cross-organization
+connector denial, have both sides sign an authorization that lists the target,
+the port and the source node's public key, then place it in the connector's
+authorization directory. An expired authorization cannot be renewed in place, so
+issue a new one with a valid time window before it is needed. If a revocation
+caused the denial, find out which side revoked and why; restoring access needs
+both sides to sign a new authorization. If `Limit` caused the denial, reduce
+concurrent streams or the connection rate (or issue a new authorization with
+higher limits); for UDP, use TCP because cross-organization authorizations cover
+only TCP services.
 
 ### `ambiguous_route`
 
@@ -751,8 +805,10 @@ reached through one.
 in the network over UDP and the TCP fallback. `latchet peers --json` shows
 which paths are missing.
 
-**What to do.** Check that the relay runs and that this host may send UDP to it,
-then retry. A network without a relay still works over direct paths only.
+**What to do.** Check that the relay runs and that this host may send UDP (or
+TCP fallback) to it, then retry (see
+[Firewall ports and NAT traversal](reference/firewall-ports.md)). A network
+without a relay still works over direct paths only.
 
 ### `relay_auth_failed`
 
@@ -798,7 +854,9 @@ state does not accept a TCP connection.
 `control.state` as `reconnecting`.
 
 **What to do.** Check the control address in the join key and that outbound TCP
-to it is allowed, then retry. The node keeps retrying with backoff.
+to it is allowed, then retry (see
+[Firewall ports and NAT traversal](reference/firewall-ports.md)). The node keeps
+retrying with backoff.
 
 ### `tls_invalid`
 
@@ -982,12 +1040,27 @@ ingress entries in this network.
 ### `invalid_argument`
 
 **When it appears.** A command line or SDK argument was rejected: an unknown
-value, an out-of-range number or a flag that does not apply.
+value, an out-of-range number or a flag that does not apply. For
+cross-organization access, `invalid_argument` comes only from signing or
+recording an invalid object, and from loading the connector at startup (missing
+or malformed pinned public keys, unreadable directory, corrupt state file, or
+more persisted revocation entries than the connector allows). The connector
+silently ignores authorization and revocation files with an invalid structure,
+signature, network id or version, and discards reload errors after startup.
 
 **How to confirm.** Run the command with `--help` and compare the accepted
-values with what you passed. The message names the argument.
+values with what you passed. The message names the argument or failure. When
+signing, recording, or starting a cross-organization connector fails, check the
+pinned public key files, the connector directory and `cross-org-state.json`, and
+verify that signed objects were not edited after signing.
 
-**What to do.** Pass a documented value and retry.
+**What to do.** Pass a documented value and retry. For a rejected
+cross-organization object during signing or recording, have the sender re-sign
+the object and deliver it again; never edit a signed object by hand. For a
+connector startup failure, fix the pinned key files, directory or state file; if
+the connector exceeded its persisted revocation limit, contact both
+authorization publishers to provision a new connector and reissue the grants
+that should stay active.
 
 ### `not_running`
 
@@ -1044,55 +1117,6 @@ permission problem, a full disk or a socket that went away.
 and that the filesystem has free space.
 
 **What to do.** Create the path, fix its permissions or free space, then retry.
-
-### `cross_org_missing`
-
-**When it appears.** A routed request through a cross-organization connector is
-not covered by any valid authorization: no doubly signed grant lists this
-target, port and the source node's key, or the connector has not been given
-the file yet.
-
-**How to confirm.** Read the connector's local log line for the same time; it
-names the reason and, when one matched, the authorization id.
-
-**What to do.** Have both sides sign an authorization that lists the target,
-the port and the node's public key, then place it in the connector's
-authorization directory.
-
-### `cross_org_invalid`
-
-**When it appears.** An authorization or revocation file failed verification:
-bad structure, a signature that does not check, a version at or below one
-already accepted, or network ids that do not match the connector.
-
-**How to confirm.** Compare the two public keys pinned on the connector with
-the origin of the file, and check that the file was not edited after signing.
-
-**What to do.** Have the sender re-sign the object and deliver it again; never
-edit a signed object by hand.
-
-### `cross_org_expired`
-
-**When it appears.** The authorization's `not_after` has passed. The
-connector enforces expiry on its own clock, with no grace window.
-
-**How to confirm.** Compare the authorization's `not_after` with the
-connector's current time.
-
-**What to do.** Ask both sides to sign a new authorization before it is
-needed; an expired authorization cannot be renewed in place.
-
-### `cross_org_revoked`
-
-**When it appears.** One side published a revocation covering this
-authorization or this vendor node key, and the connector has accepted it.
-
-**How to confirm.** Check the revocation lists in the connector's
-revocation directory and their `list_version` against the connector's local
-log.
-
-**What to do.** Find out which side revoked and why; restoring access needs
-both sides to sign a new authorization.
 
 ### `unknown`
 
@@ -1177,10 +1201,45 @@ tunnel, so its result may differ from what the daemon sees.
 many visible peers have an established path.
 
 **How to confirm.** Run `latchet doctor --json`; the message lists each peer with
-its path and round-trip time. `warn` means no connection has started yet.
+its path, round-trip time, and plain-language fallback reason when applicable.
+When any established peer has a fallback reason, the `path` check includes a
+structured `fallback_reasons` array (`[{"peer", "reason"}]`), and
+`latchet doctor --report` records per-peer `paths[*].fallback_reason`.
 
-**What to do.** Open a connection to the peer and run the doctor again. Fix the
-relay or control check when paths stay missing.
+`path` returns `warn` in these peer path cases (as well as when the node has no
+network map or no visible peers):
+
+* **All visible peers are offline.** No peer is online to establish a path to.
+* **No established connection yet.** Online peers are visible, but no traffic
+  has opened a connection to them yet.
+* **Relay failed while peers use a managed relay.** The `relay` check failed
+  while one or more established peers are routed over a managed relay
+  (`relay:...` or `relay-tcp:...`), so those paths may no longer work.
+* **Managed relay use past `initial_probing`.** One or more established peers
+  are using a managed relay and have moved past initial direct-path probing.
+
+A relayed peer with `fallback_reason` equal to `initial_probing` stays `ok`
+while Latchet is still trying a direct path. A node configured with an outbound
+proxy also stays `ok` on relayed paths as long as the relay answers.
+
+**What to do.**
+
+* If all visible peers are offline, start Latchet on another node and run
+  `latchet doctor` again.
+* If no connection is established yet, open a connection to a peer and run
+  `latchet doctor` again.
+* If the `relay` or `control` check failed, fix that check first.
+* If `path` warns about managed relay use past `initial_probing`, check
+  `fallback_reasons` in `latchet doctor --json` or `paths[*].fallback_reason` in
+  `latchet doctor --report`:
+  * `no_direct_candidates`: the peer has not published a direct address. Run
+    `latchet doctor` on that peer to check its network.
+  * `udp_blocked`, `hole_punch_timeout`, `direct_blackhole`, or
+    `direct_send_error`: outbound UDP is blocked, timed out, refused, or
+    stopped passing traffic. Allow outbound UDP (the relay UDP ports and
+    ephemeral UDP ports for direct peer-to-peer traffic) in your firewall or NAT,
+    then run `latchet doctor` again (see
+    [Firewall ports and NAT traversal](reference/firewall-ports.md)).
 
 ### policy
 
@@ -1250,6 +1309,29 @@ traffic through this node but its router role is off.
 
 **What to do.** Run `latchet set router on` on the node, with no restart, if it is
 meant to be a connector, or ask the administrator to change the policy if it is not.
+
+### exit-node
+
+**When it appears.** While the `exit-node` setting is on. It carries the same
+sentence `latchet status` shows on its `exit` line.
+
+**How to confirm.** Run `latchet doctor --json`; `ok` names the router that carries
+this machine's traffic. A `warn` says why the exit node carries none or only a part of it.
+
+**What to do.** Follow the reason in the check:
+
+- No approved exit route: ask the administrator to approve a route to `0.0.0.0/0`
+  whose `src` names this node.
+- The router is not reachable or does not forward: start it, or run
+  `latchet set router on` on it.
+- TUN mode is off: run `latchet set tun on`.
+- Another VPN or proxy app takes the traffic: turn off its full tunnel or TUN mode.
+  Latchet does not change routes of other programs.
+- The daemon could not mark its own connections: it needs `CAP_NET_ADMIN`. For the
+  service on Linux, run the install script again with `--tun`.
+
+To use this machine's own connection instead, run `latchet set exit-node off`. See
+[Send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
 
 ### tun-access
 

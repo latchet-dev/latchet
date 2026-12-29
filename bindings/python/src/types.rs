@@ -30,6 +30,7 @@ pub struct PeerInfo {
     name: String,
     tags: Vec<String>,
     ip6: String,
+    shared: bool,
 }
 
 impl PeerInfo {
@@ -44,6 +45,7 @@ impl PeerInfo {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             ip6: peer.ip6.to_string(),
+            shared: peer.shared,
         }
     }
 }
@@ -74,6 +76,13 @@ impl PeerInfo {
         &self.ip6
     }
 
+    /// True when the peer is a node of another network that this node is shared
+    /// with. Check this instead of the name.
+    #[getter]
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
     /// The same fields as a plain dictionary, for JSON and for scope state.
     pub fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
@@ -81,6 +90,7 @@ impl PeerInfo {
         dict.set_item("name", &self.name)?;
         dict.set_item("tags", self.tags.clone())?;
         dict.set_item("ip6", &self.ip6)?;
+        dict.set_item("shared", self.shared)?;
         Ok(dict)
     }
 
@@ -290,4 +300,70 @@ impl Status {
 /// The control state as the stable text form the CLI and the docs use.
 pub fn state_text(state: &latchet::ConnectionState) -> String {
     state.as_str().to_owned()
+}
+
+/// A delegated child join key minted by a parent node.
+///
+/// The token is a credential: pass it to the child in an environment variable
+/// or a secret store, never through a log. `repr()` and `str()` redact `token`.
+#[derive(Clone)]
+#[pyclass(module = "latchet._latchet", frozen)]
+pub struct ChildKey {
+    token: String,
+    key_id: Option<String>,
+    expires_at: Option<u64>,
+}
+
+impl ChildKey {
+    /// Converts the Rust SDK's minted child key into the Python value.
+    pub fn from_child_key(key: latchet::ChildKey) -> Self {
+        Self {
+            token: key.token,
+            key_id: key.key_id,
+            expires_at: key.expires_at,
+        }
+    }
+}
+
+#[pymethods]
+impl ChildKey {
+    /// The complete join key for the child node.
+    #[getter]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Parent-scoped identifier for this child key (for example "k42"), for
+    /// passing to `revoke_child_key`. `None` when the server omits it.
+    #[getter]
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// UNIX timestamp in seconds when the child node expires, or `None`.
+    #[getter]
+    pub fn expires_at(&self) -> Option<u64> {
+        self.expires_at
+    }
+
+    fn __repr__(&self) -> String {
+        let expires = match self.expires_at {
+            Some(ts) => ts.to_string(),
+            None => String::from("None"),
+        };
+        format!(
+            "ChildKey(token='<redacted>', key_id={}, expires_at={expires})",
+            optional(&self.key_id),
+        )
+    }
+
+    fn __str__(&self) -> String {
+        self.__repr__()
+    }
+
+    fn __eq__(&self, other: PyRef<'_, ChildKey>) -> bool {
+        self.token == other.token
+            && self.key_id == other.key_id
+            && self.expires_at == other.expires_at
+    }
 }

@@ -1,13 +1,69 @@
 //! Application-facing sides of terminated flows.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, Notify};
+
+/// Shared wakeup queue recording which TCP sockets and UDP associations have
+/// application-side work.
+pub(crate) struct DirtyWake {
+    wake: Notify,
+    handles: Mutex<Vec<SocketHandle>>,
+    udp_remotes: Mutex<Vec<SocketAddr>>,
+}
+
+impl DirtyWake {
+    pub(crate) fn new() -> Self {
+        Self {
+            wake: Notify::new(),
+            handles: Mutex::new(Vec::new()),
+            udp_remotes: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn mark(&self, handle: SocketHandle) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(handle);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn drain_into(&self, dst: &mut HashSet<SocketHandle>) {
+        let mut guard = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dst.extend(guard.drain(..));
+    }
+
+    pub(crate) fn mark_udp(&self, remote: SocketAddr) {
+        self.udp_remotes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(remote);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn drain_udp_into(&self, dst: &mut HashSet<SocketAddr>) {
+        let mut guard = self
+            .udp_remotes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dst.extend(guard.drain(..));
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
+    }
+}
 
 /// One TCP connection terminated by the stack.
 ///
@@ -20,6 +76,8 @@ pub struct TcpFlow {
     remote: SocketAddr,
     stream: DuplexStream,
     abort: mpsc::Sender<()>,
+    handle: SocketHandle,
+    wake: Arc<DirtyWake>,
 }
 
 impl TcpFlow {
@@ -28,12 +86,16 @@ impl TcpFlow {
         remote: SocketAddr,
         stream: DuplexStream,
         abort: mpsc::Sender<()>,
+        handle: SocketHandle,
+        wake: Arc<DirtyWake>,
     ) -> Self {
         Self {
             local,
             remote,
             stream,
             abort,
+            handle,
+            wake,
         }
     }
 
@@ -55,7 +117,33 @@ impl TcpFlow {
     /// network stream for a flow.
     pub fn abort(self) {
         let _ = self.abort.try_send(());
+        self.wake.mark(self.handle);
         drop(self.stream);
+    }
+
+    /// Resets the connection as [abort](Self::abort) does, for a caller that
+    /// gave the flow away. Drop the flow after the call.
+    pub fn aborter(&self) -> impl FnOnce() + Send + 'static {
+        let (abort, wake, handle) = (self.abort.clone(), self.wake.clone(), self.handle);
+        move || {
+            let _ = abort.try_send(());
+            wake.mark(handle);
+        }
+    }
+
+    /// Copies both ways between the application and `stream` until both ends
+    /// are done. A stream that was [lost](crate::is_lost) resets the
+    /// application's connection. Drop the flow after the call.
+    pub async fn bridge<S>(&mut self, stream: &mut S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let reset = self.aborter();
+        let copied = tokio::io::copy_bidirectional(self, stream).await;
+        if copied.as_ref().is_err_and(crate::is_lost) {
+            reset();
+        }
+        copied.map(drop)
     }
 }
 
@@ -109,6 +197,7 @@ pub struct UdpFlow {
     remote: SocketAddr,
     from_app: mpsc::Receiver<Vec<u8>>,
     to_app: mpsc::Sender<Vec<u8>>,
+    wake: Arc<DirtyWake>,
 }
 
 impl UdpFlow {
@@ -117,12 +206,14 @@ impl UdpFlow {
         remote: SocketAddr,
         from_app: mpsc::Receiver<Vec<u8>>,
         to_app: mpsc::Sender<Vec<u8>>,
+        wake: Arc<DirtyWake>,
     ) -> Self {
         Self {
             local,
             remote,
             from_app,
             to_app,
+            wake,
         }
     }
 
@@ -154,7 +245,18 @@ impl UdpFlow {
     /// Returns an error once the flow is gone. A full stack queue is not an
     /// error: the write waits for room.
     pub async fn send(&self, payload: Vec<u8>) -> Result<(), UdpClosed> {
-        self.to_app.send(payload).await.map_err(|_| UdpClosed)
+        self.to_app.send(payload).await.map_err(|_| UdpClosed)?;
+        self.wake.mark_udp(self.remote);
+        Ok(())
+    }
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        // Close the receiver before waking the stack so `to_network.is_closed()`
+        // is already true if another thread polls immediately.
+        self.from_app.close();
+        self.wake.mark_udp(self.remote);
     }
 }
 
@@ -183,52 +285,37 @@ pub(crate) async fn bridge(
     stream: DuplexStream,
     mut to_app: mpsc::Receiver<Vec<u8>>,
     from_app: mpsc::Sender<Vec<u8>>,
-    wake: Arc<Notify>,
+    handle: SocketHandle,
+    wake: Arc<DirtyWake>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut to_stack = Some(from_app);
-    let mut write_open = true;
-    loop {
-        if to_stack.is_none() && !write_open {
-            break;
-        }
-        tokio::select! {
-            read = reader.read(&mut buf), if to_stack.is_some() => {
-                match read {
-                    Ok(0) | Err(_) => {
-                        // The application closed its write side; forward the
-                        // half-close so the peer sees a FIN.
-                        to_stack = None;
-                        wake.notify_one();
-                    }
-                    Ok(n) => {
-                        if let Some(tx) = to_stack.as_ref() {
-                            if tx.send(buf[..n].to_vec()).await.is_err() {
-                                to_stack = None;
-                            }
-                            wake.notify_one();
-                        }
-                    }
-                }
+    // The directions run side by side: an application that stopped reading may
+    // be waiting for its own bytes to leave.
+    let outbound = async {
+        let from_app = from_app;
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf).await {
+            if from_app.send(buf[..n].to_vec()).await.is_err() {
+                break;
             }
-            data = to_app.recv(), if write_open => {
-                match data {
-                    Some(data) => {
-                        if writer.write_all(&data).await.is_err() {
-                            write_open = false;
-                        }
-                        // The stack may have room for more socket data now.
-                        wake.notify_one();
-                    }
-                    None => {
-                        let _ = writer.shutdown().await;
-                        write_open = false;
-                        wake.notify_one();
-                    }
-                }
-            }
+            wake.mark(handle);
         }
-    }
-    wake.notify_one();
+        // The application closed its write side; forward the half-close so the
+        // peer sees a FIN.
+        drop(from_app);
+        wake.mark(handle);
+    };
+    let inbound = async {
+        while let Some(data) = to_app.recv().await {
+            if writer.write_all(&data).await.is_err() {
+                break;
+            }
+            // The stack may have room for more socket data now.
+            wake.mark(handle);
+        }
+        let _ = writer.shutdown().await;
+        wake.mark(handle);
+    };
+    tokio::join!(outbound, inbound);
+    wake.mark(handle);
 }

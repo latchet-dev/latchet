@@ -34,7 +34,8 @@ latchet request db:5432 --reason "Read metrics" --json   # ask an admin for acce
 ```
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
-`deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
+`deny`, `endpoints: []`). Validate it offline with `latchet policy draft-check --offline latchet-policy.json --json`
+(add `--nodes <file>` to run self tests against fixture nodes) before handing it off. On the hosted service (`https://app.latchet.dev`),
 submit the draft as a proposal via the REST API or hand it to the human to
 review in the panel's **Access** tab (see [Add Latchet to a project](skills/latchet/reference/workflow.md#5-hand-the-draft-to-the-human);
 self-hosted commands are in its [Self-hosted](skills/latchet/reference/workflow.md#self-hosted) section).
@@ -55,6 +56,9 @@ request which applies (ask one concrete question only if it is still unclear):
 
 ## Where to read next
 
+Read [Guardrails](skills/latchet/reference/guardrails.md) before changing anything. Its limits apply to every
+task below.
+
 Read only the file the task needs.
 
 | Task | Read |
@@ -67,7 +71,7 @@ Read only the file the task needs.
 | Use an SDK | [Python SDK quick reference](skills/latchet/reference/api-python.md), [Node.js SDK quick reference](skills/latchet/reference/api-node.md), [Rust SDK quick reference](skills/latchet/reference/api-rust.md), [Go SDK quick reference](skills/latchet/reference/api-go.md), [Kotlin SDK quick reference](skills/latchet/reference/api-kotlin.md), [Swift SDK quick reference](skills/latchet/reference/api-swift.md) |
 | Install the SDKs | [Installing an SDK](skills/latchet/reference/install-sdk.md) |
 | Integration recipes (web services, MCP, models, databases, containers, CI) | [Add Latchet to a project](skills/latchet/reference/workflow.md#2-choose-the-integration) |
-| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](skills/latchet/reference/recipe-public-tcp-udp.md) |
+| Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](skills/latchet/reference/browser-access.md) |
 | Sub-agent identities | [Recipe: mint an identity for a sub-agent](skills/latchet/reference/recipe-delegation.md) |
 | Handle an error code | [Handling errors](skills/latchet/reference/error-codes.md) |

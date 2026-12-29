@@ -80,7 +80,7 @@ fn explain_query(
                     if !candidate
                         .src
                         .iter()
-                        .any(|selector| selector.matches(&source.ident()))
+                        .any(|selector| source.matched_by(selector))
                     {
                         continue;
                     }
@@ -93,7 +93,7 @@ fn explain_query(
                         if candidate
                             .dst
                             .iter()
-                            .any(|selector| selector.matches(&destination.ident()))
+                            .any(|selector| destination.matched_by(selector))
                         {
                             rule = Some(rule_index);
                             break 'rules;
@@ -101,9 +101,18 @@ fn explain_query(
                     }
                 }
             }
+            // Only `shared:` names a shared node, so it is the only destination.
+            // Outside the scope the answer stops there: whether the port is
+            // published is not this network's to know.
+            let shared = destinations
+                .iter()
+                .all(|node| scope_allows(node, proto, port_number));
+            if !shared {
+                rule = None;
+            }
             let allowed = rule.is_some();
             let published_value = match published.as_mut() {
-                Some(check) if !destinations.is_empty() => Some(
+                Some(check) if shared && !destinations.is_empty() => Some(
                     destinations
                         .iter()
                         .any(|node| check(node, proto, port_number)),
@@ -113,7 +122,10 @@ fn explain_query(
             // Routes are a separate way a source reaches something, so they are reported
             // alongside the rule answer instead of being folded into it.
             let routes = routes_for(document, &sources, query);
-            let hint = if allowed {
+            let hint = if !shared {
+                "this port is not shared; only the network that shares the machine can add it"
+                    .to_owned()
+            } else if allowed {
                 match published_value {
                     Some(false) => {
                         "the policy allows this, but the destination does not publish the port"
@@ -151,6 +163,13 @@ fn explain_query(
     })
 }
 
+/// True unless the node is shared into this network without this port.
+fn scope_allows(node: &NodeInfo, proto: Proto, port: u16) -> bool {
+    node.scope
+        .as_ref()
+        .is_none_or(|scope| scope.allows(proto, port))
+}
+
 /// Explains a query whose destination is an off-network IP address or host name
 /// rather than a registered node.
 fn explain_routed_target(
@@ -170,13 +189,7 @@ fn explain_routed_target(
         let Some((via, standby)) = route_routers(route) else {
             continue;
         };
-        let src_matched = sources.iter().any(|source| {
-            route
-                .src
-                .iter()
-                .any(|selector| selector.matches(&source.ident()))
-        });
-        if !src_matched {
+        if !route_serves(route, sources) {
             continue;
         }
         let target_matched = match &target {
@@ -273,6 +286,19 @@ fn route_routers(route: &RouteSpec) -> Option<(NodeName, Vec<NodeName>)> {
     Some((via, names))
 }
 
+/// True when one of the sources may use the route. A route's own routers may
+/// not, even when `*` or a tag in `src` matches them.
+fn route_serves(route: &RouteSpec, sources: &[&NodeInfo]) -> bool {
+    sources.iter().any(|source| {
+        route.src.iter().any(|selector| source.matched_by(selector))
+            && !route
+                .via
+                .as_slice()
+                .iter()
+                .any(|router| source.matched_by(router))
+    })
+}
+
 /// The routes whose src selectors match one of the queried sources.
 fn routes_for(
     document: &PolicyDocument,
@@ -284,13 +310,7 @@ fn routes_for(
         let Some((via, standby)) = route_routers(route) else {
             continue;
         };
-        let matched = sources.iter().any(|source| {
-            route
-                .src
-                .iter()
-                .any(|selector| selector.matches(&source.ident()))
-        });
-        if !matched {
+        if !route_serves(route, sources) {
             continue;
         }
         let port_allowed = match query {
@@ -325,6 +345,12 @@ fn resolve_side<'a>(
                 Some(node) => Ok(vec![node]),
                 None => Err(PolicyError::invalid(format!(
                     "no node named {name} is registered"
+                ))),
+            },
+            Selector::Shared(name) => match index.by_shared_name(&name) {
+                Some(node) => Ok(vec![node]),
+                None => Err(PolicyError::invalid(format!(
+                    "no machine named {name} is shared into this network now"
                 ))),
             },
             other => index.resolve(&other),

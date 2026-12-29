@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::{source_prefix, EndpointAddr};
 use latchet_proto::limits::MAX_PATH_CANDIDATES;
-use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathKind, RelayId};
+use latchet_proto::netmap::{Endpoint, EndpointKind, FallbackReason, Netmap, PathKind, RelayId};
 use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong, TX_ID_LEN};
 use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use tracing::debug;
@@ -422,8 +422,6 @@ struct PendingProbe {
 #[derive(Debug)]
 struct CandidateState {
     addr: EndpointAddr,
-    #[allow(dead_code)]
-    kind: EndpointKind,
     status: CandidateStatus,
     /// Smoothed round trip time in milliseconds, once measured.
     srtt_ms: Option<u32>,
@@ -474,10 +472,9 @@ struct CandidateState {
 }
 
 impl CandidateState {
-    fn new(addr: EndpointAddr, kind: EndpointKind, now: Instant) -> Self {
+    fn new(addr: EndpointAddr, now: Instant) -> Self {
         Self {
             addr,
-            kind,
             status: CandidateStatus::Unknown,
             srtt_ms: None,
             last_probe: None,
@@ -503,10 +500,32 @@ impl CandidateState {
 }
 
 /// What the network map says about one peer.
-#[derive(Debug, Clone)]
-struct MapPeer {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MapPeer {
     endpoints: Vec<Endpoint>,
     home_relay: Option<RelayId>,
+}
+
+/// Parses a network map into per-peer candidates and home relays.
+///
+/// Called outside the `DirectPath` mutex by [`super::PathLayer::update_netmap`]
+/// so endpoint sanitization does not hold the lock shared with direct packet
+/// forwarding.
+pub(super) fn map_peers(local: NodeId, netmap: &Netmap) -> HashMap<NodeId, MapPeer> {
+    let mut map: HashMap<NodeId, MapPeer> = HashMap::with_capacity(netmap.peers.len());
+    for peer in &netmap.peers {
+        if peer.key == local {
+            continue;
+        }
+        map.insert(
+            peer.key,
+            MapPeer {
+                endpoints: sanitize_endpoints(&peer.endpoints),
+                home_relay: super::home_relay_of(netmap, peer).cloned(),
+            },
+        );
+    }
+    map
 }
 
 /// Rate limiters for messages a peer sends to us.
@@ -563,6 +582,10 @@ struct PeerState {
     /// When a read of the progress was last decided on, with or without a
     /// live connection.
     auth_read_at: Option<Instant>,
+    /// Last explicit reason this peer fell back from a direct path to a relay.
+    fallback_reason: Option<FallbackReason>,
+    /// True when the local host refused a direct UDP send to this peer.
+    direct_send_error: bool,
 }
 
 /// Two consecutive reads of a peer's authenticated QUIC progress.
@@ -611,6 +634,8 @@ impl PeerState {
             direct_quic_second_tx: None,
             auth: None,
             auth_read_at: None,
+            fallback_reason: None,
+            direct_send_error: false,
         }
     }
 }
@@ -679,7 +704,7 @@ pub struct DirectPath {
     /// configured addresses).
     local_base: Vec<Endpoint>,
     /// Temporary/privacy global IPv6 interface addresses reported by the OS.
-    temporary_v6: HashSet<Ipv6Addr>,
+    hints: AddrHints,
     /// Reflexive addresses learned from PONGs, most recent first.
     learned_reflexive: Vec<(EndpointAddr, Instant)>,
     /// The published candidate set, deduplicated and capped.
@@ -736,7 +761,7 @@ impl DirectPath {
             busy: HashSet::new(),
             reply: HashMap::new(),
             local_base: Vec::new(),
-            temporary_v6: HashSet::new(),
+            hints: AddrHints::default(),
             learned_reflexive: Vec::new(),
             local_candidates: Vec::new(),
             local_changed: false,
@@ -834,20 +859,13 @@ impl DirectPath {
     /// Applies a new network map: peer candidates, home relays and peers that
     /// disappeared.
     pub fn on_netmap(&mut self, now: Instant, netmap: &Netmap) {
-        let mut map: HashMap<NodeId, MapPeer> = HashMap::with_capacity(netmap.peers.len());
-        for peer in &netmap.peers {
-            if peer.key == self.local {
-                continue;
-            }
-            map.insert(
-                peer.key,
-                MapPeer {
-                    endpoints: sanitize_endpoints(&peer.endpoints),
-                    home_relay: peer.home_relay.clone(),
-                },
-            );
-        }
+        let map = map_peers(self.local, netmap);
+        self.apply_map(now, map);
+    }
 
+    /// Applies a parsed network map: peer candidates, home relays and peers
+    /// that disappeared.
+    pub(super) fn apply_map(&mut self, now: Instant, map: HashMap<NodeId, MapPeer>) {
         let gone: Vec<NodeId> = self
             .peers
             .keys()
@@ -863,6 +881,9 @@ impl DirectPath {
         // connection is never probed, but its PING must still be answered
         // with a probe back, and that needs somewhere to keep the candidate.
         for (&key, map_peer) in &map {
+            if self.map.get(&key) == Some(map_peer) {
+                continue;
+            }
             let home_relay = map_peer.home_relay.clone();
             let endpoints = map_peer.endpoints.clone();
             let previous_map: HashSet<EndpointAddr> = self
@@ -899,7 +920,7 @@ impl DirectPath {
                 self.unindex_candidate(key, addr);
             }
             for endpoint in &endpoints {
-                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+                self.ensure_candidate(&mut state, endpoint.addr, now);
             }
             if relay_changed && self.probes(&state) {
                 // A new home relay means the old relay path is gone; asking the
@@ -912,9 +933,9 @@ impl DirectPath {
         self.map = map;
     }
 
-    /// Updates the set of local temporary/privacy IPv6 addresses reported by the OS.
-    pub(crate) fn set_temporary_ipv6(&mut self, temporary: HashSet<Ipv6Addr>) {
-        self.temporary_v6 = temporary;
+    /// Updates what the OS reported about the local addresses.
+    pub(crate) fn set_addr_hints(&mut self, hints: AddrHints) {
+        self.hints = hints;
     }
 
     /// Replaces the candidate set the path layer collected locally.
@@ -931,7 +952,7 @@ impl DirectPath {
     /// Stores the locally collected candidates and reports whether the
     /// published set changed.
     fn apply_local_base(&mut self, candidates: Vec<Endpoint>) -> bool {
-        let base = select_bounded_candidates(&candidates, &self.temporary_v6);
+        let base = select_bounded_candidates(&candidates, &self.hints);
         let mut changed = base != self.local_base;
         self.local_base = base;
         if self.rebuild_local_candidates() {
@@ -976,6 +997,8 @@ impl DirectPath {
             };
             // Probes sent from the previous network can no longer be answered.
             state.pending.clear();
+            state.fallback_reason = None;
+            state.direct_send_error = false;
             for candidate in &mut state.candidates {
                 candidate.last_probe = None;
                 // Reflexive mappings and prior black-hole flags belong to the
@@ -1062,7 +1085,7 @@ impl DirectPath {
             .values()
             .filter_map(|state| state.selected)
             .collect();
-        paths.sort_unstable();
+        latchet_proto::sort::sort(&mut paths);
         paths.dedup();
         paths
     }
@@ -1111,7 +1134,7 @@ impl DirectPath {
             .unwrap_or_else(|| PeerState::new(peer, now));
         state.home_relay = home_relay;
         for endpoint in &endpoints {
-            self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+            self.ensure_candidate(&mut state, endpoint.addr, now);
         }
         if !state.active {
             state.active = true;
@@ -1160,6 +1183,8 @@ impl DirectPath {
             state.selected = None;
             state.suspect_since = None;
             state.dual_until = None;
+            state.fallback_reason = None;
+            state.direct_send_error = false;
             Self::reset_quic_progress(state);
             for candidate in &mut state.candidates {
                 if candidate.status == CandidateStatus::Verified {
@@ -1468,6 +1493,8 @@ impl DirectPath {
                 candidate.status = CandidateStatus::Verified;
             }
             if state.selected == Some(source) {
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 Self::reset_quic_progress(state);
             }
             self.reselect(state, now);
@@ -1508,7 +1535,13 @@ impl DirectPath {
                 addr = %selected,
                 "peer sent bulk QUIC over the relay while direct path had no QUIC traffic; falling back"
             );
-            Self::fall_back_to_relay(&mut state, selected, now, false);
+            Self::fall_back_to_relay(
+                &mut state,
+                selected,
+                now,
+                false,
+                FallbackReason::DirectBlackhole,
+            );
             if self.probes(&state) && self.send_callme(&mut state, now, &mut out) {
                 state.next_callme = Some(now + CALLME_FAST_INTERVAL);
             }
@@ -1572,6 +1605,58 @@ impl DirectPath {
         }
         let relay = self.map.get(&peer)?.home_relay.clone()?;
         Some(PathKind::Relay(relay))
+    }
+
+    /// Records a local kernel error when sending a direct UDP datagram to `peer`.
+    pub fn note_direct_send_error(&mut self, peer: NodeId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.direct_send_error = true;
+        }
+    }
+
+    /// Why traffic to `peer` is currently not using a direct UDP path, or
+    /// `None` when a direct path is active.
+    pub fn fallback_reason(&self, peer: NodeId, now: Instant) -> Option<FallbackReason> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Some(FallbackReason::InitialProbing);
+        }
+        if let Some(state) = self.peers.get(&peer) {
+            if state.selected.is_some() {
+                return None;
+            }
+            if state.fallback_reason == Some(FallbackReason::DirectBlackhole)
+                || state
+                    .candidates
+                    .iter()
+                    .any(|c| c.blackholed_until.is_some_and(|until| now < until))
+            {
+                return Some(FallbackReason::DirectBlackhole);
+            }
+            if state.direct_send_error {
+                return Some(FallbackReason::DirectSendError);
+            }
+            if state.candidates.is_empty() {
+                return Some(FallbackReason::NoDirectCandidates);
+            }
+            let all_failed = state
+                .candidates
+                .iter()
+                .all(|c| c.status == CandidateStatus::Failed);
+            let probe_timed_out = state
+                .probing_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= CALLME_FAST_PERIOD);
+            if all_failed || probe_timed_out {
+                return Some(FallbackReason::HolePunchTimeout);
+            }
+            return Some(FallbackReason::InitialProbing);
+        }
+        let map_peer = self.map.get(&peer)?;
+        if map_peer.endpoints.is_empty() {
+            Some(FallbackReason::NoDirectCandidates)
+        } else {
+            Some(FallbackReason::InitialProbing)
+        }
     }
 
     /// Smoothed round trip time of the selected direct path, in milliseconds.
@@ -1757,7 +1842,14 @@ impl DirectPath {
                 "direct path went silent; using the relay again"
             );
         }
-        Self::fall_back_to_relay(state, selected, now, pong_alive_without_quic);
+        let reason = if quic_stalled {
+            FallbackReason::DirectBlackhole
+        } else if state.direct_send_error {
+            FallbackReason::DirectSendError
+        } else {
+            FallbackReason::InitialProbing
+        };
+        Self::fall_back_to_relay(state, selected, now, pong_alive_without_quic, reason);
     }
 
     /// Marks `selected` stale (with optional black-hole cooldown) and drops back
@@ -1767,6 +1859,7 @@ impl DirectPath {
         selected: EndpointAddr,
         now: Instant,
         cooldown: bool,
+        reason: FallbackReason,
     ) {
         if let Some(candidate) = state.candidates.iter_mut().find(|c| c.addr == selected) {
             if candidate.status == CandidateStatus::Verified {
@@ -1782,6 +1875,7 @@ impl DirectPath {
         }
         state.selected = None;
         state.suspect_since = None;
+        state.fallback_reason = Some(reason);
         Self::reset_quic_progress(state);
         state.probing_since = Some(now);
         state.next_callme = Some(now);
@@ -1863,6 +1957,8 @@ impl DirectPath {
                     "switching to a faster direct path"
                 );
                 state.selected = Some(addr);
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 Self::reset_quic_progress(state);
             }
             return;
@@ -1874,6 +1970,8 @@ impl DirectPath {
             state.suspect_since = None;
             Self::reset_quic_progress(state);
             if let Some(addr) = next {
+                state.fallback_reason = None;
+                state.direct_send_error = false;
                 debug!(peer = %state.key.short(), addr = %addr, "using a direct path");
             }
         }
@@ -2319,6 +2417,8 @@ impl DirectPath {
         );
         state.selected = Some(fresh);
         state.suspect_since = None;
+        state.fallback_reason = None;
+        state.direct_send_error = false;
         Self::reset_quic_progress(state);
     }
 
@@ -2388,15 +2488,14 @@ impl DirectPath {
             let endpoints = map_peer.endpoints.clone();
             state.home_relay = map_peer.home_relay.clone();
             for endpoint in &endpoints {
-                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+                self.ensure_candidate(&mut state, endpoint.addr, now);
             }
         }
         // A CALLME means the peer has no direct path to us, so ours to it may
         // be one-sided or gone too.
         self.suspect_selected(&mut state, now, out);
         for offered in &callme.candidates {
-            let Some(index) = self.ensure_candidate(&mut state, offered.addr, offered.kind, now)
-            else {
+            let Some(index) = self.ensure_candidate(&mut state, offered.addr, now) else {
                 continue;
             };
             let due = {
@@ -2439,8 +2538,7 @@ impl DirectPath {
             .candidates
             .iter()
             .any(|candidate| candidate.addr == source);
-        if let Some(index) = self.ensure_candidate(&mut state, source, EndpointKind::Reflexive, now)
-        {
+        if let Some(index) = self.ensure_candidate(&mut state, source, now) {
             if !known {
                 self.stats.learned_candidates += 1;
             }
@@ -2468,7 +2566,6 @@ impl DirectPath {
         &mut self,
         state: &mut PeerState,
         addr: EndpointAddr,
-        kind: EndpointKind,
         now: Instant,
     ) -> Option<usize> {
         if !usable(addr) {
@@ -2482,7 +2579,7 @@ impl DirectPath {
             return Some(index);
         }
         if state.candidates.len() < MAX_CANDIDATES {
-            state.candidates.push(CandidateState::new(addr, kind, now));
+            state.candidates.push(CandidateState::new(addr, now));
             return Some(state.candidates.len() - 1);
         }
         let selected = state.selected;
@@ -2524,7 +2621,7 @@ impl DirectPath {
                     .map(|(index, _)| index)
             })?;
         let dropped = state.candidates[replacement].addr;
-        state.candidates[replacement] = CandidateState::new(addr, kind, now);
+        state.candidates[replacement] = CandidateState::new(addr, now);
         state.pending.retain(|probe| probe.addr != dropped);
         self.unindex_candidate(state.key, dropped);
         Some(replacement)
@@ -2637,7 +2734,7 @@ impl DirectPath {
                 });
             }
         }
-        let merged = select_bounded_candidates(&merged, &self.temporary_v6);
+        let merged = select_bounded_candidates(&merged, &self.hints);
         let changed = merged != self.local_candidates;
         self.local_candidates = merged;
         changed
@@ -2764,14 +2861,27 @@ pub(crate) fn addr_scope_rank_with(ip: IpAddr, temporary_v6: &HashSet<Ipv6Addr>)
     }
 }
 
+/// What the OS says about the local addresses, to choose which ones to publish.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AddrHints {
+    /// Temporary (privacy) IPv6 addresses.
+    pub(crate) temporary_v6: HashSet<Ipv6Addr>,
+    /// The addresses the host sends from by default. They come first among
+    /// addresses of the same scope: on a host with many container networks the
+    /// bridge addresses would otherwise push out the one its LAN can reach.
+    pub(crate) outgoing: Vec<IpAddr>,
+}
+
 /// Sort key shared by local candidate collection and outbound candidate pruning.
 pub(crate) fn publish_sort_key_with(
     endpoint: &Endpoint,
-    temporary_v6: &HashSet<Ipv6Addr>,
-) -> (u8, u8, EndpointAddr) {
+    hints: &AddrHints,
+) -> (u8, u8, bool, EndpointAddr) {
+    let ip = endpoint.addr.ip();
     (
         publish_rank(endpoint.kind),
-        addr_scope_rank_with(endpoint.addr.ip(), temporary_v6),
+        addr_scope_rank_with(ip, &hints.temporary_v6),
+        !hints.outgoing.contains(&ip),
         endpoint.addr,
     )
 }
@@ -2781,7 +2891,7 @@ pub(crate) fn publish_sort_key_with(
 /// while reserving up to [`RESERVED_PER_FAMILY`] slots per address family.
 pub(crate) fn select_bounded_candidates(
     endpoints: &[Endpoint],
-    temporary_v6: &HashSet<Ipv6Addr>,
+    hints: &AddrHints,
 ) -> Vec<Endpoint> {
     let mut unique: Vec<Endpoint> = Vec::new();
     for endpoint in endpoints {
@@ -2796,7 +2906,9 @@ pub(crate) fn select_bounded_candidates(
             unique.push(endpoint.clone());
         }
     }
-    unique.sort_unstable_by_key(|endpoint| publish_sort_key_with(endpoint, temporary_v6));
+    latchet_proto::sort::sort_by(&mut unique, |left, right| {
+        publish_sort_key_with(left, hints).cmp(&publish_sort_key_with(right, hints))
+    });
     if unique.len() <= MAX_CANDIDATES {
         return unique;
     }
@@ -2838,7 +2950,7 @@ pub(crate) fn select_bounded_candidates(
 
 /// Filters and deduplicates a peer's published candidate list.
 fn sanitize_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
-    select_bounded_candidates(endpoints, &HashSet::new())
+    select_bounded_candidates(endpoints, &AddrHints::default())
 }
 
 /// True when a candidate is verified, not cooling down from a QUIC black hole,
@@ -3033,6 +3145,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
@@ -3110,6 +3223,7 @@ mod tests {
                 allow_out: Default::default(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
@@ -3142,5 +3256,294 @@ mod tests {
             machine.path_to(peer),
             Some(PathKind::Relay(id)) if id.as_str() == "r1"
         ));
+    }
+
+    #[test]
+    fn fallback_reason_tracks_all_direct_path_transitions_and_clears_on_direct() {
+        let local = NodeId::from_bytes([10; 32]);
+        let peer_no_cand = NodeId::from_bytes([11; 32]);
+        let peer_with_cand = NodeId::from_bytes([12; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let now = Instant::now();
+        let net_id = latchet_proto::identity::NetworkId::from_bytes([4; 16]);
+        let netmap = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: net_id,
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: local,
+                name: latchet_proto::identity::NodeName::parse("self").unwrap(),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: latchet_proto::names::node_ip6(&net_id, &local),
+            },
+            peers: vec![
+                latchet_proto::netmap::Peer {
+                    key: peer_no_cand,
+                    name: latchet_proto::identity::NodeName::parse("nocand").unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&net_id, &peer_no_cand),
+                    tags: Vec::new(),
+                    online: true,
+                    paused: false,
+                    endpoints: Vec::new(),
+                    home_relay: Some(RelayId::parse("r1").unwrap()),
+                    services: Vec::new(),
+                    allow_in: Default::default(),
+                    allow_out: Default::default(),
+                    lock: None,
+                    offers: Default::default(),
+                    shared: false,
+                },
+                latchet_proto::netmap::Peer {
+                    key: peer_with_cand,
+                    name: latchet_proto::identity::NodeName::parse("cand").unwrap(),
+                    ip6: latchet_proto::names::node_ip6(&net_id, &peer_with_cand),
+                    tags: Vec::new(),
+                    online: true,
+                    paused: false,
+                    endpoints: vec![Endpoint {
+                        addr: endpoint("192.0.2.30:4000"),
+                        kind: EndpointKind::Host,
+                    }],
+                    home_relay: Some(RelayId::parse("r1").unwrap()),
+                    services: Vec::new(),
+                    allow_in: Default::default(),
+                    allow_out: Default::default(),
+                    lock: None,
+                    offers: Default::default(),
+                    shared: false,
+                },
+            ],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: "AA".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        machine.on_netmap(now, &netmap);
+
+        assert_eq!(
+            machine.fallback_reason(peer_no_cand, now),
+            Some(FallbackReason::NoDirectCandidates)
+        );
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now),
+            Some(FallbackReason::InitialProbing)
+        );
+
+        // Starting probing stays in InitialProbing until timeout or all candidates fail.
+        let _ = machine.on_peer_active(now, peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(1)),
+            Some(FallbackReason::InitialProbing)
+        );
+
+        // Exceeding CALLME_FAST_PERIOD without verifying reports HolePunchTimeout.
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + CALLME_FAST_PERIOD),
+            Some(FallbackReason::HolePunchTimeout)
+        );
+
+        // Recording a local direct send error reports DirectSendError.
+        machine.note_direct_send_error(peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(1)),
+            Some(FallbackReason::DirectSendError)
+        );
+
+        // Selecting a direct path clears fallback_reason.
+        {
+            let state = machine.peers.get_mut(&peer_with_cand).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].last_rx = Some(now + Duration::from_secs(2));
+            state.candidates[0].verified_at = Some(now + Duration::from_secs(2));
+            state.candidates[0].srtt_ms = Some(5);
+        }
+        let _ = machine.tick(now + Duration::from_secs(2));
+        assert_eq!(machine.path_to(peer_with_cand), Some(PathKind::Direct));
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, now + Duration::from_secs(2)),
+            None
+        );
+
+        // Bulk QUIC over relay while direct path had no QUIC traffic triggers DirectBlackhole.
+        let after_suspect = now + Duration::from_secs(2) + SUSPECT_WINDOW;
+        let _ = machine.on_relay_quic(after_suspect, peer_with_cand);
+        assert_eq!(
+            machine.fallback_reason(peer_with_cand, after_suspect),
+            Some(FallbackReason::DirectBlackhole)
+        );
+    }
+
+    fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {
+        let net_id = latchet_proto::identity::NetworkId::from_bytes([4; 16]);
+        let relay_id = RelayId::parse("r1").unwrap();
+        let mut peers = Vec::with_capacity(peer_count);
+        for i in 0..peer_count {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&((i as u64) + 100).to_le_bytes());
+            let key = NodeId::from_bytes(bytes);
+            let mut endpoints = Vec::with_capacity(endpoints_per_peer);
+            for e in 0..endpoints_per_peer {
+                let b2 = ((i / 250) % 250) as u8;
+                let b3 = ((i % 250) + 1) as u8;
+                let port = 4000 + e as u16;
+                endpoints.push(Endpoint {
+                    addr: EndpointAddr::parse(&format!("198.51.{b2}.{b3}:{port}")).unwrap(),
+                    kind: if e % 2 == 0 {
+                        EndpointKind::Host
+                    } else {
+                        EndpointKind::Reflexive
+                    },
+                });
+            }
+            peers.push(latchet_proto::netmap::Peer {
+                key,
+                name: latchet_proto::identity::NodeName::parse(&format!("peer-{i:04}")).unwrap(),
+                ip6: latchet_proto::names::node_ip6(&net_id, &key),
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                endpoints,
+                home_relay: Some(relay_id.clone()),
+                services: Vec::new(),
+                allow_in: Default::default(),
+                allow_out: Default::default(),
+                lock: None,
+                offers: Default::default(),
+                shared: false,
+            });
+        }
+        Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: net_id,
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: local,
+                name: latchet_proto::identity::NodeName::parse("self").unwrap(),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: latchet_proto::names::node_ip6(&net_id, &local),
+            },
+            peers,
+            relays: vec![latchet_proto::netmap::Relay {
+                id: relay_id,
+                key: NodeId::from_bytes([0xaa; 32]),
+                udp: vec![EndpointAddr::parse("192.0.2.1:7300").unwrap()],
+                tcp: Vec::new(),
+                region: "test".to_owned(),
+                shared: false,
+            }],
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: "AA".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_peer_keeps_path_state_while_changed_peer_updates_endpoints() {
+        let local = NodeId::from_bytes([1; 32]);
+        let mut machine = DirectPath::new(local, [2; 32]);
+        let now = Instant::now();
+        let base_map = make_test_netmap(local, 3, 2);
+        let changed = base_map.peers[0].key;
+        let unchanged = base_map.peers[1].key;
+        let old_changed_addr = base_map.peers[0].endpoints[0].addr;
+
+        machine.on_netmap(now, &base_map);
+        let _ = machine.on_peer_active(now, unchanged);
+
+        let selected_addr = base_map.peers[1].endpoints[0].addr;
+        let learned_addr = endpoint("203.0.113.77:6000");
+        let pending_before: Vec<([u8; TX_ID_LEN], EndpointAddr)>;
+        {
+            let state = machine.peers.get_mut(&unchanged).expect("unchanged peer");
+            let selected_cand = state
+                .candidates
+                .iter_mut()
+                .find(|c| c.addr == selected_addr)
+                .expect("selected candidate");
+            selected_cand.status = CandidateStatus::Verified;
+            selected_cand.srtt_ms = Some(17);
+            selected_cand.last_rx = Some(now);
+            selected_cand.verified_at = Some(now);
+            state.selected = Some(selected_addr);
+            state
+                .candidates
+                .push(CandidateState::new(learned_addr, now));
+            state.pending.push(PendingProbe {
+                tx_id: [9; TX_ID_LEN],
+                addr: learned_addr,
+                sent_at: now,
+            });
+            state.next_callme = None;
+            pending_before = state.pending.iter().map(|p| (p.tx_id, p.addr)).collect();
+        }
+        machine.busy.insert(unchanged);
+
+        let new_changed_addr = endpoint("203.0.113.99:5555");
+        let mut next_map = base_map.clone();
+        next_map.version = 2;
+        next_map.peers[0].endpoints[0].addr = new_changed_addr;
+
+        machine.on_netmap(now + Duration::from_secs(5), &next_map);
+
+        let unchanged_state = machine.peers.get(&unchanged).expect("unchanged peer");
+        assert_eq!(unchanged_state.selected, Some(selected_addr));
+        assert_eq!(unchanged_state.candidates.len(), 3);
+        let selected_cand = unchanged_state
+            .candidates
+            .iter()
+            .find(|c| c.addr == selected_addr)
+            .expect("selected candidate");
+        assert_eq!(selected_cand.srtt_ms, Some(17));
+        assert_eq!(selected_cand.status, CandidateStatus::Verified);
+        assert!(unchanged_state
+            .candidates
+            .iter()
+            .any(|c| c.addr == learned_addr));
+        let pending_after: Vec<_> = unchanged_state
+            .pending
+            .iter()
+            .map(|p| (p.tx_id, p.addr))
+            .collect();
+        assert_eq!(pending_after, pending_before);
+        assert_eq!(unchanged_state.next_callme, None);
+        assert!(machine.busy.contains(&unchanged));
+
+        let changed_state = machine.peers.get(&changed).expect("changed peer");
+        assert!(changed_state
+            .candidates
+            .iter()
+            .any(|c| c.addr == new_changed_addr));
+        assert!(!changed_state
+            .candidates
+            .iter()
+            .any(|c| c.addr == old_changed_addr));
+        assert!(machine.map[&changed]
+            .endpoints
+            .iter()
+            .any(|e| e.addr == new_changed_addr));
     }
 }

@@ -85,7 +85,7 @@ REFERENCES = [
     ("api-go.md", "Go SDK: join, listen and serve net/http, dial, forward, proxy, routes and delegation."),
     ("api-kotlin.md", "Kotlin SDK for Android and the JVM: coroutine calls, socket streams, UDP, forward, proxy, OkHttp and mobile limits."),
     ("api-swift.md", "Swift SDK for iOS and macOS: async calls, DispatchIO streams, UDP, forward, proxy, URLSession and mobile limits."),
-    ("cli.md", "The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, uninstall, JSON output."),
+    ("cli.md", "The latchet command line: login, daemon, settings, status, expose, forward, nc, routes, proxy, local-proxy, doctor, events, uninstall, JSON output."),
     ("workflow.md", "Add Latchet to a project: probe, choose the integration, edit, draft a policy, verify, report."),
     ("guardrails.md", "The hard safety limits for an agent working on a Latchet project."),
     ("recipe-fastapi.md", "FastAPI and ASGI services on the network."),
@@ -101,15 +101,13 @@ REFERENCES = [
     ("recipe-router.md", "Deploy a router node and use the routes a policy names."),
     ("browser-access.md", "Open private DNS names in the user's browser, command line tools or proxy app: detect, set the proxy environment variables, connect Clash, Mihomo, sing-box or Surge, or the system proxy script, and check."),
     ("recipe-split-domain.md", "The same domain on the public internet and in the private network, with your own certificate."),
-    ("recipe-full-tunnel-linux.md", "Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with --exit-node."),
+    ("recipe-full-tunnel-linux.md", "Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with latchet set exit-node on."),
     ("recipe-cross-org.md", "Authorize cross-organization access to named services."),
     ("recipe-proxy-protocol.md", "Pass authenticated node identity to an HTTP proxy."),
-    ("recipe-public-tcp-udp.md", "Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control."),
     ("recipe-customer-connector.md", "A customer-side connector and the vendor application behind it."),
     ("recipe-delegation.md", "Mint a narrower, shorter lived identity for a sub-agent."),
     ("recipe-sub-agents.md", "Three sub-agents, three outcomes: a refused mint, an expired identity and the worker that keeps working."),
     ("policy-guide.md", "How to write a policy, routes, widening, exit routes and counter-examples."),
-    ("cold-standby.md", "Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule."),
     ("profiles.md", "The port each well-known service publishes, the ports that must not be published, and the policy fragment to render."),
     ("error-codes.md", "Handle stable error codes without exposing credentials."),
 ]
@@ -135,11 +133,14 @@ EXTRA_PAGES = [
     ("docs/stability.md", "stability.md", "What is stable",
      "Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.",
      "Background"),
+    ("docs/changelog.md", "changelog.md", "Changelog",
+     "What changed for users in each release, and what to do before you upgrade.",
+     "Background"),
     ("docs/operator/install.md", "operator/install.md", "Install a Latchet node",
      "Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.",
      "Operate"),
     ("docs/operator/android.md", "operator/android.md", "Latchet for Android",
-     "Install the APK, join a network and reach private services through the phone's VPN.",
+     "Install the APK, join a network and reach private services through the system VPN.",
      "Operate"),
     ("docs/operator/kubernetes.md", "operator/kubernetes.md", "Run a Latchet node in Kubernetes",
      "One manifest runs one node in a cluster.",
@@ -159,8 +160,20 @@ EXTRA_PAGES = [
     ("docs/operator/local-proxy.md", "operator/local-proxy.md", "Open private DNS names from a browser, curl and git",
      "Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.",
      "Operate"),
+    ("docs/reference/recipe-public-tcp-udp.md", "reference/recipe-public-tcp-udp.md", "Recipe: publish a private TCP or UDP service with your own nginx",
+     "Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.",
+     "Operate"),
+    ("docs/reference/cold-standby.md", "reference/cold-standby.md", "Running a standby control plane",
+     "Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.",
+     "Operate"),
     ("docs/operator/node-networking.md", "operator/node-networking.md", "TUN, DNS and declarative node config",
      "Host DNS integration, TUN diagnostics, declarative configuration and container health checks.",
+     "Operate"),
+    ("docs/operator/migrate-from-tailscale.md", "operator/migrate-from-tailscale.md", "Migrate from Tailscale",
+     "Map Tailscale commands, MagicDNS, ACLs, subnet routers, exit nodes and tsnet to Latchet, running side by side during cutover.",
+     "Operate"),
+    ("docs/operator/migrate-from-wireguard.md", "operator/migrate-from-wireguard.md", "Migrate from WireGuard",
+     "Replace static wg0.conf peer files, AllowedIPs and keepalives with Latchet join keys, policies and QUIC traversal.",
      "Operate"),
     ("docs/resource-usage.md", "resource-usage.md", "SDK size and memory",
      "Measured binary size increment and memory use of each SDK across desktop and mobile platforms, plus per-peer and per-stream cost.",
@@ -170,6 +183,9 @@ EXTRA_PAGES = [
      "Reference"),
     ("docs/troubleshooting.md", "troubleshooting.md", "Troubleshooting",
      "What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.",
+     "Reference"),
+    ("docs/reference/firewall-ports.md", "reference/firewall-ports.md", "Firewall ports and NAT traversal",
+     "Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.",
      "Reference"),
 ]
 
@@ -306,6 +322,10 @@ def check_troubleshooting():
     if missing:
         raise SystemExit(TROUBLESHOOTING + ": no section for the error code " +
                          ", ".join(missing) + " (" + ERRORS_SPEC + ")")
+    extra = sorted(found - set(codes))
+    if extra:
+        raise SystemExit(ERRORS_SPEC + ": missing table row for the error code " +
+                         ", ".join(extra) + " (" + TROUBLESHOOTING + ")")
     check_cli_doc_links(text, found)
     for index, (codes_in_h, start) in enumerate(headings):
         end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
@@ -318,12 +338,6 @@ def check_troubleshooting():
 
 CLI_DOCS_LINK = "crates/latchet-cli/src/docs_link.rs"
 ERRORS_RS = "crates/latchet-proto/src/errors.rs"
-
-
-# Reasons the cross-organization connector writes to its own log. They are in
-# the specification's table and explained on the page, but are not ErrorCode
-# values, so the CLI never links to them.
-CONNECTOR_CODES = {"cross_org_missing", "cross_org_invalid", "cross_org_expired", "cross_org_revoked"}
 
 
 def heading_slug(heading):
@@ -346,13 +360,9 @@ def check_cli_doc_links(text, documented):
     rust_codes = set(re.findall(r'ErrorCode::\w+\s*=>\s*"([a-z0-9_]+)"', block))
     if not rust_codes:
         raise SystemExit(ERRORS_RS + ": no error codes found")
-    for code in sorted(CONNECTOR_CODES & rust_codes):
-        raise SystemExit(code + " is an error code now; drop it from CONNECTOR_CODES")
-    for code in sorted(CONNECTOR_CODES - documented):
-        raise SystemExit(TROUBLESHOOTING + ": no section for the connector code " + code)
     for code in sorted(rust_codes - documented):
         raise SystemExit(TROUBLESHOOTING + ": no section for the error code " + code)
-    for code in sorted(documented - rust_codes - CONNECTOR_CODES):
+    for code in sorted(documented - rust_codes):
         raise SystemExit(TROUBLESHOOTING + ": a heading names " + code + ", which is not an error code")
     cli = read(CLI_DOCS_LINK)
     table = cli.split("GROUPED_ANCHORS")[1].split("];")[0]
@@ -531,45 +541,75 @@ def detect_line(profile):
     return "; ".join(parts)
 
 
-def profiles_page():
+def profiles_page(*, for_agents=False):
     """The reference page, generated from the profile files."""
     profiles = profile_files()
-    parts = [
-        "<!-- Generated from service profiles. -->\n",
-        "# Service profiles\n\n",
-        "A service profile is a starting point for the policy draft of a well-known "
-        "service. It names the ports the service listens on and what each one is "
-        "for, the ports that must not be published and why, and a policy fragment "
-        "with one test per port. The fragment is a draft: a human still proposes "
-        "it, reviews the reachability difference and applies it.\n\n",
-        "In the Latchet Agent Skill, the profile tool replaces the placeholders "
-        "{client} and {server} with the selectors you pass. Paths like "
-        "`scripts/profile` are inside the Latchet Agent Skill folder "
-        "(`agent-kit/skills/latchet/`).\n\n",
-        "## Use a profile\n\n",
-        "1. `scripts/detect-project` may report `suggested_profiles` for a project "
-        "it recognises; the name in that output is the profile name.\n",
-        "2. Render the fragment with the two selectors that name the client and "
-        "the server in the network:\n\n",
-        "   ```sh\n",
-        "   scripts/profile render <profile> --client node:<client> --server node:<server>\n",
-        "   ```\n\n",
-        "   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.\n",
-        "3. A fragment is already a complete `latchet-policy.json` for that one "
-        "service, with `endpoints` empty. To merge several services into one draft, "
-        "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
-        "add `routes` only when the deployment has a router. Keep every deny test.\n",
-        "4. Submit the draft as a proposal on the hosted service "
-        "(`https://app.latchet.dev`, see "
-        "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
-        "or hand `latchet-policy.json` to the human to review and approve in "
-        "the panel's **Access** tab. On a self-hosted server, see the "
-        "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
-        "to check and propose the draft with `latchet-server`.\n\n",
-        "## Profiles\n\n",
-        "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
-        "| --- | --- | --- | --- |\n",
-    ]
+    if for_agents:
+        parts = [
+            "<!-- Generated from service profiles. -->\n",
+            "# Service profiles\n\n",
+            "A service profile is a starting point for the policy draft of a well-known "
+            "service. It names the ports the service listens on and what each one is "
+            "for, the ports that must not be published and why, and a policy fragment "
+            "with one test per port. The fragment is a draft: a human still proposes "
+            "it, reviews the reachability difference and applies it.\n\n",
+            "In the Latchet Agent Skill, the profile tool replaces the placeholders "
+            "{client} and {server} with the selectors you pass. Paths like "
+            "`scripts/profile` are inside the Latchet Agent Skill folder "
+            "(`agent-kit/skills/latchet/`).\n\n",
+            "## Use a profile\n\n",
+            "1. `scripts/detect-project` may report `suggested_profiles` for a project "
+            "it recognises; the name in that output is the profile name.\n",
+            "2. Render the fragment with the two selectors that name the client and "
+            "the server in the network:\n\n",
+            "   ```sh\n",
+            "   scripts/profile render <profile> --client node:<client> --server node:<server>\n",
+            "   ```\n\n",
+            "   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.\n",
+            "3. A fragment is already a complete `latchet-policy.json` for that one "
+            "service, with `endpoints` empty. To merge several services into one draft, "
+            "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
+            "add `routes` only when the deployment has a router. Keep every deny test.\n",
+            "4. Submit the draft as a proposal on the hosted service "
+            "(`https://app.latchet.dev`, see "
+            "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
+            "or hand `latchet-policy.json` to the human to review and approve in "
+            "the panel's **Access** tab. On a self-hosted server, see the "
+            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
+            "to check and propose the draft with `latchet-server`.\n\n",
+            "## Profiles\n\n",
+            "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
+            "| --- | --- | --- | --- |\n",
+        ]
+    else:
+        parts = [
+            "<!-- Generated from service profiles. -->\n",
+            "# Service profiles\n\n",
+            "A service profile is a starting point for the policy of a well-known "
+            "service. It names the ports the service listens on and what each one is "
+            "for, the ports that must not be published and why, and a JSON policy "
+            "fragment with one test per port. Review the reachability difference "
+            "before applying it.\n\n",
+            "## Use a profile\n\n",
+            "1. Pick the service from the table below and copy its JSON policy fragment "
+            "into `latchet-policy.json`.\n",
+            "2. Replace `node:app` and `node:<service>` with the selectors "
+            "(`node:<name>` or `tag:<tag>`) that name your client and server in the "
+            "network.\n",
+            "3. A fragment is already a complete `latchet-policy.json` for that one "
+            "service, with `endpoints` empty. To merge several services into one "
+            "document, concatenate their `rules` and their `tests` and keep one "
+            "`endpoints` list; add `routes` only when the deployment has a router. "
+            "Keep every deny test.\n",
+            "4. Submit `latchet-policy.json` as a proposal under **Access** in the "
+            "hosted panel (`https://app.latchet.dev`), review the reachability diff, "
+            "and select **Approve and apply**. On a self-hosted server, see the "
+            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
+            "to check, propose, and apply the document with `latchet-server`.\n\n",
+            "## Profiles\n\n",
+            "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
+            "| --- | --- | --- | --- |\n",
+        ]
     for slug, profile in profiles:
         listening = port_list([record["port"] for record in profile["listening_ports"]])
         must_not = port_list([record["port"] for record in profile["must_not_publish"]])
@@ -591,13 +631,17 @@ def profiles_page():
         for record in profile["must_not_publish"]:
             parts.append("| " + str(record["port"]) + " | " +
                          record.get("proto", "tcp") + " | " + record["reason"] + " |\n")
-        if index == 0:
-            parts.append("\n**Policy fragment**, rendered with `scripts/profile render " + slug +
-                         " --client node:app --server " + server + "`:\n\n")
-            parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
+        if for_agents:
+            if index == 0:
+                parts.append("\n**Policy fragment**, rendered with `scripts/profile render " + slug +
+                             " --client node:app --server " + server + "`:\n\n")
+                parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
+            else:
+                parts.append("\n**Policy fragment:** generate with `scripts/profile render " + slug +
+                             " --client node:app --server " + server + "`.\n\n")
         else:
-            parts.append("\n**Policy fragment:** generate with `scripts/profile render " + slug +
-                         " --client node:app --server " + server + "`.\n\n")
+            parts.append("\n**Policy fragment** (replace `node:app` and `" + server + "` with your selectors):\n\n")
+            parts.append("```json\n" + json.dumps(fragment, indent=2) + "\n```\n\n")
         notes = profile.get("notes") or []
         for note in notes:
             parts.append("- " + note + "\n")
@@ -633,12 +677,16 @@ def error_codes_page(*, for_agents=False):
     if cur_heading and cur_rows:
         groups.append((cur_heading, cur_rows))
 
+    guardrails_tail = (
+        " Follow\n[Guardrails](guardrails.md) when an access is denied.\n\n"
+        if for_agents
+        else "\n\n"
+    )
     parts = [
         "<!-- Generated from docs/spec/errors.md. Do not edit directly. -->\n",
         "# Handling errors\n\n",
         "Branch on the stable `code`, not on `message` prose. Use `hint` to help the\n",
-        "operator recover, and never log credentials when reporting a failure. Follow\n",
-        "[Guardrails](guardrails.md) when an access is denied.\n\n",
+        "operator recover, and never log credentials when reporting a failure." + guardrails_tail,
         "For step-by-step diagnosis by code, see [troubleshooting](<DOCS_URL>/troubleshooting.md);\n",
         "for wire encoding and numeric mappings, see [Error codes](<DOCS_URL>/spec/errors.md).\n",
     ]
@@ -651,19 +699,56 @@ def error_codes_page(*, for_agents=False):
     return "".join(parts)
 
 
-def reference_content(name, ref_texts=None):
+AGENT_OPEN = "<!-- agent-only -->"
+AGENT_CLOSE = "<!-- /agent-only -->"
+# Also matches misspelled markers, which would otherwise publish their content.
+AUDIENCE_MARKER = re.compile(r"<!--[\s/]*(?:agent|human)[\s_-]*only[^\n]*?(?:-->|$)", re.I | re.M)
+
+
+def check_audience(text, source):
+    """Stops on a marker that is misspelled, nested or unpaired."""
+    expected = AGENT_OPEN
+    for match in AUDIENCE_MARKER.finditer(text):
+        if match[0] != expected:
+            line = text.count("\n", 0, match.start()) + 1
+            raise SystemExit(f"{source}:{line}: unexpected audience marker {match[0]!r}, expected {expected!r}")
+        expected = AGENT_CLOSE if expected == AGENT_OPEN else AGENT_OPEN
+    if expected == AGENT_CLOSE:
+        raise SystemExit(f"{source}: unclosed {AGENT_OPEN}")
+
+
+def filter_audience(text, source, *, for_agents=False):
+    """Drop agent-only blocks for readers; drop only the markers for agents."""
+    check_audience(text, source)
+    if for_agents:
+        for marker in (AGENT_OPEN, AGENT_CLOSE):
+            text = text.replace(marker + "\n", "").replace(marker, "")
+        return text
+    block = AGENT_OPEN + "\n.*?" + AGENT_CLOSE + "\n"
+    # A block between blank lines takes one of them with it.
+    text = re.sub(r"(?ms)(?<=\n\n)^" + block + r"\n", "", text)
+    text = re.sub(r"(?ms)^" + block, "", text)
+    text = re.sub("(?s)" + AGENT_OPEN + ".*?" + AGENT_CLOSE, "", text)
+    return text.rstrip("\n") + "\n"
+
+
+def reference_content(name, ref_texts=None, *, for_agents=False):
     """The text of one reference page; profiles, error-codes and footprint blocks are generated."""
     if name == "profiles.md":
-        return profiles_page()
+        return profiles_page(for_agents=for_agents)
     if name == "error-codes.md":
-        return error_codes_page()
+        return error_codes_page(for_agents=for_agents)
     if ref_texts is not None and name in ref_texts:
         return ref_texts[name]
     return read(REFERENCE_DIR + "/" + name)
 
 
-def generated_pages(ref_texts=None):
-    """Remap links from the skill layout to the documentation layout."""
+def generated_pages(ref_texts=None, *, for_agents=False):
+    """Remap links from the skill layout to the documentation layout.
+
+    for_agents gives the reference pages as agents read them, for the full-text
+    files: with agent-only blocks and without the wording changes for readers.
+    """
     source_to_page = {
         AGENT: "AGENT.md",
         SKILL: "skill/SKILL.md",
@@ -673,9 +758,14 @@ def generated_pages(ref_texts=None):
     outputs = {}
     reader_wording = read_json("scripts/reader-wording.json")
     for source, page in source_to_page.items():
-        text = reference_content(posixpath.basename(source), ref_texts) if page.startswith("reference/") else read(source)
+        if page.startswith("reference/"):
+            text = reference_content(posixpath.basename(source), ref_texts, for_agents=for_agents)
+            text = filter_audience(text, source, for_agents=for_agents)
+        else:
+            text = read(source)
 
-        for instruction, wording in reader_wording.get(posixpath.basename(source), {}).items():
+        wordings = {} if for_agents else reader_wording.get(posixpath.basename(source), {})
+        for instruction, wording in wordings.items():
             text = text.replace(instruction, wording)
 
         def link(match):
@@ -758,6 +848,8 @@ def build_llms_txt(full_files, data, ref_texts=None):
     and_arm_note = f" (v{and_arm_ver})" if and_arm_ver and and_arm_ver != memory_version else ""
     and_arm_mem = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
     ios_mem = mebibytes(mobile["ios-simulator"]["idle"]["footprint"] - mobile["ios-simulator"]["harness"]["footprint"])
+    ios_ver = mobile_versions.get("ios-simulator", memory_version)
+    ios_note = f" (v{ios_ver})" if ios_ver != memory_version else ""
     footprint_line = (
         "\nMeasured SDK footprint on `v" + sizes_version + "` (" +
         ("" if sizes_version == memory_version else "memory on `v" + memory_version + "`; ") +
@@ -767,7 +859,7 @@ def build_llms_txt(full_files, data, ref_texts=None):
         "Python ships a " + mib_size(si["python"]["manylinux_2_34_x86_64"]["native_lib_bytes"]) + " MiB native extension (" + mib_size(si["python"]["manylinux_2_34_x86_64"]["wheel_bytes"]) + " MiB wheel) / " + py_mem + " MiB idle; "
         "Node.js ships a " + mib_size(si["node"]["linux-x64-gnu"]["native_addon_bytes"]) + " MiB addon (" + mib_size(si["node"]["linux-x64-gnu"]["package_tgz_bytes"]) + " MiB tarball) / " + node_mem + " MiB idle; "
         "Android arm64-v8a adds " + mib_size(si["android"]["arm64-v8a"]["increment_bytes"]) + " MiB APK / " + and_arm_mem + " MiB idle PSS" + and_arm_note + "; "
-        "Swift adds " + mib_size(si["swift"]["ios-arm64"]["increment_bytes"]) + " MiB on `ios-arm64` (" + ios_mem + " MiB iOS simulator `phys_footprint`, " + swift_mem + " MiB Linux `VmRSS`) — "
+        "Swift adds " + mib_size(si["swift"]["ios-arm64"]["increment_bytes"]) + " MiB on `ios-arm64` (" + ios_mem + " MiB iOS simulator `phys_footprint`" + ios_note + ", " + swift_mem + " MiB Linux `VmRSS`) — "
         "see [SDK size and memory](resource-usage.md).\n"
     )
     intro = (
@@ -1111,8 +1203,8 @@ def sdk_footprint_line(lang, data):
         arm_ver = (mobile.get("mobile_versions") or {}).get("android-arm64-v8a")
         arm_prefix = f"`v{arm_ver}`; " if arm_ver and arm_ver != mem_ver else ""
         kotlin_tag = (
-            f"`v{sizes_ver}` sizes & Linux JVM memory, `v{arm_ver}` Android arm64-v8a memory"
-            if arm_ver and arm_ver != mem_ver and sizes_ver == mem_ver
+            f"`v{sizes_ver}` sizes, `v{arm_ver}` Android memory, `v{mem_ver}` Linux JVM memory"
+            if arm_ver and arm_ver != mem_ver
             else tag
         )
         return (
@@ -1241,12 +1333,13 @@ def how_much_section(data):
 def resource_page(data):
     """The memory page, generated from the measurements."""
     sizes_version, memory_version = measured_versions(data)
-    arm_ver = ((data.get("mobile") or {}).get("mobile_versions") or {}).get("android-arm64-v8a")
-    carry_note = (
-        f" (Android `arm64-v8a` memory carried over from v{arm_ver})"
-        if arm_ver and arm_ver != memory_version
-        else ""
-    )
+    versions = (data.get("mobile") or {}).get("mobile_versions") or {}
+    carried = [f"{label} on v{versions[target]}" for target, label in (
+        ("android-arm64-v8a", "Android `arm64-v8a`"),
+        ("android-x86_64", "Android `x86_64`"),
+        ("ios-simulator", "iOS simulator"),
+    ) if versions.get(target, memory_version) != memory_version]
+    carry_note = " (" + ", ".join(carried) + ")" if carried else ""
     measured = ("Measured on v" + sizes_version + " by adding each SDK to a minimal app" + carry_note + ". "
                 if sizes_version == memory_version else
                 "Measured by adding each SDK to a minimal app: sizes on v" + sizes_version +
@@ -1451,9 +1544,10 @@ def outputs(staging=False):
     files[page_source(RESOURCE_PAGE)] = resource_page(data)
     # The profiles page is generated into the reference directory, so the page
     # and the files the render tool reads stay one source.
-    files[PROFILES_PAGE] = profiles_page()
+    files[PROFILES_PAGE] = profiles_page(for_agents=True)
     files[REFERENCE_DIR + "/error-codes.md"] = error_codes_page(for_agents=True)
-    full_outputs, listing = full_text_parts(files, ref_texts)
+    agent_pages = generated_pages(ref_texts, for_agents=True)
+    full_outputs, listing = full_text_parts({**files, **agent_pages}, ref_texts)
     files[page_source("llms.txt")] = build_llms_txt(listing, data, ref_texts)
     files.update(full_outputs)
     if not staging:

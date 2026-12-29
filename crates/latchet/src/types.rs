@@ -215,13 +215,17 @@ pub struct NetworkInfo {
     pub id: String,
     /// The domain suffix of names in this network.
     pub suffix: String,
+    /// What people call the network, which can differ from its suffix. `None`
+    /// when the control plane keeps no such name.
+    pub name: Option<String>,
 }
 
 impl NetworkInfo {
-    pub(crate) fn from_core(network: proto_netmap::Network) -> Self {
+    pub(crate) fn from_core(network: proto_netmap::Network, name: Option<String>) -> Self {
         Self {
             id: network.id.to_string(),
             suffix: network.suffix,
+            name,
         }
     }
 }
@@ -238,6 +242,9 @@ pub struct PeerInfo {
     pub tags: Vec<String>,
     /// The peer's network address.
     pub ip6: Ipv6Addr,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Check this instead of the name.
+    pub shared: bool,
 }
 
 impl PeerInfo {
@@ -251,6 +258,7 @@ impl PeerInfo {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             ip6: peer.ip6,
+            shared: peer.shared,
         }
     }
 }
@@ -362,6 +370,57 @@ impl PathKind {
     }
 }
 
+/// Why traffic to a peer is using a relay instead of a direct UDP path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FallbackReason {
+    /// Outbound UDP is blocked or forced onto TCP (relay is on TCP fallback
+    /// or an outbound proxy forces TCP).
+    UdpBlocked,
+    /// The direct path stalled on QUIC traffic and is in blackhole cooldown.
+    DirectBlackhole,
+    /// The local host refused outbound direct UDP packets.
+    DirectSendError,
+    /// Direct UDP hole-punching timed out without verifying a candidate.
+    HolePunchTimeout,
+    /// The peer has no direct candidate addresses to probe.
+    NoDirectCandidates,
+    /// Direct path probing is still in its initial phase.
+    InitialProbing,
+}
+
+impl FallbackReason {
+    /// Stable snake_case identifier for logs, JSON, and FFI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpBlocked => "udp_blocked",
+            Self::DirectBlackhole => "direct_blackhole",
+            Self::DirectSendError => "direct_send_error",
+            Self::HolePunchTimeout => "hole_punch_timeout",
+            Self::NoDirectCandidates => "no_direct_candidates",
+            Self::InitialProbing => "initial_probing",
+        }
+    }
+
+    pub(crate) fn from_core(reason: proto_netmap::FallbackReason) -> Self {
+        match reason {
+            proto_netmap::FallbackReason::UdpBlocked => Self::UdpBlocked,
+            proto_netmap::FallbackReason::DirectBlackhole => Self::DirectBlackhole,
+            proto_netmap::FallbackReason::DirectSendError => Self::DirectSendError,
+            proto_netmap::FallbackReason::HolePunchTimeout => Self::HolePunchTimeout,
+            proto_netmap::FallbackReason::NoDirectCandidates => Self::NoDirectCandidates,
+            proto_netmap::FallbackReason::InitialProbing => Self::InitialProbing,
+            _ => Self::InitialProbing,
+        }
+    }
+}
+
+impl fmt::Display for FallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The selected path to a peer and its round trip time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -370,6 +429,35 @@ pub struct PathInfo {
     pub kind: PathKind,
     /// Smoothed round trip time in milliseconds, when measured.
     pub rtt_ms: Option<u32>,
+    /// Why traffic is using a relay instead of a direct UDP path; `None` when
+    /// `kind` is [`PathKind::Direct`].
+    pub fallback_reason: Option<FallbackReason>,
+}
+
+/// A port a peer published to the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerService {
+    /// Transport protocol (`tcp` or `udp`).
+    pub proto: Protocol,
+    /// Published port number, 1..65535.
+    pub port: u16,
+    /// Whether the peer's local health probe currently reaches the service,
+    /// when reported.
+    pub available: Option<bool>,
+}
+
+impl PeerService {
+    pub(crate) fn from_core(service: proto_netmap::Service) -> Self {
+        Self {
+            proto: match service.proto {
+                Proto::Tcp => Protocol::Tcp,
+                Proto::Udp => Protocol::Udp,
+            },
+            port: service.port,
+            available: service.available,
+        }
+    }
 }
 
 /// What the node knows about one peer.
@@ -387,6 +475,11 @@ pub struct PeerStatus {
     /// Key exchange group of the live session with the peer, such as
     /// `X25519MLKEM768`, when there is a session.
     pub kx: Option<String>,
+    /// Ports the peer published to the network, in netmap order.
+    ///
+    /// The list can include ports the policy does not let this node reach, and
+    /// leaves out the ports opened with `latchet expose add all`.
+    pub services: Vec<PeerService>,
 }
 
 impl PeerStatus {
@@ -398,8 +491,14 @@ impl PeerStatus {
             path: status.path.map(|path| PathInfo {
                 kind: PathKind::from_core(path.kind),
                 rtt_ms: path.rtt_ms,
+                fallback_reason: path.fallback_reason.map(FallbackReason::from_core),
             }),
             kx: status.kx,
+            services: status
+                .services
+                .into_iter()
+                .map(PeerService::from_core)
+                .collect(),
         }
     }
 }
@@ -439,7 +538,9 @@ impl Status {
             name: status.name.map(|name| name.as_str().to_owned()),
             renamed_from: status.renamed_from.map(|name| name.as_str().to_owned()),
             ip6: status.ip6,
-            network: status.network.map(NetworkInfo::from_core),
+            network: status
+                .network
+                .map(|network| NetworkInfo::from_core(network, status.network_name)),
             map_version: status.map_version,
             control_kx: status.control_kx,
             peers: status
@@ -722,6 +823,9 @@ pub enum NodeEvent {
         path: Option<PathKind>,
         /// Smoothed round trip time of the selected path, when measured.
         rtt_ms: Option<u32>,
+        /// Why traffic is using a relay instead of a direct UDP path; `None`
+        /// when `path` is direct or no path is established.
+        fallback_reason: Option<FallbackReason>,
     },
     /// A connection attempt this node observed.
     Connection(ConnectionEvent),
@@ -772,10 +876,16 @@ impl NodeEvent {
             core_node::NodeEvent::Control(state) => {
                 Self::Control(ConnectionState::from_core(state))
             }
-            core_node::NodeEvent::PathChanged { peer, path, rtt_ms } => Self::PathChanged {
+            core_node::NodeEvent::PathChanged {
+                peer,
+                path,
+                rtt_ms,
+                fallback_reason,
+            } => Self::PathChanged {
                 peer: NodeId::from_core(peer),
                 path: path.map(PathKind::from_core),
                 rtt_ms,
+                fallback_reason: fallback_reason.map(FallbackReason::from_core),
             },
             core_node::NodeEvent::Connection(event) => {
                 Self::Connection(ConnectionEvent::from_core(event))
@@ -841,9 +951,62 @@ impl RouteInfo {
     }
 }
 
+/// A delegated child join key minted by a parent node.
+///
+/// The `token` is a credential: hand it to the child through an environment
+/// variable or a secret store, never through a log or a commit. `Debug`
+/// redacts `token` so it is not printed accidentally.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChildKey {
+    /// The complete join key for the child node.
+    pub token: String,
+    /// Parent-scoped identifier for this child key (for example `"k42"`), for
+    /// passing to [`crate::Node::revoke_child_key`]. `None` when connected to
+    /// an older control server that omits it.
+    pub key_id: Option<String>,
+    /// UNIX timestamp in seconds when the child node expires, or `None` when
+    /// it does not expire.
+    pub expires_at: Option<u64>,
+}
+
+impl ChildKey {
+    pub(crate) fn from_core(result: proto_control::MintChildKeyResult) -> Self {
+        Self {
+            token: result.token,
+            key_id: result.key_id,
+            expires_at: result.expires_at,
+        }
+    }
+}
+
+impl fmt::Debug for ChildKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildKey")
+            .field("token", &"<redacted>")
+            .field("key_id", &self.key_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_key_debug_redacts_token() {
+        let key = ChildKey::from_core(proto_control::MintChildKeyResult {
+            token: String::from("latchet1.super-secret-token"),
+            expires_at: Some(1_700_000_000),
+            key_id: Some(String::from("k42")),
+        });
+        let rendered = format!("{key:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("k42"), "{rendered}");
+        assert!(rendered.contains("1700000000"), "{rendered}");
+    }
 
     #[test]
     fn library_errors_do_not_send_the_caller_to_the_command_line_tool() {

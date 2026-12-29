@@ -708,6 +708,25 @@ static void *detach_thread(void *argument) {
     return NULL;
 }
 
+/* The node's IPv6 address must lie inside the /48 the document names. */
+static int ipv6_in_network(const char *config) {
+    char address_text[64];
+    char network_text[64];
+    if (!json_field(config, "address_v6", address_text, sizeof(address_text)) ||
+        !json_field(config, "overlay_v6", network_text, sizeof(network_text))) {
+        return 0;
+    }
+    char *slash = strchr(network_text, '/');
+    if (slash == NULL || strcmp(slash, "/48") != 0) {
+        return 0;
+    }
+    *slash = '\0';
+    struct in6_addr address;
+    struct in6_addr network;
+    return inet_pton(AF_INET6, address_text, &address) == 1 && inet_pton(AF_INET6, network_text, &network) == 1 &&
+           network.s6_addr[0] == 0xfd && memcmp(&address, &network, 6) == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s SUFFIX PEER_NAME ROUTED_NAME [ROUTED_PORT]\n", argv[0]);
@@ -758,7 +777,9 @@ int main(int argc, char **argv) {
     }
     int block_first = 0;
     int block_second = 0;
-    report("config-no-overlay", strstr(config, "\"overlay") == NULL);
+    /* IPv4 comes from the local block, never from a range the network fixes. */
+    report("config-no-overlay", strstr(config, "\"overlay\"") == NULL);
+    report("config-ipv6-in-network", ipv6_in_network(config));
     report("config-one-block-route",
            block_of(config, &block_first, &block_second) &&
                routes_with_prefix(config, "/16\"") == 1 && block_route_count(config, block_first, block_second) == 1);

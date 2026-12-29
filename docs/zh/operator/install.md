@@ -1,4 +1,4 @@
-<!-- source-sha256: 21acb174ddeaae2cad9f9f128c24f3e1a5819caf64be71d77ecc3c5abbbcfa0a -->
+<!-- source-sha256: 675a499a3c5ac6abeedfbbb9db99d3cffaf12712e9df5a78b02afc19c3010d81 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -50,7 +50,7 @@ RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这�
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
-| `--version <version>` | 安装指定版本（如 `0.2.5` 或 `v0.2.5`），不装最新版。 |
+| `--version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。 |
 | `-h`, `--help` | 列出所有选项。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
@@ -82,7 +82,7 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 ## 再运行一次安装命令
 
-升级时，去掉 `LATCHET_JOIN`，再运行安装命令。节点会保留原来的身份和设置。
+升级时运行 `latchet update`（见[更新](../reference/cli.md#update)）。0.2.7 之前的版本没有这个命令，要去掉 `LATCHET_JOIN`，再运行一次安装命令。两种方式都会保留节点的身份和设置。
 
 退出网络（logout）之后，或者管理员移除节点之后，把新的加入密钥放进 `LATCHET_JOIN`，再运行一次安装脚本就能重新加入。退出网络会清掉保存的设置；在用 systemd 的 Linux 上，如果节点之前开着 TUN，安装脚本会重新打开它。
 
@@ -103,7 +103,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 节点可以用三种方式让本机程序访问网络：
 
 - **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。浏览器直接打开私有域名，其余流量照旧。`curl`、`git` 可以用 `latchet local-proxy --env` 接入。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
-- **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
+- **端口转发与 `nc`**：不改系统设置，使用 `--user` 用户服务时不需要 root。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。如果只想按需转发单个 TCP 流（如 SSH）而不监听本机端口，用 `latchet nc`：`ssh -o ProxyCommand='latchet nc %h %p' api`（系统服务的控制套接字属于 root，需用 `sudo latchet nc`）。
 - **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
 用 SDK 的程序不需要以上任何一种。
@@ -124,7 +124,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key' -AsSecureString)).Password
 ```
 
-常驻服务器用上面的安装命令。装好后运行 `Remove-Item Env:LATCHET_JOIN`。升级时不用再传加入密钥。
+常驻服务器用上面的安装命令。装好后运行 `Remove-Item Env:LATCHET_JOIN`。升级时运行 `latchet update`。
 
 安装临时节点时，用临时加入密钥设置 `LATCHET_JOIN`。
 
@@ -134,11 +134,11 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 
-安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。
+安装脚本把程序放到 `%ProgramFiles%\Latchet`，把节点身份和设置放到 `%ProgramData%\Latchet\state`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。状态目录只有 SYSTEM 和管理员能打开。从 0.2.6 或更早版本升级时，状态会从 `%ProgramFiles%\Latchet\state` 自动搬过来。用 `-User` 安装时，两者都在 `%LOCALAPPDATA%\Latchet`。
 
 运行安装脚本的那个 Windows 账户，在普通 PowerShell 里就能用所有 `latchet` 命令，例如 `latchet status`、`latchet expose`、`latchet logout`。这台电脑上的其他账户要用管理员身份打开 PowerShell。有几件事总要管理员 PowerShell：`latchet login`、`latchet uninstall`、在节点停止时改设置，以及 `latchet down` 之后重新启动节点（或者重启电脑）。
 
-安装脚本把这个账户记在 `%ProgramFiles%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
+安装脚本把这个账户记在 `%ProgramData%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
 
 除非指定 `-Ephemeral`，安装脚本会把安装目录加入 `PATH`。
 
@@ -154,6 +154,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
 | `-NoTun` | 首次安装时不开启 TUN。之后要关闭 TUN，运行 `latchet set tun off`。 |
+| `-Version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。未指定时回退读取环境变量 `LATCHET_VERSION`。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 
@@ -377,7 +378,7 @@ latchet uninstall --purge --yes --json
 ### 删除内容与保留内容
 
 * **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
-* **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramFiles%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
+* **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramData%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
 * **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>` 删除）。
 
 ### 手动卸载（兜底）
@@ -388,5 +389,5 @@ latchet uninstall --purge --yes --json
 * **Linux（`--user`）**：运行 `systemctl --user disable --now latchet.service 2>/dev/null || true`，删掉 `~/.config/systemd/user/latchet.service`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
 * **macOS（系统安装）**：运行 `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`，删掉 `/Library/LaunchDaemons/com.latchet.daemon.plist`、`/Library/Latchet`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet`、`/etc/latchet` 和 `/var/log/latchet.log`。
 * **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
-* **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
+* **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`；要连节点身份一起清除，再删掉 `%ProgramData%\Latchet`。
 * **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。

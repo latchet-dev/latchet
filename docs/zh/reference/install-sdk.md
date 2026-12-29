@@ -1,4 +1,4 @@
-<!-- source-sha256: f84331217e36c4e0820a76bf852d7b5d88b5a8ddaaad48e5842cfd4b2ed9f6be -->
+<!-- source-sha256: 64461bedf9582d0c59a88bd22099bf67a50e2c13ac18c3016244a7fe101def9b -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -18,7 +18,7 @@ pip install latchet
 | macOS | `x86_64`、`arm64` | `macosx` |
 | Windows | `x64`、`arm64` | `win_amd64`、`win_arm64` |
 
-其他平台（例如 `riscv64` 上的 Alpine）会从源码包编译，需要 C 编译器、libc 头文件和 Rust 1.89 或更新版本（Alpine 上执行 `apk add gcc musl-dev libgcc rust cargo`）。
+其他平台（例如 `riscv64` 上的 Alpine）会从源码包编译，需要 C 编译器、libc 头文件和 Rust 1.91 或更新版本（Alpine 上执行 `apk add gcc musl-dev libgcc rust cargo`）。
 
 ## Node.js
 
@@ -35,9 +35,9 @@ cargo add latchet
 cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-需要 Rust 1.89 或更新版本。接口是异步的，运行在 Tokio 上；完整程序见 [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md)。
+需要 Rust 1.91 或更新版本。接口是异步的，运行在 Tokio 上；完整程序见 [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md)。
 
-在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **6.7 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.7 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
+在 Linux x86_64 上实测（体积 `v0.2.0`，内存 `v0.2.7`）：默认多出 **6.7 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.7 MiB**），空闲时多占 **4.4 MiB** 内存（[体积与内存表](../resource-usage.md)）。
 
 Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.7 MiB**：
 
@@ -64,7 +64,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.5
+go get latchet.dev/latchet@v0.2.7
 ```
 
 `v0.2.3` 及更早版本需要 Go 1.21 和 cgo。之后的版本需要 Go 1.24，有两种构建方式，API 相同：

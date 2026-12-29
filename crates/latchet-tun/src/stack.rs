@@ -12,7 +12,7 @@
 //! handing the packet to smoltcp. That is a small, bounded packet parser, not
 //! a firewall: policy decisions belong to the daemon.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,11 +25,12 @@ use smoltcp::wire::{
     IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv4Repr, Ipv6Cidr, Ipv6Packet,
     Ipv6Repr, TcpPacket, UdpPacket,
 };
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 use crate::dns::{self, Records, Responder};
-use crate::flow::{bridge, TcpFlow, UdpFlow};
+use crate::flow::{bridge, DirtyWake, TcpFlow, UdpFlow};
 use crate::mapping::MappingTable;
+use crate::resets::{self, Reset, Resets};
 use crate::{Config, ConfigError};
 
 const IPV4_HEADER_LEN: usize = 20;
@@ -85,6 +86,7 @@ struct PendingHandshake {
 }
 
 struct Connection {
+    tuple: (SocketAddr, SocketAddr),
     from_app: mpsc::Receiver<Vec<u8>>,
     to_app: Option<mpsc::Sender<Vec<u8>>>,
     rx_pending: VecDeque<Vec<u8>>,
@@ -92,6 +94,8 @@ struct Connection {
     app_write_closed: bool,
     close_sent: bool,
     abort: mpsc::Receiver<()>,
+    /// Its route goes, see [Stack::reset].
+    reset: bool,
     last_active_ms: u64,
 }
 
@@ -149,6 +153,12 @@ pub struct Stack {
     rx_queue: VecDeque<Vec<u8>>,
     pending: HashMap<(SocketAddr, SocketAddr), PendingHandshake>,
     connections: HashMap<SocketHandle, Connection>,
+    connections_by_tuple: HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+    dirty: HashSet<SocketHandle>,
+    dirty_batch: Vec<SocketHandle>,
+    dirty_udp: HashSet<SocketAddr>,
+    dirty_udp_batch: Vec<SocketAddr>,
+    stream_scratch: Box<[u8; STREAM_SCRATCH_BYTES]>,
     udp: HashMap<SocketAddr, UdpAssociation>,
     udp_flow_count: usize,
     flows: VecDeque<TcpFlow>,
@@ -158,11 +168,14 @@ pub struct Stack {
     probe_events: VecDeque<(IpAddr, u8, u8, Vec<u8>)>,
     tcp_connect_events: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
     deferred_syn: HashMap<(SocketAddr, SocketAddr), Vec<u8>>,
-    admitted_syn: std::collections::HashSet<(SocketAddr, SocketAddr)>,
+    admitted_syn: HashSet<(SocketAddr, SocketAddr)>,
     defer_icmp: bool,
+    defer_routed_icmp: bool,
     defer_tcp: bool,
     dns: Option<DnsState>,
-    wake: Arc<Notify>,
+    wake: Arc<DirtyWake>,
+    resets: Resets,
+    reset_requests: mpsc::Receiver<Reset>,
     next_housekeeping_ms: u64,
 }
 
@@ -232,6 +245,7 @@ impl Stack {
             }
         });
 
+        let (resets, reset_requests) = resets::channel();
         Ok(Self {
             rx_queue: VecDeque::with_capacity(config.max_queued_packets.min(RX_QUEUE_MIN)),
             sockets: SocketSet::new(storage),
@@ -239,6 +253,12 @@ impl Stack {
             iface,
             pending: HashMap::new(),
             connections: HashMap::new(),
+            connections_by_tuple: HashMap::new(),
+            dirty: HashSet::new(),
+            dirty_batch: Vec::new(),
+            dirty_udp: HashSet::new(),
+            dirty_udp_batch: Vec::new(),
+            stream_scratch: Box::new([0u8; STREAM_SCRATCH_BYTES]),
             udp: HashMap::new(),
             udp_flow_count: 0,
             flows: VecDeque::new(),
@@ -248,11 +268,14 @@ impl Stack {
             probe_events: VecDeque::new(),
             tcp_connect_events: VecDeque::new(),
             deferred_syn: HashMap::new(),
-            admitted_syn: std::collections::HashSet::new(),
+            admitted_syn: HashSet::new(),
             defer_icmp: false,
+            defer_routed_icmp: false,
             defer_tcp: false,
             dns,
-            wake: Arc::new(Notify::new()),
+            wake: Arc::new(DirtyWake::new()),
+            resets,
+            reset_requests,
             next_housekeeping_ms: HOUSEKEEPING_MS,
         })
     }
@@ -281,6 +304,30 @@ impl Stack {
     /// socket. Lock it with [lock_responder].
     pub fn responder(&self) -> Option<Arc<Mutex<Responder>>> {
         self.dns.as_ref().map(|state| Arc::clone(&state.responder))
+    }
+
+    /// Ends connections before their route goes, while [run] drives this stack.
+    pub fn resets(&self) -> Resets {
+        self.resets.clone()
+    }
+
+    /// Resets the TCP connections to the addresses `gone` says yes to, also the
+    /// ones still being opened. The next [poll](Self::poll) writes the resets.
+    fn reset(&mut self, gone: impl Fn(IpAddr) -> bool) {
+        for (handle, connection) in &mut self.connections {
+            if gone(connection.tuple.1.ip()) {
+                connection.reset = true;
+                self.dirty.insert(*handle);
+            }
+        }
+        for ((_, remote), pending) in &self.pending {
+            if gone(remote.ip()) {
+                self.sockets.get_mut::<tcp::Socket>(pending.handle).abort();
+            }
+        }
+        for ((app, remote), syn) in self.deferred_syn.extract_if(|key, _| gone(key.1.ip())) {
+            self.icmp_out.extend(tcp_refused(app, remote, &syn));
+        }
     }
 
     /// Replaces the names the answerer knows.
@@ -377,57 +424,31 @@ impl Stack {
                 return;
             }
         }
-        match ip.next_header() {
-            IpProtocol::Tcp => {
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
-                    return;
-                };
-                if tcp.syn() && !tcp.ack() {
-                    let local = SocketAddr::from((src, tcp.src_port()));
-                    let remote = SocketAddr::from((dst, tcp.dst_port()));
-                    let key = (local, remote);
-                    if self.defer_tcp && !self.admitted_syn.contains(&key) {
-                        if !self.deferred_syn.contains_key(&key)
-                            && self.deferred_syn.len() < self.config.max_pending_handshakes
-                        {
-                            self.deferred_syn.insert(key, packet.to_vec());
-                            self.tcp_connect_events
-                                .push_back((local, remote, packet.to_vec()));
-                        }
-                        return;
-                    }
-                    self.ensure_tcp_listener(local, remote, now_ms);
+        if protocol == IpProtocol::Icmp {
+            if self.defer_icmp
+                || (self.defer_routed_icmp
+                    && !self.in_overlay_v4(dst)
+                    && self.dns_address() != Some(dst))
+            {
+                if self.icmp_events.len() < self.config.max_queued_packets {
+                    self.icmp_events
+                        .push_back((IpAddr::V4(dst), ip.hop_limit(), packet.to_vec()));
+                }
+            } else if let Some(reply) = echo_reply(packet) {
+                if self.icmp_out.len() < self.config.max_queued_packets {
+                    self.icmp_out.push_back(reply);
                 }
             }
-            IpProtocol::Udp => {
-                let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
-                    return;
-                };
-                let local = SocketAddr::from((src, udp.src_port()));
-                let remote = SocketAddr::from((dst, udp.dst_port()));
-                self.ensure_udp_flow(local, remote, now_ms);
-            }
-            IpProtocol::Icmp => {
-                if self.defer_icmp {
-                    if self.icmp_events.len() < self.config.max_queued_packets {
-                        self.icmp_events.push_back((
-                            IpAddr::V4(dst),
-                            ip.hop_limit(),
-                            packet.to_vec(),
-                        ));
-                    }
-                } else if let Some(reply) = echo_reply(packet) {
-                    if self.icmp_out.len() < self.config.max_queued_packets {
-                        self.icmp_out.push_back(reply);
-                    }
-                }
-                return;
-            }
-            _ => return,
+            return;
         }
-        if self.rx_queue.len() < self.config.max_queued_packets {
-            self.rx_queue.push_back(packet.to_vec());
-        }
+        self.ingest_transport(
+            IpAddr::V4(src),
+            IpAddr::V4(dst),
+            protocol,
+            ip.payload(),
+            packet,
+            now_ms,
+        );
     }
 
     fn in_overlay_v4(&self, address: Ipv4Addr) -> bool {
@@ -452,7 +473,7 @@ impl Stack {
     }
 
     fn ingest_v6(&mut self, packet: &[u8], now_ms: u64) {
-        if packet.len() < IPV6_HEADER_LEN || self.config.overlay_v6.is_none() {
+        if packet.len() < IPV6_HEADER_LEN {
             return;
         }
         let Ok(ip) = Ipv6Packet::new_checked(packet) else {
@@ -463,8 +484,30 @@ impl Stack {
         if !is_unicast_ipv6(src) || !is_unicast_ipv6(dst) {
             return;
         }
-        let hop_limit = ip.hop_limit();
         let protocol = ip.next_header();
+        // Reject public/non-Latchet IPv6 packets immediately (exit-node mode
+        // routes default IPv6 into the TUN device) so IPv6-only connections do
+        // not wait for a timeout. Never reply to ICMPv6 errors or ND/MLD.
+        if dst.octets()[0] != 0xfd {
+            let replyable = match protocol {
+                IpProtocol::Icmpv6 => {
+                    let payload = ip.payload();
+                    payload.len() >= 8 && payload[0] == 128 && payload[1] == 0
+                }
+                _ => true,
+            };
+            if replyable && self.icmp_out.len() < self.config.max_queued_packets {
+                let source = self.config.overlay_v6.map(|(addr, _)| addr).unwrap_or(dst);
+                if let Some(error) = icmpv6_error(packet, source, 1, 1) {
+                    self.icmp_out.push_back(error);
+                }
+            }
+            return;
+        }
+        if self.config.overlay_v6.is_none() {
+            return;
+        }
+        let hop_limit = ip.hop_limit();
         if self.defer_icmp
             && hop_limit != 64
             && hop_limit <= 2
@@ -480,15 +523,52 @@ impl Stack {
             }
             return;
         }
+        if protocol == IpProtocol::Icmpv6 {
+            let payload = ip.payload();
+            // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
+            if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
+                return;
+            }
+            if self.defer_icmp {
+                if self.icmp_events.len() < self.config.max_queued_packets {
+                    self.icmp_events
+                        .push_back((IpAddr::V6(dst), hop_limit, packet.to_vec()));
+                }
+            } else if let Some(reply) = echo_reply_v6(packet) {
+                if self.icmp_out.len() < self.config.max_queued_packets {
+                    self.icmp_out.push_back(reply);
+                }
+            }
+            return;
+        }
+        self.ingest_transport(
+            IpAddr::V6(src),
+            IpAddr::V6(dst),
+            protocol,
+            ip.payload(),
+            packet,
+            now_ms,
+        );
+    }
+
+    fn ingest_transport(
+        &mut self,
+        src: IpAddr,
+        dst: IpAddr,
+        protocol: IpProtocol,
+        payload: &[u8],
+        packet: &[u8],
+        now_ms: u64,
+    ) {
         match protocol {
             IpProtocol::Tcp => {
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                let Ok(tcp) = TcpPacket::new_checked(payload) else {
                     return;
                 };
+                let local = SocketAddr::new(src, tcp.src_port());
+                let remote = SocketAddr::new(dst, tcp.dst_port());
+                let key = (local, remote);
                 if tcp.syn() && !tcp.ack() {
-                    let local = SocketAddr::from((src, tcp.src_port()));
-                    let remote = SocketAddr::from((dst, tcp.dst_port()));
-                    let key = (local, remote);
                     if self.defer_tcp && !self.admitted_syn.contains(&key) {
                         if !self.deferred_syn.contains_key(&key)
                             && self.deferred_syn.len() < self.config.max_pending_handshakes
@@ -501,32 +581,17 @@ impl Stack {
                     }
                     self.ensure_tcp_listener(local, remote, now_ms);
                 }
+                if let Some(&handle) = self.connections_by_tuple.get(&key) {
+                    self.dirty.insert(handle);
+                }
             }
             IpProtocol::Udp => {
-                let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+                let Ok(udp) = UdpPacket::new_checked(payload) else {
                     return;
                 };
-                let local = SocketAddr::from((src, udp.src_port()));
-                let remote = SocketAddr::from((dst, udp.dst_port()));
+                let local = SocketAddr::new(src, udp.src_port());
+                let remote = SocketAddr::new(dst, udp.dst_port());
                 self.ensure_udp_flow(local, remote, now_ms);
-            }
-            IpProtocol::Icmpv6 => {
-                let payload = ip.payload();
-                // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
-                if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
-                    return;
-                }
-                if self.defer_icmp {
-                    if self.icmp_events.len() < self.config.max_queued_packets {
-                        self.icmp_events
-                            .push_back((IpAddr::V6(dst), hop_limit, packet.to_vec()));
-                    }
-                } else if let Some(reply) = echo_reply_v6(packet) {
-                    if self.icmp_out.len() < self.config.max_queued_packets {
-                        self.icmp_out.push_back(reply);
-                    }
-                }
-                return;
             }
             _ => return,
         }
@@ -540,7 +605,10 @@ impl Stack {
     /// The callback receives whole IPv4 packets; it must not block.
     pub fn poll(&mut self, now_ms: u64, out: &mut dyn FnMut(&[u8])) {
         let now = Instant::from_millis(now_ms as i64);
-        self.service_connections(now_ms);
+        self.wake.drain_into(&mut self.dirty);
+        self.dirty_batch.clear();
+        self.dirty_batch.extend(self.dirty.drain());
+        self.service_dirty_batch(now_ms);
         {
             let mut device = QueueDevice {
                 rx: &mut self.rx_queue,
@@ -551,8 +619,14 @@ impl Stack {
             };
             self.iface.poll(now, &mut device, &mut self.sockets);
         }
-        self.service_connections(now_ms);
+        self.wake.drain_into(&mut self.dirty);
+        // The first batch goes round again: the interface may have moved it.
+        self.dirty.extend(self.dirty_batch.drain(..));
+        self.dirty_batch.extend(self.dirty.drain());
+        self.service_dirty_batch(now_ms);
+        self.dirty_batch.clear();
         self.promote_handshakes(now_ms);
+        self.wake.drain_udp_into(&mut self.dirty_udp);
         self.drain_udp(now_ms);
         while let Some(packet) = self.icmp_out.pop_front() {
             out(&packet);
@@ -570,6 +644,9 @@ impl Stack {
 
     /// When the caller should poll again, as an absolute millisecond timestamp.
     pub fn poll_at(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.dirty.is_empty() || !self.dirty_udp.is_empty() {
+            return Some(now_ms);
+        }
         let now = Instant::from_millis(now_ms as i64);
         let mut next = self.next_housekeeping_ms;
         if let Some(delay) = self.iface.poll_delay(now, &self.sockets) {
@@ -617,6 +694,13 @@ impl Stack {
     /// Defers echo requests to [take_icmp_event] instead of answering locally.
     pub fn set_defer_icmp(&mut self, defer: bool) {
         self.defer_icmp = defer;
+    }
+
+    /// Defers only the echo requests that leave the network's own addresses, so
+    /// a host behind a route is never reported alive by a local answer. Unlike
+    /// [Self::set_defer_icmp] this leaves low TTL packets alone.
+    pub fn set_defer_routed_icmp(&mut self, defer: bool) {
+        self.defer_routed_icmp = defer;
     }
 
     /// Defers TCP SYNs to [take_tcp_connect_event] until the daemon dials.
@@ -675,6 +759,7 @@ impl Stack {
 
     fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
         if let Some(association) = self.udp.get_mut(&remote) {
+            self.dirty_udp.insert(remote);
             if let Some(flow) = association.flows.get_mut(&local) {
                 flow.last_active_ms = now_ms;
                 return;
@@ -723,14 +808,23 @@ impl Stack {
             },
         );
         self.udp_flow_count += 1;
-        self.udp_flows
-            .push_back(UdpFlow::new(local, remote, from_app, to_app));
+        self.dirty_udp.insert(remote);
+        self.udp_flows.push_back(UdpFlow::new(
+            local,
+            remote,
+            from_app,
+            to_app,
+            Arc::clone(&self.wake),
+        ));
     }
 
-    fn service_connections(&mut self, now_ms: u64) {
-        let handles: Vec<SocketHandle> = self.connections.keys().copied().collect();
+    fn service_dirty_batch(&mut self, now_ms: u64) {
+        if self.dirty_batch.is_empty() {
+            return;
+        }
         let mut closed = Vec::new();
-        for handle in handles {
+        for idx in 0..self.dirty_batch.len() {
+            let handle = self.dirty_batch[idx];
             let Some(connection) = self.connections.get_mut(&handle) else {
                 continue;
             };
@@ -739,17 +833,9 @@ impl Stack {
             // The daemon rejected the flow outright: reset the connection
             // instead of closing it, so the local application sees a refusal
             // rather than an orderly end of a connection nobody served.
-            if connection.abort.try_recv().is_ok() {
+            if connection.abort.try_recv().is_ok() || std::mem::take(&mut connection.reset) {
                 socket.abort();
                 continue;
-            }
-
-            if connection.app_write_closed
-                && connection.tx_pending.is_none()
-                && !connection.close_sent
-            {
-                socket.close();
-                connection.close_sent = true;
             }
 
             let mut progressed = false;
@@ -781,9 +867,17 @@ impl Stack {
                 }
             }
 
-            let mut scratch = [0u8; STREAM_SCRATCH_BYTES];
+            if connection.app_write_closed
+                && connection.tx_pending.is_none()
+                && !connection.close_sent
+            {
+                socket.close();
+                connection.close_sent = true;
+            }
+
+            let scratch = &mut *self.stream_scratch;
             while connection.rx_pending.len() < self.config.flow_channel_len {
-                match socket.recv_slice(&mut scratch) {
+                match socket.recv_slice(scratch) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         connection.rx_pending.push_back(scratch[..n].to_vec());
@@ -821,15 +915,42 @@ impl Stack {
             }
             if socket.state() == tcp::State::Closed {
                 closed.push(handle);
+            } else if (socket.can_recv()
+                && connection.rx_pending.len() < self.config.flow_channel_len)
+                || (connection.tx_pending.is_some()
+                    && socket.can_send()
+                    && socket.send_queue() < socket.send_capacity())
+            {
+                self.dirty.insert(handle);
             }
         }
         for handle in closed {
-            self.connections.remove(&handle);
+            if let Some(connection) = self.connections.remove(&handle) {
+                if self.connections_by_tuple.get(&connection.tuple) == Some(&handle) {
+                    self.connections_by_tuple.remove(&connection.tuple);
+                }
+            }
+            self.dirty.remove(&handle);
             self.sockets.remove(handle);
         }
     }
 
+    /// Periodic sweep of every open TCP connection so sockets closed by
+    /// internal smoltcp timers without traffic or bridge events are reaped.
+    fn service_all_connections(&mut self, now_ms: u64) {
+        if self.connections.is_empty() {
+            return;
+        }
+        self.dirty_batch.clear();
+        self.dirty_batch.extend(self.connections.keys().copied());
+        self.service_dirty_batch(now_ms);
+        self.dirty_batch.clear();
+    }
+
     fn promote_handshakes(&mut self, _now_ms: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
         let established: Vec<(SocketAddr, SocketAddr)> = self
             .pending
             .iter()
@@ -857,6 +978,9 @@ impl Stack {
                 self.sockets.get_mut::<tcp::Socket>(pending.handle).abort();
                 continue;
             }
+            let app_addr = socket_addr(application);
+            let remote_addr = socket_addr(stopped);
+            let tuple = (app_addr, remote_addr);
             let (app, stack_side) = tokio::io::duplex(self.config.app_buffer_bytes);
             let (to_app_tx, to_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (from_app_tx, from_app_rx) = mpsc::channel(self.config.flow_channel_len);
@@ -865,11 +989,13 @@ impl Stack {
                 stack_side,
                 to_app_rx,
                 from_app_tx,
+                pending.handle,
                 Arc::clone(&self.wake),
             ));
             self.connections.insert(
                 pending.handle,
                 Connection {
+                    tuple,
                     from_app: from_app_rx,
                     to_app: Some(to_app_tx),
                     rx_pending: VecDeque::new(),
@@ -877,56 +1003,77 @@ impl Stack {
                     app_write_closed: false,
                     close_sent: false,
                     abort: abort_rx,
+                    reset: false,
                     last_active_ms: 0,
                 },
             );
+            self.connections_by_tuple.insert(tuple, pending.handle);
+            self.dirty.insert(pending.handle);
             self.flows.push_back(TcpFlow::new(
-                socket_addr(application),
-                socket_addr(stopped),
+                app_addr,
+                remote_addr,
                 app,
                 abort_tx,
+                pending.handle,
+                Arc::clone(&self.wake),
             ));
         }
     }
 
     fn drain_udp(&mut self, now_ms: u64) {
-        let mut scratch = [0u8; STREAM_SCRATCH_BYTES];
-        for association in self.udp.values_mut() {
-            // Network to application: payloads the daemon wrote back.
-            for (local, flow) in association.flows.iter_mut() {
-                while let Ok(payload) = flow.from_network.try_recv() {
-                    let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
-                    let Some(endpoint) = endpoint_of(*local) else {
-                        continue;
-                    };
-                    if socket.send_slice(&payload, endpoint).is_ok() {
-                        flow.last_active_ms = now_ms;
-                    }
-                }
-            }
-            // Application to network: datagrams the local application sent.
-            let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
-            while let Ok((n, meta)) = socket.recv_slice(&mut scratch) {
-                let local = socket_addr(meta.endpoint);
-                let Some(flow) = association.flows.get_mut(&local) else {
+        if self.dirty_udp.is_empty() {
+            return;
+        }
+        self.dirty_udp_batch.clear();
+        self.dirty_udp_batch.extend(self.dirty_udp.drain());
+        let scratch = &mut *self.stream_scratch;
+        for idx in 0..self.dirty_udp_batch.len() {
+            let remote = self.dirty_udp_batch[idx];
+            let empty_handle = {
+                let Some(association) = self.udp.get_mut(&remote) else {
                     continue;
                 };
-                flow.last_active_ms = now_ms;
-                // A queue that cannot take the datagram drops it: UDP is
-                // allowed to lose packets and the stack never grows a backlog
-                // for a stalled daemon.
-                if let Ok(permit) = flow.to_network.try_reserve() {
-                    permit.send(scratch[..n].to_vec());
+                // Network to application: payloads the daemon wrote back.
+                for (local, flow) in association.flows.iter_mut() {
+                    while let Ok(payload) = flow.from_network.try_recv() {
+                        let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                        let Some(endpoint) = endpoint_of(*local) else {
+                            continue;
+                        };
+                        if socket.send_slice(&payload, endpoint).is_ok() {
+                            flow.last_active_ms = now_ms;
+                        }
+                    }
                 }
+                // Application to network: datagrams the local application sent.
+                let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                while let Ok((n, meta)) = socket.recv_slice(scratch) {
+                    let local = socket_addr(meta.endpoint);
+                    let Some(flow) = association.flows.get_mut(&local) else {
+                        continue;
+                    };
+                    flow.last_active_ms = now_ms;
+                    // A queue that cannot take the datagram drops it: UDP is
+                    // allowed to lose packets and the stack never grows a backlog
+                    // for a stalled daemon.
+                    if let Ok(permit) = flow.to_network.try_reserve() {
+                        permit.send(scratch[..n].to_vec());
+                    }
+                }
+                // A flow the daemon stopped reading is finished.
+                let before = association.flows.len();
+                association
+                    .flows
+                    .retain(|_, flow| !flow.to_network.is_closed());
+                self.udp_flow_count -= before - association.flows.len();
+                association.flows.is_empty().then_some(association.handle)
+            };
+            if let Some(handle) = empty_handle {
+                self.udp.remove(&remote);
+                self.sockets.remove(handle);
             }
-            // A flow the daemon stopped reading is finished.
-            let before = association.flows.len();
-            association
-                .flows
-                .retain(|_, flow| !flow.to_network.is_closed());
-            self.udp_flow_count -= before - association.flows.len();
         }
-        self.drop_finished_udp();
+        self.dirty_udp_batch.clear();
     }
 
     /// Removes UDP sockets that no flow uses any more.
@@ -938,6 +1085,7 @@ impl Stack {
             .map(|(remote, _)| *remote)
             .collect();
         for remote in unused {
+            self.dirty_udp.remove(&remote);
             if let Some(association) = self.udp.remove(&remote) {
                 self.sockets.remove(association.handle);
             }
@@ -945,6 +1093,7 @@ impl Stack {
     }
 
     fn housekeep(&mut self, now_ms: u64) {
+        self.service_all_connections(now_ms);
         let stale: Vec<(SocketAddr, SocketAddr)> = self
             .pending
             .iter()
@@ -967,8 +1116,9 @@ impl Stack {
                     .flows
                     .iter()
                     .filter(|(_, flow)| {
-                        now_ms.saturating_sub(flow.last_active_ms)
-                            >= self.config.udp_idle_timeout_ms
+                        flow.to_network.is_closed()
+                            || now_ms.saturating_sub(flow.last_active_ms)
+                                >= self.config.udp_idle_timeout_ms
                     })
                     .map(|(local, _)| (*remote, *local))
             })
@@ -1053,6 +1203,7 @@ async fn run_from<IO: crate::IpPacketIo>(
 
     let mut buffer = vec![0u8; stack.config.mtu.max(2048)];
     let mut outbound: Vec<Vec<u8>> = Vec::with_capacity(16);
+    let mut resetting = None;
     loop {
         let now_ms = crate::now_ms();
         stack.poll(now_ms, &mut |packet| outbound.push(packet.to_vec()));
@@ -1065,6 +1216,8 @@ async fn run_from<IO: crate::IpPacketIo>(
                 ));
             }
         }
+        // The resets are written, so the route may go.
+        drop(resetting.take());
         while let Some(flow) = stack.take_tcp_flow() {
             // A full event queue rejects the connection instead of buffering
             // without bound: the local application must not wait for a daemon
@@ -1133,6 +1286,10 @@ async fn run_from<IO: crate::IpPacketIo>(
                     }
                     None => {}
                 }
+            }
+            Some(request) = stack.reset_requests.recv() => {
+                stack.reset(|address| request.covers(address));
+                resetting = Some(request);
             }
             _ = stack.wake.notified() => {}
             _ = &mut sleep => {}
@@ -1396,6 +1553,24 @@ pub fn tcp_probe_reset(request: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn write_tcp_probe_reset(
+    out_payload: &mut [u8],
+    request_tcp: &TcpPacket<&[u8]>,
+    src: &IpAddress,
+    dst: &IpAddress,
+) {
+    let mut out_tcp = TcpPacket::new_unchecked(out_payload);
+    out_tcp.set_src_port(request_tcp.dst_port());
+    out_tcp.set_dst_port(request_tcp.src_port());
+    out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
+    out_tcp.set_ack_number(request_tcp.seq_number() + 1);
+    out_tcp.set_rst(true);
+    out_tcp.set_ack(true);
+    out_tcp.set_header_len(20);
+    out_tcp.set_window_len(0);
+    out_tcp.fill_checksum(src, dst);
+}
+
 fn tcp_probe_reset_v4(request: &[u8]) -> Option<Vec<u8>> {
     let ip = Ipv4Packet::new_checked(request).ok()?;
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
@@ -1411,18 +1586,9 @@ fn tcp_probe_reset_v4(request: &[u8]) -> Option<Vec<u8>> {
         let checksums = ChecksumCapabilities::default();
         let mut packet = Ipv4Packet::new_unchecked(&mut reply[..]);
         repr.emit(&mut packet, &checksums);
-        let src_addr = packet.src_addr();
-        let dst_addr = packet.dst_addr();
-        let mut out_tcp = TcpPacket::new_unchecked(packet.payload_mut());
-        out_tcp.set_src_port(tcp.dst_port());
-        out_tcp.set_dst_port(tcp.src_port());
-        out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
-        out_tcp.set_ack_number(tcp.seq_number() + 1);
-        out_tcp.set_rst(true);
-        out_tcp.set_ack(true);
-        out_tcp.set_header_len(20);
-        out_tcp.set_window_len(0);
-        out_tcp.fill_checksum(&IpAddress::Ipv4(src_addr), &IpAddress::Ipv4(dst_addr));
+        let src_addr = IpAddress::Ipv4(packet.src_addr());
+        let dst_addr = IpAddress::Ipv4(packet.dst_addr());
+        write_tcp_probe_reset(packet.payload_mut(), &tcp, &src_addr, &dst_addr);
     }
     Some(reply)
 }
@@ -1441,18 +1607,9 @@ fn tcp_probe_reset_v6(request: &[u8]) -> Option<Vec<u8>> {
     {
         let mut packet = Ipv6Packet::new_unchecked(&mut reply[..]);
         repr.emit(&mut packet);
-        let src_addr = packet.src_addr();
-        let dst_addr = packet.dst_addr();
-        let mut out_tcp = TcpPacket::new_unchecked(packet.payload_mut());
-        out_tcp.set_src_port(tcp.dst_port());
-        out_tcp.set_dst_port(tcp.src_port());
-        out_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(0));
-        out_tcp.set_ack_number(tcp.seq_number() + 1);
-        out_tcp.set_rst(true);
-        out_tcp.set_ack(true);
-        out_tcp.set_header_len(20);
-        out_tcp.set_window_len(0);
-        out_tcp.fill_checksum(&IpAddress::Ipv6(src_addr), &IpAddress::Ipv6(dst_addr));
+        let src_addr = IpAddress::Ipv6(packet.src_addr());
+        let dst_addr = IpAddress::Ipv6(packet.dst_addr());
+        write_tcp_probe_reset(packet.payload_mut(), &tcp, &src_addr, &dst_addr);
     }
     Some(reply)
 }
@@ -1554,7 +1711,7 @@ fn echo_reply(packet: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
+fn build_echo_reply_v4(packet: &[u8], payload_override: Option<&[u8]>) -> Option<Vec<u8>> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Icmp {
         return None;
@@ -1573,7 +1730,7 @@ fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
     let reply = Icmpv4Repr::EchoReply {
         ident,
         seq_no,
-        data,
+        data: payload_override.unwrap_or(data),
     };
     let ipv4 = Ipv4Repr {
         src_addr: ip.dst_addr(),
@@ -1592,58 +1749,31 @@ fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// Extracts `(id, seq, payload)` from an IPv4 ICMP echo request packet.
-pub fn parse_ipv4_echo(packet: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
+fn echo_reply_v4(packet: &[u8]) -> Option<Vec<u8>> {
+    build_echo_reply_v4(packet, None)
+}
+
+/// The identifier, sequence number and data of an IPv4 echo request.
+pub fn echo_request(packet: &[u8]) -> Option<(u16, u16, &[u8])> {
     let ip = Ipv4Packet::new_checked(packet).ok()?;
     if ip.next_header() != IpProtocol::Icmp {
         return None;
     }
     let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
-    let request = Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).ok()?;
-    let Icmpv4Repr::EchoRequest {
-        ident,
-        seq_no,
-        data,
-    } = request
-    else {
-        return None;
-    };
-    Some((ident, seq_no, data.to_vec()))
+    match Icmpv4Repr::parse(&icmp, &ChecksumCapabilities::default()).ok()? {
+        Icmpv4Repr::EchoRequest {
+            ident,
+            seq_no,
+            data,
+        } => Some((ident, seq_no, data)),
+        _ => None,
+    }
 }
 
 /// Builds an IPv4 ICMP echo reply matching `packet`'s addresses, id and sequence,
 /// carrying `payload` from the remote target.
 pub fn echo_reply_with_payload(packet: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Icmp {
-        return None;
-    }
-    let icmp = Icmpv4Packet::new_checked(ip.payload()).ok()?;
-    let checksums = ChecksumCapabilities::default();
-    let request = Icmpv4Repr::parse(&icmp, &checksums).ok()?;
-    let Icmpv4Repr::EchoRequest { ident, seq_no, .. } = request else {
-        return None;
-    };
-    let reply = Icmpv4Repr::EchoReply {
-        ident,
-        seq_no,
-        data: payload,
-    };
-    let ipv4 = Ipv4Repr {
-        src_addr: ip.dst_addr(),
-        dst_addr: ip.src_addr(),
-        next_header: IpProtocol::Icmp,
-        payload_len: reply.buffer_len(),
-        hop_limit: 64,
-    };
-    let mut buffer = vec![0u8; ipv4.buffer_len() + reply.buffer_len()];
-    {
-        let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut buffer[..]);
-        ipv4.emit(&mut ipv4_packet, &checksums);
-        let mut icmp_packet = Icmpv4Packet::new_unchecked(ipv4_packet.payload_mut());
-        reply.emit(&mut icmp_packet, &checksums);
-    }
-    Some(buffer)
+    build_echo_reply_v4(packet, Some(payload))
 }
 
 fn echo_reply_v6(packet: &[u8]) -> Option<Vec<u8>> {
@@ -2313,5 +2443,913 @@ mod tests {
         assert!(!stack.in_overlay_v4(block.dns()));
         assert!(!stack.in_overlay_v4(block.relay_hop("relay")));
         assert!(!stack.in_overlay_v4(Ipv4Addr::new(100, 64, 0, 5)));
+    }
+
+    fn tcp_segment(
+        src: SocketAddr,
+        dst: SocketAddr,
+        control: smoltcp::wire::TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_repr = smoltcp::wire::TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|n| smoltcp::wire::TcpSeqNumber(n as i32)),
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = smoltcp::wire::IpRepr::new(
+            src.ip().into(),
+            dst.ip().into(),
+            IpProtocol::Tcp,
+            tcp_repr.buffer_len(),
+            64,
+        );
+        let checksums = ChecksumCapabilities::default();
+        let mut buffer = vec![0u8; ip_repr.buffer_len()];
+        ip_repr.emit(&mut buffer[..], &checksums);
+        let mut tcp = TcpPacket::new_unchecked(&mut buffer[ip_repr.header_len()..]);
+        tcp_repr.emit(&mut tcp, &src.ip().into(), &dst.ip().into(), &checksums);
+        buffer
+    }
+
+    fn parse_tcp(packet: &[u8]) -> Option<smoltcp::wire::TcpRepr<'_>> {
+        let (src, dst, payload): (IpAddress, IpAddress, _) = match packet.first()? >> 4 {
+            4 => {
+                let ip = Ipv4Packet::new_checked(packet).ok()?;
+                (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+            }
+            _ => {
+                let ip = Ipv6Packet::new_checked(packet).ok()?;
+                (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+            }
+        };
+        let tcp = TcpPacket::new_checked(payload).ok()?;
+        smoltcp::wire::TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).ok()
+    }
+
+    fn establish_tcp(
+        stack: &mut Stack,
+        local_port: u16,
+        now_ms: u64,
+    ) -> (TcpFlow, SocketAddr, SocketAddr, u32, u32) {
+        let local = SocketAddr::from((LOCAL_APP, local_port));
+        let remote = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 5), 8000));
+        establish_tcp_between(stack, local, remote, now_ms)
+    }
+
+    fn establish_tcp_between(
+        stack: &mut Stack,
+        local: SocketAddr,
+        remote: SocketAddr,
+        now_ms: u64,
+    ) -> (TcpFlow, SocketAddr, SocketAddr, u32, u32) {
+        let local_port = local.port();
+        let client_seq = 1_000 + u32::from(local_port);
+        let syn = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Syn,
+            client_seq,
+            None,
+            &[],
+        );
+        stack.ingest(&syn, now_ms);
+        let mut out = Vec::new();
+        stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+        let syn_ack = out
+            .iter()
+            .filter_map(|pkt| parse_tcp(pkt))
+            .find(|repr| {
+                repr.control == smoltcp::wire::TcpControl::Syn
+                    && repr.dst_port == local_port
+                    && repr.src_port == remote.port()
+            })
+            .expect("SYN-ACK");
+        let peer_next_seq = syn_ack.seq_number.0 as u32 + 1;
+        let ack = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq + 1,
+            Some(peer_next_seq),
+            &[],
+        );
+        stack.ingest(&ack, now_ms);
+        stack.poll(now_ms, &mut |_| {});
+        let flow = stack.take_tcp_flow().expect("established TcpFlow");
+        (flow, local, remote, client_seq + 1, peer_next_seq)
+    }
+
+    /// An application may write without reading first. Its bytes have to leave
+    /// even when everything towards it is full, or two sides that both wait for
+    /// their writes to drain hang for good.
+    #[tokio::test]
+    async fn a_full_inbound_direction_does_not_block_outbound_bytes() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.app_buffer_bytes = 1024;
+        let mut stack = Stack::new(config).expect("stack");
+        let (mut flow, local, remote, client_seq, mut peer_seq) =
+            establish_tcp(&mut stack, 44_000, 0);
+
+        // More than the application buffer holds, and nobody reads it.
+        let inbound = vec![0xcd; 1400];
+        for i in 0..3 {
+            let segment = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq + i * 1400,
+                Some(peer_seq),
+                &inbound,
+            );
+            stack.ingest(&segment, 1);
+            stack.poll(1, &mut |_| {});
+            tokio::task::yield_now().await;
+        }
+
+        let writer = tokio::spawn(async move {
+            flow.write_all(&[0xab; 4096]).await.expect("write");
+            flow
+        });
+        let mut received = 0;
+        for now_ms in 2..200 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |packet| out.push(packet.to_vec()));
+            for sent in out.iter().filter_map(|packet| parse_tcp(packet)) {
+                received += sent.payload.len();
+                peer_seq = peer_seq.wrapping_add(sent.payload.len() as u32);
+            }
+            let ack = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq + 3 * 1400,
+                Some(peer_seq),
+                &[],
+            );
+            stack.ingest(&ack, now_ms);
+        }
+        assert_eq!(received, 4096, "outbound bytes stuck behind inbound ones");
+        drop(writer.await.expect("writer"));
+    }
+
+    #[tokio::test]
+    async fn ipv6_segments_reach_the_application_without_the_periodic_sweep() {
+        use tokio::io::AsyncReadExt;
+
+        let network: Ipv6Addr = "fd00:1::".parse().unwrap();
+        let config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10).with_overlay_v6(network, 64);
+        let mut stack = Stack::new(config).expect("dual-stack");
+        let local: SocketAddr = "[fd00:1::9]:41000".parse().unwrap();
+        let remote: SocketAddr = "[fd00:1::5]:8000".parse().unwrap();
+        let (mut flow, _, _, client_seq, peer_seq) =
+            establish_tcp_between(&mut stack, local, remote, 0);
+        stack.poll(1, &mut |_| {});
+
+        let segment = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Psh,
+            client_seq,
+            Some(peer_seq),
+            b"hello",
+        );
+        // Well before the first sweep, which would hide a missed mark.
+        stack.ingest(&segment, 2);
+        stack.poll(2, &mut |_| {});
+        let mut got = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(1), flow.read_exact(&mut got))
+            .await
+            .expect("the segment must be delivered by the poll that received it")
+            .expect("read");
+        assert_eq!(&got, b"hello");
+    }
+
+    #[tokio::test]
+    async fn dirty_servicing_delivers_data_and_handles_tx_and_rx_backpressure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.tcp_tx_bytes = 2048;
+        config.tcp_rx_bytes = 8192;
+        config.app_buffer_bytes = 2048;
+        config.flow_channel_len = 2;
+        let mut stack = Stack::new(config).expect("stack");
+
+        // Open an idle connection alongside the active one.
+        let (_idle_flow, _, _, _, _) = establish_tcp(&mut stack, 41_000, 0);
+        let (mut flow, local, remote, mut client_seq, mut peer_seq) =
+            establish_tcp(&mut stack, 41_001, 1);
+
+        // TX backpressure: write more than tcp_tx_bytes from TcpFlow so tx_pending holds
+        // the overflow until the peer ACKs the first window.
+        let outgoing = vec![0xab; 4096];
+        let write_task = tokio::spawn(async move {
+            flow.write_all(&outgoing).await.expect("write_all");
+            flow
+        });
+
+        let mut received_from_stack = Vec::new();
+        for step in 0..40u64 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(2 + step, &mut |pkt| out.push(pkt.to_vec()));
+            let mut ack_needed = false;
+            for pkt in &out {
+                if let Some(repr) = parse_tcp(pkt) {
+                    if repr.dst_port == local.port() && !repr.payload.is_empty() {
+                        received_from_stack.extend_from_slice(repr.payload);
+                        peer_seq = peer_seq.wrapping_add(repr.payload.len() as u32);
+                        ack_needed = true;
+                    }
+                }
+            }
+            if ack_needed {
+                let ack = tcp_segment(
+                    local,
+                    remote,
+                    smoltcp::wire::TcpControl::None,
+                    client_seq,
+                    Some(peer_seq),
+                    &[],
+                );
+                stack.ingest(&ack, 2 + step);
+            }
+            if received_from_stack.len() == 4096 {
+                break;
+            }
+        }
+        assert_eq!(received_from_stack, vec![0xab; 4096]);
+        let mut flow = write_task.await.expect("write task");
+
+        // RX backpressure: push multiple segments into the stack before reading from TcpFlow
+        // so rx_pending buffers chunks beyond flow_channel_len, then drain by reading.
+        let chunk = vec![0xcd; 1024];
+        for i in 0..5u64 {
+            let seg = tcp_segment(
+                local,
+                remote,
+                smoltcp::wire::TcpControl::None,
+                client_seq,
+                Some(peer_seq),
+                &chunk,
+            );
+            client_seq = client_seq.wrapping_add(chunk.len() as u32);
+            stack.ingest(&seg, 50 + i);
+            stack.poll(50 + i, &mut |_| {});
+        }
+        let read_task = tokio::spawn(async move {
+            let mut got = vec![0u8; 5 * 1024];
+            flow.read_exact(&mut got).await.expect("read_exact");
+            got
+        });
+        for step in 0..40u64 {
+            tokio::task::yield_now().await;
+            stack.poll(60 + step, &mut |_| {});
+            if read_task.is_finished() {
+                break;
+            }
+        }
+        let got = read_task.await.expect("read task");
+        assert_eq!(got, vec![0xcd; 5 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn abort_marks_connection_dirty_and_resets_immediately() {
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (flow, local, remote, _, _) = establish_tcp(&mut stack, 42_000, 0);
+        // Drain initial dirty state.
+        stack.poll(1, &mut |_| {});
+        assert_eq!(stack.connections.len(), 1);
+        assert!(stack.connections_by_tuple.contains_key(&(local, remote)));
+
+        // Aborting marks the handle dirty via DirtyWake without any inbound packet.
+        flow.abort();
+        let mut out = Vec::new();
+        stack.poll(2, &mut |pkt| out.push(pkt.to_vec()));
+        assert!(
+            out.iter().any(|pkt| {
+                parse_tcp(pkt).is_some_and(|repr| repr.control == smoltcp::wire::TcpControl::Rst)
+            }),
+            "abort must emit a TCP RST on the next poll"
+        );
+        assert!(stack.connections.is_empty());
+        assert!(stack.connections_by_tuple.is_empty());
+    }
+
+    /// An application whose other side has ended can still send, and one that
+    /// waits for an answer to its SYN is about to.
+    #[tokio::test]
+    async fn half_closed_and_opening_connections_are_reset_before_the_route_goes() {
+        use tokio::io::AsyncWriteExt;
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, _, remote, _, _) = establish_tcp(&mut stack, 42_000, 0);
+        flow.shutdown().await.expect("shutdown");
+        tokio::task::yield_now().await;
+        stack.poll(1, &mut |_| {});
+        stack.set_defer_tcp(true);
+        let syn = smoltcp::wire::TcpControl::Syn;
+        let opening = SocketAddr::from((LOCAL_APP, 42_001));
+        stack.ingest(&tcp_segment(opening, remote, syn, 7, None, &[]), 1);
+
+        let resets = |stack: &mut Stack| {
+            let mut ports = Vec::new();
+            stack.poll(2, &mut |packet| {
+                let packet = parse_tcp(packet).expect("TCP");
+                if packet.control == smoltcp::wire::TcpControl::Rst {
+                    ports.push(packet.dst_port);
+                }
+            });
+            ports
+        };
+        stack.reset(|address| address != remote.ip());
+        assert!(resets(&mut stack).is_empty());
+        stack.reset(|address| address == remote.ip());
+        assert_eq!(resets(&mut stack), [42_000, 42_001]);
+        assert!(stack.connections.is_empty() && stack.deferred_syn.is_empty());
+    }
+
+    #[tokio::test]
+    async fn housekeep_reaps_sockets_closed_by_internal_smoltcp_timers() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.tcp_idle_timeout_ms = 2_000;
+        let mut stack = Stack::new(config).expect("stack");
+        let (mut flow, local, remote, _, _) = establish_tcp(&mut stack, 43_000, 0);
+        // Send data from the stack side so smoltcp arms its retransmission/inactivity timer.
+        use tokio::io::AsyncWriteExt;
+        flow.write_all(b"unacked").await.expect("write");
+        tokio::task::yield_now().await;
+        stack.poll(10, &mut |_| {});
+        assert_eq!(stack.connections.len(), 1);
+
+        // Advance past tcp_idle_timeout_ms without any inbound packet or bridge event.
+        // smoltcp closes the socket via its internal timer, and housekeep reaps it.
+        let mut reset = false;
+        stack.poll(2_500, &mut |packet| {
+            let packet = parse_tcp(packet).expect("TCP");
+            reset |= packet.control == smoltcp::wire::TcpControl::Rst;
+        });
+        assert!(reset, "the application must not go on with it");
+        assert!(
+            stack.connections.is_empty(),
+            "housekeep must reap timer-closed sockets"
+        );
+        assert!(!stack.connections_by_tuple.contains_key(&(local, remote)));
+        drop(flow);
+    }
+
+    #[tokio::test]
+    async fn stack_rejects_public_ipv6_packets_immediately() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        let net6: Ipv6Addr = "fd88:833a:6602::".parse().unwrap();
+        let app_ip: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128".parse().unwrap();
+        let public_ip: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        config.overlay_v6 = Some((net6, 48));
+        let mut stack = Stack::new(config).expect("stack");
+
+        // Public IPv6 TCP SYN -> ICMPv6 Destination Unreachable (Administratively Prohibited).
+        let syn = ipv6_syn_packet(app_ip, public_ip, 50_000, 443);
+        stack.ingest(&syn, 10);
+        let mut out = Vec::new();
+        stack.poll(10, &mut |pkt| out.push(pkt.to_vec()));
+        assert_eq!(out.len(), 1);
+        let ip = Ipv6Packet::new_checked(&out[0]).expect("ipv6");
+        assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+        assert_eq!(ip.src_addr(), net6);
+        assert_eq!(ip.dst_addr(), app_ip);
+        assert_eq!(ip.payload()[0], 1, "destination unreachable");
+        assert_eq!(ip.payload()[1], 1, "administratively prohibited");
+        assert!(stack.take_tcp_flow().is_none());
+        assert!(stack.take_tcp_connect_event().is_none());
+
+        // Public IPv6 ICMPv6 Echo Request -> ICMPv6 Administratively Prohibited.
+        let echo = ipv6_echo_packet(app_ip, public_ip, 7, 1, b"ping");
+        stack.ingest(&echo, 11);
+        out.clear();
+        stack.poll(11, &mut |pkt| out.push(pkt.to_vec()));
+        assert_eq!(out.len(), 1);
+        let ip = Ipv6Packet::new_checked(&out[0]).expect("ipv6");
+        assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+        assert_eq!(ip.payload()[0], 1);
+        assert_eq!(ip.payload()[1], 1);
+    }
+
+    fn udp_datagram(
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let repr = Ipv4Repr {
+            src_addr: ipv4(src),
+            dst_addr: ipv4(dst),
+            next_header: IpProtocol::Udp,
+            payload_len: udp_len,
+            hop_limit: 64,
+        };
+        let mut buffer = vec![0u8; repr.buffer_len() + udp_len];
+        let checksums = ChecksumCapabilities::default();
+        {
+            let mut packet = Ipv4Packet::new_unchecked(&mut buffer[..]);
+            repr.emit(&mut packet, &checksums);
+            let representation = UdpRepr { src_port, dst_port };
+            let source = IpAddress::Ipv4(ipv4(src));
+            let destination = IpAddress::Ipv4(ipv4(dst));
+            let mut udp = UdpPacket::new_unchecked(packet.payload_mut());
+            representation.emit(
+                &mut udp,
+                &source,
+                &destination,
+                payload.len(),
+                |buf| buf.copy_from_slice(payload),
+                &checksums,
+            );
+        }
+        buffer
+    }
+
+    #[tokio::test]
+    async fn dirty_udp_delivers_inbound_and_outbound_datagrams_without_housekeep() {
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+        let remote = SocketAddr::from((peer_ip, 9000));
+
+        // First datagram creates the flow and marks its remote dirty.
+        let first = udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"ping-1");
+        stack.ingest(&first, 0);
+        assert!(stack.dirty_udp.contains(&remote));
+        assert_eq!(stack.poll_at(0), Some(0));
+        stack.poll(0, &mut |_| {});
+        assert!(stack.dirty_udp.is_empty());
+
+        let mut flow = stack.take_udp_flow().expect("udp flow");
+        assert_eq!(flow.try_recv(), Some(b"ping-1".to_vec()));
+
+        // Second datagram on the existing flow also marks remote dirty.
+        let second = udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"ping-2");
+        stack.ingest(&second, 1);
+        assert!(stack.dirty_udp.contains(&remote));
+        stack.poll(1, &mut |_| {});
+        assert_eq!(flow.try_recv(), Some(b"ping-2".to_vec()));
+
+        // Outbound reply via UdpFlow::send wakes the stack via DirtyWake.
+        flow.send(b"pong".to_vec()).await.expect("send reply");
+        let mut out = Vec::new();
+        stack.poll(2, &mut |pkt| out.push(pkt.to_vec()));
+        stack.poll(3, &mut |pkt| out.push(pkt.to_vec()));
+
+        assert_eq!(out.len(), 1, "expected one outbound UDP reply");
+        let ip = Ipv4Packet::new_checked(&out[0]).expect("ipv4");
+        assert_eq!(ip.src_addr(), ipv4(peer_ip));
+        assert_eq!(ip.dst_addr(), ipv4(LOCAL_APP));
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        let udp = UdpPacket::new_checked(ip.payload()).expect("udp");
+        assert_eq!(udp.src_port(), 9000);
+        assert_eq!(udp.dst_port(), 5000);
+        assert_eq!(udp.payload(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn dropping_udp_flow_marks_dirty_and_reaps_association_immediately() {
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        // Two local ports sharing one remote UDP association.
+        stack.ingest(&udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"a"), 0);
+        stack.ingest(&udp_datagram(LOCAL_APP, 5001, peer_ip, 9000, b"b"), 0);
+        stack.poll(0, &mut |_| {});
+        let flow_a = stack.take_udp_flow().expect("flow a");
+        let flow_b = stack.take_udp_flow().expect("flow b");
+        assert_eq!(stack.udp.len(), 1);
+        assert_eq!(stack.udp_flow_count, 2);
+
+        // Dropping one flow reaps only that flow before housekeeping runs.
+        drop(flow_a);
+        stack.poll(1, &mut |_| {});
+        assert_eq!(stack.udp.len(), 1);
+        assert_eq!(stack.udp_flow_count, 1);
+
+        // Dropping the last flow reaps the association and its smoltcp socket immediately.
+        drop(flow_b);
+        stack.poll(2, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+    }
+
+    #[tokio::test]
+    async fn pure_tcp_polls_skip_udp_scanning_with_idle_udp_flows_open() {
+        use tokio::io::AsyncReadExt;
+
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_udp_associations = 128;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        // Open 128 idle UDP associations.
+        let mut udp_flows = Vec::with_capacity(128);
+        for i in 0..128u16 {
+            let pkt = udp_datagram(LOCAL_APP, 5000 + i, peer_ip, 9000 + i, b"idle");
+            stack.ingest(&pkt, 0);
+            if i % 32 == 31 {
+                stack.poll(0, &mut |_| {});
+                while let Some(flow) = stack.take_udp_flow() {
+                    udp_flows.push(flow);
+                }
+            }
+        }
+        stack.poll(1, &mut |_| {});
+        assert_eq!(udp_flows.len(), 128);
+        assert_eq!(stack.udp.len(), 128);
+        assert!(stack.dirty_udp.is_empty());
+
+        // Establish a TCP flow and send data while the 128 UDP flows sit idle.
+        let (mut tcp_flow, local, remote, client_seq, peer_seq) =
+            establish_tcp(&mut stack, 45_000, 2);
+        let seg = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Psh,
+            client_seq,
+            Some(peer_seq),
+            b"tcp-only",
+        );
+        stack.ingest(&seg, 3);
+        assert!(
+            stack.dirty_udp.is_empty(),
+            "TCP ingest must not mark any UDP associations dirty"
+        );
+        stack.poll(3, &mut |_| {});
+        assert!(
+            stack.dirty_udp.is_empty() && stack.dirty_udp_batch.is_empty(),
+            "pure TCP poll must skip UDP scanning"
+        );
+        assert_eq!(stack.udp.len(), 128);
+
+        let mut got = [0u8; 8];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tcp_flow.read_exact(&mut got),
+        )
+        .await
+        .expect("TCP segment delivered")
+        .expect("read");
+        assert_eq!(&got, b"tcp-only");
+    }
+
+    #[tokio::test]
+    async fn stale_dirty_udp_remote_evicted_by_housekeep_is_ignored_safely() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.udp_idle_timeout_ms = 100;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+
+        stack.ingest(&udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"hi"), 0);
+        stack.poll(0, &mut |_| {});
+        let flow = stack.take_udp_flow().expect("udp flow");
+        assert_eq!(stack.udp.len(), 1);
+
+        // Housekeep evicts the idle flow and removes its association.
+        stack.poll(2_000, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+
+        // Dropping the flow afterwards marks the evicted remote dirty; poll ignores it safely.
+        drop(flow);
+        stack.poll(2_001, &mut |_| {});
+        assert!(stack.udp.is_empty());
+        assert_eq!(stack.udp_flow_count, 0);
+        assert!(stack.dirty_udp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_udp_sources_mark_existing_association_dirty_and_do_not_starve_accepted_flow() {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_udp_associations = 1;
+        let mut stack = Stack::new(config).expect("stack");
+        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
+        let remote = SocketAddr::from((peer_ip, 9000));
+
+        // Fill the single allowed UDP flow slot with an accepted source.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-1"),
+            0,
+        );
+        stack.poll(0, &mut |_| {});
+        let mut accepted = stack.take_udp_flow().expect("accepted udp flow");
+        assert_eq!(accepted.try_recv(), Some(b"accepted-1".to_vec()));
+
+        // Send more than 8 datagrams from refused sources to the same known remote
+        // (the smoltcp UDP socket RX metadata ring holds 8 datagrams). Each must
+        // still mark the association dirty so drain_udp discards them instead of
+        // letting them fill the buffer.
+        for i in 0..10u16 {
+            let now_ms = 1 + u64::from(i);
+            stack.ingest(
+                &udp_datagram(LOCAL_APP, 5001 + i, peer_ip, 9000, b"refused"),
+                now_ms,
+            );
+            assert!(
+                stack.dirty_udp.contains(&remote),
+                "refused datagram to an existing association must mark remote dirty"
+            );
+            stack.poll(now_ms, &mut |_| {});
+            assert!(stack.dirty_udp.is_empty());
+        }
+        assert!(
+            stack.take_udp_flow().is_none(),
+            "refused sources must not open flows past max_udp_associations"
+        );
+
+        // The next datagram on the accepted flow must still be delivered.
+        stack.ingest(
+            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-2"),
+            20,
+        );
+        stack.poll(20, &mut |_| {});
+        assert_eq!(
+            accepted.try_recv(),
+            Some(b"accepted-2".to_vec()),
+            "accepted flow datagram must not be lost behind undrained refused datagrams"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_segment_with_options(
+        src: SocketAddr,
+        dst: SocketAddr,
+        control: smoltcp::wire::TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+        window_len: u16,
+        window_scale: Option<u8>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_repr = smoltcp::wire::TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|n| smoltcp::wire::TcpSeqNumber(n as i32)),
+            window_len,
+            window_scale,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = smoltcp::wire::IpRepr::new(
+            src.ip().into(),
+            dst.ip().into(),
+            IpProtocol::Tcp,
+            tcp_repr.buffer_len(),
+            64,
+        );
+        let checksums = ChecksumCapabilities::default();
+        let mut buffer = vec![0u8; ip_repr.buffer_len()];
+        ip_repr.emit(&mut buffer[..], &checksums);
+        let mut tcp = TcpPacket::new_unchecked(&mut buffer[ip_repr.header_len()..]);
+        tcp_repr.emit(&mut tcp, &src.ip().into(), &dst.ip().into(), &checksums);
+        buffer
+    }
+
+    #[tokio::test]
+    async fn half_close_duplicate_ack_retransmits_lost_segment() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, mut client_seq, peer_seq) =
+            establish_tcp(&mut stack, 45_000, 0);
+
+        // Local peer half-closes its write side so the stack socket enters CloseWait.
+        let fin = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::Fin,
+            client_seq,
+            Some(peer_seq),
+            &[],
+        );
+        client_seq = client_seq.wrapping_add(1);
+        stack.ingest(&fin, 1);
+        stack.poll(1, &mut |_| {});
+
+        // Write two segments (MTU 1500 -> MSS 1460) and drain all initial
+        // transmissions so nothing unsent remains to re-arm the timer.
+        let payload = vec![0x5a; 2 * 1400];
+        let writer = tokio::spawn(async move {
+            flow.write_all(&payload).await.expect("write_all");
+            flow
+        });
+
+        let mut sent_seqs = Vec::new();
+        for step in 0..20u64 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(10 + step, &mut |pkt| out.push(pkt.to_vec()));
+            for repr in out.iter().filter_map(|pkt| parse_tcp(pkt)) {
+                if repr.dst_port == local.port() && !repr.payload.is_empty() {
+                    sent_seqs.push(repr.seq_number.0 as u32);
+                }
+            }
+            if sent_seqs.len() >= 2 && out.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            sent_seqs.len() >= 2,
+            "expected at least 2 data segments in flight, got {}",
+            sent_seqs.len()
+        );
+        let lost_seq = sent_seqs[0];
+
+        // Local peer receives the second segment (dropping lost_seq) and sends
+        // a duplicate ACK for lost_seq (fewer than 3, so RTO must fire).
+        let mut now_ms = 50u64;
+        let dup_ack = tcp_segment(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq,
+            Some(lost_seq),
+            &[],
+        );
+        stack.ingest(&dup_ack, now_ms);
+        stack.poll(now_ms, &mut |_| {});
+        now_ms += 1;
+
+        // Advance time well short of the 10-minute idle timeout; the stack must
+        // retransmit lost_seq instead of stalling.
+        let mut retransmitted = false;
+        while now_ms <= 10_000 {
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+            if out.iter().filter_map(|pkt| parse_tcp(pkt)).any(|repr| {
+                repr.dst_port == local.port()
+                    && !repr.payload.is_empty()
+                    && (repr.seq_number.0 as u32) == lost_seq
+            }) {
+                retransmitted = true;
+                break;
+            }
+            let next = stack.poll_at(now_ms).unwrap_or(now_ms + 50);
+            now_ms = next.max(now_ms + 1);
+        }
+        assert!(
+            retransmitted,
+            "half-closed connection must retransmit lost segment after duplicate ACKs"
+        );
+        drop(writer.await.expect("writer"));
+    }
+
+    #[tokio::test]
+    async fn lost_window_update_triggers_zero_window_probe() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, client_seq, mut peer_seq) =
+            establish_tcp(&mut stack, 45_001, 0);
+
+        // Send enough data so bytes remain queued after the first segment is ACKed.
+        let payload = vec![0x3c; 4 * 1400];
+        let writer = tokio::spawn(async move {
+            flow.write_all(&payload).await.expect("write_all");
+            flow
+        });
+
+        let mut first_len = 0usize;
+        for step in 0..20u64 {
+            tokio::task::yield_now().await;
+            let mut out = Vec::new();
+            stack.poll(10 + step, &mut |pkt| out.push(pkt.to_vec()));
+            for repr in out.iter().filter_map(|pkt| parse_tcp(pkt)) {
+                if repr.dst_port == local.port() && !repr.payload.is_empty() {
+                    first_len = repr.payload.len();
+                    break;
+                }
+            }
+            if first_len > 0 {
+                break;
+            }
+        }
+        assert!(first_len > 0, "expected initial outbound data segment");
+        peer_seq = peer_seq.wrapping_add(first_len as u32);
+
+        // Local peer ACKs the first segment with window = 0, then its later
+        // window-open update is lost.
+        let zero_win_ack = tcp_segment_with_options(
+            local,
+            remote,
+            smoltcp::wire::TcpControl::None,
+            client_seq,
+            Some(peer_seq),
+            0,
+            None,
+            &[],
+        );
+        stack.ingest(&zero_win_ack, 40);
+        stack.poll(40, &mut |_| {});
+
+        // Advance time well short of the 10-minute idle timeout; the stack must
+        // emit a zero-window probe so the connection recovers without stalling.
+        let mut probed = false;
+        let mut now_ms = 41u64;
+        while now_ms <= 15_000 {
+            let mut out = Vec::new();
+            stack.poll(now_ms, &mut |pkt| out.push(pkt.to_vec()));
+            if out.iter().filter_map(|pkt| parse_tcp(pkt)).any(|repr| {
+                repr.dst_port == local.port()
+                    && repr.control != smoltcp::wire::TcpControl::Rst
+                    && (!repr.payload.is_empty() || repr.ack_number.is_some())
+            }) {
+                probed = true;
+                break;
+            }
+            let next = stack.poll_at(now_ms).unwrap_or(now_ms + 100);
+            now_ms = next.max(now_ms + 1);
+        }
+        assert!(
+            probed,
+            "stack must send zero-window probe when a window update is lost"
+        );
+        drop(writer.await.expect("writer"));
+    }
+
+    #[test]
+    fn tcp_probe_reset_builds_valid_ipv4_and_ipv6_resets() {
+        let peer_v4 = Ipv4Addr::new(100, 64, 0, 5);
+        let probe_v4 = syn_packet(LOCAL_APP, peer_v4, 41_234, 8080);
+        let reset_v4 = tcp_probe_reset(&probe_v4).expect("ipv4 probe reset");
+        let ip4 = Ipv4Packet::new_checked(&reset_v4).expect("ipv4");
+        assert_eq!(ip4.src_addr(), peer_v4);
+        assert_eq!(ip4.dst_addr(), LOCAL_APP);
+        assert_eq!(ip4.next_header(), IpProtocol::Tcp);
+        let tcp4 = TcpPacket::new_checked(ip4.payload()).expect("tcp4");
+        assert_eq!(tcp4.src_port(), 8080);
+        assert_eq!(tcp4.dst_port(), 41_234);
+        assert_eq!(tcp4.seq_number(), smoltcp::wire::TcpSeqNumber(0));
+        assert_eq!(tcp4.ack_number(), smoltcp::wire::TcpSeqNumber(1_001));
+        assert!(tcp4.rst() && tcp4.ack());
+        assert_eq!(tcp4.header_len(), 20);
+        assert_eq!(tcp4.window_len(), 0);
+        assert!(tcp4.verify_checksum(
+            &IpAddress::Ipv4(ip4.src_addr()),
+            &IpAddress::Ipv4(ip4.dst_addr())
+        ));
+
+        let app_v6: Ipv6Addr = "fd00:1::9".parse().unwrap();
+        let peer_v6: Ipv6Addr = "fd00:1::5".parse().unwrap();
+        let probe_v6 = ipv6_syn_packet(app_v6, peer_v6, 42_345, 9090);
+        let reset_v6 = tcp_probe_reset(&probe_v6).expect("ipv6 probe reset");
+        let ip6 = Ipv6Packet::new_checked(&reset_v6).expect("ipv6");
+        assert_eq!(ip6.src_addr(), peer_v6);
+        assert_eq!(ip6.dst_addr(), app_v6);
+        assert_eq!(ip6.next_header(), IpProtocol::Tcp);
+        let tcp6 = TcpPacket::new_checked(ip6.payload()).expect("tcp6");
+        assert_eq!(tcp6.src_port(), 9090);
+        assert_eq!(tcp6.dst_port(), 42_345);
+        assert_eq!(tcp6.seq_number(), smoltcp::wire::TcpSeqNumber(0));
+        assert_eq!(tcp6.ack_number(), smoltcp::wire::TcpSeqNumber(2_001));
+        assert!(tcp6.rst() && tcp6.ack());
+        assert_eq!(tcp6.header_len(), 20);
+        assert_eq!(tcp6.window_len(), 0);
+        assert!(tcp6.verify_checksum(
+            &IpAddress::Ipv6(ip6.src_addr()),
+            &IpAddress::Ipv6(ip6.dst_addr())
+        ));
+    }
+
+    #[test]
+    fn tcp_probe_reset_rejects_malformed_packets() {
+        assert!(tcp_probe_reset(&[]).is_none());
+        assert!(tcp_probe_reset(&[0x30, 0x00, 0x00, 0x00]).is_none());
+        // Truncated IPv4 and IPv6 headers.
+        assert!(tcp_probe_reset(&[0x45; 10]).is_none());
+        assert!(tcp_probe_reset(&[0x60; 20]).is_none());
+        // Valid outer IPv4/IPv6 headers with truncated TCP payload.
+        let mut short_v4 = syn_packet(LOCAL_APP, Ipv4Addr::new(100, 64, 0, 5), 40_000, 80);
+        short_v4.truncate(IPV4_HEADER_LEN + 8);
+        assert!(tcp_probe_reset(&short_v4).is_none());
+
+        let app_v6: Ipv6Addr = "fd00:1::9".parse().unwrap();
+        let peer_v6: Ipv6Addr = "fd00:1::5".parse().unwrap();
+        let mut short_v6 = ipv6_syn_packet(app_v6, peer_v6, 40_000, 80);
+        short_v6.truncate(IPV6_HEADER_LEN + 8);
+        assert!(tcp_probe_reset(&short_v6).is_none());
     }
 }

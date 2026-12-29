@@ -68,7 +68,7 @@ pub fn system_state_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let base = std::env::var_os("ProgramFiles")?;
+        let base = std::env::var_os("ProgramData")?;
         Some(PathBuf::from(base).join("Latchet").join("state"))
     }
 }
@@ -139,6 +139,38 @@ pub fn system_login_permission_hint() -> String {
     }
 }
 
+/// Actionable hint when `latchet doctor --report <path>` cannot access the
+/// system daemon socket. Suggests streaming the report to stdout under `sudo`
+/// so the caller's own shell creates the file with the caller's ownership.
+pub fn system_doctor_report_permission_hint(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        format!(
+            "Run: {} doctor --report - > {}",
+            sudo_latchet(),
+            shell_path(&path.display().to_string()),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        String::from(system_permission_hint())
+    }
+}
+
+#[cfg(unix)]
+fn shell_path(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')
+        });
+    if plain {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// Command that starts the installed system daemon on this machine.
 pub fn system_start_command() -> String {
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -152,9 +184,8 @@ pub fn system_start_command() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        String::from(
-            "sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist",
-        )
+        // `latchet down` leaves the job loaded, and bootstrapping it again fails.
+        String::from("sudo launchctl kickstart system/com.latchet.daemon")
     }
     #[cfg(windows)]
     {
@@ -289,9 +320,7 @@ pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
         if service_installed {
-            return String::from(
-                "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.latchet.agent.plist",
-            );
+            return String::from("launchctl kickstart gui/$(id -u)/com.latchet.agent");
         }
         format!("latchet up --state-dir {}", state_dir.display())
     }
@@ -305,7 +334,7 @@ pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
 /// Which installer-managed daemon was found on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstalledScope {
-    /// System-wide service (`/var/lib/latchet` on Unix, `%ProgramFiles%\Latchet\state` on Windows).
+    /// System-wide service (`/var/lib/latchet` on Unix, `%ProgramData%\Latchet\state` on Windows).
     System,
     /// Per-user installation (`~/.latchet` on Unix, `%LOCALAPPDATA%\Latchet\state` on Windows).
     User,
@@ -337,15 +366,11 @@ pub struct InstalledDaemon {
     pub service_installed: bool,
 }
 
-/// Whether `dir` holds a node registration (`state.json`).
+/// Whether `dir` holds a node registration, in one network or several.
 ///
 /// Returns `None` when the caller lacks permission to inspect `dir`.
 pub fn registration_state(dir: &Path) -> Option<bool> {
-    match std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)) {
-        Ok(_) => Some(true),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
-        Err(_) => Some(false),
-    }
+    latchet_tun::joined::is_joined(dir)
 }
 
 /// True when a system-wide Latchet service (unit, installer drop-in, launchd
@@ -471,134 +496,6 @@ pub fn check_state_dir_writable(state_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Attempts to start an installed system or per-user service non-interactively.
-///
-/// Returns `Ok(())` when the service manager accepted the start request, or
-/// `Err(reason)` when the caller lacks privileges or no service manager is
-/// available so the caller can show the manual start command instead.
-pub fn try_start_installed_service(scope: InstalledScope) -> Result<(), String> {
-    let timeout = std::time::Duration::from_secs(15);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let args: &[&str] = match scope {
-            InstalledScope::System => {
-                if !Path::new("/run/systemd/system").is_dir() {
-                    return Err(String::from("systemd is not running"));
-                }
-                &["--no-ask-password", "start", "latchet.service"]
-            }
-            InstalledScope::User => &["--user", "--no-ask-password", "start", "latchet.service"],
-        };
-        let result = super::tool::run_command_timeout("systemctl", args, timeout)?;
-        if result.success {
-            return Ok(());
-        }
-        let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-        if detail.is_empty() {
-            Err(result.status_text)
-        } else {
-            Err(detail)
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match scope {
-            InstalledScope::System => {
-                if super::tool::run_command_timeout(
-                    "launchctl",
-                    &["kickstart", "system/com.latchet.daemon"],
-                    timeout,
-                )
-                .is_ok_and(|result| result.success)
-                {
-                    return Ok(());
-                }
-                let result = super::tool::run_command_timeout(
-                    "launchctl",
-                    &[
-                        "bootstrap",
-                        "system",
-                        "/Library/LaunchDaemons/com.latchet.daemon.plist",
-                    ],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-            InstalledScope::User => {
-                let id_out = super::tool::run_command_timeout(
-                    "id",
-                    &["-u"],
-                    std::time::Duration::from_secs(2),
-                )?;
-                if !id_out.success {
-                    return Err(String::from("could not determine user id"));
-                }
-                let uid_text = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
-                let uid: u32 = uid_text
-                    .parse()
-                    .map_err(|_| String::from("invalid user id"))?;
-                let target = format!("gui/{uid}/com.latchet.agent");
-                if super::tool::run_command_timeout("launchctl", &["kickstart", &target], timeout)
-                    .is_ok_and(|result| result.success)
-                {
-                    return Ok(());
-                }
-                let home = std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| String::from("HOME is not set"))?;
-                let plist =
-                    PathBuf::from(home).join("Library/LaunchAgents/com.latchet.agent.plist");
-                let plist_str = plist.to_string_lossy();
-                let domain = format!("gui/{uid}");
-                let result = super::tool::run_command_timeout(
-                    "launchctl",
-                    &["bootstrap", &domain, &plist_str],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        match scope {
-            InstalledScope::System => {
-                let result = super::tool::run_command_timeout(
-                    "schtasks",
-                    &["/Run", "/TN", "\\Latchet"],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-            InstalledScope::User => Err(String::from("no user service manager")),
-        }
-    }
-}
-
 /// Detects an existing system or per-user installation so `latchet up` without
 /// `--state-dir` does not silently launch a second daemon beside it.
 pub fn detect_installed_daemon() -> Option<InstalledDaemon> {
@@ -665,35 +562,32 @@ fn detect_installed_daemon_with(
         .cloned()
 }
 
-/// Filename checked by [`has_daemon_socket`] inside a state directory.
-pub fn daemon_marker_file() -> &'static str {
+/// True when `dir` appears to hold an installed system daemon endpoint. A named
+/// pipe leaves no file, so Windows goes by the registration.
+pub fn has_daemon_socket(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        latchet_proto::naming::DAEMON_SOCKET_FILE
+        let socket = dir.join(latchet_proto::naming::DAEMON_SOCKET_FILE);
+        match std::fs::symlink_metadata(socket) {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        }
     }
     #[cfg(windows)]
     {
-        latchet_proto::naming::STATE_FILE
-    }
-}
-
-/// True when `dir` appears to hold an installed system daemon endpoint.
-pub fn has_daemon_socket(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir.join(daemon_marker_file())) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        registration_state(dir) != Some(false)
     }
 }
 
 /// True when `dir` holds a node registration, which is what makes the machine a
 /// node. A node key alone is what a start that never joined leaves behind.
 pub fn has_registration(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    registration_state(dir) == Some(true)
 }
 
 /// True when `dir` holds a saved node registration or identity key.
 pub fn has_saved_state(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)).is_ok()
+    has_registration(dir)
         || std::fs::symlink_metadata(dir.join(latchet_proto::naming::NODE_KEY_FILE)).is_ok()
 }
 
@@ -1319,5 +1213,27 @@ mod tests {
             },
         );
         assert!(others.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_doctor_report_permission_hint_suggests_stdout_redirect() {
+        let default_hint =
+            system_doctor_report_permission_hint(Path::new("latchet-doctor-report.json"));
+        assert_eq!(
+            default_hint,
+            format!(
+                "Run: {} doctor --report - > latchet-doctor-report.json",
+                sudo_latchet()
+            )
+        );
+        let spaced = system_doctor_report_permission_hint(Path::new("/tmp/my report.json"));
+        assert_eq!(
+            spaced,
+            format!(
+                "Run: {} doctor --report - > '/tmp/my report.json'",
+                sudo_latchet()
+            )
+        );
     }
 }

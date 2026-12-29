@@ -18,15 +18,22 @@
 //!          ahead of this build would, with the error the product builds
 //!   serve  --listen ADDR --seed FILE --attack no-alpn
 //!          completes TLS without selecting the control ALPN
+//!   serve  --listen ADDR --seed FILE --relay-map FILE --attack storm
+//!          pushes without end; STORM_AT names its relays and peers, see `storm.rs`
 //!   register-probe --input TOKEN_FILE --protocol N --release VERSION [--alpn no]
 //!          sends one register to the control plane the token names, as a
 //!          node of that protocol and release would (with a member this build
 //!          does not know), and prints the answer as one JSON line
 //!
+//! `share-serve`, `share-ctl` and `share-key` run a control plane with two
+//! networks for node sharing; see `sharing.rs`.
+//!
 //! The seed file is the raw 32 byte ed25519 seed of the control-plane key; the
 //! same file makes the token and the server key agree.
 
 mod evil_peer_relay;
+mod sharing;
+mod storm;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -70,6 +77,21 @@ fn main() -> Result<(), String> {
     let Some(command) = args.get(1) else {
         return Err(usage());
     };
+    // The sharing commands take their own arguments.
+    match command.as_str() {
+        "share-key" => {
+            println!("{}", sharing::server_key());
+            return Ok(());
+        }
+        "share-serve" | "share-ctl" => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+            return match command.as_str() {
+                "share-serve" => runtime.block_on(sharing::run(&args[2..])),
+                _ => runtime.block_on(sharing::command(&args[2..])),
+            };
+        }
+        _ => {}
+    }
     let options = Options::parse(&args[2..])?;
     match command.as_str() {
         "token" => token(&options),
@@ -102,7 +124,7 @@ fn main() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe|evil-peer-relay ..."
+    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe|evil-peer-relay|share-serve|share-ctl|share-key ..."
         .to_owned()
 }
 
@@ -306,6 +328,9 @@ async fn serve(options: Options) -> Result<(), String> {
     } else {
         None
     };
+    if options.attack == "storm" {
+        tokio::spawn(storm::Storm::stall(storm::address()?));
+    }
     let listener = TcpListener::bind(address)
         .await
         .map_err(|error| format!("bind {address}: {error}"))?;
@@ -522,6 +547,8 @@ impl MultihopHub {
             expires_at: None,
             notice: None,
             control_endpoints: None,
+            network_name: None,
+            latest_version: None,
         })
     }
 
@@ -604,6 +631,7 @@ impl MultihopHub {
                 allow_out: allow.clone(),
                 lock: None,
                 offers: Default::default(),
+                shared: false,
             })
             .collect();
         peers.sort_by(|left, right| {
@@ -904,6 +932,8 @@ async fn connection(
                     expires_at: None,
                     notice: None,
                     control_endpoints: None,
+                    network_name: None,
+                    latest_version: None,
                 };
                 let response = Response::ok_with(id, &result).map_err(|error| error.to_string())?;
                 write_response(&mut write_half, response).await?;
@@ -919,6 +949,10 @@ async fn connection(
                     build_maps(&attack, node, &server_key, &network_key, now)
                         .map_err(|error| error.message.clone())?
                 };
+                if attack == "storm" {
+                    let base = maps.into_iter().next().ok_or("no map")?;
+                    return serve_storm(reader, write_half, base).await;
+                }
                 for map in maps {
                     let payload = PushEvent::Netmap(Box::new(map))
                         .encode()
@@ -938,6 +972,34 @@ async fn connection(
         }
     }
     Ok(())
+}
+
+/// Pushes without end and answers what the node asks meanwhile.
+async fn serve_storm<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: FrameReader<R>,
+    mut write_half: tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+    base: Netmap,
+) -> Result<(), String> {
+    let mut storm = storm::Storm::new(base, storm::address()?);
+    loop {
+        tokio::select! {
+            biased;
+            frame = reader.next_frame() => {
+                let Some(frame) = frame? else { return Ok(()) };
+                if let Ok(request) = Request::decode(&frame) {
+                    write_response(&mut write_half, Response::ok(request.id)).await?;
+                }
+            }
+            () = std::future::ready(()) => {
+                let payload = storm.next()?.encode().map_err(|error| error.to_string())?;
+                let frame = encode_frame(&payload).map_err(|error| error.to_string())?;
+                write_half
+                    .write_all(&frame)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
 }
 
 async fn write_response(
@@ -1094,6 +1156,7 @@ fn peer_with_fixed_proof(
         allow_out: latchet_proto::policy::AllowList::empty(),
         lock: Some(proof),
         offers: Default::default(),
+        shared: false,
     })
 }
 
@@ -1412,6 +1475,7 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
             allow_out: latchet_proto::policy::AllowList::empty(),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: server_key

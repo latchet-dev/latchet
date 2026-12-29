@@ -21,6 +21,9 @@ def echo(port):
 def probe(port, size, count, allow_loss):
     random_payload = random.Random(49)
     received = 0
+    # With loss allowed, a reply can also be late on a busy host. It must still
+    # match the datagram it answers, and answer it only once.
+    unanswered = {}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect(("127.0.0.1", port))
         sock.settimeout(0.25 if allow_loss else 2)
@@ -31,25 +34,29 @@ def probe(port, size, count, allow_loss):
                 time.sleep(max(0, sent_at + 0.35 - time.monotonic()))
             sent_at = time.monotonic()
             payload = sequence.to_bytes(4, "big") + random_payload.randbytes(size - 4)
+            unanswered[payload[:4]] = payload
             sock.send(payload)
-            try:
-                reply = sock.recv(65507)
-            except socket.timeout:
-                if not allow_loss:
-                    raise SystemExit(f"{size} bytes: no reply for datagram {sequence + 1}/{count}")
-                continue
-            if reply != payload:
-                raise SystemExit(f"{size} bytes: altered or out-of-order datagram {sequence + 1}/{count}")
-            received += 1
+            while payload[:4] in unanswered:
+                try:
+                    reply = sock.recv(65507)
+                except socket.timeout:
+                    if not allow_loss:
+                        raise SystemExit(f"{size} bytes: no reply for datagram {sequence + 1}/{count}")
+                    break
+                if reply != unanswered.pop(reply[:4], None) or not allow_loss and reply != payload:
+                    raise SystemExit(f"{size} bytes: altered or repeated datagram {sequence + 1}/{count}")
+                received += 1
             time.sleep(0.01)
         # A late reply to the last request would otherwise escape comparison.
         sock.settimeout(1.2 if allow_loss else 0.1)
-        try:
-            sock.recv(65507)
-        except socket.timeout:
-            pass
-        else:
-            raise SystemExit("received an extra UDP datagram")
+        while True:
+            try:
+                reply = sock.recv(65507)
+            except socket.timeout:
+                break
+            if not allow_loss or reply != unanswered.pop(reply[:4], None):
+                raise SystemExit("received an extra UDP datagram")
+            received += 1
     print(received)
 
 

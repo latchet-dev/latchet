@@ -12,7 +12,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{DaemonProbe, OPERATOR_SID_FILE};
-use latchet_core::sys::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe, OperatorSid};
+use latchet_core::sys::{
+    create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,
+    OperatorSid,
+};
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
@@ -141,6 +144,7 @@ impl Listener {
         }
         Ok(Stream {
             inner: Inner::Server(current),
+            operator: self.operator.is_some(),
         })
     }
 
@@ -153,11 +157,125 @@ impl Listener {
 /// An accepted or connected client stream.
 pub struct Stream {
     inner: Inner,
+    /// Whether an account without administrator rights can be on it.
+    operator: bool,
+}
+
+impl Stream {
+    /// Whether the client may choose the networks of this machine. The account
+    /// the installer recorded controls the node an administrator set up, but a
+    /// network it adds could take over the names and routes of every account.
+    ///
+    /// Ask after a request was read.
+    pub fn may_add_networks(&self) -> bool {
+        match &self.inner {
+            Inner::Server(pipe) if self.operator => pipe_client_is_administrator(pipe)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the rights of a client could not be read");
+                    false
+                }),
+            _ => true,
+        }
+    }
+}
+
+impl Stream {
+    /// Splits the stream into owned read and write halves.
+    pub fn into_split(self) -> (ReadHalf, WriteHalf) {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(self.inner));
+        (
+            ReadHalf {
+                inner: std::sync::Arc::clone(&shared),
+            },
+            WriteHalf { inner: shared },
+        )
+    }
 }
 
 enum Inner {
     Server(NamedPipeServer),
     Client(NamedPipeClient),
+}
+
+/// Owned read half of a local control stream.
+pub struct ReadHalf {
+    inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+}
+
+impl ReadHalf {
+    /// Resolves once the peer closes the named pipe, even if unread bytes
+    /// remain in the pipe buffer.
+    pub async fn wait_closed(&self) {
+        loop {
+            let closed = {
+                let guard = self.inner.lock().expect("pipe lock");
+                let res = match &*guard {
+                    Inner::Server(pipe) => pipe.try_write(&[]),
+                    Inner::Client(pipe) => pipe.try_write(&[]),
+                };
+                matches!(res, Err(error) if error.kind() != io::ErrorKind::WouldBlock)
+            };
+            if closed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl AsyncRead for ReadHalf {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut guard = self.inner.lock().expect("pipe lock");
+        match &mut *guard {
+            Inner::Server(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
+            Inner::Client(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
+        }
+    }
+}
+
+/// Owned write half of a local control stream.
+pub struct WriteHalf {
+    inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+}
+
+impl AsyncWrite for WriteHalf {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut guard = self.inner.lock().expect("pipe lock");
+        match &mut *guard {
+            Inner::Server(pipe) => std::pin::Pin::new(pipe).poll_write(cx, buf),
+            Inner::Client(pipe) => std::pin::Pin::new(pipe).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut guard = self.inner.lock().expect("pipe lock");
+        match &mut *guard {
+            Inner::Server(pipe) => std::pin::Pin::new(pipe).poll_flush(cx),
+            Inner::Client(pipe) => std::pin::Pin::new(pipe).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut guard = self.inner.lock().expect("pipe lock");
+        match &mut *guard {
+            Inner::Server(pipe) => std::pin::Pin::new(pipe).poll_shutdown(cx),
+            Inner::Client(pipe) => std::pin::Pin::new(pipe).poll_shutdown(cx),
+        }
+    }
 }
 
 impl AsyncRead for Stream {
@@ -215,6 +333,7 @@ pub async fn connect(state_dir: &Path) -> io::Result<Stream> {
             Ok(pipe) => {
                 return Ok(Stream {
                     inner: Inner::Client(pipe),
+                    operator: false,
                 })
             }
             Err(error) if std::time::Instant::now() >= deadline => return Err(error),

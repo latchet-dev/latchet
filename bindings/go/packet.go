@@ -108,8 +108,9 @@ func (p *PacketInterface) Detach() error {
 
 // PacketConfig returns what the host has to configure on its interface, as the
 // JSON object the C ABI documents: the interface address, one route for the
-// local address block plus the routed targets, the resolver and the suffix. Call
-// it again after the network map changes.
+// local address block plus the routed targets, the resolver, the suffix and
+// whether an approved exit route is available. Call it again after the network
+// map changes.
 func (n *Node) PacketConfig() (string, error) {
 	if err := n.checkOpen(); err != nil {
 		return "", err

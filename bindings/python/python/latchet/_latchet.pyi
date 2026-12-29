@@ -8,7 +8,8 @@ wrappers in `latchet.sync` are written in Python and carry their own inline type
 from __future__ import annotations
 
 import os
-from typing import Any, Coroutine, Optional, Sequence, Union
+from collections.abc import Coroutine, Sequence
+from typing import Any, Optional, Union
 
 __version__: str
 __commit__: str
@@ -23,6 +24,14 @@ class LatchetError(Exception):
     message: str
     hint: str
 
+class ChildKey:
+    @property
+    def token(self) -> str: ...
+    @property
+    def key_id(self) -> Optional[str]: ...
+    @property
+    def expires_at(self) -> Optional[int]: ...
+
 class PeerInfo:
     """What the node knows about one peer."""
 
@@ -30,6 +39,7 @@ class PeerInfo:
     name: str
     tags: list[str]
     ip6: str
+    shared: bool
     def as_dict(self) -> dict[str, Any]: ...
 
 class PeerStatus:
@@ -202,11 +212,19 @@ class Node:
         the router is not a visible peer), `targets` and `ports` as text forms.
         """
         ...
+    def is_router(self) -> bool:
+        """True when this node currently has the router role enabled."""
+        ...
+    def set_router(self, enabled: bool) -> None:
+        """Switch the router role on or off while the node runs."""
+        ...
 
 
     async def proxy(self) -> str: ...
     async def socks5_proxy(self) -> str: ...
+    async def mint_child_key(self, tags: Sequence[str], ttl: int, max_uses: int = 1) -> ChildKey: ...
     async def mint_join_token(self, tags: Sequence[str], ttl: int, max_uses: int = 1) -> str: ...
+    async def revoke_child_key(self, key_id: str) -> None: ...
     def whois(self, address: Union[str, tuple[Any, int]]) -> PeerInfo: ...
     def peers(self) -> list[PeerInfo]: ...
     def status(self) -> Status: ...
@@ -228,4 +246,5 @@ async def up(
     ephemeral: Optional[bool] = None,
     state_dir: Optional[Union[str, os.PathLike[str]]] = None,
     shutdown_timeout: Optional[float] = None,
+    router: Optional[bool] = None,
 ) -> Node: ...

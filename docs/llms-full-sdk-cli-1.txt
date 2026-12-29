@@ -6,7 +6,7 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Rust SDK quick reference
 
-Crate: `latchet` (Apache-2.0), Rust 1.89 or newer. Install per [Installing an SDK](reference/install-sdk.md).
+Crate: `latchet` (Apache-2.0), Rust 1.91 or newer. Install per [Installing an SDK](reference/install-sdk.md).
 
 ## Join
 
@@ -99,8 +99,9 @@ Payloads above `latchet::MAX_UDP_PAYLOAD` (65,507 bytes) fail with
 node.node_id();               // NodeId
 node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
-node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6 }
+node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
+node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit
@@ -138,18 +139,29 @@ node.set_router(true)?;   // switch the role on or off while the node runs
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-Build a router node with `.router(true)`. See [Recipe: deploy a router node](reference/recipe-router.md).
+Build a router node with `.router(true)`. With a state directory, `.router(true)`
+is saved across restarts: a later start without `.router(true)` or with
+`.router(false)` keeps the role on; call `node.set_router(false)` to turn it off.
+See [Recipe: deploy a router node](reference/recipe-router.md).
 
 ## Delegation
 
 ```rust
 use std::time::Duration;
 
+let key = node.mint_child_key(&["agent"], Duration::from_secs(300), 1).await?;
+// Store key.key_id (non-secret) to revoke the unused key if the child fails to boot.
+if let Some(key_id) = key.key_id.as_deref() {
+    node.revoke_child_key(key_id).await?;
+}
+// Token-only convenience wrapper (delegates to mint_child_key):
 let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
 ```
 
 Pass the minted token in the child's environment or secret store; never log or
-commit it.
+commit it. `Debug` on `ChildKey` redacts `token`. Revoking a key blocks further
+joins and immediately frees its unused `max_children` slot without disconnecting
+child nodes that already joined.
 
 ## Errors
 
@@ -160,7 +172,7 @@ and `hint: String`. Match on `code` (`code.as_str()`); see
 ## Size and memory
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
@@ -216,7 +228,7 @@ asyncio.run(main())
 ```
 
 `up()` arguments: `join` (defaults to `LATCHET_JOIN`), `name`, `ephemeral`,
-`state_dir` and `shutdown_timeout` (seconds). A node has to be told where its key
+`state_dir`, `router` (defaults to `False`), and `shutdown_timeout` (seconds). A node has to be told where its key
 lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keeps
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
@@ -314,8 +326,8 @@ async with await httpx_client(node) as client:
 ```
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
-`{"key", "name", "tags", "ip6"}` or `None` when the request did not come through
-the exposed service.
+`{"key", "name", "tags", "ip6", "shared"}` or `None` when the request did not
+come through the exposed service.
 
 ## UDP
 
@@ -341,15 +353,28 @@ also have its router role on.
 conn = await node.dial_via("connector1", "10.20.0.5", 5432)
 socket = await node.dial_udp_via("connector1", "10.20.0.7", 9300)
 print(node.routes())     # [{"name", "via", "targets", "ports"}, ...]
+
+node.set_router(True)    # turn the router role on while running (default False)
+print(node.is_router())
 ```
 
 A routed target is an IPv4 address or a host name; a name is resolved by the
 router once and the connection uses that address. A target no route covers fails
-locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](reference/cli.md#settings)).
+locally with `policy_denied`; a node whose router role is off refuses the stream.
+Turn the role on at startup with `up(..., router=True)`, at runtime with
+`node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see
+[Settings](reference/cli.md#settings)). With `state_dir`, `router=True` is saved across
+restarts: a later start without `router` or with `router=False` keeps the role
+on; call `node.set_router(False)` to turn it off.
 
 ## Delegation
 
 ```python
+key = await node.mint_child_key(["agent"], 300, max_uses=1)
+if key.key_id is not None:
+    await node.revoke_child_key(key.key_id)
+
+# Token-only convenience wrapper (delegates to mint_child_key):
 token = await node.mint_join_token(["agent"], 300, max_uses=1)
 ```
 
@@ -358,7 +383,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in whole second
 and may not exceed the scope, and the number of live children is bounded. The
 child is ephemeral, cannot delegate further and disappears with this node. The
 token is a credential: pass it in the child's environment or a secret store,
-never on a command line, in a log or in a commit.
+never on a command line, in a log or in a commit. `repr(key)` and `str(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 
@@ -379,7 +406,7 @@ The failure codes are the same ones the CLI and the Rust SDK use; see
 ## Size and memory
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.5 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:python -->
 
 
@@ -402,6 +429,7 @@ import { up } from 'latchet'
 const node = await up({ stateDir: './latchet-state' })   // reads LATCHET_JOIN
 // const node = await up({ name: 'api', stateDir: './latchet-state' })
 // const node = await up({ ephemeral: true })   // key in memory: tests, CI, sandboxes
+// const node = await up({ stateDir: './latchet-state', router: true })   // opt-in router role
 ```
 
 A node has to be told where its key lives. `stateDir` keeps the key and the
@@ -515,15 +543,29 @@ also have its router role on.
 const stream = await node.dialVia('connector1', '10.20.0.5', 5432)
 const socket = await node.dialUdpVia('connector1', '10.20.0.7', 9300)
 console.log(node.routes())   // [{ name, via, targets, ports }]
+
+node.setRouter(true)         // turn the router role on while running (default false)
+console.log(node.isRouter())
 ```
 
 A routed target is an IPv4 address or a host name, never a member name. A name is
 resolved by the router once and the connection uses that address. A target no
-route covers fails locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](reference/cli.md#settings)).
+route covers fails locally with `policy_denied`; a node whose router role is off
+refuses the stream. Turn the role on at startup with `up({ ..., router: true })`,
+at runtime with `node.setRouter(true)`, or on a CLI daemon with
+`latchet set router on` (see [Settings](reference/cli.md#settings)). With `stateDir`,
+`router: true` is saved across restarts: a later start without `router` or with
+`router: false` keeps the role on; call `node.setRouter(false)` to turn it off.
 
 ## Delegation
 
 ```js
+const key = await node.mintChildKey(['agent'], 300, 1)
+if (key.keyId !== null) {
+  await node.revokeChildKey(key.keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 const token = await node.mintJoinToken(['agent'], 300, 1)
 ```
 
@@ -532,7 +574,9 @@ that scope: the tags must be a non-empty subset, the lifetime is in seconds and
 may not exceed the scope, and the number of live children is bounded. The child is
 ephemeral, cannot delegate further and disappears with this node. The token is a
 credential: pass it in the child's environment or a secret store, never on a
-command line, in a log or in a commit.
+command line, in a log or in a commit. `String(key)` and `util.inspect(key)`
+redact `token`. Revoking a key blocks further joins and immediately frees its
+unused `max_children` slot without disconnecting child nodes that already joined.
 
 ## Errors
 
@@ -554,7 +598,7 @@ See [Handling errors](reference/error-codes.md). TUN mode is not part of this SD
 ## Size and memory
 
 <!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.2.7` memory): **5.1 MiB** native `.node` addon (**2.4 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **17.0 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:node -->
 
 
@@ -565,7 +609,7 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.5`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.7`.
 
 ## Join
 
@@ -647,22 +691,24 @@ httpURL, socksURL, err := node.ProxyURLs()          // both loopback proxies
 url, err := node.Proxy()                            // HTTP CONNECT URL only
 ```
 
-Call `conn.WaitClosed()` after `CloseWrite()` to wait until the peer's
-transport acknowledges all bytes you wrote. `WaitClosed()` covers only the write
-direction; read from `conn` until `io.EOF` before closing the connection or
-calling `node.Close()` if you expect a reply:
+`Dial` returns `net.Conn`; assert it to `*latchet.Conn` to call `CloseWrite()`
+and `WaitClosed()`. Call `conn.WaitClosed()` after `CloseWrite()` to wait until
+the peer's transport acknowledges all bytes you wrote. `WaitClosed()` covers
+only the write direction; read from `conn` until `io.EOF` before closing the
+connection or calling `node.Close()` if you expect a reply:
 
 ```go
-conn, err := node.Dial(ctx, "db", 5432)
+rawConn, err := node.Dial(ctx, "db", 5432)
 if err != nil { return err }
-defer conn.Close()
+defer rawConn.Close()
+conn := rawConn.(*latchet.Conn)
 if _, err := conn.Write(request); err != nil { return err }
 if err := conn.CloseWrite(); err != nil { return err }
 if err := conn.WaitClosed(); err != nil { return err }
 reply, err := io.ReadAll(conn)
 ```
 
-`Node.Close()` stops accepting new streams and waits up to
+`Node.Close()` (alias `Node.Shutdown()`) stops accepting new streams and waits up to
 `Options.ShutdownTimeout` (default 2 s) for in-flight bytes to flush.
 
 `HTTPClient()` and `HTTPTransport()` dial through the node (ignoring host
@@ -692,6 +738,8 @@ Payloads above `latchet.MaxUDPPayload` (65,507 bytes) fail with
 
 ```go
 db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
+dns, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
+routes, err := node.Routes()   // []RouteInfo { Name, Via, Targets, Ports, Standby }
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
@@ -700,13 +748,23 @@ See [Recipe: deploy a router node](reference/recipe-router.md).
 ## Delegation
 
 ```go
-token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
+key, err := node.MintChildKey([]string{"agent"}, 5*time.Minute, 1)
 if err != nil {
 	log.Fatal(err)   // delegation_denied, delegation_tag_denied, delegation_ttl_denied, delegation_limit
 }
+if key.KeyID != "" {
+	if err := node.RevokeChildKey(key.KeyID); err != nil {
+		log.Fatal(err)
+	}
+}
+// Token-only convenience wrapper (delegates to MintChildKey):
+token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.String()` and `ChildKey.GoString()` redact `Token`. Revoking a key blocks
+further joins and immediately frees its unused `max_children` slot without
+disconnecting child nodes that already joined.
 
 ## Observe
 
@@ -717,7 +775,16 @@ name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 version := latchet.Version()
 commit := latchet.Commit()
+
+events, err := node.Events(ctx)
+for event := range events {
+	if event.Kind == "lagged" {
+		status, _ = node.Status()   // events were dropped
+	}
+}
 ```
+
+The `Events` channel closes when `ctx` is cancelled or the node closes.
 
 Use `node.SetPowerMode(latchet.PowerForeground)`, `latchet.PowerBackground`,
 or `latchet.PowerSilent` to reduce idle probing or pause control and data
@@ -755,16 +822,16 @@ The FreeBSD build is compiled in CI, but no test runs on FreeBSD.
 
 A build without cgo has these differences:
 
-- It refuses a [locked network](spec/lock.md): `Up` fails with `unsupported`,
-  for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
+- It cannot be [shared into another network](spec/sharing.md). It can
+  reach a node that another network shares with its own.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or
   `unknown` when the build did not record one.
 
 ## Size and memory
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0`): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.3 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.2.7` memory): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.4 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:go -->
 
 
@@ -862,6 +929,7 @@ val datagram = listener.recvFrom()             // suspends; datagram.data, datag
 listener.sendTo(datagram.peer, datagram.data)  // reply to that member
 
 val socket = node.dialUdp("dns", 53)
+val routedUdp = node.dialUdpVia("connector1", "10.20.0.7", 9300)
 socket.send(query)
 val reply = socket.recv(5.seconds)             // null once the association ended
 ```
@@ -872,10 +940,17 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```kotlin
+val key = node.mintChildKey(listOf("agent"), ttl = 5.minutes)
+key.keyId?.let { node.revokeChildKey(it) }
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 val token = node.mintJoinToken(listOf("agent"), ttl = 5.minutes)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.toString()` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 
@@ -883,6 +958,9 @@ Pass the minted token to the child through its environment; never log or commit 
 val name = node.name()              // assigned node name (may carry a -2 suffix on collision)
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
+val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
+status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
+node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -896,10 +974,17 @@ node.events().collect { event ->
         is NodeEvent.PeerChanged -> ...
     }
 }
+
+node.nativeEvents().collect { event ->
+    if (event.kind == "lagged") {
+        val snapshot = node.status()       // events were dropped
+    }
+}
 ```
 
-`events()` is a cold flow that polls the node (every second by default) and ends
-when the node closes.
+`events()` ends when the node closes; `interval` (default `1.seconds`) sets the
+clock jump reported as `NodeEvent.Resumed`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `node.status()`.
 
 ## Mobile
 
@@ -933,7 +1018,7 @@ supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes & Linux JVM memory, `v0.1.0` Android arm64-v8a memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 15.7 MiB `VmRSS` on Linux JVM; [size and memory table](resource-usage.md)).
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` Android memory, `v0.2.7` Linux JVM memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 12.7 MiB `VmRSS` on Linux JVM; [size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:kotlin -->
 
 
@@ -943,7 +1028,7 @@ Measured footprint on Android arm64-v8a (`v0.2.0` sizes & Linux JVM memory, `v0.
 # Swift SDK quick reference
 
 Package: `Latchet` (Apache-2.0), a Swift Package for iOS 15+, macOS 12+, and
-Linux x86_64 (Swift 5.9+). Install per [Installing an SDK](reference/install-sdk.md).
+Linux x86_64 (Swift 6.0+). Install per [Installing an SDK](reference/install-sdk.md).
 
 Network calls are `async`; connections use `DispatchIO` (`AsyncSequence` reads,
 `async` writes). Timeouts are in seconds (`TimeInterval`).
@@ -1037,6 +1122,7 @@ let datagram = try await listener.recvFrom()            // suspends; datagram.da
 try listener.sendTo(datagram.peer, datagram.data)       // reply to that member
 
 let socket = try await node.dialUdp("dns", port: 53)
+let routedUdp = try await node.dialUdpVia(router: "connector1", target: "10.20.0.7", port: 9300)
 try socket.send(query)
 let reply = try await socket.recv(timeout: 5)           // nil once the association ended
 ```
@@ -1047,10 +1133,19 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```swift
+let key = try await node.mintChildKey(tags: ["agent"], ttl: 300)
+if let keyId = key.keyId {
+    try await node.revokeChildKey(keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 let token = try await node.mintJoinToken(tags: ["agent"], ttl: 300)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.description` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 
@@ -1058,6 +1153,7 @@ Pass the minted token to the child through its environment; never log or commit 
 let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
+let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -1071,10 +1167,17 @@ for try await event in node.events() {
     case .peerChanged: ...
     }
 }
+
+for try await event in node.nativeEvents() {
+    if event.kind == "lagged" {
+        let snapshot = try await node.status()   // events were dropped
+    }
+}
 ```
 
-`events()` polls the node (every second by default) and ends on shutdown or
-task cancellation.
+`events()` ends with the node; `interval` (default `1` second) sets the clock
+jump reported as `.resumed(pausedMs:)`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `try await node.status()`.
 
 ## Mobile
 
@@ -1111,7 +1214,7 @@ Windows and watchOS are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0`): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (7.0 MiB `VmRSS` on Linux; [size and memory table](resource-usage.md)).
+Measured footprint (`v0.2.0` sizes, `v0.2.7` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (6.8 MiB `VmRSS` on Linux; [size and memory table](resource-usage.md)).
 <!-- /sdk-footprint:swift -->
 
 
@@ -1126,8 +1229,8 @@ accepts these global flags:
 | Flag | Meaning |
 |---|---|
 | `--json` | Print one JSON object instead of human text. Every value below is the JSON form. |
-| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
-| `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
+| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramData%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
+| `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. `--join -` reads the key as one line from standard input, so it is not on the command line. |
 
 With `--json`, an error is one object printed on standard output, with exit
 status 1. That includes command-line argument and subcommand parse errors, which
@@ -1181,7 +1284,8 @@ Foreground login takes the options of `latchet up`. Both modes accept
   person cannot use is ignored and the page lets them choose.
 
 Without `--name` the node gets the name chosen in the browser. `latchet login`
-takes no `--join`.
+takes no `--join`, except to
+[add another network](reference/cli.md#several-networks).
 
 With `--json` the first line has `"login":"pending"`, `verification_uri`,
 `verification_uri_complete`, `user_code` and `expires_in`. The second has
@@ -1197,7 +1301,6 @@ It stops with an error when:
 * the person refuses (`forbidden`);
 * the code runs out (`timeout`; run it again);
 * the service is rate limiting (`rate_limited`);
-* the machine already belongs to a network (run `latchet logout` first);
 * the server is self-hosted (`unsupported`; self-hosted servers use join keys).
 
 For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
@@ -1215,10 +1318,14 @@ connected, it prints the network it joined. If the daemon is waiting for
 `--join-file`, write the join key to that file. To sign in with a browser,
 stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
-When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
-installation already exists on the machine, `latchet up` exits non-zero and
-points to that service instead of starting a second daemon; pass `--state-dir`
-explicitly if you want another daemon.
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
+or per-user service is installed and stopped, bare `latchet up` starts that
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a
@@ -1231,10 +1338,15 @@ latchet status --json --state-dir /tmp/state-api
 latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is healthy
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
 latchet version --json                              # print version and commit (same as --version --json)
+latchet completion bash                             # print bash completion script (eval "$(latchet completion bash)")
+latchet completion zsh                              # print zsh completion script (eval "$(latchet completion zsh)")
+latchet completion fish                             # print fish completion script (latchet completion fish | source)
+latchet completion powershell                       # print PowerShell completion script (latchet completion powershell | Out-String | Invoke-Expression)
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
+latchet update                                      # move this machine to the latest release
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -1258,6 +1370,97 @@ In containers and Kubernetes, declare these at startup:
   `--state-secret-namespace` / `LATCHET_STATE_SECRET_NAMESPACE`): persist node
   state in a Kubernetes Secret instead of a volume.
 
+### Several networks
+
+One device can be in up to 8 networks at once. Run `latchet login` again while
+the node runs, or join with a key:
+
+```sh
+latchet login                                       # sign in and add another network
+latchet login --join -                              # add one: paste the join key
+latchet status                                      # one section per network
+latchet ping db.beta-owl                            # the full name says which network
+latchet expose add 5432 --network beta-owl
+latchet logout --network beta-owl                   # leave only this one
+latchet logout --all                                # leave every network and stop
+```
+
+`--network` takes the network's suffix, or its ID when two networks have the
+same suffix. `status`, `peers`, `services`, `routes`, `admin stats`, and
+`request --list` show one section per network without it (`--json` keeps the
+first network's fields at the top level and includes every network under
+`networks`). `events` prefixes each line with `[<suffix>]` on a multi-network
+host and accepts `--network` to filter by one network before `--count` is
+applied. `policy explain` and `policy draft-check` accept `--network` and print
+`network: <suffix>` on a multi-network host; without `--network`, `policy
+explain` infers the network from a qualified `src` or `dst` name. Adding or
+removing with `expose` and `forward`, submitting with `request`, and `set
+exit-node` use the network that was joined first unless `--network` or a full
+target name picks another. The same goes for ports, forwards and
+the router role from a config file, the environment or the flags of `up`: once
+the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. A program that already sends UDP to
+a subnet of a network goes on sending when you leave it, and then in clear over
+the ordinary network: close it first. Joining or leaving
+a network does not interrupt the others. On Windows, adding one to the system
+service needs an administrator.
+
+A name or an address belongs to one network. When two networks claim the same,
+the one joined first has it:
+
+* a short name such as `db` always means the first network;
+* a subnet route that overlaps a route of an earlier network is not used;
+* what this device serves as a router or an exit node is not routed into another
+  network;
+* a public address of a control server or a relay of a later network goes there
+  directly once the server has proved its key, also when a route of an earlier
+  network covers it. Until then the connection goes through that route;
+* the outbound proxy in `LATCHET_PROXY` or `HTTPS_PROXY` is not routed into a
+  network;
+* while an exit node carries the traffic, only its network gives routes to
+  public addresses;
+* a network whose suffix equals or contains that of an earlier one has no names
+  on this device. Use node keys there.
+
+When a server has another key than before, `latchet status` says so and the node
+keeps trying. If its administrator set up a new server, run
+`latchet logout --network NAME --force`, then join again with a new key. This
+also works while the node is stopped. A Wi-Fi or company network that inspects
+connections causes the same message: try another network before you leave.
+
+`latchet status` and `latchet doctor` list what does not work and which network
+has it. A network whose server is away keeps what it has. If its exit node was in
+use, public addresses stay unreachable until the network is back or you run
+`latchet set exit-node off`. When you leave the network of the exit node, no
+other exit node takes over until you choose one. To change the order,
+leave a network and join it again.
+
+With the outbound proxy on this machine, also in a container or a virtual
+machine, the exit node carries what the proxy sends:
+
+- After a restart, public addresses go the ordinary way until the network of the
+  exit node is connected. The proxy needs that to connect.
+- When the connection is lost later, public addresses stay unreachable, and the
+  proxy may not get through either. If `latchet status` says so for more than a
+  minute, run `latchet set exit-node off`, wait until the network is connected,
+  then run `latchet set exit-node on`.
+
+An exit node carries what no network has a name or a route for. While it
+does, no other network gives routes to public addresses, but their names still
+lead to them, also names under public domains. When its network stops offering
+it, those routes are used again, and other public addresses go the ordinary way.
+
+Nodes of one network cannot reach another network through this device. Each
+network has its own node key and its own list of published ports. The operators
+of two networks can still see the same public IP address.
+
+Only the network joined first can use this device as a router or a gateway.
+`--ephemeral`, `--state-secret` and `--cross-org-dir` work with one network.
+
+With `--json`, the fields are those of the first network, and `networks` has one
+entry per network with its `id` and `suffix`. `networks` is only there when the
+device is in several. `expose list` and `forward list` stay one list: each entry
+names its network, and one that is away has an entry with an `error`.
+
 ### Settings
 
 Change a setting of a node with `latchet set <setting> <value>`:
@@ -1268,12 +1471,18 @@ latchet set router off --state-dir /tmp/connector1    # refuses from the next re
 latchet set relay off                                 # stop peer-relay hosting immediately
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
+latchet set exit-node on                              # this machine's traffic through an exit node
+latchet set exit-node <peer>                          # pin this machine's traffic to one exit node
+latchet set exit-node auto                            # return to automatic exit node selection
+latchet set exit-node <peer> --network <suffix>       # use an exit node from another joined network
+latchet exit-node list                                # list approved exit nodes and their status
+latchet exit-node list --network <suffix>             # list approved exit nodes in another joined network
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. A persistent node
-saves them in its state directory and keeps them across restarts. `router` and `relay` switch at once
+The six settings are `router`, `relay`, `tun`, `exit-node`, `gateway` and `local-proxy`. A persistent node
+saves them in its state directory and keeps them across restarts. `router`, `relay` and `exit-node` switch at once
 without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
 tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
@@ -1281,19 +1490,38 @@ takes a few seconds and keeps the identity of the node. If the new setting canno
 start, for example because there is no permission for TUN, the node goes back to
 the previous settings and `latchet set` prints why. `tun` and `gateway` need the
 permission the installer grants with `--tun` and `--gateway`. A setting that the
-start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
+start command (`latchet up --tun`, `--exit-node`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
 `LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
 started. With no daemon running, `latchet set` saves the setting for the next start.
 
-On a node started with `--ephemeral`, `latchet set` can change `router` and
-`relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
+`exit-node` sends the traffic of this machine that no more specific route claims
+through the router of an approved route to `0.0.0.0/0`. It is off until you turn
+it on, needs TUN mode, and works on Linux, macOS and Windows. Pass `on` or `auto` for
+automatic selection (following policy order across approved exit routes), or pass
+a peer name or node ID to pin a specific exit node. When the device is in
+several networks, pass `--network <suffix>` (or network ID) to choose or list
+exit nodes from that network; the machine still uses at most one exit at a time.
+Run `latchet exit-node list` to see the approved exit nodes, whether each is
+online and forwarding, and which one is active or pinned. When a specific exit
+node is chosen, the daemon keeps the exit rules installed if that router goes
+offline, stops forwarding, or loses its route so public traffic is blocked
+instead of failing over or leaving directly (on macOS, IPv6 is not covered; if
+TUN mode or socket marking fails at start, traffic goes out directly). `latchet
+proxy` also honors the chosen exit node. While `exit-node` is on, `latchet
+status` shows an `exit` line that names the router, or says why the exit node
+does not work. While it is off and such a route exists, `latchet routes` prints
+the command that turns it on. See
+[Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+
+On a node started with `--ephemeral`, `latchet set` can change `router`,
+`exit-node` and `relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
 startup.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
-`Peer relay:` line. Both `excluded_admin` and `ineligible` in JSON appear as
-`Peer relay: ineligible`. The server checks settings and network conditions.
+`settings router off, tun off, exit-node off, gateway off, local-proxy off, relay on`, plus a
+`relay` line. Both `excluded_admin` and `ineligible` in JSON appear as
+`relay    ineligible`. The server checks settings and network conditions.
 Sessions share spare bandwidth without a fixed cap. The daemon
 prioritizes its own traffic and counts congestion drops in `dropped_congestion`.
 A setting declared at
@@ -1319,8 +1547,8 @@ and opens the local proxy instead; `latchet status` says why. Pass `--dns` with 
 DNS answerer to the system, so every program resolves the network's names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen <address>:<port>` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
-`--exit-node` (Linux and macOS) to send the traffic no more specific route claims
-through an approved exit route (see
+`--exit-node[=<peer>]` (Linux, macOS and Windows) to send the traffic no more specific route claims
+through an approved exit route, either automatically or pinned to `<peer>` (see
 [TUN, DNS and declarative node config](operator/node-networking.md) and
 [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md)).
 
@@ -1328,7 +1556,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.5",
+  "version": "0.2.7",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -1337,6 +1565,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   "control_kx": "X25519MLKEM768",
   "ready": true,
   "peers": 2,
+  "shared_peers": 0,
   "published": 1,
   "router": false,
   "routes_waiting": ["crm-db"],
@@ -1346,10 +1575,12 @@ Output of `latchet status --json`, trimmed to the fields explained below:
     "dns_address": "100.127.255.53"
   },
   "access": {"mode": "tun", "wanted": "tun"},
+  "exit_node": {"enabled": true, "state": "active", "router": "gateway1"},
   "settings": {
     "router": false,
     "relay": true,
     "tun": true,
+    "exit_node": true,
     "gateway": false,
     "local_proxy": "127.0.0.1:7378"
   },
@@ -1382,6 +1613,7 @@ Output of `latchet peers --json`, one peer shown:
       "name": "db",
       "ip6": "fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
       "tun_addr": "100.127.86.240",
+      "shared": false,
       "online": true,
       "path": "direct",
       "rtt_ms": 3,
@@ -1399,9 +1631,21 @@ Output of `latchet peers --json`, one peer shown:
 connection and of the live session with that peer: `X25519MLKEM768` is the
 post-quantum hybrid, `X25519` is the classical group a node or peer without
 the hybrid falls back to. `kx` is absent while there is no session.
+A peer with `shared` set is a node of another network that this node is shared
+with. `shared_peers` counts them. `latchet peers` marks them `(from another
+network)`.
 `notice` is a message for the person running the node, for example that the
 node's protocol version will stop being supported. `latchet status` prints it as
 a `notice` line. It is absent when there is nothing to say.
+
+`exit_node.enabled` is the `exit-node` setting and `exit_node.state` what happens:
+`off`; `active` when this machine's traffic goes through `router`; `partial` when
+another VPN or proxy app takes some of it; `no_route` when no approved exit route
+names this node; `not_working` otherwise. `reason` says why for the last three.
+`exit_node.mode` is `"off"`, `"auto"`, or `"pinned"`, and when pinned,
+`exit_node.pinned_key` carries the pinned router's node ID while `exit_node.router`
+names it. With `off`, `router` names the exit node this machine could use, if
+there is one.
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -1411,7 +1655,11 @@ peers, which is when it can reach them. Check it instead of the state word.
 daemon that is already stopped it succeeds too, and prints
 `{"stopped": true, "already_stopped": true}`. After a logout, or after an
 administrator removed the node, `status` and the other commands say how to join
-again.
+again. A removed node that joins the same network again keeps its saved ports,
+forwards and settings. If it joins another network, the saved ports and forwards
+are gone and the router, gateway and exit node settings are off, unless you
+switched them on after the removal. A node that was in a network with a network
+lock joins again only from a new state directory.
 
 `services` shows the local proxy by its address only. `latchet proxy` prints the
 URLs that hold its token.
@@ -1475,6 +1723,30 @@ Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
 can bind a name on a self-hosted server.
 
+### Direct TCP stream (`nc`)
+
+`latchet nc <host> <port>` pipes `stdin` and `stdout` directly to a peer's
+published TCP port over the running daemon without opening a local listening
+port, saving a forward, or enabling TUN mode. Errors always go to `stderr` so
+`stdout` carries only remote peer bytes. A `--user` service needs no root; with
+a system service, the control socket belongs to root (`0600`), so use
+`sudo latchet nc`.
+
+```sh
+# With a --user service
+ssh -o ProxyCommand='latchet nc %h %p' api
+
+# With a system service
+ssh -o ProxyCommand='sudo latchet nc %h %p' api
+```
+
+Or in `~/.ssh/config` (use `sudo latchet nc %h %p` with a system service):
+
+```text
+Host api
+    ProxyCommand latchet nc %h %p
+```
+
 ### Saved ports and forwards
 
 On a node that keeps its state, `latchet expose add` and `latchet forward add` save what
@@ -1513,6 +1785,34 @@ declaration, or start without it and run `expose del` or `forward del`.
 has the same entries under `saved`. A saved forward whose peer is not visible
 yet is retried until it starts; a saved port or forward that cannot
 start for another reason is logged and kept.
+
+### Every TCP port at once
+
+```sh
+latchet expose add all
+latchet expose del all
+```
+
+`expose add all` publishes every TCP port of the machine, each forwarded to the
+same port of `127.0.0.1`. That includes services started later and services that
+listen only on `127.0.0.1` because they trust local users, such as a database
+without a password. The network policy still decides who may connect, and a new
+network's policy allows every node, so check the policy first.
+
+- Nothing is published until you run it. It is saved like any other port and
+  comes back at the next start; `expose del all` ends it.
+- A port published on its own keeps its own target, and stays published after
+  `expose del all`.
+- A port nothing listens on is refused as `port_not_published`. So are the ports
+  that this node's own `forward`, `proxy` and local proxy listen on.
+- Other nodes connect by port number. `latchet peers` and the dashboard list only
+  ports published on their own, and only those can be opened to the internet.
+- UDP ports, `--target`, `--as` and `--proxy-protocol` are not available with
+  `all`; publish those ports one by one.
+
+`'*'` in quotes means the same as `all`. In `expose list --json` it is the entry
+`{"proto": "tcp", "all": true, "local": "127.0.0.1"}`, and `services --json` and
+`status --json` have `"all_tcp": true`.
 
 ### Several ports at once
 
@@ -1681,11 +1981,21 @@ status of requests this node already sent:
 
 ```sh
 latchet request db:5432 --reason "Read-only migration check" --json
+latchet request db:5432 --network beta-owl --reason "Read-only migration check" --json
 latchet request api.internal:443 --reason "Call billing API" --json
 latchet request syslog:514 --udp --reason "Ship audit logs" --json
 latchet request --list --json
+latchet request --list --network beta-owl --json
 latchet request --id <request-id> --json
 ```
+
+Pass `--network <network>` (by suffix or ID) when the device is in several
+networks to target a specific network when submitting or listing requests.
+Without `--network` on a multi-network host, `latchet request --list` prints
+one `network <suffix>` section per network (and in `--json` puts the first
+network's `requests` at the top level with every network under `networks`), and
+`latchet request --id <request-id>` labels the matching network in text and JSON
+output.
 
 A request never changes the active policy on its own. When an administrator
 approves a request, the server creates a policy proposal that still goes through
@@ -1718,20 +2028,38 @@ optional `decided_at`.
 
 ```sh
 latchet ping api --json
+latchet ping api -c 5
+latchet ping api --until-direct
+latchet ping api --timeout 2s
 latchet events --json
 latchet events --count 50 --json
+latchet events --network beta-owl --count 20
 latchet events --follow
 latchet doctor --json
 latchet doctor --json --connect api:8000
 latchet doctor --report
 latchet doctor --report /tmp/latchet-diag.json
+latchet doctor --report -
 ```
 
+`ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
+times, one second apart. Pass `--until-direct` to stop as soon as a reply
+arrives over a `direct` path; `--until-direct` defaults to 10 pings when `-c` is
+omitted and exits 1 with `timeout` if none of the pings is direct (Ctrl-C exits
+0). Pass `--timeout <DURATION>` (`ms`, `s`, or `m` suffix, such as `500ms`,
+`5s`, or `1m`) to bound each ping. In human output, when more than one ping
+runs, `ping` prints a trailing summary line
+(`N replies, rtt min/avg/max = min/avg/max ms`). With `--json`, the default
+single ping prints one JSON object and multi-ping runs print one JSON object per
+line with no summary line. Multi-ping runs stop at the first request that fails.
 `ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
 this node itself fails with `invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
-and `inbound` when the peer did.
+and `inbound` when the peer did. On a multi-network host, text output prefixes
+each event line with `[<suffix>]`, and `--network <network>` filters events on
+the daemon before applying `--count` while keeping `--follow` synchronized with
+the event stream.
 
 `latchet ping db --json`:
 
@@ -1760,9 +2088,12 @@ and `inbound` when the peer did.
 }
 ```
 
-Additional commands: `latchet admin stats --json` reads local daemon UDP drop
-counters; `latchet cross-org keygen` and `latchet cross-org sign` manage offline
-cross-organization authorization signatures. `keygen` never replaces an existing
+Additional commands: `latchet admin stats [--network <network>] --json` reads
+local daemon UDP drop counters (on a multi-network host without `--network`, it
+prints one `network <suffix>` section per network, and `--json` includes every
+network under `networks`); `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
+manage offline cross-organization authorization keys, bodies, signatures, and
+revocation lists. `keygen` never replaces an existing
 file (see
 [Recipe: cross-organization access through a connector](reference/recipe-cross-org.md));
 `latchet audit verify` verifies an exported self-hosted approval log offline
@@ -1772,13 +2103,22 @@ file (see
 
 `doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
 `services`, and optional `connect:<node>:<port>` checks, plus `routes`/`router`,
-`tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
-(exit status 1 on failure; see [The checks](troubleshooting.md#the-checks-latchet-doctor---json-runs)):
+`exit-node`, `tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
+(exit status 1 on failure; see [The checks](troubleshooting.md#the-checks-latchet-doctor---json-runs)).
+When relays are configured in the network map, `doctor` probes every relay
+concurrently and prints a `Relays:` list (one line per relay with reachability
+and round trip, fastest reachable first) alongside the `relays` array in
+`--json` and `--report` (each entry has `id`, `reachable`, and `rtt_ms` when
+reachable; omitted when no relays were probed):
 
 ```json
 {
   "ok": true,
   "mode": "daemon",
+  "relays": [
+    {"id": "r1", "reachable": true, "rtt_ms": 14},
+    {"id": "r2", "reachable": false}
+  ],
   "checks": [
     {"name": "token", "verdict": "ok", "message": "...", "hint": ""},
     {"name": "control", "verdict": "ok", "message": "...", "hint": ""}
@@ -1788,8 +2128,70 @@ file (see
 
 `--connect <node>:<port>` tests reaching another peer across the network (not this node itself; run `latchet services` to verify a local port). It automatically probes UDP when the peer publishes only UDP on that port; pass `udp:<node>:<port>` or `tcp:<node>:<port>` to force a transport protocol.
 
-Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
-`latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
+Pass `--report [<path>]` to print the normal human summary and write a redacted
+diagnostic JSON file (default `latchet-doctor-report.json`, mode `0600`
+owner-only, capped at 256 KiB; never sent over the network). Pass `--report -`
+to write the diagnostic JSON directly to stdout without creating a file (for a
+system install, `sudo latchet doctor --report - > latchet-doctor-report.json`).
+
+## Policy diagnostics
+
+Inspect policy decisions and validate drafts locally against the running daemon's network map:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port>          # human summary of verdict, publication, and reason
+latchet policy explain self db tcp:5432 --network beta-owl
+latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
+latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
+latchet policy draft-check latchet-policy.json --network beta-owl
+cat latchet-policy.json | latchet policy draft-check - --json
+latchet policy draft-check --offline latchet-policy.json --json                   # validate syntax and schema without a daemon
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json # also run self tests against fixture nodes
+```
+
+On a multi-network host, pass `--network <network>` to select which network's
+map to evaluate; both `policy explain` and `policy draft-check` print
+`network: <suffix>` in text output and include a `network` object in `--json`.
+Without `--network`, `policy explain` infers the network from a qualified `src`
+or `dst` name (such as `db.beta-owl`) before falling back to the first network.
+
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+
+## Update
+
+```sh
+latchet update                                      # to the latest release
+latchet update --version 0.2.7                      # to a given release
+```
+
+It checks the signature of the release against the release keys in the program,
+then runs the installer of that release, which restarts the node. If the
+signature does not verify, nothing changes. The node keeps its identity, settings and published ports. When the latest
+release is already installed, nothing changes and the node keeps running. A
+system install needs root, so `sudo` may ask for your password; in a script, run
+the command as root.
+
+Connections through the node end when it restarts. On Linux and macOS the update
+goes on even if your SSH session is one of them; connect again after a few
+seconds.
+
+When the control plane knows a newer release, `latchet status` names it and
+prints the command (`update_available` in `--json`, absent when there is none).
+
+Releases before 0.2.7 cannot be installed this way; use the installer for them.
+
+Only an installation made by the installer can update itself. Anything else,
+such as a container, answers `unsupported`; pull the new image there.
+
+Output of `latchet update --json`:
+
+```json
+{"from": "0.2.7", "to": "0.2.8", "updated": true}
+```
+
+`updated` is `false` when the latest release already runs, or when the installer
+failed; the command then exits with a non-zero status. What the installer prints
+goes to standard error.
 
 ## Uninstall
 
@@ -1846,343 +2248,3 @@ Output of `latchet uninstall --yes --json`:
   "warnings": []
 }
 ```
-
-
-<!-- source: https://docs.latchet.dev/reference/error-codes.md -->
-
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
-<!-- Generated from docs/spec/errors.md. Do not edit directly. -->
-# Handling errors
-
-Branch on the stable `code`, not on `message` prose. Use `hint` to help the
-operator recover, and never log credentials when reporting a failure. Follow
-[Guardrails](reference/guardrails.md) when an access is denied.
-
-For step-by-step diagnosis by code, see [troubleshooting](troubleshooting.md);
-for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
-
-## Protocol and request errors
-
-| Code | Meaning | Action |
-|---|---|---|
-| `invalid_request` | The request was not valid. | Check that the client and server speak the same protocol version and retry. |
-| `invalid_params` | A request parameter is missing or invalid. | Check the request fields against the protocol reference and retry. |
-| `unknown_method` | The requested method does not exist. | Update the client or the server so both support the same methods. |
-| `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or issue administration calls on the control host. |
-| `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. |
-| `not_found` | The requested object was not found. | Check the name or id and retry. |
-| `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. |
-| `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. |
-| `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. |
-| `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. |
-| `resource_limit` | A configured resource limit was reached. | Free unused resources, send smaller batches, or raise the configured limit. |
-| `internal` | The server hit an internal error. | Retry once; if it persists, inspect server diagnostics for the same code. |
-
-## Identity and registration errors
-
-| Code | Meaning | Action |
-|---|---|---|
-| `join_secret_required` | This node needs a join key to register. | Obtain a valid join key from the network administrator and pass it on registration. |
-| `join_secret_invalid` | The join key is not valid. | Verify the join key is complete and unmodified, then retry. |
-| `join_secret_expired` | The join key has expired. | Ask an administrator for a new join key. |
-| `join_secret_revoked` | The join key was revoked. | Ask an administrator for a new join key. |
-| `join_secret_exhausted` | The join key has no uses left. | Ask an administrator for a new join key. |
-| `node_expired` | This node has expired. | Join again with a fresh join key. |
-| `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. |
-| `node_limit` | This network has reached its node limit. | Remove nodes you no longer use, or ask the network's operator to raise the limit. |
-| `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. |
-| `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. |
-| `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. |
-| `discovery_too_large` | The discovery document or its headers exceed the size limit. | Serve only the signed discovery document at `/.well-known/latchet-join`. |
-| `discovery_invalid` | The discovery document is not valid HTTP or JSON. | Serve the signed discovery document unmodified without chunked transfer encoding. |
-| `discovery_key_mismatch` | The discovery document names a server key that does not match the join key. | Check the domain and obtain a fresh short join key if the server key rotated. |
-| `discovery_signature_invalid` | The discovery document signature failed verification. | Serve the unmodified discovery document signed by the matching server key. |
-| `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. |
-| `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. |
-| `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. |
-| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node in the panel or with `latchet-server admin node remove`, move the state directory away, then join again with `latchet login` or a new join key. |
-| `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. |
-| `delegation_tag_denied` | The requested tags are outside the delegation scope. | Have the orchestrator request a non-empty subset of the tags permitted by the parent delegation scope. |
-| `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. |
-| `delegation_limit` | This node already holds the maximum number of child nodes. | Wait for a child node to expire or raise the delegation child limit. |
-
-## Access, path and relay errors
-
-| Code | Meaning | Action |
-|---|---|---|
-| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. |
-| `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. |
-| `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. |
-| `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. |
-| `peer_unreachable` | The peer could not be reached. | Check that the peer is online and a relay is reachable, then retry. |
-| `peer_paused` | The peer is paused. | Wait for the peer to resume before dialling again. |
-| `unsupported` | That operation is not implemented or allowed on this endpoint. | Use a supported operation or upgrade the endpoints. |
-| `relay_unavailable` | No relay is reachable. | Check relay connectivity and UDP reachability, then retry. |
-| `relay_auth_failed` | The relay rejected authentication. | Refresh the network map to obtain a current ticket and retry. |
-| `ticket_invalid` | The relay ticket is invalid. | Refresh the network map or verify the relay trusts the server public key. |
-| `ticket_expired` | The relay ticket has expired. | Refresh the network map and re-authenticate with the relay. |
-| `control_unavailable` | The control plane is unreachable. | Check the server endpoint address and outbound TCP connectivity. |
-| `tls_invalid` | The peer certificate does not match the expected public key. | Verify the pinned server, peer, or relay key against the network identity. |
-| `address_invalid` | A reported node address is not usable. | Provide a valid unicast endpoint with a non-zero port. |
-| `service_invalid` | A published service is malformed or duplicated. | Publish distinct TCP or UDP ports in `1..65535` without duplicates. |
-| `timeout` | The operation timed out. | Check connectivity and retry with a suitable deadline. |
-| `cancelled` | The operation was cancelled. | Retry the operation if still needed. |
-
-## Policy, ingress and administration errors
-
-| Code | Meaning | Action |
-|---|---|---|
-| `invalid_policy` | The policy document is invalid. | Correct the reported rule, route, selector, or port and resubmit. |
-| `policy_test_failed` | A policy self test failed. | Review the failed case and correct the draft rules. |
-| `invalid_endpoint` | A public endpoint declaration is invalid. | Check the gateway, target, port, and CIDR list. |
-| `endpoint_conflict` | A public ingress conflicts with another ingress or gateway port. | Choose a distinct ingress name, gateway, or listen port. |
-| `policy_modified` | The active policy document failed its stored integrity check. | Restore a verified policy proposal; the stored policy must only change via apply. |
-| `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. |
-| `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. |
-| `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. |
-| `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. |
-| `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. |
-| `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. |
-| `not_running` | The local node service is not running. | Start the node service before issuing requests to it. |
-| `already_running` | A node service is already running for this state. | Use the running service or stop it before starting a new instance. |
-| `io_error` | A local file or socket operation failed. | Verify path existence, free space, and permissions. |
-| `unknown` | The peer reported an unrecognized error code. | Upgrade the receiver to recognize the new error code. |
-
-
-<!-- source: https://docs.latchet.dev/api-parity.md -->
-
-# SDK and CLI features
-
-Use this table when choosing an interface. See the [Rust](reference/api-rust.md),
-[Python](reference/api-python.md), [Node.js](reference/api-node.md),
-[Go](reference/api-go.md), [Kotlin](reference/api-kotlin.md), and
-[Swift](reference/api-swift.md) references for call signatures, or the
-[CLI reference](reference/cli.md) for daemon commands. [What is stable](stability.md)
-says which of these interfaces are stable.
-
-| Feature | Rust | Python | Node.js | Go and C ABI | Kotlin | Swift | CLI |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
-| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
-| TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| UDP through a router | Yes | Yes | Yes | No | No | No | Through the SOCKS5 proxy |
-| Serve as a router | Yes | No | No | No | No | No | Yes |
-| Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
-| Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
-| Mint a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
-| Stream connection events | Yes | Yes | Yes | No | Yes, polled from the node status | Yes, polled from the node status | Yes |
-| Several ports in one command | No | No | No | No | No | No | Yes |
-| Unix socket forwards | No | No | No | No | No | No | Yes, except on Windows |
-| PROXY protocol headers | No | No | No | No | No | No | Yes |
-| Daemon, TUN mode and doctor | No | No | No | No | No | No | Yes |
-| Local proxy for browsers and proxy apps | No | No | No | No | No | No | Yes, `latchet set local-proxy on` |
-
-## Names
-
-The SDKs use the same words for the same things. Each language writes them in
-its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `DialVia` in Go.
-
-| What it does | Rust | Python | Node.js | Go | Kotlin | Swift | C ABI |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Join a network | `Node::builder()...build()` | `up()` | `up()` | `Up()` | `Latchet.up()` | `Latchet.up()` | `latchet_up` |
-| Stop the node | `shutdown` | `shutdown` | `shutdown` | `Close`, `Shutdown` | `close`, `shutdown` | `shutdown`, `close` | `latchet_shutdown`, `latchet_node_free` |
-| Publish a TCP port | `listen` | `listen` | `listen` | `Listen` | `listen` | `listen` | `latchet_listen` |
-| Reach a member over TCP | `dial` | `dial` | `dial` | `Dial` | `dial` | `dial` | `latchet_dial` |
-| Reach a target through a router | `dial_via` | `dial_via` | `dialVia` | `DialVia` | `dialVia` | `dialVia` | `latchet_dial_via` |
-| Publish a local service | `expose` | `expose` | `expose` | `Expose` | `expose` | `expose` | `latchet_expose` |
-| Forward a local port | `forward` | `forward` | `forward` | `Forward` | `forward` | `forward` | `latchet_forward` |
-| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
-| Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
-| Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
-| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | not available | not available | not available | not available |
-| Wait until the peer has the data | `wait_closed` | `wait_closed` | `waitClosed` | `WaitClosed` | `waitClosed` | `waitClosed` | `latchet_stream_wait_closed` |
-| Who is behind a local address | `whois` | `whois` | `whois` | `Whois` | `whois` | `whois` | `latchet_whois` |
-| Node snapshot | `status` | `status` | `status` | `Status` | `status` | `status` | `latchet_status_json` |
-| Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
-| Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
-| Routes this node may use | `routes` | `routes` | `routes` | not available | not available | not available | not available |
-| Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
-| Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
-| Event stream | `events` | `events` | `events` | not available | `events` | `events`, polled from the node status | not available |
-
-The options that start a node also share their names: the join key (`join_token`
-in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
-`state_dir` (`stateDirectory` in Swift), `ephemeral` and the shutdown timeout.
-
-## Behaviour that is the same everywhere
-
-**Where the key lives.** Pass a state directory to keep the node's key and
-identity across restarts, or choose ephemeral mode to keep the key in memory.
-The C ABI and every SDK refuse to start with `invalid_argument` when given
-neither or both. The Swift SDK checks both cases itself, before calling the C
-ABI, with the same message and hint.
-
-**Shutdown.** The node runs its own shutdown. If the caller stops waiting (a
-cancelled future in Rust, Python or Node.js, a timeout in C), the shutdown
-carries on. Calling shutdown again waits for that same shutdown and returns
-success only once the node has stopped.
-
-**Events.** The event stream is bounded. A receiver that falls behind loses the
-oldest events and receives `NodeEvent::Lagged` (Rust) or a `lagged` event with
-the missed count (Python and Node.js); read node status to catch up.
-
-**UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
-`frame_too_large`.
-
-**Node names.** `name` is a requested name on the first registration. In an
-unlocked network, if another node already holds that name, the control plane
-assigns the first free numbered suffix (such as `api-2`) instead of failing;
-read the assigned name from the node handle. In a locked network, a collision
-fails with `name_taken`.
-
-**Write acknowledgement.** `wait_closed` / `waitClosed` / `WaitClosed` waits
-only for the peer's transport to acknowledge every byte you wrote and closed on
-the send side. It does not wait for the peer's reply to arrive on the read side.
-
-**Errors.** Every failure returns a stable `code`, a `message`, and a `hint`.
-Branch on `code`; see [Handling errors](reference/error-codes.md).
-
-**Power modes.** Rust, Kotlin, Swift, Go, and the C ABI support `foreground`,
-`background`, and `silent` power modes. `silent` pauses the control connection,
-closes active sessions, and stops all network traffic until switched back to
-`foreground` or `background`.
-
-**Dial timeout.** A dial waits at most 10 seconds before failing with `timeout`
-or `peer_unreachable`; use a caller deadline (such as a Go context) to time out
-sooner.
-
-
-<!-- source: https://docs.latchet.dev/stability.md -->
-
-# What is stable
-
-## The promise
-
-A **stable** interface keeps working when you upgrade within the same minor
-version (for example from `X.Y.0` to `X.Y.4`). Before version 1.0, a new minor
-version may change a stable interface; every such change is listed in the
-release notes with migration steps. From 1.0 on, a stable interface only changes
-in a new major version.
-
-An **experimental** interface may change or disappear in any release.
-
-Releases may add functions, options, error codes, events and JSON fields.
-Ignore unknown fields and handle unknown events and error codes with a
-default branch.
-
-## Stable
-
-| Interface | What is covered |
-| --- | --- |
-| Rust SDK | Everything the `latchet` crate exports and documents. Its structs and enums are `#[non_exhaustive]`, so match with a wildcard arm. |
-| Python SDK | The `latchet` package: `up`, the node, connections, UDP, `latchet.sync`, `latchet.asgi`, `latchet.httpx`, `LatchetError`. |
-| Node.js SDK | Everything `index.d.ts` declares. |
-| Go SDK | The exported API of the package in its default build. |
-| C ABI | The base symbols listed in [C ABI](c-abi.md), `latchet_options`, the status codes and the error object. `LATCHET_ABI_VERSION` changes when one of them does. |
-| Node IPv6 address | `ip6` is derived from the network and the node's public key as [Identity and credentials](spec/identity.md) describes. The derivation does not change. |
-| Error codes | The codes in the [error code table](spec/errors.md). A code is never renamed or reused. Messages and hints may be reworded. |
-| CLI | Command names, flags and the fields of `--json` output. Human-readable text may be reworded. |
-| Names and behaviour shared by the SDKs | What [SDK and CLI features](api-parity.md) describes: where the key lives, shutdown semantics, the dial timeout, and the UDP size limit. |
-
-## Experimental
-
-| Interface | Scope |
-| --- | --- |
-| Packet mode | The packet symbols of the C ABI and the Go API behind the `latchet_packet` build tag. |
-| Network lock | Marked experimental in [Network lock (experimental)](spec/lock.md). |
-| Local addresses of TUN mode | The list of address blocks a machine picks from, the block it picked, and the `tun_addr` and `tun.local_block` fields of `--json` output. Use names in programs and configuration; these addresses exist only on one machine. |
-| Tuning switches | Environment variables such as `LATCHET_DATA_PLANE_THREAD` and `LATCHET_WORKER_THREADS`. |
-
-## Not part of the public interface
-
-- Internal library crates (`latchet-core`, `latchet-proto`, and other `latchet-*` crates) and items marked `#[doc(hidden)]`.
-- The local CLI-to-daemon protocol.
-- State directory file layouts.
-
-## The network protocol
-
-Wire protocol versioning and compatibility rules are in [Protocol version](spec/compat.md).
-
-Protocol version 2 comes with 0.2.0. It has no older version to run next to it:
-0.1 and 0.2.0 refuse each other, as the upgrade notes below say.
-
-From the first release after 0.2.0 that moves the protocol past version 2, the
-hosted service supports the current and the previous protocol version side by
-side. Before it drops the older one, `latchet status` and the panel show a
-notice for at least 6 months.
-
-## Upgrading from 0.2.4 to 0.2.5
-
-0.2.5 fixes security problems in the node, the server, the relay, the installers
-and the Kubernetes operator. Upgrade all of them. Nodes, servers and relays of
-0.2.4 and 0.2.5 work together, so you can upgrade them in any order.
-
-- **Kubernetes operator.** A Service of type `ExternalName` can no longer be
-  published. If you published one, the operator removes its proxy. Publish the
-  Service that selects the Pods instead.
-- **Routed host names.** An address that a name resolves to now has to pass the
-  same checks as that address itself. A private address needs a route that covers
-  it, even when another route opens the same port next to an exit route.
-- **macOS system service.** It runs from `/Library/Latchet`. Run the install
-  command again to move an existing service.
-
-## Upgrading from 0.2.3 to 0.2.4
-
-Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade
-them in any order.
-
-- **Docker Compose files have project names.** `compose-node.yml` and
-  `compose-sidecar.yml` start a new node with an empty volume if you started them
-  before with an older copy of the file. To keep the node, add `-p docker` to
-  every command (or the name of the directory that held the file).
-- **Kubernetes operator.** Helm does not update CRDs. Run
-  `kubectl apply -f crds/connectors.yaml` from the new chart before
-  `helm upgrade`.
-- **The Go SDK needs Go 1.24**, with cgo as well.
-- **`latchet set tun on` fails when the device cannot start**, and the node keeps
-  its old settings. Before, it went on without TUN mode.
-
-## Upgrading from 0.2.0 to 0.2.2
-
-Give each persistent SDK node its own state directory. Stop the daemon
-before starting an SDK node with the same directory.
-
-Check the return value of `latchet_stream_wait_closed`. It now reports
-send failures instead of returning success.
-
-## Upgrading from 0.1 to 0.2.0
-
-Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
-
-- **Nodes have no IPv4 address from the network.** Reach a node by its name or its node ID. Every node
-  still has an `ip6` address, but you can dial it only in TUN mode; the SDKs, the
-  local proxy and `forward` accept names and node IDs, not IP addresses. In TUN
-  mode each machine picks its own local addresses for names. They differ from
-  host to host, so never copy one to another machine. If a script or a
-  configuration file holds a node's old IPv4 address, replace it with the node's
-  name.
-- **These fields and options are gone.** Use `ip6`, or the name, instead.
-  - The `ip` field of the protocol, and the network range that came with it.
-  - SDK status and peers: `status.ip` and `peer.ip` in the Rust, Python, Node.js, Go, Kotlin and Swift SDKs. The peer identity that the SDKs report for an incoming connection carries `ip6` instead of `ip`.
-  - The dial target that was a node IPv4 address (`Target::Ip` in Rust).
-  - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is `tun.ip6_prefix`).
-  - C ABI JSON: the `ip` member of the status, the peers and the peer identity.
-  - `latchet-server init --overlay`.
-- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 server and the
-  other way round. Upgrade the server, the relays and every node together.
-  Stop each old daemon first, then start the new one; run the install script
-  again on each machine to do both.
-- **A network at its node limit refuses further nodes with `node_limit`.**
-  Version 0.1 could tell such a node it was removed (`node_removed`). Handle the
-  code in programs that join nodes, and see the [error code table](spec/errors.md)
-  for the hint.
-- **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
-  the Swift package or the Kotlin library against the new `latchet.h`. The
-  official bindings compare the version for you. A plain C program does not:
-  call `latchet_abi_version()` yourself and compare it with
-  `LATCHET_ABI_VERSION` before any other call. A program built against version 1
-  that skips this check can misread the new JSON.

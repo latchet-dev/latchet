@@ -154,6 +154,8 @@ pass_step "unit"
 # persistent lab service, only a container image with the wheel baked in so a
 # sandbox start does not repeat the install seventy times.
 mkdir -p "$WORK_DIR/image"
+# A wheel of an earlier version left here would be installed next to this one.
+rm -f "$WORK_DIR"/image/*.whl
 cp "$WHEEL" "$WORK_DIR/image/"
 SANDBOX_IMAGE="${LATCHET_LAB_PROJECT}-sandbox:local"
 if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then

@@ -80,6 +80,24 @@ const (
 	dropReasons
 )
 
+// String returns the canonical event reason name for this drop.
+func (d Drop) String() string {
+	switch d {
+	case DropReassemblyTimeout:
+		return "udp_reassembly_timeout"
+	case DropReassemblyLimit:
+		return "udp_reassembly_limit"
+	case DropInvalidFragment:
+		return "udp_invalid_fragment"
+	case DropSend:
+		return "udp_send_dropped"
+	case DropReceive:
+		return "udp_receive_dropped"
+	default:
+		return "unknown"
+	}
+}
+
 // Path carries the packets of the session layer. It names a peer by an address
 // that stays the same whichever way the packets take.
 type Path interface {
@@ -97,6 +115,7 @@ type Session struct {
 	identity  *identity.Identity
 	path      Path
 	event     func(Event)
+	onDrop    func(reason Drop, peer *wire.NodeID, port *uint16)
 	transport *quic.Transport
 	listener  *quic.Listener
 	config    *quic.Config
@@ -106,7 +125,8 @@ type Session struct {
 	started   time.Time
 	drops     [dropReasons]atomic.Uint64
 
-	netmap atomic.Pointer[wire.Netmap]
+	netmap    atomic.Pointer[wire.Netmap]
+	admission atomic.Pointer[Admission]
 
 	mu         sync.Mutex
 	changed    chan struct{}
@@ -199,9 +219,23 @@ func (s *Session) run(f func()) {
 	}()
 }
 
+// SetAdmission installs the network-lock session admission gate. Passing nil
+// disables admission gating (for unlocked networks).
+func (s *Session) SetAdmission(a *Admission) {
+	s.admission.Store(a)
+}
+
+func (s *Session) admitPeer(peer wire.NodeID) *wire.Error {
+	a := s.admission.Load()
+	if a == nil {
+		return nil
+	}
+	return a.Check(s.netmap.Load(), peer)
+}
+
 // known accepts the keys of the current map, before anything else is sent.
 func (s *Session) known(key wire.NodeID) error {
-	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil {
+	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil || s.admitPeer(key) != nil {
 		return identity.ErrUntrusted
 	}
 	return nil
@@ -411,10 +445,25 @@ func (s *Session) record(peer wire.NodeID, inbound bool, proto wire.Proto, port 
 	s.event(Event{Peer: peer, Inbound: inbound, Proto: proto, Port: port, Result: result, Time: uint64(time.Now().Unix())})
 }
 
-// Drop counts a datagram that was lost outside the session.
-func (s *Session) Drop(reason Drop) { s.dropped(reason) }
+// SetOnDrop registers a callback invoked whenever a UDP datagram is dropped.
+func (s *Session) SetOnDrop(fn func(reason Drop, peer *wire.NodeID, port *uint16)) {
+	s.mu.Lock()
+	s.onDrop = fn
+	s.mu.Unlock()
+}
 
-func (s *Session) dropped(reason Drop) { s.drops[reason].Add(1) }
+// Drop counts a datagram that was lost outside the session.
+func (s *Session) Drop(reason Drop, peer *wire.NodeID, port *uint16) { s.dropped(reason, peer, port) }
+
+func (s *Session) dropped(reason Drop, peer *wire.NodeID, port *uint16) {
+	s.drops[reason].Add(1)
+	s.mu.Lock()
+	cb := s.onDrop
+	s.mu.Unlock()
+	if cb != nil {
+		cb(reason, peer, port)
+	}
+}
 
 // Dropped returns how many datagrams were lost for a reason.
 func (s *Session) Dropped(reason Drop) uint64 { return s.drops[reason].Load() }
@@ -476,8 +525,8 @@ func (s *Session) SetPaused(paused bool) {
 
 // Shutdown waits until the peers have acknowledged what was written to finished
 // streams, but not beyond the deadline, and closes everything. It reports how
-// many streams were not acknowledged.
-func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int) {
+// many streams were not acknowledged and an upper bound on bytes written to them.
+func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int, undeliveredBytes uint64) {
 	s.mu.Lock()
 	s.stopping = true
 	var waiting []*Stream
@@ -499,10 +548,11 @@ func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int) {
 		}
 		if delivered, _ := stream.delivery(); !delivered {
 			unacknowledged++
+			undeliveredBytes += stream.writtenBytes()
 		}
 	}
 	s.close()
-	return unacknowledged
+	return unacknowledged, undeliveredBytes
 }
 
 // connections lists the live and the draining ones. The lock is held.

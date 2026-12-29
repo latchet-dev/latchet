@@ -34,6 +34,9 @@ pub struct Session<O> {
     last_seen_ms: u64,
     expires_at: u64,
     multihop: (bool, Option<u8>),
+    /// The other networks the node is shared into, and the expiry of the ticket
+    /// that said so.
+    shared_into: (u64, Box<[NetworkId]>),
     rates: SessionRates,
     out: O,
 }
@@ -54,6 +57,7 @@ impl<O> Session<O> {
             last_seen_ms: now_ms,
             expires_at,
             multihop: (false, None),
+            shared_into: (0, Box::default()),
             rates: SessionRates::new(limits),
             out,
         }
@@ -79,6 +83,20 @@ impl<O> Session<O> {
     /// Multihop entitlement and optional constraint profile from the ticket.
     pub fn multihop(&self) -> (bool, Option<u8>) {
         self.multihop
+    }
+
+    /// Applies the networks a ticket says the node is shared into, unless a
+    /// ticket that expires later already said otherwise: an older ticket must
+    /// not bring an ended share back.
+    pub fn set_shared_into(&mut self, ticket_expires_at: u64, networks: Vec<NetworkId>) {
+        if ticket_expires_at >= self.shared_into.0 {
+            self.shared_into = (ticket_expires_at, networks.into_boxed_slice());
+        }
+    }
+
+    /// True when the node is shared into this other network.
+    pub fn is_shared_into(&self, network: NetworkId) -> bool {
+        self.shared_into.1.contains(&network)
     }
 
     /// Authenticated `(network, node)` identity from the verified ticket.
@@ -131,13 +149,14 @@ pub enum Inserted<O> {
     Full,
 }
 
-/// Bounded session table indexed by [`SourceKey`], `(NetworkId, NodeId)`, and `NodeId`.
+/// Bounded session table indexed by [`SourceKey`], `(NetworkId, NodeId)`, `NodeId`, and `NetworkId`.
 #[derive(Debug)]
 pub struct SessionTable<O> {
     capacity: usize,
     by_source: HashMap<SourceKey, Session<O>>,
     by_identity: HashMap<(NetworkId, NodeId), SourceKey>,
     by_node: HashMap<NodeId, Vec<(NetworkId, SourceKey)>>,
+    by_net_count: HashMap<NetworkId, usize>,
 }
 
 impl<O> SessionTable<O> {
@@ -148,6 +167,7 @@ impl<O> SessionTable<O> {
             by_source: HashMap::new(),
             by_identity: HashMap::new(),
             by_node: HashMap::new(),
+            by_net_count: HashMap::new(),
         }
     }
 
@@ -179,6 +199,49 @@ impl<O> SessionTable<O> {
     /// Finds the active source key for `(net, node)`.
     pub fn key_of(&self, net: NetworkId, node: NodeId) -> Option<SourceKey> {
         self.by_identity.get(&(net, node)).copied()
+    }
+
+    /// Finds the session of `node` in another network that the session at
+    /// `sender` may send to, because one of the two nodes is shared into the
+    /// network of the other.
+    ///
+    /// Only for a destination [`key_of`](Self::key_of) does not find: within
+    /// one network no share is ever needed.
+    pub fn foreign_key_of(&self, sender: &SourceKey, node: NodeId) -> Option<SourceKey> {
+        let from = self.by_source.get(sender)?;
+        self.by_node
+            .get(&node)?
+            .iter()
+            .find(|(net, key)| {
+                from.is_shared_into(*net)
+                    || self
+                        .by_source
+                        .get(key)
+                        .is_some_and(|to| to.is_shared_into(from.net))
+            })
+            .map(|&(_, key)| key)
+    }
+
+    /// Finds the session of a node that is shared into the network an 8-byte
+    /// transit identifier stands for, and that network.
+    ///
+    /// Only for a destination
+    /// [`key_by_node_and_transit_net`](Self::key_by_node_and_transit_net) does
+    /// not find.
+    pub fn foreign_key_by_transit_net(
+        &self,
+        sender_network: RelayNetworkId,
+        node: NodeId,
+    ) -> Option<(NetworkId, SourceKey)> {
+        self.by_node.get(&node)?.iter().find_map(|(_, key)| {
+            self.by_source
+                .get(key)?
+                .shared_into
+                .1
+                .iter()
+                .find(|net| relay_network_id(**net) == sender_network)
+                .map(|net| (*net, *key))
+        })
     }
 
     /// Finds the unique session for `node` matching an 8-byte transit network identifier.
@@ -222,6 +285,9 @@ impl<O> SessionTable<O> {
             .filter(|previous| previous.identity() == identity)
         {
             std::mem::swap(&mut session.rates, &mut previous.rates);
+            if previous.shared_into.0 > session.shared_into.0 {
+                std::mem::swap(&mut session.shared_into, &mut previous.shared_into);
+            }
         }
         self.by_source.insert(key, session);
         self.by_identity.insert(identity, key);
@@ -229,6 +295,7 @@ impl<O> SessionTable<O> {
             .entry(identity.1)
             .or_default()
             .push((identity.0, key));
+        *self.by_net_count.entry(identity.0).or_insert(0) += 1;
         Inserted::Ok([roamed.map(Box::new), displaced.map(Box::new)])
     }
 
@@ -241,6 +308,12 @@ impl<O> SessionTable<O> {
             entries.retain(|&(net, existing)| !(net == identity.0 && existing == *key));
             if entries.is_empty() {
                 self.by_node.remove(&identity.1);
+            }
+        }
+        if let Some(count) = self.by_net_count.get_mut(&identity.0) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_net_count.remove(&identity.0);
             }
         }
         Some(session)
@@ -275,20 +348,13 @@ impl<O> SessionTable<O> {
     pub fn clear(&mut self) -> Vec<Session<O>> {
         self.by_identity.clear();
         self.by_node.clear();
+        self.by_net_count.clear();
         self.by_source.drain().map(|(_, s)| s).collect()
-    }
-
-    /// Iterator over networks with at least one active session.
-    pub fn networks_in_use(&self) -> impl Iterator<Item = &NetworkId> {
-        self.by_source.values().map(|session| session.net_ref())
     }
 
     /// Number of active sessions belonging to `net`.
     pub fn count_in_net(&self, net: NetworkId) -> usize {
-        self.by_source
-            .values()
-            .filter(|session| session.net() == net)
-            .count()
+        self.by_net_count.get(&net).copied().unwrap_or(0)
     }
 
     /// Removes every expired session and returns them.
@@ -306,5 +372,154 @@ impl<O> SessionTable<O> {
             }
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    fn udp_key(port: u16) -> SourceKey {
+        SourceKey::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    }
+
+    fn net(byte: u8) -> NetworkId {
+        NetworkId::from_bytes([byte; 16])
+    }
+
+    fn node(byte: u8) -> NodeId {
+        NodeId::from_bytes([byte; 32])
+    }
+
+    fn make_session(n: NodeId, network: NetworkId, now_ms: u64, expires_at: u64) -> Session<()> {
+        Session::new(
+            n,
+            network,
+            now_ms,
+            expires_at,
+            (),
+            &ForwardLimits::default(),
+        )
+    }
+
+    fn active_networks(table: &SessionTable<()>) -> Vec<NetworkId> {
+        table.by_net_count.keys().copied().collect()
+    }
+
+    #[test]
+    fn per_network_counts_track_inserts_roaming_displacements_removals_and_clear() {
+        let mut table = SessionTable::new(4);
+        let net_a = net(0x11);
+        let net_b = net(0x22);
+        let net_c = net(0x33);
+
+        assert_eq!(table.count_in_net(net_a), 0);
+        assert!(active_networks(&table).is_empty());
+
+        // Insert two sessions into net_a and one into net_b.
+        assert!(matches!(
+            table.insert(udp_key(1), make_session(node(1), net_a, 10, 100)),
+            Inserted::Ok([None, None])
+        ));
+        assert!(matches!(
+            table.insert(udp_key(2), make_session(node(2), net_a, 10, 100)),
+            Inserted::Ok([None, None])
+        ));
+        assert!(matches!(
+            table.insert(udp_key(3), make_session(node(3), net_b, 10, 100)),
+            Inserted::Ok([None, None])
+        ));
+        assert_eq!(table.count_in_net(net_a), 2);
+        assert_eq!(table.count_in_net(net_b), 1);
+        assert_eq!(table.count_in_net(net_c), 0);
+
+        // by_net_count tracks only active networks with non-zero counts.
+        let nets = active_networks(&table);
+        assert_eq!(nets.len(), 2);
+        assert_eq!(
+            nets.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([net_a, net_b])
+        );
+
+        // Roaming replacement: (net_a, node 1) moves from port 1 to port 4.
+        assert!(matches!(
+            table.insert(udp_key(4), make_session(node(1), net_a, 20, 200)),
+            Inserted::Ok([Some(_), None])
+        ));
+        assert_eq!(table.count_in_net(net_a), 2);
+        assert_eq!(table.count_in_net(net_b), 1);
+
+        // Source displacement across networks: (net_c, node 4) displaces (net_b, node 3) at port 3.
+        assert!(matches!(
+            table.insert(udp_key(3), make_session(node(4), net_c, 20, 200)),
+            Inserted::Ok([None, Some(_)])
+        ));
+        assert_eq!(table.count_in_net(net_a), 2);
+        assert_eq!(table.count_in_net(net_b), 0);
+        assert_eq!(table.count_in_net(net_c), 1);
+        let nets = active_networks(&table);
+        assert_eq!(nets.len(), 2);
+        assert_eq!(
+            nets.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([net_a, net_c])
+        );
+
+        // Combined roaming + source displacement: (net_a, node 2) roams from port 2 to port 3,
+        // displacing (net_c, node 4).
+        assert!(matches!(
+            table.insert(udp_key(3), make_session(node(2), net_a, 30, 300)),
+            Inserted::Ok([Some(_), Some(_)])
+        ));
+        assert_eq!(table.count_in_net(net_a), 2);
+        assert_eq!(table.count_in_net(net_c), 0);
+        assert_eq!(active_networks(&table), vec![net_a]);
+
+        // Capacity rejection must not mutate counts.
+        let mut small = SessionTable::new(1);
+        assert!(matches!(
+            small.insert(udp_key(10), make_session(node(10), net_a, 0, 100)),
+            Inserted::Ok(_)
+        ));
+        assert!(matches!(
+            small.insert(udp_key(11), make_session(node(11), net_b, 0, 100)),
+            Inserted::Full
+        ));
+        assert_eq!(small.count_in_net(net_a), 1);
+        assert_eq!(small.count_in_net(net_b), 0);
+        assert_eq!(active_networks(&small), vec![net_a]);
+
+        // Explicit remove and remove_by_identity drop zero-count entries immediately.
+        assert!(table.remove(&udp_key(4)).is_some());
+        assert_eq!(table.count_in_net(net_a), 1);
+        assert_eq!(active_networks(&table), vec![net_a]);
+
+        assert!(table.remove_by_identity(net_a, node(2)).is_some());
+        assert_eq!(table.count_in_net(net_a), 0);
+        assert!(active_networks(&table).is_empty());
+
+        // Expire and remove_expired update counts cleanly.
+        table.insert(udp_key(1), make_session(node(1), net_a, 10, 50));
+        table.insert(udp_key(2), make_session(node(2), net_a, 10, 500));
+        table.insert(udp_key(3), make_session(node(3), net_b, 10, 60));
+        assert_eq!(table.count_in_net(net_a), 2);
+        assert_eq!(table.count_in_net(net_b), 1);
+
+        assert!(table.remove_expired(&udp_key(1), 10, 1_000, 50).is_some());
+        assert_eq!(table.count_in_net(net_a), 1);
+        assert_eq!(table.count_in_net(net_b), 1);
+
+        let expired = table.expire(10, 1_000, 60);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(table.count_in_net(net_a), 1);
+        assert_eq!(table.count_in_net(net_b), 0);
+        assert_eq!(active_networks(&table), vec![net_a]);
+
+        // Clear empties counts and by_net_count.
+        let cleared = table.clear();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(table.count_in_net(net_a), 0);
+        assert!(active_networks(&table).is_empty());
     }
 }

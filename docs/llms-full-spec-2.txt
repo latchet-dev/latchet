@@ -287,6 +287,7 @@ Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
 |---|---|---|---|
 | `0xE0` | peer node name | peer's assigned node name as UTF-8 (`1..=63` bytes) | 1 |
 | `0xE1` | peer tag | one peer tag as UTF-8 (`1..=63` bytes) | `0..=16` (one per tag, in netmap order) |
+| `0xE2` | peer of another network | `0x01` | 1 when the peer is a node of another network ([Sharing a node](spec/sharing.md)), otherwise absent |
 
 A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
 TLV types as required by PROXY protocol version 2. Maximum `length` is
@@ -297,7 +298,8 @@ TLV types as required by PROXY protocol version 2. Maximum `length` is
 
 The source address, node name, and tags in the header reflect the peer identity
 authenticated at the QUIC session layer and validated in the network map; peers
-cannot spoof TLV fields on the wire. Local services MUST still enforce whatever
+cannot spoof TLV fields on the wire. A name does not say which network the peer
+belongs to, so a service that grants access by name MUST check for `0xE2`. Local services MUST still enforce whatever
 application authentication or loopback isolation they require, because the header
 is unauthenticated once written onto a local loopback socket.
 
@@ -331,6 +333,11 @@ dropped silently: a QUIC packet alone never creates a binding, so a peer behind
 a NAT must first complete a `PING`/`PONG` exchange before its direct packets are
 accepted. Relayed QUIC packets are attributed by the `src` of the relay `RECV`
 instead.
+
+A node MUST NOT send path control or a relay greeting to an address that the
+host's routing sends into the node's own TUN device. The router of a subnet
+often reports an address inside that subnet; a probe to it would be answered
+through the tunnel, and the tunnel cannot carry itself.
 
 QUIC bit greasing MUST be disabled ([Peer sessions (QUIC)](spec/session.md)) so every QUIC
 packet begins with `>= 0x40`. Zero-length datagrams and datagrams whose length
@@ -494,8 +501,8 @@ existing data-plane socket with domain-separated tickets; see
 * Nodes verify the relay's self-signed X.509 Ed25519 certificate against
   `relays[].key` in the netmap ([Identity and credentials](spec/identity.md) section 7).
 * A relay's key can change under the same `relays[].id`: the relay built into the
-  server makes a new key each time it starts. When the key or the addresses of a
-  relay change in the netmap, the node ends its association and authenticates
+  server keeps its key in the data directory, and a server restored from a backup
+  makes a new one. When the key or the addresses of a relay change in the netmap, the node ends its association and authenticates
   again with the new values.
 * One UDP datagram carries one relay message (`<= 1400` bytes for node-to-relay
   messages; transit messages follow section 2.2).
@@ -565,7 +572,8 @@ UDP or TLS fallback from an authenticated session whose ticket grants `mh: true`
 when `(u64_be(SHA-256(sender_network[8] || entry[8] || exit[8])[0..8]) % 1000) < share`.
 Intermediate relays decrement `remaining_hops` (`2 -> 1`) and forward along
 pinned neighbor links; exit relays (`exit == local_relay`) verify an active
-destination session for `dst` matching `sender_network`, dropping silently if
+destination session for `dst` whose network, or a network in its `xn`, matches
+`sender_network`, dropping silently if
 absent (never sending `PEER_GONE` across inter-relay links) and delivering `0x27
 RECV` on match.
 
@@ -660,6 +668,7 @@ Strict JSON `<= 512` bytes requiring `node`, `net`, `exp`, plus optional:
 | `aud` | `1..4` pool names (`1..32` chars `[a-z0-9-]`); unpooled relays reject `aud`, pooled relays require matching pool name |
 | `mh` | boolean; `true` enables multihop forwarding |
 | `cp` | integer `0..255` constraint profile (valid only with `mh: true`) |
+| `xn` | `1..8` network ids, sorted by their text, unique and different from `net`: the networks this node is shared into ([Sharing a node](spec/sharing.md) section 6) |
 
 `ticket_sig` covers `relay-ticket/1 || 0x00 || payload_bytes`
 ([signing purposes](spec/README.md#ed25519-signing-purposes)). Platform relays MUST
@@ -679,7 +688,11 @@ default `5`) sets the relay's announced keepalive cadence.
   same `net` receive opaque `RECV` (`0x27`); absent peers trigger `PEER_GONE`
   with the `SEND` nonce and `dst` (at most 1/s per `(src, dst)` and 10/s per
   `src`).
-* Cross-network forwarding (`src.net != dst.net`) is strictly forbidden.
+* Between two networks a relay forwards only when one of the two sessions names
+  the other's network in the `xn` of its ticket ([Sharing a
+  node](spec/sharing.md) section 6). The session of the same network comes first.
+  In every other case the answer is the same as for an absent peer.
+* Traffic counts against the network of the sender.
 * Relays MUST NOT inspect, alter, cache, or queue `SEND` payloads.
 * Peer-relay chaining ([Peer relay](spec/peer-relay.md) section 6) carries
   encapsulated peer-relay messages inside standard platform `SEND` / `RECV`
@@ -1535,11 +1548,11 @@ MUST NOT list relayed client `NodeId`s, IP addresses, or tickets.
 
 Human-readable `latchet status` shows a single summary line, for example:
 
-* `Peer relay: forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
-* `Peer relay: standby (on, 0/64 sessions)`
-* `Peer relay: off (disabled locally; run latchet set relay on to enable)`
-* `Peer relay: off (change the start command or config file to enable)`
-* `Peer relay: ineligible`
+* `relay    forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
+* `relay    standby (on, 0/64 sessions)`
+* `relay    off (disabled locally; run latchet set relay on to enable)`
+* `relay    off (change the start command or config file to enable)`
+* `relay    ineligible`
 
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
 peer relay reports `path` as `peer-relay:<id>` (direct peer relay) or

@@ -46,6 +46,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. | S C |
 | `not_found` | The requested object was not found. | Check the name or id and retry. | S A |
 | `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. | S |
+| `node_key_in_use` | This node key already belongs to another network. | Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key. | S |
 | `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. | S C |
 | `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. | S C |
 | `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. | S |
@@ -114,10 +115,6 @@ or client, **R** relay error mapping, **A** administration service.
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. | C |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. | C A |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. | C |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. | C |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. | C |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. | S C |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. | C A |

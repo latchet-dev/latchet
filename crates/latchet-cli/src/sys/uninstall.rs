@@ -123,6 +123,9 @@ const KNOWN_STATE_FILES: &[&str] = &[
     naming::SERVER_KEY_NEXT_FILE,
     latchet_core::lock::LOCK_STATE_FILE,
     "cross-org-state.json",
+    naming::NETWORKS_FILE,
+    naming::CLAIMS_FILE,
+    naming::FORMER_FILE,
     naming::DAEMON_SOCKET_FILE,
     "system-proxy.json",
     crate::tun::RULE_RECORD_FILE,
@@ -433,7 +436,17 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
         let root_path = PathBuf::from(clean_root);
         let install_dir = root_path.join("Latchet");
         let binary = install_dir.join("latchet.exe");
-        let default_state_dir = install_dir.join("state");
+        // The program goes to Program Files, its state to the shared data folder.
+        let default_state_dir = match scope {
+            InstallScope::System => crate::sys::state_dir::system_state_dir().ok_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    "ProgramData is not set, so the system-wide state folder could not be located.",
+                )
+                .with_hint("Run from a normal Windows shell or pass --state-dir explicitly.")
+            })?,
+            InstallScope::User => install_dir.join("state"),
+        };
         match scope {
             InstallScope::System => Ok(InstallLayout {
                 scope,
@@ -447,13 +460,10 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 config_dir: None,
                 log_file: None,
                 companion_files: vec![
+                    // The program an update replaced while it ran.
+                    install_dir.join("latchet.exe.old"),
                     install_dir.join("wintun.dll"),
                     install_dir.join("join.env"),
-                    // The account that may control the service goes with it,
-                    // even when the state is kept.
-                    install_dir
-                        .join("state")
-                        .join(crate::sys::socket::OPERATOR_SID_FILE),
                     install_dir.join("first-start"),
                     install_dir.join("daemon.log"),
                     install_dir.join("daemon.log.1"),
@@ -474,6 +484,8 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 config_dir: None,
                 log_file: None,
                 companion_files: vec![
+                    // The program an update replaced while it ran.
+                    install_dir.join("latchet.exe.old"),
                     install_dir.join("daemon.log"),
                     install_dir.join("daemon.log.1"),
                 ],
@@ -911,7 +923,7 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
             .map(|v| v.to_string_lossy().into_owned())
             .collect();
         let env_refs: Vec<&str> = env_vals.iter().map(String::as_str).collect();
-        let install_vals: Vec<String> = ["ProgramFiles", "LOCALAPPDATA"]
+        let install_vals: Vec<String> = ["ProgramFiles", "LOCALAPPDATA", "ProgramData"]
             .iter()
             .filter_map(std::env::var_os)
             .map(|v| v.to_string_lossy().into_owned())
@@ -1003,10 +1015,33 @@ pub fn verify_state_dir(state_dir: &Path, expected_uid: Option<u32>) -> VerifySt
     if !meta.is_dir() {
         return VerifyStatus::Skipped(String::from("not a directory"));
     }
-    if !owner_matches(&meta, expected_uid) {
+    if !owner_matches(&meta, expected_uid) || !system_parent_is_trusted(state_dir) {
         return VerifyStatus::Skipped(String::from("owned by another user"));
     }
     VerifyStatus::Ours
+}
+
+/// Any account can create `%ProgramData%\Latchet` before the installer does.
+/// The installer locks the folder it creates, so its owner tells the two apart.
+fn system_parent_is_trusted(state_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(system) = crate::sys::state_dir::system_state_dir() else {
+            return true;
+        };
+        if normalize_for_compare(state_dir) != normalize_for_compare(&system) {
+            return true;
+        }
+        state_dir.parent().is_some_and(|parent| {
+            !is_symlink_or_reparse(parent)
+                && latchet_core::sys::owned_by_administrators(parent).unwrap_or(false)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
+        true
+    }
 }
 
 /// Verifies that `state_dir` and `state_dir/file_name` are both real (not
@@ -1781,6 +1816,93 @@ fn remove_windows_service(
     service_removed
 }
 
+struct DirCleanupOutcome {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    files_removed: bool,
+    dir_removed: bool,
+}
+
+/// Safely removes verified installer-owned files from `dir` and deletes `dir`
+/// if it becomes empty, refusing to follow symlinks/reparse points or touch
+/// paths owned by another user.
+fn clean_owned_dir(
+    dir: &Path,
+    expected_uid: Option<u32>,
+    ignore_not_found: bool,
+    mut match_entry: impl FnMut(&Path, &str) -> Result<bool, &'static str>,
+    removed: &mut Vec<String>,
+    skipped: &mut Vec<SkippedItem>,
+    warnings: &mut Vec<String>,
+) -> DirCleanupOutcome {
+    let mut outcome = DirCleanupOutcome {
+        files_removed: false,
+        dir_removed: false,
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
+            skipped.push(SkippedItem {
+                path: dir.display().to_string(),
+                reason: String::from("symbolic link or non-directory is not followed"),
+            });
+        } else if !owner_matches(&meta, expected_uid) {
+            skipped.push(SkippedItem {
+                path: dir.display().to_string(),
+                reason: String::from("owned by another user"),
+            });
+        } else if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let Ok(emeta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if is_meta_symlink_or_reparse(&emeta) || !emeta.is_file() {
+                    skipped.push(SkippedItem {
+                        path: path.display().to_string(),
+                        reason: String::from("symbolic link or non-file is not followed"),
+                    });
+                    continue;
+                }
+                if !owner_matches(&emeta, expected_uid) {
+                    skipped.push(SkippedItem {
+                        path: path.display().to_string(),
+                        reason: String::from("owned by another user"),
+                    });
+                    continue;
+                }
+                match match_entry(&path, &name_str) {
+                    Ok(true) => match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            removed.push(path.display().to_string());
+                            outcome.files_removed = true;
+                        }
+                        Err(err) if ignore_not_found && err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            warnings.push(format!("Could not remove {}: {err}.", path.display()));
+                        }
+                    },
+                    Ok(false) => skipped.push(SkippedItem {
+                        path: path.display().to_string(),
+                        reason: String::from("not created by the Latchet installer"),
+                    }),
+                    Err(reason) => skipped.push(SkippedItem {
+                        path: path.display().to_string(),
+                        reason: String::from(reason),
+                    }),
+                }
+            }
+            if is_dir_empty(dir).unwrap_or(false) && std::fs::remove_dir(dir).is_ok() {
+                removed.push(dir.display().to_string());
+                outcome.dir_removed = true;
+            }
+        }
+    }
+
+    outcome
+}
+
 /// Removes systemd drop-ins written by the Latchet installer on Linux.
 #[cfg(target_os = "linux")]
 fn remove_systemd_dropins(
@@ -1789,83 +1911,30 @@ fn remove_systemd_dropins(
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    let mut changed = false;
-
-    if let Some(dropin_dir) = &layout.service_dropin_dir {
-        if let Ok(meta) = std::fs::symlink_metadata(dropin_dir) {
-            if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
-                skipped.push(SkippedItem {
-                    path: dropin_dir.display().to_string(),
-                    reason: String::from("symbolic link or non-directory is not followed"),
-                });
-            } else if !owner_matches(&meta, layout.expected_uid) {
-                skipped.push(SkippedItem {
-                    path: dropin_dir.display().to_string(),
-                    reason: String::from("owned by another user"),
-                });
-            } else if let Ok(entries) = std::fs::read_dir(dropin_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let Ok(emeta) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if is_meta_symlink_or_reparse(&emeta) || !emeta.is_file() {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("symbolic link or non-file is not followed"),
-                        });
-                        continue;
-                    }
-                    if !owner_matches(&emeta, layout.expected_uid) {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("owned by another user"),
-                        });
-                        continue;
-                    }
-                    let Ok(text) = std::fs::read_to_string(&path) else {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("could not read drop-in file"),
-                        });
-                        continue;
-                    };
-                    let is_ours = (name_str == "installer.conf"
-                        && text
-                            .lines()
-                            .any(|line| line.starts_with(INSTALLER_DROPIN_MARK)))
-                        || (name_str == "resolv-conf.conf"
-                            && text.contains("ReadWritePaths=/etc")
-                            && text.contains("resolv.conf"));
-                    if is_ours {
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => {
-                                removed.push(path.display().to_string());
-                                changed = true;
-                            }
-                            Err(err) => warnings
-                                .push(format!("Could not remove {}: {err}.", path.display())),
-                        }
-                    } else {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("not created by the Latchet installer"),
-                        });
-                    }
-                }
-                if is_dir_empty(dropin_dir).unwrap_or(false)
-                    && std::fs::remove_dir(dropin_dir).is_ok()
-                {
-                    removed.push(dropin_dir.display().to_string());
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    changed
+    let Some(dropin_dir) = &layout.service_dropin_dir else {
+        return false;
+    };
+    let outcome = clean_owned_dir(
+        dropin_dir,
+        layout.expected_uid,
+        false,
+        |path, name| {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return Err("could not read drop-in file");
+            };
+            Ok((name == "installer.conf"
+                && text
+                    .lines()
+                    .any(|line| line.starts_with(INSTALLER_DROPIN_MARK)))
+                || (name == "resolv-conf.conf"
+                    && text.contains("ReadWritePaths=/etc")
+                    && text.contains("resolv.conf")))
+        },
+        removed,
+        skipped,
+        warnings,
+    );
+    outcome.files_removed || outcome.dir_removed
 }
 
 /// Removes Windows companion installer/log files (`wintun.dll`, `join.env`,
@@ -1887,7 +1956,16 @@ fn remove_windows_companion_files(
     if !dir_ok {
         return;
     }
-    for file in &layout.companion_files {
+    // The account that may control the service goes with it, even when the state
+    // is kept.
+    let operator = (layout.scope == InstallScope::System
+        && verify_state_dir(&layout.default_state_dir, None) == VerifyStatus::Ours)
+        .then(|| {
+            layout
+                .default_state_dir
+                .join(crate::sys::socket::OPERATOR_SID_FILE)
+        });
+    for file in layout.companion_files.iter().chain(&operator) {
         let Ok(meta) = std::fs::symlink_metadata(file) else {
             continue;
         };
@@ -2107,7 +2185,6 @@ pub(crate) fn parse_daemon_pids(
 /// for this PID to exit before unlinking the verified binary.
 pub fn remove_binary(
     layout: &InstallLayout,
-    purge: bool,
     removed: &mut Vec<String>,
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
@@ -2126,7 +2203,6 @@ pub fn remove_binary(
 
     #[cfg(unix)]
     {
-        let _ = purge;
         match std::fs::remove_file(&layout.binary) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
@@ -2166,7 +2242,9 @@ pub fn remove_binary(
         }
         match schedule_windows_self_delete(
             &layout.binary,
-            purge.then_some(layout.install_dir.as_deref()).flatten(),
+            // Goes only when empty: a per-user install keeps its state in it.
+            layout.install_dir.as_deref(),
+            std::process::id(),
         ) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
@@ -2247,12 +2325,13 @@ pub(crate) fn build_windows_self_delete_script(
 }
 
 #[cfg(windows)]
-fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> io::Result<()> {
+fn schedule_windows_self_delete(
+    binary: &Path,
+    empty_parent: Option<&Path>,
+    pid: u32,
+) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let pid = std::process::id();
     let script = build_windows_self_delete_script(binary, empty_parent, pid);
     crate::sys::tool::command(&crate::sys::tun::powershell())
         .args([
@@ -2266,7 +2345,9 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        // PowerShell exits at once without a console, so it gets a hidden one
+        // and not DETACHED_PROCESS.
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
 }
@@ -2308,12 +2389,21 @@ pub fn purge_state_dir(
         });
         return Ok(false);
     }
-    if !owner_matches(&meta, expected_uid) {
+    if !owner_matches(&meta, expected_uid) || !system_parent_is_trusted(state_dir) {
         skipped.push(SkippedItem {
             path: state_dir.display().to_string(),
             reason: String::from("owned by another user"),
         });
         return Ok(false);
+    }
+
+    for dir in latchet_tun::joined::further_dirs(state_dir) {
+        purge_state_dir(&dir, expected_uid, false, None, removed, skipped, warnings)?;
+    }
+    // Stays, and is reported below, when something else is in it.
+    let networks = state_dir.join(naming::NETWORKS_DIR);
+    if !is_symlink_or_reparse(&networks) && std::fs::remove_dir(&networks).is_ok() {
+        removed.push(networks.display().to_string());
     }
 
     let entries = std::fs::read_dir(state_dir).map_err(|err| {
@@ -2428,66 +2518,22 @@ pub fn purge_config_dir(
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    let mut dir_removed = false;
-
-    if let Some(config_dir) = &layout.config_dir {
-        if let Ok(meta) = std::fs::symlink_metadata(config_dir) {
-            if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
-                skipped.push(SkippedItem {
-                    path: config_dir.display().to_string(),
-                    reason: String::from("symbolic link or non-directory is not followed"),
-                });
-            } else if !owner_matches(&meta, layout.expected_uid) {
-                skipped.push(SkippedItem {
-                    path: config_dir.display().to_string(),
-                    reason: String::from("owned by another user"),
-                });
-            } else if let Ok(entries) = std::fs::read_dir(config_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let Ok(emeta) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if is_meta_symlink_or_reparse(&emeta) || !emeta.is_file() {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("symbolic link or non-file is not followed"),
-                        });
-                        continue;
-                    }
-                    if !owner_matches(&emeta, layout.expected_uid) {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("owned by another user"),
-                        });
-                        continue;
-                    }
-                    let is_ours = name_str == "join.env" || name_str.starts_with(".join.");
-                    if is_ours {
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => removed.push(path.display().to_string()),
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                            Err(err) => warnings
-                                .push(format!("Could not remove {}: {err}.", path.display())),
-                        }
-                    } else {
-                        skipped.push(SkippedItem {
-                            path: path.display().to_string(),
-                            reason: String::from("not created by the Latchet installer"),
-                        });
-                    }
-                }
-                if is_dir_empty(config_dir).unwrap_or(false)
-                    && std::fs::remove_dir(config_dir).is_ok()
-                {
-                    removed.push(config_dir.display().to_string());
-                    dir_removed = true;
-                }
-            }
-        }
-    }
+    let dir_removed = layout
+        .config_dir
+        .as_deref()
+        .map(|config_dir| {
+            clean_owned_dir(
+                config_dir,
+                layout.expected_uid,
+                true,
+                |_path, name| Ok(name == "join.env" || name.starts_with(".join.")),
+                removed,
+                skipped,
+                warnings,
+            )
+            .dir_removed
+        })
+        .unwrap_or(false);
 
     if let Some(log_file) = &layout.log_file {
         if let Ok(meta) = std::fs::symlink_metadata(log_file) {
@@ -2510,12 +2556,26 @@ pub fn purge_config_dir(
     dir_removed
 }
 
+/// On Windows, removes the `Latchet` folder that holds the system state, when
+/// `--purge` left it empty.
+pub fn try_remove_empty_state_parent(layout: &InstallLayout, removed: &mut Vec<String>) {
+    let parent = layout.default_state_dir.parent();
+    if let (Some(install_dir), Some(parent)) = (&layout.install_dir, parent) {
+        if install_dir != parent && system_parent_is_trusted(&layout.default_state_dir) {
+            remove_empty_dir(parent, removed);
+        }
+    }
+}
+
 /// On Windows, removes the parent `Latchet` install folder when empty after
 /// `--purge` (when binary removal was not deferred).
 pub fn try_remove_empty_install_dir(layout: &InstallLayout, removed: &mut Vec<String>) {
-    let Some(dir) = &layout.install_dir else {
-        return;
-    };
+    if let Some(dir) = &layout.install_dir {
+        remove_empty_dir(dir, removed);
+    }
+}
+
+fn remove_empty_dir(dir: &Path, removed: &mut Vec<String>) {
     if is_symlink_or_reparse(dir) {
         return;
     }
@@ -2595,6 +2655,7 @@ pub fn cleanup_tun_leftovers(
         }
     }
 
+    crate::tun::forget_ipv6(&crate::tun::SystemRunner);
     let rules_file = state_dir.join(crate::tun::RULE_RECORD_FILE);
     match verify_state_file(state_dir, crate::tun::RULE_RECORD_FILE, expected_uid) {
         VerifyStatus::Ours => {
@@ -2926,6 +2987,27 @@ mod tests {
         assert!(task_remove.contains("'Latchet\u{2019}\u{2019}Evil'"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_delete_helper_removes_the_binary_and_its_empty_folder() {
+        let dir = temp_dir("self-delete");
+        let bin = dir.join("latchet.exe");
+        std::fs::write(&bin, b"x").expect("write");
+        let mut exited = std::process::Command::new("cmd")
+            .args(["/C", "exit"])
+            .spawn()
+            .expect("spawn");
+        let pid = exited.id();
+        exited.wait().expect("wait");
+        schedule_windows_self_delete(&bin, Some(&dir), pid).expect("schedule");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!bin.exists(), "the program file is still there");
+        assert!(!dir.exists(), "the empty folder is still there");
+    }
+
     #[test]
     fn windows_service_status_combines_file_and_task_independently() {
         assert_eq!(
@@ -3161,8 +3243,7 @@ mod tests {
             let mut removed = Vec::new();
             let mut skipped = Vec::new();
             let mut warnings = Vec::new();
-            let (did_remove, _) =
-                remove_binary(&layout, false, &mut removed, &mut skipped, &mut warnings);
+            let (did_remove, _) = remove_binary(&layout, &mut removed, &mut skipped, &mut warnings);
             assert!(!did_remove);
             assert!(target.exists(), "symlink target must remain untouched");
             assert_eq!(skipped.len(), 1);
@@ -3190,6 +3271,39 @@ mod tests {
         .unwrap();
         assert!(rules.exists() && resolver.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn purge_removes_the_identity_in_every_network() {
+        let root = temp_dir("purge-networks");
+        let state_dir = root.join("latchet-state");
+        let networks = state_dir.join(naming::NETWORKS_DIR);
+        for dir in [&state_dir, &networks.join("2"), &networks.join("other")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(naming::NODE_KEY_FILE), "key").unwrap();
+        }
+        std::fs::write(state_dir.join(naming::NETWORKS_FILE), "{}").unwrap();
+        let purge = || {
+            let mut warnings = Vec::new();
+            let gone = purge_state_dir(
+                &state_dir,
+                current_uid(),
+                false,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut warnings,
+            )
+            .unwrap();
+            (gone, warnings.is_empty())
+        };
+        assert_eq!(purge(), (false, false));
+        assert!(!networks.join("2").exists());
+        assert!(networks.join("other").join(naming::NODE_KEY_FILE).exists());
+
+        std::fs::remove_dir_all(networks.join("other")).unwrap();
+        assert_eq!(purge(), (true, true));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3309,5 +3423,292 @@ mod tests {
                 "<plist><dict><key>Label</key><string>com.latchet.daemon</string><string>exec /usr/local/bin/latchet up --state-dir /var/lib/latchet --json</string></dict></plist>"
             ));
         }
+    }
+
+    fn test_layout(root: &Path) -> InstallLayout {
+        InstallLayout {
+            scope: InstallScope::System,
+            base_root: Some(root.to_path_buf()),
+            install_dir: None,
+            binary: root.join("latchet"),
+            service_file: None,
+            service_dropin_dir: None,
+            service_wants_link: None,
+            default_state_dir: root.join("state"),
+            config_dir: None,
+            log_file: None,
+            companion_files: Vec::new(),
+            scheduled_task: None,
+            service_kind: None,
+            expected_uid: current_uid(),
+        }
+    }
+
+    #[test]
+    fn purge_config_dir_removes_known_files_and_empty_dir() {
+        let root = temp_dir("purge-config-empty");
+        let config_dir = root.join("etc-latchet");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let join_env = config_dir.join("join.env");
+        let join_tmp = config_dir.join(".join.tmp");
+        std::fs::write(&join_env, "LATCHET_JOIN=test\n").expect("write join.env");
+        std::fs::write(&join_tmp, "temp\n").expect("write .join.tmp");
+
+        let mut layout = test_layout(&root);
+        layout.config_dir = Some(config_dir.clone());
+
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let dir_removed = purge_config_dir(&layout, &mut removed, &mut skipped, &mut warnings);
+
+        assert!(dir_removed);
+        assert!(!config_dir.exists());
+        assert!(removed.contains(&join_env.display().to_string()));
+        assert!(removed.contains(&join_tmp.display().to_string()));
+        assert!(removed.contains(&config_dir.display().to_string()));
+        assert!(skipped.is_empty());
+        assert!(warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_config_dir_keeps_foreign_files_symlinks_and_returns_false_with_log_removed() {
+        let root = temp_dir("purge-config-keep");
+        let config_dir = root.join("etc-latchet");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let join_env = config_dir.join("join.env");
+        let foreign = config_dir.join("custom.conf");
+        let log_file = root.join("latchet.log");
+        std::fs::write(&join_env, "LATCHET_JOIN=test\n").expect("write join.env");
+        std::fs::write(&foreign, "keep me\n").expect("write foreign");
+        std::fs::write(&log_file, "log\n").expect("write log");
+
+        #[cfg(unix)]
+        let (target, link) = {
+            let target = root.join("precious-target");
+            std::fs::write(&target, "precious\n").expect("write target");
+            let link = config_dir.join(".join.link");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            (target, link)
+        };
+
+        let mut layout = test_layout(&root);
+        layout.config_dir = Some(config_dir.clone());
+        layout.log_file = Some(log_file.clone());
+
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let dir_removed = purge_config_dir(&layout, &mut removed, &mut skipped, &mut warnings);
+
+        assert!(
+            !dir_removed,
+            "removing matching files or log_file must not report config_dir removed while foreign entries remain"
+        );
+        assert!(!join_env.exists());
+        assert!(!log_file.exists());
+        assert!(config_dir.exists());
+        assert!(foreign.exists());
+        assert!(removed.contains(&join_env.display().to_string()));
+        assert!(removed.contains(&log_file.display().to_string()));
+        assert!(skipped.iter().any(|s| {
+            s.path == foreign.display().to_string()
+                && s.reason == "not created by the Latchet installer"
+        }));
+        #[cfg(unix)]
+        {
+            assert!(target.exists());
+            assert!(link.symlink_metadata().is_ok());
+            assert!(skipped.iter().any(|s| {
+                s.path == link.display().to_string()
+                    && s.reason == "symbolic link or non-file is not followed"
+            }));
+        }
+        assert!(warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_config_dir_skips_symlinked_and_foreign_owned_dir() {
+        let root = temp_dir("purge-config-dir-guards");
+        let real_dir = root.join("real-config");
+        std::fs::create_dir_all(&real_dir).expect("real dir");
+        let join_env = real_dir.join("join.env");
+        std::fs::write(&join_env, "LATCHET_JOIN=test\n").expect("write join.env");
+
+        let link_dir = root.join("config-link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let mut layout = test_layout(&root);
+        layout.config_dir = Some(link_dir.clone());
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        assert!(!purge_config_dir(
+            &layout,
+            &mut removed,
+            &mut skipped,
+            &mut warnings
+        ));
+        assert!(join_env.exists());
+        assert!(skipped.iter().any(|s| {
+            s.path == link_dir.display().to_string()
+                && s.reason == "symbolic link or non-directory is not followed"
+        }));
+
+        layout.config_dir = Some(real_dir.clone());
+        layout.expected_uid = current_uid().map(|u| u.wrapping_add(1));
+        skipped.clear();
+        assert!(!purge_config_dir(
+            &layout,
+            &mut removed,
+            &mut skipped,
+            &mut warnings
+        ));
+        assert!(join_env.exists());
+        assert!(skipped.iter().any(|s| {
+            s.path == real_dir.display().to_string() && s.reason == "owned by another user"
+        }));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_systemd_dropins_removes_matching_files_and_empty_dir() {
+        let root = temp_dir("dropins-empty");
+        let dropin_dir = root.join("latchet.service.d");
+        std::fs::create_dir_all(&dropin_dir).expect("dropin dir");
+        let installer_conf = dropin_dir.join("installer.conf");
+        let resolv_conf = dropin_dir.join("resolv-conf.conf");
+        std::fs::write(
+            &installer_conf,
+            format!("{INSTALLER_DROPIN_MARK}\n[Service]\n"),
+        )
+        .expect("write installer.conf");
+        std::fs::write(
+            &resolv_conf,
+            "[Service]\nReadWritePaths=/etc /etc/resolv.conf\n",
+        )
+        .expect("write resolv-conf.conf");
+
+        let mut layout = test_layout(&root);
+        layout.service_dropin_dir = Some(dropin_dir.clone());
+
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let changed = remove_systemd_dropins(&layout, &mut removed, &mut skipped, &mut warnings);
+
+        assert!(changed);
+        assert!(!dropin_dir.exists());
+        assert!(removed.contains(&installer_conf.display().to_string()));
+        assert!(removed.contains(&resolv_conf.display().to_string()));
+        assert!(removed.contains(&dropin_dir.display().to_string()));
+        assert!(skipped.is_empty());
+        assert!(warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_systemd_dropins_keeps_foreign_files_symlinks_and_tracks_changed() {
+        let root = temp_dir("dropins-keep");
+        let dropin_dir = root.join("latchet.service.d");
+        std::fs::create_dir_all(&dropin_dir).expect("dropin dir");
+
+        let installer_conf = dropin_dir.join("installer.conf");
+        let foreign_conf = dropin_dir.join("override.conf");
+        let invalid_utf8 = dropin_dir.join("unreadable.conf");
+        let target = root.join("precious-dropin");
+        let link = dropin_dir.join("resolv-conf.conf");
+
+        std::fs::write(
+            &installer_conf,
+            format!("{INSTALLER_DROPIN_MARK}\n[Service]\n"),
+        )
+        .expect("write installer.conf");
+        std::fs::write(&foreign_conf, "[Service]\nEnvironment=FOO=1\n").expect("write foreign");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe]).expect("write invalid utf8");
+        std::fs::write(&target, "[Service]\nReadWritePaths=/etc /etc/resolv.conf\n")
+            .expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let mut layout = test_layout(&root);
+        layout.service_dropin_dir = Some(dropin_dir.clone());
+
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let changed = remove_systemd_dropins(&layout, &mut removed, &mut skipped, &mut warnings);
+
+        assert!(
+            changed,
+            "removing a matching drop-in must report changed even if the dir stays"
+        );
+        assert!(!installer_conf.exists());
+        assert!(dropin_dir.exists());
+        assert!(foreign_conf.exists());
+        assert!(invalid_utf8.exists());
+        assert!(target.exists());
+        assert!(link.symlink_metadata().is_ok());
+        assert_eq!(removed, vec![installer_conf.display().to_string()]);
+        assert!(skipped.iter().any(|s| {
+            s.path == foreign_conf.display().to_string()
+                && s.reason == "not created by the Latchet installer"
+        }));
+        assert!(skipped.iter().any(|s| {
+            s.path == invalid_utf8.display().to_string()
+                && s.reason == "could not read drop-in file"
+        }));
+        assert!(skipped.iter().any(|s| {
+            s.path == link.display().to_string()
+                && s.reason == "symbolic link or non-file is not followed"
+        }));
+        assert!(warnings.is_empty());
+
+        // Second pass has no matching files and dir is non-empty, so changed is false.
+        removed.clear();
+        skipped.clear();
+        let changed_again =
+            remove_systemd_dropins(&layout, &mut removed, &mut skipped, &mut warnings);
+        assert!(!changed_again);
+        assert!(removed.is_empty());
+
+        // Symlinked or foreign-owned drop-in dir is refused.
+        let link_dir = root.join("dropin-link");
+        std::os::unix::fs::symlink(&dropin_dir, &link_dir).expect("symlink dir");
+        layout.service_dropin_dir = Some(link_dir.clone());
+        skipped.clear();
+        assert!(!remove_systemd_dropins(
+            &layout,
+            &mut removed,
+            &mut skipped,
+            &mut warnings
+        ));
+        assert!(skipped.iter().any(|s| {
+            s.path == link_dir.display().to_string()
+                && s.reason == "symbolic link or non-directory is not followed"
+        }));
+
+        layout.service_dropin_dir = Some(dropin_dir.clone());
+        layout.expected_uid = current_uid().map(|u| u.wrapping_add(1));
+        skipped.clear();
+        assert!(!remove_systemd_dropins(
+            &layout,
+            &mut removed,
+            &mut skipped,
+            &mut warnings
+        ));
+        assert!(skipped.iter().any(|s| {
+            s.path == dropin_dir.display().to_string() && s.reason == "owned by another user"
+        }));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

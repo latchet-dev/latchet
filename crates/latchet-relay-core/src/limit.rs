@@ -103,22 +103,17 @@ impl PeerGoneRates {
     }
 
     fn allow(&mut self, dst: NodeId, now_ms: u64) -> bool {
-        match self.pairs.iter().position(|(node, _)| *node == dst) {
-            Some(index) => {
-                let last = self.pairs[index].1;
-                if now_ms.saturating_sub(last) < self.pair_interval_ms {
-                    return false;
-                }
-                self.pairs[index].1 = now_ms;
-            }
-            None => {
-                if self.pairs.len() >= self.pair_capacity {
-                    return false;
-                }
-                self.pairs.push_back((dst, now_ms));
-            }
+        self.pairs
+            .retain(|(_, last)| now_ms.saturating_sub(*last) < self.pair_interval_ms);
+        if self.pairs.iter().any(|(node, _)| *node == dst) || self.pairs.len() >= self.pair_capacity
+        {
+            return false;
         }
-        self.source.try_take(now_ms, 1.0)
+        if !self.source.try_take(now_ms, 1.0) {
+            return false;
+        }
+        self.pairs.push_back((dst, now_ms));
+        true
     }
 }
 
@@ -456,10 +451,10 @@ impl NetworkTable {
     }
 
     /// Drops entries whose network has no live session and has been idle past the limit.
-    pub fn prune(&mut self, live: &[NetworkId], now_ms: u64) {
+    pub fn prune(&mut self, now_ms: u64, mut is_live: impl FnMut(NetworkId) -> bool) {
         let idle_before = now_ms.saturating_sub(NETWORK_IDLE_MS);
         self.entries
-            .retain(|net, entry| entry.last_seen_ms >= idle_before || live.contains(net));
+            .retain(|net, entry| entry.last_seen_ms >= idle_before || is_live(*net));
     }
 
     /// Number of tracked networks.
@@ -552,6 +547,99 @@ mod tests {
     }
 
     #[test]
+    fn peer_gone_evicts_expired_pairs_after_interval() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 2,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 100,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+        let c = NodeId::from_bytes([3; 32]);
+        let d = NodeId::from_bytes([4; 32]);
+
+        assert!(rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 500));
+        // Capacity is full while both entries are still inside the 1000ms window.
+        assert!(!rates.allow_peer_gone(c, 999));
+
+        // At t = 1000, `a` expires while `b` (recorded at 500) remains active.
+        assert!(rates.allow_peer_gone(c, 1_000));
+        assert!(!rates.allow_peer_gone(b, 1_000));
+        assert!(!rates.allow_peer_gone(d, 1_000));
+
+        // At t = 1500, `b` expires while `c` remains active.
+        assert!(rates.allow_peer_gone(d, 1_500));
+        assert!(!rates.allow_peer_gone(c, 1_500));
+    }
+
+    #[test]
+    fn peer_gone_source_rejection_does_not_consume_pair_slot() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 3,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+        let c = NodeId::from_bytes([3; 32]);
+        let d = NodeId::from_bytes([4; 32]);
+
+        // Drain the 2-token source bucket with `a` and `b`.
+        assert!(rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 0));
+        // Source bucket is empty; `c` is rejected and must not occupy the 3rd pair slot.
+        assert!(!rates.allow_peer_gone(c, 0));
+
+        // After 500ms, 1 source token refills while `a` and `b` are still active.
+        // `d` succeeds, proving `c` did not consume the remaining pair slot.
+        assert!(rates.allow_peer_gone(d, 500));
+
+        // Verify a source-rejected destination itself is not blocked once a token refills.
+        let mut rates_same_dst = SessionRates::new(&limits);
+        assert!(rates_same_dst.allow_peer_gone(a, 0));
+        assert!(rates_same_dst.allow_peer_gone(b, 0));
+        assert!(!rates_same_dst.allow_peer_gone(c, 0));
+        assert!(rates_same_dst.allow_peer_gone(c, 500));
+    }
+
+    #[test]
+    fn peer_gone_pair_or_capacity_rejection_does_not_spend_source_token() {
+        let limits = ForwardLimits {
+            peer_gone_pair_capacity: 2,
+            peer_gone_per_pair_per_sec: 1,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut rates = SessionRates::new(&limits);
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+
+        assert!(rates.allow_peer_gone(a, 0));
+        // Duplicate active pair must reject without taking the second source token.
+        assert!(!rates.allow_peer_gone(a, 0));
+        assert!(rates.allow_peer_gone(b, 0));
+
+        // Capacity rejection must also not consume a source token.
+        let cap_limits = ForwardLimits {
+            peer_gone_pair_capacity: 1,
+            peer_gone_per_pair_per_sec: 10,
+            peer_gone_per_source_per_sec: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut cap_rates = SessionRates::new(&cap_limits);
+        assert!(cap_rates.allow_peer_gone(a, 0));
+        assert!(!cap_rates.allow_peer_gone(b, 0));
+        // After 100ms, `a` expires; only 0.2 tokens refilled, so `b` can only succeed
+        // if the rejected call at t = 0 did not spend the second token.
+        assert!(cap_rates.allow_peer_gone(b, 100));
+    }
+
+    #[test]
     fn one_ipv6_subnet_shares_one_source_entry() {
         let mut limiter = PreAuthLimiter::new(crate::config::ForwardLimits::default());
         let ip = |text: &str| text.parse::<IpAddr>().expect("address");
@@ -566,5 +654,36 @@ mod tests {
             assert!(limiter.entry(ip(text), 0).is_some());
         }
         assert_eq!(limiter.len(), 4);
+    }
+
+    #[test]
+    fn network_table_prune_checks_liveness_only_for_idle_entries() {
+        let mut table = NetworkTable::new(ForwardLimits::default());
+        let recent = NetworkId::from_bytes([0x11; 16]);
+        let idle_live = NetworkId::from_bytes([0x22; 16]);
+        let idle_dead = NetworkId::from_bytes([0x33; 16]);
+
+        assert!(table.allow_session(idle_live, 0, 100));
+        assert!(table.allow_session(idle_dead, 0, 100));
+        assert!(table.allow_session(recent, 0, NETWORK_IDLE_MS + 100));
+
+        let mut checked = Vec::new();
+        table.prune(NETWORK_IDLE_MS + 200, |net| {
+            checked.push(net);
+            net == idle_live
+        });
+
+        assert_eq!(table.len(), 2);
+        assert!(!checked.contains(&recent));
+        assert!(checked.contains(&idle_live));
+        assert!(checked.contains(&idle_dead));
+        assert_eq!(checked.len(), 2);
+
+        // Pruning again when idle_live is no longer live removes it while keeping recent.
+        table.prune(NETWORK_IDLE_MS + 200, |_| false);
+        assert_eq!(table.len(), 1);
+        let stats = table.stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].network, recent);
     }
 }

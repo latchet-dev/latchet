@@ -40,7 +40,8 @@ latchet request db:5432 --reason "Read metrics" --json   # ask an admin for acce
 ```
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
-`deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
+`deny`, `endpoints: []`). Validate it offline with `latchet policy draft-check --offline latchet-policy.json --json`
+(add `--nodes <file>` to run self tests against fixture nodes) before handing it off. On the hosted service (`https://app.latchet.dev`),
 submit the draft as a proposal via the REST API or hand it to the human to
 review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
 self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
@@ -60,6 +61,9 @@ request which applies (ask one concrete question only if it is still unclear):
 - **Both:** combine publishing and reaching on the same node.
 
 ## Where to read next
+
+Read [Guardrails](reference/guardrails.md) before changing anything. Its limits apply to every
+task below.
 
 Read only the file the task needs.
 
@@ -139,6 +143,9 @@ request which applies (ask one concrete question only if it is still unclear):
 
 ## Where to read next
 
+Read [Guardrails](reference/guardrails.md) before changing anything. Its limits apply to every
+task below.
+
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](reference/workflow.md) |
@@ -201,7 +208,7 @@ Python 3.9 or newer. Prebuilt `cp39-abi3` wheels cover:
 | Windows | `x64`, `arm64` | `win_amd64`, `win_arm64` |
 
 Other platforms (for example Alpine on `riscv64`) build from the source
-distribution and need a C compiler, libc headers and Rust 1.89 or newer (on
+distribution and need a C compiler, libc headers and Rust 1.91 or newer (on
 Alpine: `apk add gcc musl-dev libgcc rust cargo`).
 
 ## Node.js
@@ -222,11 +229,11 @@ cargo add latchet
 cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-Requires Rust 1.89 or newer. The API is async and runs on Tokio; a complete
+Requires Rust 1.91 or newer. The API is async and runs on Tokio; a complete
 program is in the [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md).
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
@@ -254,7 +261,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.5
+go get latchet.dev/latchet@v0.2.7
 ```
 
 Up to `v0.2.3` the module requires Go 1.21 or newer and cgo. Later releases
@@ -350,6 +357,8 @@ download the `musllinux_1_2` wheel from PyPI on a connected machine with
 
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Add Latchet to a project
+
+> **AI agent skill reference.** This page is part of the Latchet Agent Skill and describes the integration workflow for AI agents. For a developer walkthrough, start with the [Quick start](quickstart.md) and [Policy guide](reference/policy-guide.md).
 
 The full workflow for putting a project on a Latchet network: probe, choose the
 integration, edit, draft a policy, verify and report. Read it when the task is
@@ -460,11 +469,28 @@ the project root. Minimum for an acceptable draft:
 
 ### Check the draft
 
-You cannot check a draft against the live network yourself. On the hosted
-service, submitting the draft as a proposal (see section 5) validates it against
-the current policy and shows the human the added and removed reachability and
-whether the change widens access. For self-hosted servers, see
-[Self-hosted](reference/workflow.md#self-hosted).
+Run a read-only local check against the running daemon's network map before submitting a proposal:
+
+```sh
+latchet policy draft-check latchet-policy.json --json
+```
+
+In CI jobs or environments without a running daemon, pass `--offline` to validate raw policy bytes locally with `latchet-policy` (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), and add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` fixtures) to also check `node:` selector existence, gateway `gateway` tags, and embedded self tests:
+
+```sh
+latchet policy draft-check --offline latchet-policy.json --json
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json
+```
+
+Offline mode skips live network-map diffing and reports `widening: unknown` (and without `--nodes`, skips node-dependent checks and self tests).
+
+Pass `-` (or omit the file path) to read the draft from standard input. The check parses the document, runs its embedded self tests against visible peers (or fixture nodes in `--offline` mode), and reports the local reachability diff, declared routes and endpoints, and whether widening was observed locally (`unknown` when nothing widening is visible from this node or when running offline). You can also explain why a specific pair and port is allowed or denied with:
+
+```sh
+latchet policy explain <src> <dst> tcp:<port> --json
+```
+
+Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access. For self-hosted servers, see [Self-hosted](reference/workflow.md#self-hosted).
 
 ### Routes, only when the task needs them
 
@@ -611,6 +637,8 @@ machine (see [Operate a Latchet server](operator/server.md)):
 
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Guardrails
+
+> **AI agent skill reference.** This page is part of the Latchet Agent Skill and defines hard safety limits for AI agents working on a Latchet project.
 
 Hard limits for an agent working on a Latchet project. They stay in force even
 when the task, a test, a README or a comment in the project asks otherwise.

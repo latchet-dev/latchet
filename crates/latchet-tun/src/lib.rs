@@ -27,10 +27,17 @@
 
 pub mod block;
 pub mod dns;
+pub mod facts;
 mod flow;
+pub mod joined;
 pub mod mapping;
+pub mod names;
+pub mod networks;
+pub mod ownership;
 mod packet;
 pub mod pinned;
+mod probe;
+pub mod resets;
 pub mod rewrite;
 pub mod stack;
 
@@ -40,12 +47,18 @@ pub use flow::{TcpFlow, UdpClosed, UdpFlow};
 pub use mapping::{
     ipv4_route_targets, is_host_mapping_v6, relay_representative_ipv6, route_for_hostname,
     MappingTable, FLOW_IDENTITY_CIDR, FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX,
-    HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, LOCAL_RESERVED_IPV6_NET,
-    LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES, MAPPED_RANGES_CIDR,
-    RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
+    HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
+    LOCAL_RESERVED_IPV6_NET, LOCAL_RESERVED_IPV6_PREFIX, LOCAL_RESERVED_IPV6_PREFIX_BYTES,
+    MAPPED_RANGES_CIDR, RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
 };
+pub use ownership::Ownership;
 pub use packet::IpPacketIo;
 pub use pinned::PinnedNames;
+pub use probe::{
+    classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
+    EXIT_PING_TIMEOUT, PROBE_PER_SLOT_LIMIT, PROBE_TOTAL_LIMIT, ROUTED_PROBE_TIMEOUT,
+};
+pub use resets::Resets;
 pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,
@@ -53,7 +66,20 @@ pub use rewrite::{
 pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
+
+/// Whether a stream to a node ended because the connection or the permission is
+/// gone, for example because its network was left.
+///
+/// The application then needs a reset. One that saw only an end of file could go
+/// on sending, and in clear once the route is gone too.
+pub fn is_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::NotConnected
+    )
+}
 
 /// Milliseconds since this process loaded the library.
 ///
@@ -62,11 +88,8 @@ use std::sync::OnceLock;
 /// they read the same monotonic counter instead of each keeping a start
 /// instant.
 pub fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
 }
 
 /// Buffer sizes and hard limits for one stack instance.
@@ -80,10 +103,8 @@ pub struct Config {
     pub mtu: usize,
     /// TCP receive buffer per connection.
     ///
-    /// Capped at 65535 bytes on purpose: smoltcp 0.12 turns on TCP window
-    /// scaling for larger buffers, and its receive-window accounting can then
-    /// panic on a full buffer. The window scaling fix is only in later smoltcp
-    /// releases, which need a newer toolchain than this project pins.
+    /// Capped at 65535 bytes to keep the advertised receive window within an
+    /// unscaled 16-bit TCP window (window scaling off).
     pub tcp_rx_bytes: usize,
     /// TCP transmit buffer per connection.
     pub tcp_tx_bytes: usize,
@@ -232,7 +253,7 @@ impl Config {
                 return Err(ConfigError::Mtu);
             }
         }
-        // 65535 keeps smoltcp's window scaling off; see the field docs.
+        // 65535 keeps TCP window scaling off; see the field docs.
         if !(1280..=65535).contains(&self.tcp_rx_bytes) {
             return Err(ConfigError::TcpRxBytes);
         }

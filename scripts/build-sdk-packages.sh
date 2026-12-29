@@ -247,7 +247,7 @@ if want go; then
     # by latchet-ffi (no lab/, tests/, latchet-cli, latchet-control,
     # latchet-policy, latchet-audit, latchet-server, or latchet-relay).
     python3 - "$ROOT" "$stage_go" "$COMMIT" <<'PY'
-import importlib.util, shutil, subprocess, sys
+import importlib.util, re, shutil, subprocess, sys
 from pathlib import Path
 root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
@@ -283,9 +283,22 @@ native_base = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACH
 for rel in native_base:
     copy_file(rel, f"native/{rel}")
 
-def unit_test_file(rel):
-    # Only `#[cfg(test)]` modules live in these; a build from the archive never reads them.
+def unused_in_build(rel):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
+        return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
+
+def without_tests(source):
+    # Test modules written inside a source file go the same way. rustfmt puts
+    # the closing brace of a top-level module in the first column.
+    return re.sub(
+        r"^#\[cfg\((?:test|all\(test, [^\n]*\))\)\]\n(?:#\[[^\n]*\]\n)*mod \w+ \{\n.*?^\}\n",
+        "",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
 
 go_crates = (
     "crates/latchet/",
@@ -301,16 +314,24 @@ all_tracked = [
     if raw
 ]
 for rel in all_tracked:
-    if not any(rel.startswith(prefix) for prefix in go_crates) or unit_test_file(rel):
+    if not any(rel.startswith(prefix) for prefix in go_crates) or unused_in_build(rel):
         continue
     parts = rel.split("/")
     # Keep Cargo.toml, build.rs, README.md, src/**, and include/** only (no tests/).
     if len(parts) >= 3 and (parts[2] in ("Cargo.toml", "build.rs", "README.md", "src", "include")):
         copy_file(rel, f"native/{rel}")
+        out = dst / "native" / rel
+        if rel.endswith(".rs"):
+            out.write_text(without_tests(out.read_text(encoding="utf-8")), encoding="utf-8")
+        elif rel.endswith("/Cargo.toml"):
+            # Only tests use these, and one of them is a crate that is left out.
+            manifest = out.read_text(encoding="utf-8")
+            manifest = re.sub(r"(?ms)^\[dev-dependencies\]\n.*?(?=^\[|\Z)", "", manifest)
+            out.write_text(manifest, encoding="utf-8")
 # The workspace patches crates.io crates with local copies; without them the
 # [patch] path is missing and Cargo refuses to build the archive.
 for rel in all_tracked:
-    if rel.startswith("third_party/") and not unit_test_file(rel):
+    if rel.startswith("third_party/") and not unused_in_build(rel):
         copy_file(rel, f"native/{rel}")
 
 exp.select_workspace(dst / "native")
@@ -330,6 +351,13 @@ root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
 exp = importlib.util.module_from_spec(exp_spec)
 exp_spec.loader.exec_module(exp)
+def unused_in_build(rel):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
+        return True
+    return rel.endswith("/tests.rs") or "/src/tests/" in rel
+
 sdk_crates = ("crates/latchet/", "crates/latchet-core/", "crates/latchet-proto/", "crates/latchet-sys/")
 base_files = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "NOTICE", "README.md")
 tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).split(b"\0")
@@ -337,6 +365,8 @@ for raw in tracked:
     if not raw:
         continue
     rel = raw.decode()
+    if unused_in_build(rel):
+        continue
     if rel in base_files:
         out = dst / rel
         out.parent.mkdir(parents=True, exist_ok=True)

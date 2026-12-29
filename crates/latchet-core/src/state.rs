@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 use latchet_proto::control::RegisterResult;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+#[cfg(feature = "daemon")]
+use latchet_proto::identity::NetworkId;
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
 use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
 use latchet_proto::netmap::Network;
@@ -135,6 +137,14 @@ pub struct NodeState {
     /// backup endpoint. Omitted when `control` itself is the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_primary: Option<String>,
+    /// The endpoint of the last registration, when it is not `control`: a
+    /// list from the server can start with one that never answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_reached: Option<String>,
+    /// The address it was reached at, for when its name cannot be looked up at
+    /// the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_address: Option<std::net::IpAddr>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -182,6 +192,8 @@ impl NodeState {
             control: first.to_string(),
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             control_primary,
+            control_reached: None,
+            control_address: None,
             server_key,
             network: result.network.clone(),
             lock_required: false,
@@ -206,7 +218,15 @@ impl NodeState {
         Ok(all[0].clone())
     }
 
-    /// The control endpoint that answered last.
+    /// The host of the control endpoint this node last registered at, which
+    /// proved to have the server key.
+    pub fn reached_host(&self) -> Option<String> {
+        let reached = self.control_reached.as_ref().unwrap_or(&self.control);
+        let endpoint = ControlEndpoint::parse(reached).ok()?;
+        Some(endpoint.host().to_owned())
+    }
+
+    /// The control endpoint to try first.
     pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
         self.endpoints().map(|mut all| all.remove(0))
     }
@@ -317,12 +337,82 @@ pub struct NodePreferences {
     /// to `true` for compatibility with 0.2.x `node-config.json` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<bool>,
+    /// The daemon sends this machine's traffic through an exit node when an
+    /// approved route offers one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit_node: bool,
+    /// Pinned exit router node key when a specific exit node is chosen.
+    /// Absent when `exit_node` is off or in automatic mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_peer: Option<NodeId>,
+}
+
+/// In-memory tri-state view of [`NodePreferences::exit_node`] and
+/// [`NodePreferences::exit_node_peer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExitNodePreference {
+    /// Do not send default-route traffic through an exit node.
+    #[default]
+    Off,
+    /// Automatically pick an approved exit router from the network map.
+    Auto,
+    /// Route default-route traffic only through this router (fail closed).
+    Pinned(NodeId),
+}
+
+impl ExitNodePreference {
+    /// True when exit-node routing is disabled.
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// True when exit-node routing is enabled (automatic or pinned).
+    pub fn is_enabled(self) -> bool {
+        !self.is_off()
+    }
+
+    /// The pinned router's node key, when a specific router is chosen.
+    pub fn pinned(self) -> Option<NodeId> {
+        match self {
+            Self::Pinned(key) => Some(key),
+            Self::Off | Self::Auto => None,
+        }
+    }
 }
 
 impl NodePreferences {
     /// Effective local peer-relay host preference (`true` when absent).
     pub fn relay_enabled(&self) -> bool {
         self.relay.unwrap_or(true)
+    }
+
+    /// Effective exit-node preference combining `exit_node` and `exit_node_peer`.
+    pub fn exit_node_preference(&self) -> ExitNodePreference {
+        if !self.exit_node {
+            ExitNodePreference::Off
+        } else if let Some(key) = self.exit_node_peer {
+            ExitNodePreference::Pinned(key)
+        } else {
+            ExitNodePreference::Auto
+        }
+    }
+
+    /// Updates `exit_node` and `exit_node_peer` to match `pref`.
+    pub fn set_exit_node_preference(&mut self, pref: ExitNodePreference) {
+        match pref {
+            ExitNodePreference::Off => {
+                self.exit_node = false;
+                self.exit_node_peer = None;
+            }
+            ExitNodePreference::Auto => {
+                self.exit_node = true;
+                self.exit_node_peer = None;
+            }
+            ExitNodePreference::Pinned(key) => {
+                self.exit_node = true;
+                self.exit_node_peer = Some(key);
+            }
+        }
     }
 }
 
@@ -714,42 +804,201 @@ pub fn clear_identity_if_matches(
     if saved.node_id != expected {
         return Ok(false);
     }
+    note_former_network(location)?;
     // Remove state.json first so an interrupted deletion cannot leave a
     // state.json without its matching node.key.
     for name in [
         STATE_FILE,
         SERVER_KEY_NEXT_FILE,
         NODE_KEY_FILE,
-        LOCAL_NAMES_FILE,
         "cross-org-state.json",
     ] {
         remove_saved_file(directory, name)?;
+    }
+    if !has_other_networks(directory) {
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
     }
     Ok(true)
 }
 
+/// The files that belong to one network, the identity last.
+///
+/// Everything else in a state directory belongs to the machine: its settings
+/// and the local addresses of the names.
+pub const NETWORK_FILES: [&str; 9] = [
+    NODE_KEY_FILE,
+    SERVER_KEY_NEXT_FILE,
+    latchet_proto::naming::PUBLISHED_FILE,
+    latchet_proto::naming::PROXY_FILE,
+    latchet_proto::naming::CLAIMS_FILE,
+    latchet_proto::naming::FORMER_FILE,
+    crate::lock::LOCK_STATE_FILE,
+    // Keep the constant literal here so SDK builds without the `cross-org`
+    // feature still clean up stale connector files on logout.
+    "cross-org-state.json",
+    STATE_FILE,
+];
+
 /// Forgets a registration after an explicit logout that the server accepted.
-pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
+///
+/// The settings of the machine go with its last network. While the machine is
+/// in others, they stay.
+pub fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    for name in [
-        NODE_KEY_FILE,
-        SERVER_KEY_NEXT_FILE,
-        NODE_CONFIG_FILE,
-        LOCAL_NAMES_FILE,
-        latchet_proto::naming::PUBLISHED_FILE,
-        latchet_proto::naming::PROXY_FILE,
-        crate::lock::LOCK_STATE_FILE,
-        // Keep the constant literal here so SDK builds without the `cross-org`
-        // feature still clean up stale connector files on logout.
-        "cross-org-state.json",
-        SDK_PID_FILE,
-        STATE_FILE,
-    ] {
+    if has_other_networks(directory) {
+        forget_network_roles(location)?;
+    } else {
+        remove_saved_file(directory, NODE_CONFIG_FILE)?;
+        remove_saved_file(directory, LOCAL_NAMES_FILE)?;
+    }
+    remove_saved_file(directory, SDK_PID_FILE)?;
+    for name in NETWORK_FILES {
         remove_saved_file(directory, name)?;
     }
     Ok(())
+}
+
+fn has_other_networks(directory: &Path) -> bool {
+    directory
+        .join(latchet_proto::naming::NETWORKS_FILE)
+        .is_file()
+}
+
+/// Turns off what the settings let one network do with this machine, so the
+/// next network in the same directory does not get it.
+pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject> {
+    let saved = load_preferences(location)?;
+    let kept = NodePreferences {
+        router: false,
+        gateway: false,
+        // Hosting peer relays is on by default; only the refusal is the user's.
+        relay: saved.relay.filter(|on| !on),
+        ..saved
+    };
+    if kept == saved {
+        return Ok(());
+    }
+    save_preferences(location, &kept)
+}
+
+/// The network a device was in before, see [note_former_network].
+#[cfg(feature = "daemon")]
+#[derive(Serialize, Deserialize)]
+struct Former {
+    network: NetworkId,
+    /// The server key, and the next one when it was announced. The id alone is
+    /// what a server says.
+    servers: Vec<NodeId>,
+    /// The settings that were switched on since, for the next network.
+    #[serde(default)]
+    chosen: Vec<String>,
+}
+
+#[cfg(feature = "daemon")]
+fn save_former(directory: &Path, former: &Former) -> Result<(), ErrorObject> {
+    write_state_file(
+        directory,
+        latchet_proto::naming::FORMER_FILE,
+        serde_json::to_vec(former),
+        "The former network could not be encoded.",
+    )
+}
+
+#[cfg(feature = "daemon")]
+fn load_former(directory: &Path) -> Result<Option<Former>, ErrorObject> {
+    let path = directory.join(latchet_proto::naming::FORMER_FILE);
+    let bytes = read_state_file(&path, "former network", MAX_NODE_CONFIG_BYTES)?;
+    // Without a network it is another one than any that is joined.
+    Ok(bytes.map(|bytes| {
+        serde_json::from_slice(&bytes).unwrap_or(Former {
+            network: NetworkId::NONE,
+            servers: Vec::new(),
+            chosen: Vec::new(),
+        })
+    }))
+}
+
+/// Keeps which network the settings and ports in the directory are from, before
+/// its registration is cleared or a join key replaces it.
+#[cfg(feature = "daemon")]
+pub fn note_former_network(location: &StateLocation) -> Result<(), ErrorObject> {
+    let (Some(directory), Some(saved)) = (location.path(), load(location)?) else {
+        return Ok(());
+    };
+    // One that cannot be read says nothing, and must not keep the identity.
+    let next = load_server_key_next(location).ok().flatten();
+    let next = next.map(|record| record.key);
+    let former = Former {
+        network: saved.network.id,
+        servers: std::iter::once(saved.server_key).chain(next).collect(),
+        chosen: Vec::new(),
+    };
+    save_former(directory, &former)
+}
+
+/// Says that a setting which is switched on while the device is in no network is
+/// for the one it joins next.
+#[cfg(feature = "daemon")]
+pub fn note_chosen(location: &StateLocation, setting: &str) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    match load_former(directory)? {
+        Some(mut former) if !former.chosen.iter().any(|one| one == setting) => {
+            former.chosen.push(setting.to_owned());
+            save_former(directory, &former)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Clears what the network this device was in before left in the directory once
+/// it has joined another one: its published ports and forwards, and what the
+/// settings let it do. A device that is back in the same network goes on with
+/// them. True when they were cleared.
+#[cfg(feature = "daemon")]
+pub fn settle_former_network(location: &StateLocation) -> Result<bool, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(false);
+    };
+    let Some(former) = load_former(directory)? else {
+        return Ok(false);
+    };
+    let Some(state) = load(location)? else {
+        return Ok(false);
+    };
+    let is_same = state.network.id == former.network && former.servers.contains(&state.server_key);
+    if !is_same {
+        let saved = load_preferences(location)?;
+        let is_chosen = |name: &str| former.chosen.iter().any(|one| one == name);
+        let kept = NodePreferences {
+            router: saved.router && is_chosen("router"),
+            gateway: saved.gateway && is_chosen("gateway"),
+            exit_node: saved.exit_node && is_chosen("exit-node"),
+            exit_node_peer: if saved.exit_node && is_chosen("exit-node") {
+                saved.exit_node_peer
+            } else {
+                None
+            },
+            relay: saved.relay.filter(|on| !on || is_chosen("relay")),
+            ..saved
+        };
+        if kept != saved {
+            save_preferences(location, &kept)?;
+        }
+        for name in [
+            latchet_proto::naming::PUBLISHED_FILE,
+            latchet_proto::naming::PROXY_FILE,
+            latchet_proto::naming::CLAIMS_FILE,
+        ] {
+            remove_saved_file(directory, name)?;
+        }
+    }
+    // Last: it says whose the rest is.
+    remove_saved_file(directory, latchet_proto::naming::FORMER_FILE)?;
+    Ok(!is_same)
 }
 
 /// An embedded SDK process currently holding a persistent state directory.
@@ -769,7 +1018,16 @@ pub struct ActiveSdkProcess {
 /// SDK process on the same directory.
 #[derive(Debug)]
 pub struct SdkProcessLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SdkProcessLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child process the application is
+        // just starting holds a copy of it, and with it the lock, until it runs
+        // its program.
+        let _ = self.file.unlock();
+    }
 }
 
 #[cfg(feature = "daemon")]
@@ -805,7 +1063,7 @@ pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, Err
     })?;
     let line = format!("{{\"pid\":{}}}\n", std::process::id());
     let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
-    Ok(SdkProcessLock { _file: file })
+    Ok(SdkProcessLock { file })
 }
 
 /// Reports an embedded SDK process currently holding `state_dir`, or `None`
@@ -973,606 +1231,4 @@ fn tls_error(error: &TlsError) -> ErrorObject {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use latchet_proto::identity::NodeId;
-
-    fn directory(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!(
-            "latchet-node-state-{name}-{}-{}",
-            std::process::id(),
-            crate::server_key::unix_now()
-        ));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).expect("temp directory");
-        directory
-    }
-
-    fn key(byte: u8) -> NodeId {
-        NodeId::from_slice(&[byte; 32]).expect("node id")
-    }
-
-    fn sample_state() -> NodeState {
-        NodeState {
-            version: STATE_VERSION,
-            node_id: key(1),
-            name: NodeName::parse("laptop").expect("name"),
-            control: "control.example:7000".to_owned(),
-            control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
-            control_primary: Some("198.51.100.7:7000".to_owned()),
-            server_key: key(2),
-            network: Network {
-                id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
-                suffix: "latchet.internal".to_owned(),
-            },
-            lock_required: true,
-        }
-    }
-
-    /// Every member name of a JSON document, nested ones as `parent.child`.
-    fn member_names(prefix: &str, value: &serde_json::Value, names: &mut Vec<String>) {
-        if let serde_json::Value::Object(members) = value {
-            for (name, inner) in members {
-                let path = if prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{prefix}.{name}")
-                };
-                member_names(&path, inner, names);
-                names.push(path);
-            }
-        }
-    }
-
-    /// The layout of `state.json` for each format version. A change to
-    /// [`NodeState`] fails this test until the layout is recorded here, so it is
-    /// never a surprise. A new member must be optional and read in place; only
-    /// a change that cannot be read that way raises [`STATE_VERSION`].
-    const STATE_LAYOUTS: &[(u32, &str)] = &[(
-        1,
-        "control control_fallbacks control_primary lock_required name network network.id network.suffix node_id server_key version",
-    )];
-
-    #[test]
-    fn a_changed_state_layout_needs_a_new_state_version() {
-        let document = serde_json::to_value(sample_state()).expect("encode");
-        let mut names = Vec::new();
-        member_names("", &document, &mut names);
-        names.sort_unstable();
-        let layout = names.join(" ");
-        let recorded = STATE_LAYOUTS
-            .iter()
-            .find(|(version, _)| *version == STATE_VERSION)
-            .unwrap_or_else(|| {
-                panic!("STATE_VERSION {STATE_VERSION} has no recorded layout; add `({STATE_VERSION}, \"{layout}\")` to STATE_LAYOUTS")
-            });
-        assert_eq!(
-            recorded.1, layout,
-            "the layout of state.json changed: record the new layout in STATE_LAYOUTS (and raise STATE_VERSION only if an old file cannot be read in place)"
-        );
-    }
-
-    #[test]
-    fn a_state_file_from_a_newer_release_with_more_members_still_loads() {
-        let path = directory("newer-state");
-        let location = StateLocation::directory(&path);
-        save(&location, &sample_state()).expect("save");
-        let mut newer: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        newer["added_later"] = serde_json::json!({"anything": [1, 2]});
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&newer).expect("encode"),
-        )
-        .expect("write");
-        assert_eq!(load(&location).expect("load"), Some(sample_state()));
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn a_state_file_from_0_1_1_loads_and_drops_the_address() {
-        let path = directory("from-0-1-1");
-        let location = StateLocation::directory(&path);
-        save(&location, &sample_state()).expect("save");
-        let mut old: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        old["ip"] = "100.64.0.2".into();
-        old["network"]["range"] = "100.64.0.0/10".into();
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&old).expect("encode"),
-        )
-        .expect("write");
-        let loaded = load(&location).expect("load").expect("state");
-        assert_eq!(loaded, sample_state());
-        save(&location, &loaded).expect("save again");
-        let text = fs::read_to_string(path.join(STATE_FILE)).expect("read");
-        assert!(!text.contains("\"ip\""), "{text}");
-        assert!(!text.contains("range"), "{text}");
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn a_state_file_without_a_range_loads() {
-        let path = directory("no-range");
-        let location = StateLocation::directory(&path);
-        save(&location, &sample_state()).expect("save");
-        let old: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        assert!(old["network"].get("range").is_none());
-        assert_eq!(load(&location).expect("load"), Some(sample_state()));
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn a_state_file_with_only_one_control_endpoint_still_loads() {
-        let path = directory("single-control");
-        let location = StateLocation::directory(&path);
-        save(&location, &sample_state()).expect("save");
-        let mut old: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        old.as_object_mut()
-            .expect("object")
-            .remove("control_fallbacks");
-        old.as_object_mut()
-            .expect("object")
-            .remove("control_primary");
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&old).expect("encode"),
-        )
-        .expect("write");
-        let loaded = load(&location).expect("load").expect("state");
-        assert!(loaded.control_fallbacks.is_empty());
-        assert!(loaded.control_primary.is_none());
-        let endpoints = loaded.endpoints().expect("endpoints");
-        assert_eq!(endpoints.len(), 1);
-        assert_eq!(endpoints[0].to_string(), "control.example:7000");
-        assert_eq!(
-            loaded.primary_endpoint().expect("primary").to_string(),
-            "control.example:7000"
-        );
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn the_endpoint_list_keeps_its_order_and_its_bound() {
-        let state = sample_state();
-        let all = state.endpoints().expect("endpoints");
-        assert_eq!(
-            all.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["control.example:7000", "198.51.100.7:7000"]
-        );
-        let mut too_many = state.clone();
-        too_many.control_fallbacks =
-            vec!["198.51.100.7:7000".to_owned(); MAX_JOIN_TOKEN_ENDPOINTS + 1];
-        assert_eq!(
-            too_many.endpoints().unwrap_err().code,
-            ErrorCode::StateCorrupt
-        );
-        let mut bad = state;
-        bad.control_fallbacks = vec!["not an endpoint".to_owned()];
-        assert_eq!(bad.endpoints().unwrap_err().code, ErrorCode::StateCorrupt);
-    }
-
-    #[test]
-    fn a_state_file_from_another_release_is_not_reported_as_damaged() {
-        let path = directory("old-state");
-        let location = StateLocation::directory(&path);
-        save(&location, &sample_state()).expect("save");
-        assert!(load(&location).expect("load").is_some());
-
-        // A format older than the first one this release reads.
-        let mut old: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        old["version"] = 0.into();
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&old).expect("encode"),
-        )
-        .expect("write");
-        let error = load(&location).expect_err("an older file");
-        assert_eq!(error.code, ErrorCode::StateOld);
-        assert!(
-            error.message.contains("written by an older Latchet"),
-            "{}",
-            error.message
-        );
-        assert!(
-            !error.message.contains("missing field"),
-            "{}",
-            error.message
-        );
-
-        old["version"] = 99.into();
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&old).expect("encode"),
-        )
-        .expect("write");
-        let error = load(&location).expect_err("a newer file");
-        assert_eq!(error.code, ErrorCode::StateCorrupt);
-        assert!(error.message.contains("unsupported schema version 99"));
-
-        // Real damage stays damage: broken JSON, a wrong member type under the
-        // current version, a file with no version at all.
-        fs::write(path.join(STATE_FILE), b"{ not json").expect("write");
-        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
-        old["version"] = STATE_VERSION.into();
-        old["name"] = 7.into();
-        fs::write(
-            path.join(STATE_FILE),
-            serde_json::to_vec(&old).expect("encode"),
-        )
-        .expect("write");
-        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
-        fs::write(path.join(STATE_FILE), b"{\"name\":\"x\"}").expect("write");
-        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn the_node_preferences_default_off_round_trip_and_reject_damage() {
-        let path = directory("preferences");
-        let location = StateLocation::directory(&path);
-        assert_eq!(
-            load_preferences(&location).expect("missing file"),
-            NodePreferences::default()
-        );
-        save_preferences(
-            &location,
-            &NodePreferences {
-                router: true,
-                ..NodePreferences::default()
-            },
-        )
-        .expect("save");
-        assert!(load_preferences(&location).expect("load").router);
-        let every = NodePreferences {
-            router: true,
-            tun: true,
-            gateway: true,
-            local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
-            local_block: Some("198.19.0.0".parse().expect("block")),
-            local_addr_seed: Some([0xab; 16]),
-            relay: Some(false),
-        };
-        save_preferences(&location, &every).expect("save every setting");
-        assert_eq!(load_preferences(&location).expect("load every"), every);
-        assert!(!load_preferences(&location)
-            .expect("load every")
-            .relay_enabled());
-        // A new registration of the same key keeps the choice; logging out forgets it.
-        clear_registration(&location).expect("logout");
-        assert!(!load_preferences(&location).expect("after logout").router);
-        assert!(load_preferences(&location)
-            .expect("after logout")
-            .relay_enabled());
-        // A member this release does not know came from a newer one: a rollback
-        // still reads the file and ignores it.
-        fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
-        assert!(load_preferences(&location).expect("newer file").router);
-        fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":\"yes\"}").expect("write");
-        assert_eq!(
-            load_preferences(&location).unwrap_err().code,
-            ErrorCode::StateCorrupt
-        );
-        fs::write(path.join(NODE_CONFIG_FILE), vec![b' '; 1024]).expect("write");
-        assert_eq!(
-            load_preferences(&location).unwrap_err().code,
-            ErrorCode::StateCorrupt
-        );
-        // Memory-only nodes keep nothing.
-        let memory = StateLocation::memory();
-        save_preferences(
-            &memory,
-            &NodePreferences {
-                router: true,
-                ..NodePreferences::default()
-            },
-        )
-        .expect("memory save");
-        assert!(!load_preferences(&memory).expect("memory load").router);
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn preferences_keep_the_block_and_seed_and_old_files_still_load() {
-        let path = directory("block-seed");
-        let location = StateLocation::directory(&path);
-        let seed: [u8; 16] = std::array::from_fn(|index| index as u8 * 17);
-        let chosen = NodePreferences {
-            local_block: Some("10.213.0.0".parse().expect("block")),
-            local_addr_seed: Some(seed),
-            ..NodePreferences::default()
-        };
-        save_preferences(&location, &chosen).expect("save");
-        assert_eq!(load_preferences(&location).expect("load"), chosen);
-        // The file spells the block in dotted form and the seed as 32 hex digits.
-        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
-        assert!(text.contains("\"local_block\":\"10.213.0.0\""), "{text}");
-        assert!(
-            text.contains("\"local_addr_seed\":\"00112233445566778899aabbccddeeff\""),
-            "{text}"
-        );
-        // Unset fields are not written.
-        save_preferences(&location, &NodePreferences::default()).expect("save default");
-        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
-        assert!(!text.contains("local_"), "{text}");
-        // A file from before these fields reads with both empty.
-        fs::write(
-            path.join(NODE_CONFIG_FILE),
-            b"{\"router\":true,\"tun\":true,\"local_proxy\":\"127.0.0.1:7378\"}",
-        )
-        .expect("write");
-        let old = load_preferences(&location).expect("old file");
-        assert!(old.router && old.tun);
-        assert_eq!((old.local_block, old.local_addr_seed), (None, None));
-        // A seed of the wrong length or alphabet is damage, not a short seed.
-        for bad in ["\"00ff\"", "\"zz112233445566778899aabbccddeeff\""] {
-            fs::write(
-                path.join(NODE_CONFIG_FILE),
-                format!("{{\"local_addr_seed\":{bad}}}"),
-            )
-            .expect("write");
-            assert_eq!(
-                load_preferences(&location).unwrap_err().code,
-                ErrorCode::StateCorrupt
-            );
-        }
-        // A local proxy on an address other machines reach is refused.
-        fs::write(
-            path.join(NODE_CONFIG_FILE),
-            b"{\"local_proxy\":\"0.0.0.0:7378\"}",
-        )
-        .expect("write");
-        assert_eq!(
-            load_preferences(&location).unwrap_err().code,
-            ErrorCode::StateCorrupt
-        );
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn the_announced_next_key_round_trips() {
-        let path = directory("next-key");
-        let location = StateLocation::directory(&path);
-        assert_eq!(load_server_key_next(&location).expect("load"), None);
-        let record = ServerKeyNextRecord {
-            key: key(9),
-            at: 1_760_003_600,
-        };
-        save_server_key_next(&location, &record).expect("save");
-        assert_eq!(load_server_key_next(&location).expect("load"), Some(record));
-        // The file is owner only, like the other state material.
-        if let Some(mode) = sys::file_mode(&path.join(SERVER_KEY_NEXT_FILE)).expect("permissions") {
-            assert_eq!(mode, 0o600);
-        }
-        clear_server_key_next(&location).expect("clear");
-        assert_eq!(load_server_key_next(&location).expect("load"), None);
-        // Clearing twice is not an error.
-        clear_server_key_next(&location).expect("clear again");
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn another_networks_announced_key_is_not_trusted() {
-        let path = directory("next-key-moved");
-        let location = StateLocation::directory(&path);
-        let record = ServerKeyNextRecord {
-            key: key(9),
-            at: 1_760_003_600,
-        };
-        let load = |registered_with, pinned| {
-            server_key_next_for(&location, registered_with, pinned).expect("load")
-        };
-        save_server_key_next(&location, &record).expect("save");
-        assert_eq!(load(Some(key(1)), key(1)), Some(record));
-        assert_eq!(load(Some(key(1)), key(2)), None);
-        // Forgotten for good: the next start pins the new network's key.
-        assert_eq!(load(Some(key(2)), key(2)), None);
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn a_damaged_announced_key_is_reported() {
-        let path = directory("next-key-damaged");
-        let location = StateLocation::directory(&path);
-        fs::write(path.join(SERVER_KEY_NEXT_FILE), b"not json").expect("write");
-        let error = load_server_key_next(&location).expect_err("damaged file");
-        assert_eq!(error.code, ErrorCode::StateCorrupt);
-        // A zero switch time is not an announcement either.
-        fs::write(
-            path.join(SERVER_KEY_NEXT_FILE),
-            format!(r#"{{"key":"{}","at":0}}"#, key(1).to_hex()),
-        )
-        .expect("write");
-        assert_eq!(
-            load_server_key_next(&location)
-                .expect_err("zero switch time")
-                .code,
-            ErrorCode::StateCorrupt
-        );
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[test]
-    fn a_memory_only_node_keeps_the_announcement_in_memory() {
-        let location = StateLocation::Memory;
-        let record = ServerKeyNextRecord {
-            key: key(3),
-            at: 1_760_003_600,
-        };
-        save_server_key_next(&location, &record).expect("save is a no-op");
-        assert_eq!(load_server_key_next(&location).expect("load"), None);
-        clear_server_key_next(&location).expect("clear is a no-op");
-    }
-
-    #[cfg(any(feature = "daemon", feature = "tun-state"))]
-    #[test]
-    fn the_local_address_seed_is_random_and_kept() {
-        let path = directory("local-seed");
-        let location = StateLocation::directory(&path);
-        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
-        let first = keep_local_block(&location, block).expect("seed");
-        assert!(first.not_kept.is_none());
-        assert_ne!(first.seed, [0; 16]);
-        let saved = load_preferences(&location).expect("preferences");
-        assert_eq!(saved.local_block, Some(block));
-        assert_eq!(saved.local_addr_seed, Some(first.seed));
-        // Another block keeps the seed; only the block changes.
-        let other: Ipv4Addr = "198.19.0.0".parse().expect("block");
-        let second = keep_local_block(&location, other).expect("seed");
-        assert_eq!(second.seed, first.seed);
-        assert_eq!(
-            load_preferences(&location)
-                .expect("preferences")
-                .local_block,
-            Some(other)
-        );
-        // Two directories get two seeds.
-        let elsewhere = directory("local-seed-other");
-        let third = keep_local_block(&StateLocation::directory(&elsewhere), block).expect("seed");
-        assert_ne!(third.seed, first.seed);
-        let _ = fs::remove_dir_all(&path);
-        let _ = fs::remove_dir_all(&elsewhere);
-    }
-
-    #[cfg(any(feature = "daemon", feature = "tun-state"))]
-    #[test]
-    fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
-        let path = directory("local-seed-read");
-        let location = StateLocation::directory(&path);
-        let block: Ipv4Addr = "198.19.0.0".parse().expect("block");
-        let read = local_addr_seed(&location).expect("seed");
-        assert!(read.not_kept.is_none());
-        assert!(!path.join(NODE_CONFIG_FILE).exists());
-        assert!(save_local_block(&location, block, read.seed).is_none());
-        let saved = load_preferences(&location).expect("preferences");
-        assert_eq!(saved.local_block, Some(block));
-        assert_eq!(saved.local_addr_seed, Some(read.seed));
-        assert_eq!(local_addr_seed(&location).expect("seed").seed, read.seed);
-        assert!(save_local_block(&StateLocation::Memory, block, read.seed).is_none());
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[cfg(any(feature = "daemon", feature = "tun-state"))]
-    #[test]
-    fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
-        let path = directory("local-seed-damaged");
-        let location = StateLocation::directory(&path);
-        fs::write(path.join(NODE_CONFIG_FILE), b"{not json").expect("write");
-        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
-        let result = keep_local_block(&location, block).expect("seed");
-        assert!(result.not_kept.is_some());
-        assert_eq!(
-            fs::read(path.join(NODE_CONFIG_FILE)).expect("read"),
-            b"{not json"
-        );
-        let memory = keep_local_block(&StateLocation::Memory, block).expect("seed");
-        assert!(memory.not_kept.is_none());
-        assert_ne!(memory.seed, result.seed);
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[cfg(any(feature = "daemon", feature = "tun-state"))]
-    #[test]
-    fn the_local_names_file_is_bounded_and_cleared_on_logout() {
-        let path = directory("local-names");
-        let location = StateLocation::directory(&path);
-        assert_eq!(load_local_names(&location).expect("load"), None);
-        save_local_names(&location, b"table").expect("save");
-        assert_eq!(
-            load_local_names(&location).expect("load").as_deref(),
-            Some(&b"table"[..])
-        );
-        fs::write(
-            path.join(LOCAL_NAMES_FILE),
-            vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1],
-        )
-        .expect("write");
-        assert_eq!(
-            load_local_names(&location).expect_err("too large").code,
-            ErrorCode::StateCorrupt
-        );
-        assert!(save_local_names(&location, &vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1]).is_err());
-        clear_registration(&location).expect("clear");
-        assert!(!path.join(LOCAL_NAMES_FILE).exists());
-        assert_eq!(
-            load_local_names(&StateLocation::Memory).expect("load"),
-            None
-        );
-        assert!(LocalNamesWriter::start(&StateLocation::Memory).is_none());
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[cfg(any(feature = "daemon", feature = "tun-state"))]
-    #[test]
-    fn the_local_names_writer_leaves_the_latest_table_on_disk() {
-        let path = directory("local-names-writer");
-        let location = StateLocation::directory(&path);
-        let writer = LocalNamesWriter::start(&location).expect("a writer");
-        for round in 0..50 {
-            writer.save(format!("table {round}").into_bytes());
-        }
-        drop(writer);
-        assert_eq!(
-            load_local_names(&location).expect("load").as_deref(),
-            Some(&b"table 49"[..])
-        );
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preferences() {
-        let path = directory("clear-identity-match");
-        let location = StateLocation::directory(&path);
-        let identity = load_or_create_identity(&location).expect("identity");
-        let node_id = NodeId::from_bytes(identity.node_key());
-        let mut saved = sample_state();
-        saved.node_id = node_id;
-        save(&location, &saved).expect("save state");
-        save_preferences(
-            &location,
-            &NodePreferences {
-                router: true,
-                ..NodePreferences::default()
-            },
-        )
-        .expect("save prefs");
-
-        let other = NodeId::from_bytes([0xEE; 32]);
-        assert!(!clear_identity_if_matches(&location, other).expect("mismatch"));
-        assert!(path.join(STATE_FILE).exists());
-        assert!(path.join(NODE_KEY_FILE).exists());
-
-        assert!(clear_identity_if_matches(&location, node_id).expect("match"));
-        assert!(!path.join(STATE_FILE).exists());
-        assert!(!path.join(NODE_KEY_FILE).exists());
-        assert!(path.join(NODE_CONFIG_FILE).exists());
-        let _ = fs::remove_dir_all(&path);
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn sdk_process_lock_tracks_live_owner_and_ignores_stale_files() {
-        let path = directory("sdk-lock");
-        let location = StateLocation::directory(&path);
-        assert_eq!(active_sdk_process(&path), None);
-        assert!(acquire_sdk_lock(&StateLocation::Memory).is_none());
-
-        let held = acquire_sdk_lock(&location).expect("acquire sdk.lock");
-        let active = active_sdk_process(&path).expect("active SDK lock detected");
-        assert_eq!(active.pid, Some(std::process::id()));
-
-        drop(held);
-        assert_eq!(active_sdk_process(&path), None);
-
-        // Unlocked lock/pid files left over from a crash must not report an active process.
-        fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");
-        fs::write(path.join(SDK_PID_FILE), "{\"pid\":999999}\n").expect("write stale pid");
-        assert_eq!(active_sdk_process(&path), None);
-        let _ = fs::remove_dir_all(&path);
-    }
-}
+mod tests;

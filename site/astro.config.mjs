@@ -7,10 +7,11 @@ const site = JSON.parse(readFileSync(new URL('./src/generated/site.json', import
 
 // First visit: send visitors whose browser prefers Chinese to that
 // language, unless they chose a language before. Crawlers are never redirected.
-// Choosing a language in the language selector is remembered.
+// Choosing a language in the language selector or a [data-lang] link is remembered.
 const KEY = 'latchet-docs-lang';
 const languageScript = `(function(){try{
 document.addEventListener('change',function(e){var t=e.target;if(t&&t.closest&&t.closest('starlight-lang-select')){var m=String(t.value).match(/^\\/(zh)(\\/|$)/);try{localStorage.setItem('${KEY}',m?m[1]:'en')}catch(_){}}});
+document.addEventListener('click',function(e){var t=e.target,a=t&&t.closest&&t.closest('[data-lang]'),v=a&&a.getAttribute('data-lang');if(v==='en'||v==='zh'){try{localStorage.setItem('${KEY}',v)}catch(_){}}});
 if(/bot|crawl|spider|slurp|baidu|yandex|duckduckbot|bingpreview/i.test(navigator.userAgent||''))return;
 var p=location.pathname;if(/^\\/(zh)(\\/|$)/.test(p))return;
 var s=localStorage.getItem('${KEY}');if(s==='en')return;
@@ -42,7 +43,7 @@ export default defineConfig({
         root: { label: 'English', lang: 'en' },
         zh: { label: '\u7b80\u4f53\u4e2d\u6587', lang: 'zh-CN' },
       },
-      head: [{ tag: 'script', content: languageScript }],
+      head: [{ tag: 'script', attrs: { 'data-lang-redirect': 'true' }, content: languageScript }],
       sidebar: site.sidebar,
       customCss: ['./src/styles/fonts.css', './src/styles/brand.css'],
       components: {

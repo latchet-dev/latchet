@@ -43,6 +43,12 @@ def go_version(path):
     return match[1] if match else None
 
 
+def go_readme_version(path):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    match = re.search(r"`go get latchet\.dev/latchet@v([^`\s]+)`", text)
+    return match[1] if match else None
+
+
 def naming_constant(name):
     text = (ROOT / "NAMING.md").read_text(encoding="utf-8")
     match = re.search(rf'(?m)^\|\s*`{re.escape(name)}`\s*\|\s*([^|\s]+)\s*\|', text)
@@ -143,6 +149,7 @@ def main():
             (ROOT / "bindings/node/package.json").read_text(encoding="utf-8")
         )["version"],
         "bindings/go/version.go": go_version("bindings/go/version.go"),
+        "bindings/go/README.md": go_readme_version("bindings/go/README.md"),
         "bindings/kotlin/jvm/build.gradle.kts": gradle_version(
             "bindings/kotlin/jvm/build.gradle.kts"
         ),
@@ -201,6 +208,10 @@ def main():
             re.M,
         ):
             found[f"{rel} ({match[1]})"] = match[2]
+    for page in ("docs/changelog.md", "docs/zh/changelog.md"):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        listed = re.search(rf"^## {re.escape(expected)}(?=[ （])", text, re.M)
+        found[page] = expected if listed else None
     for path, version in sorted(found.items()):
         if version != expected:
             problems.append(f"{path}: {version!r}, expected {expected!r}")

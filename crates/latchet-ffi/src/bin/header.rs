@@ -370,6 +370,8 @@ fn c_type(rust: &str) -> Option<&'static str> {
         "*const LatchetOptions" => "const latchet_options *",
         "*mut LatchetStream" => "latchet_stream *",
         "LatchetStream" => "latchet_stream",
+        "*mut LatchetEventStream" => "latchet_event_stream *",
+        "LatchetEventStream" => "latchet_event_stream",
         "*mut LatchetPacket" => "latchet_packet *",
         "LatchetPacketWrite" => "latchet_packet_write",
         "*mut c_void" => "void *",
@@ -380,6 +382,7 @@ fn c_type(rust: &str) -> Option<&'static str> {
         "*mut i32" => "int32_t *",
         "*mut u16" => "uint16_t *",
         "*mut u8" => "uint8_t *",
+        "*mut u64" => "uint64_t *",
         "*mut usize" => "size_t *",
         "*mut LatchetUdpListener" => "latchet_udp_listener *",
         "*mut LatchetUdpSocket" => "latchet_udp_socket *",
@@ -519,6 +522,7 @@ typedef uint64_t latchet_service;
 typedef uint64_t latchet_udp_listener;
 typedef uint64_t latchet_udp_socket;
 typedef uint64_t latchet_stream;
+typedef uint64_t latchet_event_stream;
 
 /*
  * How to start a node, for latchet_up().
@@ -575,9 +579,19 @@ const PACKET_PREAMBLE: &str = r#"/*
  * calls latchet_packet_attach() with a callback, feeds inbound IP packets with
  * latchet_packet_input() and releases the interface with latchet_packet_detach().
  * latchet_packet_config_json() returns the addresses, routes, resolver address
- * and domain suffix the host has to configure. The callback runs on a library
- * thread, one packet at a time; it must not block and must not call
- * latchet_packet_detach(). One node has at most one packet interface attached.
+ * and domain suffix the host has to configure. "routes" never holds the default
+ * route. "exit" is {"via": [router names]} when an approved exit route is
+ * available, else null; only the host decides to route 0.0.0.0/0 into its
+ * interface. It must then keep the library's own sockets outside the tunnel:
+ * there is no protect hook, so an Android app excludes itself with
+ * addDisallowedApplication, and on iOS the node runs in the packet tunnel
+ * provider (not verified on a device). The interface carries IPv4 and, when
+ * configured, the /48 overlay IPv6 prefix; exit routes are IPv4 only.
+ *
+ * The write callback runs on a library thread, one packet at a time; it must not
+ * block and must not call latchet_packet_detach(). One node has at most one
+ * packet interface attached. One interface can carry several networks: open it
+ * with latchet_packet_open() and add the node of each.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the

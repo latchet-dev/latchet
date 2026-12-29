@@ -77,6 +77,12 @@ impl UdpReply {
         self.id
     }
 
+    /// A place for the local socket of this association, or none when the peers
+    /// of the node have enough of them.
+    pub fn local_socket(&self) -> Option<session::LocalSocket> {
+        self.host.session().ok()?.local_socket()
+    }
+
     /// Queues a reply to this association, dropping it if it cannot be queued.
     pub fn send(&self, data: &[u8]) {
         if data.len() > MAX_PAYLOAD || self.sender.try_send(data.to_vec()).is_err() {

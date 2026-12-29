@@ -2,7 +2,7 @@
 # Swift SDK quick reference
 
 Package: `Latchet` (Apache-2.0), a Swift Package for iOS 15+, macOS 12+, and
-Linux x86_64 (Swift 5.9+). Install per [Installing an SDK](install-sdk.md).
+Linux x86_64 (Swift 6.0+). Install per [Installing an SDK](install-sdk.md).
 
 Network calls are `async`; connections use `DispatchIO` (`AsyncSequence` reads,
 `async` writes). Timeouts are in seconds (`TimeInterval`).
@@ -96,6 +96,7 @@ let datagram = try await listener.recvFrom()            // suspends; datagram.da
 try listener.sendTo(datagram.peer, datagram.data)       // reply to that member
 
 let socket = try await node.dialUdp("dns", port: 53)
+let routedUdp = try await node.dialUdpVia(router: "connector1", target: "10.20.0.7", port: 9300)
 try socket.send(query)
 let reply = try await socket.recv(timeout: 5)           // nil once the association ended
 ```
@@ -106,10 +107,19 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```swift
+let key = try await node.mintChildKey(tags: ["agent"], ttl: 300)
+if let keyId = key.keyId {
+    try await node.revokeChildKey(keyId)
+}
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 let token = try await node.mintJoinToken(tags: ["agent"], ttl: 300)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.description` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 
@@ -117,6 +127,7 @@ Pass the minted token to the child through its environment; never log or commit 
 let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
+let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -130,10 +141,17 @@ for try await event in node.events() {
     case .peerChanged: ...
     }
 }
+
+for try await event in node.nativeEvents() {
+    if event.kind == "lagged" {
+        let snapshot = try await node.status()   // events were dropped
+    }
+}
 ```
 
-`events()` polls the node (every second by default) and ends on shutdown or
-task cancellation.
+`events()` ends with the node; `interval` (default `1` second) sets the clock
+jump reported as `.resumed(pausedMs:)`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `try await node.status()`.
 
 ## Mobile
 
@@ -170,5 +188,5 @@ Windows and watchOS are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0`): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (7.0 MiB `VmRSS` on Linux; [size and memory table](../resource-usage.md)).
+Measured footprint (`v0.2.0` sizes, `v0.2.7` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (6.8 MiB `VmRSS` on Linux; [size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:swift -->

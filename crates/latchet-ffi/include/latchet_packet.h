@@ -12,9 +12,19 @@
  * calls latchet_packet_attach() with a callback, feeds inbound IP packets with
  * latchet_packet_input() and releases the interface with latchet_packet_detach().
  * latchet_packet_config_json() returns the addresses, routes, resolver address
- * and domain suffix the host has to configure. The callback runs on a library
- * thread, one packet at a time; it must not block and must not call
- * latchet_packet_detach(). One node has at most one packet interface attached.
+ * and domain suffix the host has to configure. "routes" never holds the default
+ * route. "exit" is {"via": [router names]} when an approved exit route is
+ * available, else null; only the host decides to route 0.0.0.0/0 into its
+ * interface. It must then keep the library's own sockets outside the tunnel:
+ * there is no protect hook, so an Android app excludes itself with
+ * addDisallowedApplication, and on iOS the node runs in the packet tunnel
+ * provider (not verified on a device). The interface carries IPv4 and, when
+ * configured, the /48 overlay IPv6 prefix; exit routes are IPv4 only.
+ *
+ * The write callback runs on a library thread, one packet at a time; it must not
+ * block and must not call latchet_packet_detach(). One node has at most one
+ * packet interface attached. One interface can carry several networks: open it
+ * with latchet_packet_open() and add the node of each.
  *
  * Detach: when latchet_packet_detach() returns LATCHET_OK the callback is not
  * running and will not be called again, so the caller may release what the
@@ -58,9 +68,102 @@ typedef int32_t (*latchet_packet_write)(void *context, const uint8_t *packet, si
 int32_t latchet_packet_attach(latchet_node node, latchet_packet_write write_function, void * context, latchet_packet * out_handle, char ** out_error);
 
 /*
+ * Opens a packet interface that carries no network yet.
+ *
+ * One interface can carry several networks: add the node of each with
+ * latchet_packet_add. The callback and context are those of
+ * latchet_packet_attach, and the interface is released with
+ * latchet_packet_detach.
+ *
+ * state_dir is where the interface keeps its local address block and the
+ * addresses of the peer names, or null to keep nothing. Give the state
+ * directory of the network the device joined first: the addresses then stay
+ * what they were while that was the only network. The block is chosen here and
+ * stays until detach.
+ *
+ * Safety:
+ *
+ * state_dir must be null or a readable, NUL-terminated UTF-8 string of at
+ * most 64 KiB, out_handle must be writable for one handle,
+ * write_function must not be null, and context must stay valid until the
+ * handle is detached.
+ */
+int32_t latchet_packet_open(const char * state_dir, latchet_packet_write write_function, void * context, latchet_packet * out_handle, char ** out_error);
+
+/*
+ * Adds the network of a node to an interface.
+ *
+ * The networks already on it keep their connections. The node only has to
+ * have joined: one whose control server cannot be reached is added too, and
+ * takes part once it has its first map. When two networks ask for the same
+ * name or address, the one added or reserved first has it: reserve them with
+ * latchet_packet_reserve in the order the device joined them, and the order
+ * in which their nodes come up does not matter. Read the configuration again
+ * afterwards.
+ *
+ * Safety:
+ *
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_add(latchet_packet handle, latchet_node node, char ** out_error);
+
+/*
+ * Takes the network of a node off an interface.
+ *
+ * Its connections through the interface end; the other networks keep theirs.
+ * The interface stays open, also without any network. A network that is
+ * reserved waits in its place for the next node. The node keeps running:
+ * close it yourself, or add it again later. A node that is not on the
+ * interface is not an error.
+ *
+ * Safety:
+ *
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_remove(latchet_packet handle, latchet_node node, char ** out_error);
+
+/*
+ * Keeps the place of a saved network on an interface.
+ *
+ * state_dir is the state directory of a node that joined the network. The
+ * node does not have to run. The network has the names and routes it had when
+ * it last sent a map, so no other network gets them, and traffic for them
+ * fails until its node is added. latchet_packet_add then puts the node in
+ * this place, and after latchet_packet_remove the network waits in it again.
+ *
+ * Reserve every network the device is in before you start the first node, in
+ * the order the device joined them, and each new one once it is saved. The
+ * call does nothing for a directory that is reserved already. It fails when
+ * the directory holds no joined network.
+ *
+ * Safety:
+ *
+ * state_dir must be a readable, NUL-terminated UTF-8 string of at most
+ * 64 KiB, and out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_reserve(latchet_packet handle, const char * state_dir, char ** out_error);
+
+/*
+ * Gives up the place latchet_packet_reserve kept for a network.
+ *
+ * Call it when the user leaves the network or its server ended the
+ * membership, not when the network cannot be reached. Pass the state_dir
+ * given to latchet_packet_reserve; the directory may be gone already. What
+ * the network had is then free for the others. A node of it that is still on
+ * the interface stays until latchet_packet_remove. A directory that is not
+ * reserved is not an error.
+ *
+ * Safety:
+ *
+ * state_dir must be a readable, NUL-terminated UTF-8 string of at most
+ * 64 KiB, and out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_release(latchet_packet handle, const char * state_dir, char ** out_error);
+
+/*
  * Feeds one inbound IP packet into the attached interface.
  *
- * The packet must be one whole IPv4 packet no longer than the interface MTU,
+ * The packet must be one whole IP packet no longer than the interface MTU,
  * exactly as the host's kernel handed it over. The bytes are copied before the
  * call returns. A full queue is reported as an error instead of growing without
  * bound; the packet is then the host's to drop.
@@ -94,6 +197,7 @@ int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
  * Waits for a map change or a three-second status heartbeat.
  * Call on a worker thread with the last map version seen by the host.
  * On return, read status and apply the packet configuration if it changed.
+ * Returns a non-zero status once the node has stopped.
  */
 int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 
@@ -109,6 +213,110 @@ int32_t latchet_packet_wait(latchet_node node, uint64_t version);
 int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, size_t len);
 
 /*
+ * Returns 1 only if no network on the interface owns the name this DNS
+ * question asks for, so that it may be sent to the system resolver.
+ *
+ * The names of a network that was added but cannot be reached count as its
+ * own too. Ask just before forwarding: a network may own the name by now.
+ *
+ * Safety:
+ *
+ * bytes must be readable for len bytes for the duration of this call.
+ */
+int32_t latchet_packet_may_forward(latchet_packet handle, const uint8_t * bytes, size_t len);
+
+/*
+ * Waits until the networks on an interface changed, for up to three seconds.
+ *
+ * version holds the number of the state the host has seen, zero at first,
+ * and receives the current one. When it changed, read the configuration again
+ * with latchet_packet_describe. Call it on a worker thread. It returns a
+ * non-zero status once the interface was detached.
+ *
+ * Safety:
+ *
+ * version must be readable and writable for one number.
+ */
+int32_t latchet_packet_changed(latchet_packet handle, uint64_t * version, char ** out_error);
+
+/*
+ * Sets or clears the chosen exit router for default-route traffic.
+ *
+ * Pass a router's 64-character lowercase hexadecimal node key to send
+ * default-route (0.0.0.0/0) traffic through that router only (failing if it
+ * is unreachable rather than failing over to a standby router), or NULL (or
+ * an empty string) to clear the choice and return to automatic router
+ * selection. Changing the choice closes existing default-route connections;
+ * narrower routes are not affected.
+ *
+ * A new attach starts with no chosen exit, so call this before the first
+ * packet and after every attach. An unknown key is accepted, but nothing then
+ * leaves through the default route until a valid online exit router is chosen
+ * or the choice is cleared.
+ *
+ * Safety:
+ *
+ * router must be null or point to a readable, NUL-terminated UTF-8 string of
+ * at most 64 KiB.
+ */
+int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char ** out_error);
+
+/*
+ * Says whether an exit node is on, of which network, and by which router.
+ *
+ * state_dir is the state directory of the network, reserved or with its node
+ * on the interface; null means that no exit node is on, and nothing leaves
+ * through the default route. While one is on, no other network gets a route to
+ * public addresses. When the network is taken off, or state_dir is that of no
+ * network on the interface, nothing leaves through either until this is called
+ * again. That way the traffic of a host that lost its exit network is held and
+ * not handed to another one.
+ *
+ * When the user switches the exit node off, the interface still has its
+ * default route for a moment. Pass a directory of no network first, and null
+ * once that route is gone, or another network with public routes gets what
+ * comes in meanwhile.
+ *
+ * Until this is called the default route belongs to the network that was added
+ * first. router is the one of
+ * latchet_packet_set_exit: a node key, or null to let the library choose
+ * among the exit routers of that network. A change closes the existing
+ * default-route connections. Read the configuration again afterwards.
+ *
+ * Safety:
+ *
+ * state_dir and router must each be null or point to a readable,
+ * NUL-terminated UTF-8 string of at most 64 KiB.
+ */
+int32_t latchet_packet_choose_exit(latchet_packet handle, const char * state_dir, const char * router, char ** out_error);
+
+/*
+ * Returns what the host has to configure for all networks on the interface.
+ *
+ * The object is that of latchet_packet_config_json for the interface as a
+ * whole, with the routes and, in a system extension, the domains of every
+ * network, and with networks: one object per network in the order they were
+ * added, each with id, suffix (null until its first map arrived), exit,
+ * address_v6 and overlay_v6 as described there, and refused. The host
+ * configures the IPv6 address and range of every network that has them. A
+ * network that is away can have overlay_v6 alone: route it to the interface
+ * all the same, or traffic for that network leaves outside of it.
+ *
+ * refused lists what the network asked for and does not get because another
+ * one has it: kind is suffix, name, route or ipv6, value says
+ * which, and owner is the id of the network that has it, or null when it
+ * belongs to the device itself.
+ *
+ * The string is owned by the caller and must be released with
+ * latchet_string_free.
+ *
+ * Safety:
+ *
+ * out_json must be writable for one string pointer.
+ */
+int32_t latchet_packet_describe(latchet_packet handle, char ** out_json, char ** out_error);
+
+/*
  * Returns what the host has to configure on its virtual interface as JSON.
  *
  * The object carries the interface address with prefix length 32, the MTU,
@@ -118,10 +326,15 @@ int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, siz
  * local addresses come from that block, which the library picks so that it does
  * not collide with an address already on the device, and keeps for the node
  * (in the state directory when there is one). A peer that joins adds no route.
- * A route's catch-all target is left out on purpose: installing it as the
- * host's default route would capture the control channel too, so an exit route
- * is reached through the proxy. The routed targets come from the node's
- * current network map, so the host should call it again after the map changes.
+ * A route's catch-all target is never listed. When an approved route offers
+ * one, exit is {"via": [router names, preferred first]}, otherwise null;
+ * it says nothing about whether those routers are online. When the node's
+ * current network map carries an overlay IPv6 address, address_v6 is the
+ * node's /128 overlay IPv6 address and overlay_v6 is the /48 overlay
+ * IPv6 CIDR; both fields are omitted otherwise. See the module documentation
+ * for what a host must do before it routes 0.0.0.0/0 here. The routed
+ * targets, exit, address_v6, and overlay_v6 come from the node's current
+ * network map, so the host should call it again after the map changes.
  *
  * While an interface is attached the block is the one it runs on: the call
  * does not choose again and writes nothing, even when the device moved to a

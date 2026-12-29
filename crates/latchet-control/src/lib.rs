@@ -32,8 +32,8 @@ use latchet_core::tls::{
 use latchet_proto::control::{
     AccessRequestUpdate, ListAccessRequestsResult, MintChildKeyParams, MintChildKeyResult,
     PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
-    ReportPathsParams, RequestAccessParams, RequestAccessResult, SetEndpointsParams,
-    SetPeerRelayParams, SetServicesParams,
+    ReportPathsParams, RequestAccessParams, RequestAccessResult, RevokeChildKeyParams,
+    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -107,11 +107,12 @@ pub mod limits {
     /// Sustained spacing of `set_endpoints` and of `set_services` requests on
     /// one connection, once the burst is used.
     pub const SET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
-    /// `mint_child_key` requests one connection may send at once: as many
-    /// children as a delegation scope may ever hold live, so an orchestrator
-    /// can fill its whole allowance without waiting.
+    /// `mint_child_key` requests one node may send at once: as many children
+    /// as a delegation scope may ever hold live, so an orchestrator can fill
+    /// its whole allowance without waiting.
     pub const MINT_CHILD_KEY_BURST: u32 = latchet_proto::limits::MAX_DELEGATED_CHILDREN;
-    /// Sustained spacing of `mint_child_key` requests once the burst is used.
+    /// Sustained spacing of `mint_child_key` and `revoke_child_key` requests
+    /// per node once the burst is used.
     pub const MINT_CHILD_KEY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
@@ -157,10 +158,16 @@ pub struct NetmapRequest {
     /// answered a resync request).
     pub force_full: bool,
     /// The newest map version the connection has written. A delta is the change
-    /// since exactly this version.
+    /// since exactly this version. It counts in the node's own versions (see
+    /// [`Handler::subscribe_node`]).
     pub last_version: u64,
     /// True when the node asked for the standby routers of its routes.
     pub route_standby: bool,
+    /// True when the node declared `accept_shared_peers` on this connection.
+    ///
+    /// Without it the map must not carry a shared peer or relay, or a ticket
+    /// with `xn`: a release that does not know them rejects the whole map.
+    pub shared_peers: bool,
 }
 
 /// The state the control listener needs from the server.
@@ -271,6 +278,15 @@ pub trait Handler: Send + Sync + 'static {
         params: MintChildKeyParams,
     ) -> impl Future<Output = Result<MintChildKeyResult, ErrorObject>> + Send;
 
+    /// Revokes an unused child join key minted by this node.
+    fn revoke_child_key(
+        &self,
+        _key: NodeKey,
+        _params: RevokeChildKeyParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
     /// Submits a node-side access request for administrator review.
     ///
     /// Never modifies policy or grants access. The default returns
@@ -313,6 +329,44 @@ pub trait Handler: Send + Sync + 'static {
 
     /// Subscribes to map versions for the network returned by registration.
     fn subscribe(&self, network: &NetworkId) -> watch::Receiver<u64>;
+
+    /// Records whether the node understands peers and relays of other networks
+    /// (`accept_shared_peers`), which decides whether it can be shared.
+    ///
+    /// Called with `true` when a connection declares it, and with `false` when
+    /// a connection starts watching without having declared it: that node was
+    /// downgraded. Neither a register nor a disconnect says anything about it.
+    /// Both must be cheap when nothing changes: every older node takes the
+    /// second call on every connection and every newer one the first, which is
+    /// repeated once when it fails. The default answers the method
+    /// as an older server does.
+    fn set_shared_peers(
+        &self,
+        _key: NodeKey,
+        _accepts: bool,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes to how far this node's map versions are ahead of the
+    /// network's.
+    ///
+    /// The version of every map sent to the node is the network's version plus
+    /// this lead. Raising the lead wakes this one node, with a version above
+    /// every earlier one, and leaves the rest of its network alone. The lead
+    /// never falls, not even when a share ends or the server restarts, or the
+    /// node would ignore the maps that follow. Raise it together
+    /// with the change it announces or after it; [`netmap::push_with_shared`]
+    /// says in which order to read them.
+    ///
+    /// Asked once after registration and, while the answer is `None`, again
+    /// when the node declares `accept_shared_peers`. `None` means a lead of
+    /// zero. It is not asked again after that, so a node that declared must get
+    /// `Some` even when it is not shared, or the connection would not notice a
+    /// share that begins later.
+    fn subscribe_node(&self, _network: &NetworkId, _key: NodeKey) -> Option<watch::Receiver<u64>> {
+        None
+    }
 
     /// The current network map for a registered node, encoded for the wire.
     /// Returns `NodeRemoved` or `NodeExpired` if the connection must end.
@@ -574,6 +628,8 @@ pub struct ControlServer<H: Handler> {
     next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
+    /// Per-node `mint_child_key` and `revoke_child_key` rate limiters.
+    delegation_limits: Arc<std::sync::Mutex<session::DelegationLimitMap>>,
     /// Registers per source address the handler answered "not current" for.
     current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
@@ -596,6 +652,9 @@ impl<H: Handler> ControlServer<H> {
             next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            delegation_limits: Arc::new(std::sync::Mutex::new(session::DelegationLimitMap::new(
+                Instant::now(),
+            ))),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }

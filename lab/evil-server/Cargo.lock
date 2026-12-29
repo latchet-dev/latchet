@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-audit"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "base64",
  "hex",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-control"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "hex",
  "latchet-core",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "base64",
  "bytes",
@@ -282,7 +282,9 @@ dependencies = [
 name = "latchet-evil-server"
 version = "0.1.0"
 dependencies = [
+ "latchet-control",
  "latchet-core",
+ "latchet-policy",
  "latchet-proto",
  "latchet-relay-core",
  "latchet-server",
@@ -294,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-policy"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "latchet-proto",
  "serde",
@@ -302,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "base64",
  "hex",
@@ -314,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-relay"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "clap",
  "hex",
@@ -323,9 +325,6 @@ dependencies = [
  "latchet-relay-core",
  "latchet-sys",
  "ring",
- "rustls",
- "serde",
- "serde_json",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -335,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-relay-core"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "latchet-proto",
  "ring",
@@ -345,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-server"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "clap",
  "hex",
@@ -364,12 +363,11 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
 name = "latchet-sys"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "libc",
 ]

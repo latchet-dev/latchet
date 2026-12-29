@@ -2,7 +2,9 @@ package latchet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -177,6 +179,18 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 			_, err := node.MintJoinToken([]string{"agent"}, time.Minute, 0)
 			return err
 		}},
+		{"mint child key empty tags", func() error {
+			_, err := node.MintChildKey(nil, time.Minute, 1)
+			return err
+		}},
+		{"mint child key zero lifetime", func() error {
+			_, err := node.MintChildKey([]string{"agent"}, 0, 1)
+			return err
+		}},
+		{"mint child key zero uses", func() error {
+			_, err := node.MintChildKey([]string{"agent"}, time.Minute, 0)
+			return err
+		}},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -192,6 +206,23 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 				t.Fatal("the failure carries no hint")
 			}
 		})
+	}
+}
+
+func TestChildKeyRedactsToken(t *testing.T) {
+	exp := int64(1700000000)
+	key := ChildKey{
+		Token:     "latchet1.secret-child-token",
+		KeyID:     "k42",
+		ExpiresAt: &exp,
+	}
+	for _, rendered := range []string{fmt.Sprint(key), fmt.Sprintf("%#v", key)} {
+		if strings.Contains(rendered, "secret-child-token") {
+			t.Fatalf("formatted ChildKey leaked token: %s", rendered)
+		}
+		if !strings.Contains(rendered, "<redacted>") || !strings.Contains(rendered, "k42") {
+			t.Fatalf("formatted ChildKey missing redacted marker or key id: %s", rendered)
+		}
 	}
 }
 
@@ -335,5 +366,134 @@ func TestTimeoutUsesTheContextDeadline(t *testing.T) {
 	}
 	if millis := timeoutMilliseconds(context.Background(), time.Hour); millis != int32(maxTimeout.Milliseconds()) {
 		t.Fatalf("expected the maximum deadline, got %d ms", millis)
+	}
+}
+
+func TestEventsRoutesAndDialUDPViaValidation(t *testing.T) {
+	node := &Node{handle: unknownHandle}
+
+	if _, err := node.Routes(); err == nil {
+		t.Fatal("Routes with an unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for Routes, got %v", err)
+		}
+	}
+
+	if _, err := node.Events(context.Background()); err == nil {
+		t.Fatal("Events with an unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for Events, got %v", err)
+		}
+	}
+
+	if _, _, failure := ffiEventsNext(unknownHandle, 50); failure == nil || failure.Code != "invalid_argument" {
+		t.Fatalf("expected invalid_argument for ffiEventsNext, got %v", failure)
+	}
+	if failure := ffiEventsClose(unknownHandle); failure != nil {
+		t.Fatalf("closing an unknown event stream failed: %v", failure)
+	}
+	ffiEventsFree(unknownHandle)
+
+	if _, err := node.DialUDPVia(context.Background(), "", "10.0.0.5", 53); err == nil {
+		t.Fatal("DialUDPVia with empty router succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for empty router, got %v", err)
+		}
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "", 53); err == nil {
+		t.Fatal("DialUDPVia with empty target succeeded")
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "10.0.0.5", 0); err == nil {
+		t.Fatal("DialUDPVia with port 0 succeeded")
+	}
+	if _, err := node.DialUDPVia(context.Background(), "gw", "10.0.0.5", 53); err == nil {
+		t.Fatal("DialUDPVia with unknown handle succeeded")
+	} else {
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "invalid_argument" {
+			t.Fatalf("expected invalid_argument for DialUDPVia unknown handle, got %v", err)
+		}
+	}
+
+	closed := &Node{}
+	closed.closed.Store(true)
+	if _, err := closed.Routes(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for Routes, got %v", err)
+	}
+	if _, err := closed.Events(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for Events, got %v", err)
+	}
+	if _, err := closed.DialUDPVia(context.Background(), "gw", "10.0.0.5", 53); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed for DialUDPVia, got %v", err)
+	}
+}
+
+func TestEventsCloseDrainsAndStoppedReaderDoesNotBlock(t *testing.T) {
+	// Exercise the Go Node.Events(ctx) pump directly via a real event stream
+	// handle only when available; for unit testing without a network, verify
+	// closedSignal() closes cleanly and idempotently on Close().
+	node := &Node{}
+	sig := node.closedSignal()
+	select {
+	case <-sig:
+		t.Fatal("closedSignal must not be closed before Close()")
+	default:
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-sig:
+	default:
+		t.Fatal("closedSignal must be closed after Close()")
+	}
+	// Second Close() must be a no-op and not panic on double close.
+	if err := node.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestNodeEventJSONContract(t *testing.T) {
+	peerHex := strings.Repeat("ab", 32)
+
+	var direct NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"path","peer":"`+peerHex+`","path":"direct","rtt_ms":7}`), &direct); err != nil {
+		t.Fatalf("unmarshal direct path event: %v", err)
+	}
+	if direct.Kind != "path" || direct.Peer == nil || *direct.Peer != peerHex || direct.Path == nil || *direct.Path != "direct" || direct.RTTMs == nil || *direct.RTTMs != 7 {
+		t.Fatalf("unexpected direct event: %+v", direct)
+	}
+	if direct.FallbackReason != nil {
+		t.Fatalf("direct path event must have nil FallbackReason, got %q", *direct.FallbackReason)
+	}
+
+	var relayed NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"path","peer":"`+peerHex+`","path":"relay-tcp:r1","rtt_ms":28,"fallback_reason":"udp_blocked"}`), &relayed); err != nil {
+		t.Fatalf("unmarshal relayed path event: %v", err)
+	}
+	if relayed.FallbackReason == nil || *relayed.FallbackReason != "udp_blocked" {
+		t.Fatalf("relayed path event FallbackReason = %v, want udp_blocked", relayed.FallbackReason)
+	}
+
+	var drop NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"udp_drop","reason":"udp_receive_dropped","peer":"`+peerHex+`","port":5353,"ts":1700000001}`), &drop); err != nil {
+		t.Fatalf("unmarshal udp_drop event: %v", err)
+	}
+	if drop.Reason != "udp_receive_dropped" || drop.Peer == nil || *drop.Peer != peerHex || drop.Port == nil || *drop.Port != 5353 {
+		t.Fatalf("unexpected udp_drop event: %+v", drop)
+	}
+
+	var incomplete NodeEvent
+	if err := json.Unmarshal([]byte(`{"kind":"shutdown_incomplete","undelivered_bytes":4096,"streams":2}`), &incomplete); err != nil {
+		t.Fatalf("unmarshal shutdown_incomplete event: %v", err)
+	}
+	if incomplete.UndeliveredBytes != 4096 || incomplete.Streams != 2 {
+		t.Fatalf("unexpected shutdown_incomplete event: %+v", incomplete)
 	}
 }

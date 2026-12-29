@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # relay-key-change: nodes that kept running reach each other again after the
-# server restarts. The built-in relay takes a new key on every start, so a node
-# has to notice that the relay it knows came back as a different one.
+# server restarts, first with the same relay key and then with a new one. The
+# built-in relay keeps its key in the data directory; a server restored from a
+# backup creates a new one, so a node has to notice that the relay it knows came
+# back as a different one.
 #
 # The listener's host drops UDP to anywhere but the relay, so the relay is the only
 # path. The dialer is a new process each time: only the listener lives through the
@@ -61,24 +63,35 @@ lab_wait_for_text node_a /tmp/listen.log "listening" 30 || fail "the listener di
 dial || fail "dial before the restart failed"
 detail="${detail}dial-before:ok;"
 
-lab_stop_helpers node_wan
-sleep 2
-lab_compose exec -T node_wan rm -f /tmp/server.log /tmp/server.out
-lab_server_start || fail "the server did not start again"
-lab_wait_for_text node_wan /tmp/server.log "embedded relay listening" 30 || fail "the relay did not start again"
+restart_server() {
+    lab_stop_helpers node_wan
+    sleep 2
+    lab_compose exec -T node_wan rm -f /tmp/server.log /tmp/server.out "$@"
+    lab_server_start || fail "the server did not start again"
+    lab_wait_for_text node_wan /tmp/server.log "embedded relay listening" 30 ||
+        fail "the relay did not start again"
+}
+# The listener reconnects to the control plane on its own schedule.
+dial_again() {
+    local _
+    for _ in 1 2 3; do
+        dial && return 0
+        sleep 5
+    done
+    return 1
+}
+
+restart_server
 second_key="$(relay_key)"
-{ [ -n "$first_key" ] && [ -n "$second_key" ] && [ "$first_key" != "$second_key" ]; } ||
+{ [ -n "$first_key" ] && [ "$first_key" = "$second_key" ]; } ||
+    fail "the relay came back with another key after a plain restart"
+dial_again || fail "a node that kept running is unreachable after the restart"
+detail="${detail}same-key-after-restart:ok;"
+
+restart_server "$LATCHET_LAB_DATA/relay.key"
+third_key="$(relay_key)"
+{ [ -n "$third_key" ] && [ "$first_key" != "$third_key" ]; } ||
     fail "the relay key did not change, so this run proves nothing"
 detail="${detail}relay-key-changed:ok;"
-
-# The listener reconnects to the control plane on its own schedule.
-reached=false
-for _ in 1 2 3; do
-    if dial; then
-        reached=true
-        break
-    fi
-    sleep 5
-done
-"$reached" || fail "a node that kept running is unreachable after the restart"
+dial_again || fail "a node that kept running is unreachable after the relay key changed"
 lab_result "$SCENARIO" true "${detail}dial-after:ok;"

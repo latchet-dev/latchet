@@ -131,7 +131,7 @@ public final class UdpListener: @unchecked Sendable, Releasable {
     }
 }
 
-/// A UDP association to a port another member published.
+/// A UDP association opened via `Node.dialUdp` or `Node.dialUdpVia`.
 public final class UdpSocket: @unchecked Sendable, Releasable {
     private weak var node: Node?
     private let handle: latchet_udp_socket

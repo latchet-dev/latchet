@@ -38,9 +38,11 @@ The adapter, its address and its routes exist only while the daemon runs: the
 address and routes are set for the running system only, and Windows removes
 the adapter when the daemon exits, even when it is killed. Windows TUN mode
 always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
-`--exit-node` are not available.
+the exit node are not available.
 
-To send all other traffic through an exit node, see
+To send all other traffic through an exit node, run `latchet set exit-node on`
+(or `latchet set exit-node <peer>` to pin a specific router from
+`latchet exit-node list`); see
 [Send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
 
 ## The local address block
@@ -126,6 +128,10 @@ Latchet does not move back to a block it left, even when that block is free agai
 If the machine also has an IPv6 prefix that clashes, Latchet removes the IPv6
 address from the TUN device and the names answer with IPv4 only. `latchet status`
 says so.
+
+On Linux, the IPv6 addresses of the nodes stay unreachable after the daemon has
+stopped, so that programs with open connections do not send to them through
+another interface. `latchet uninstall` or a restart of the machine ends that.
 
 ### When TUN mode cannot run
 
@@ -283,10 +289,11 @@ access (`network_mode: host`) and container-only access
 
 ## Declarative node configuration
 
-`latchet up` accepts exposed ports, local forwards, and router consent
-declaratively through a config file (`--config <path>` / `LATCHET_CONFIG`), flags
-(`--expose`, `--forward`, `--router`), or environment variables
-(`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`). The same file can also
+`latchet up` accepts exposed ports, local forwards, router consent, and
+peer-relay hosting preference declaratively through a config file
+(`--config <path>` / `LATCHET_CONFIG`), flags (`--expose`, `--forward`,
+`--router`, `--relay=on|off`), or environment variables (`LATCHET_EXPOSE`,
+`LATCHET_FORWARD`, `LATCHET_ROUTER`, `LATCHET_RELAY`). The same file can also
 turn on the [local proxy](local-proxy.md) (`local-proxy`, `LATCHET_LOCAL_PROXY`).
 
 ### File and environment formats
@@ -299,14 +306,16 @@ A config file is at most 64 KiB (`65,536` bytes) of UTF-8 text in either format:
   * `forward <local-port> <target> [--udp] [--via <node>]`
   * `forward --unix <path> <node>:<port>`
   * `router on|off`
+  * `relay on|off`
   * `local-proxy [<address>:<port>]`
 * **JSON format** (when the first non-whitespace byte is `{`): an object with
-  optional keys `expose`, `forward`, `router`, and `local_proxy` (`true` or an
-  address). Unknown fields are rejected.
+  optional keys `expose`, `forward`, `router`, `relay`, and `local_proxy`
+  (`true` or an address). Unknown fields are rejected.
 
 In `LATCHET_EXPOSE` and `LATCHET_FORWARD`, separate multiple entries with `;` or
 newlines so commas remain available for port lists (`8080,8081`).
-`LATCHET_ROUTER` accepts `on`/`off`, `true`/`false`, or `1`/`0`.
+`LATCHET_ROUTER` accepts `on`/`off`, `true`/`false`, or `1`/`0`; `LATCHET_RELAY`
+accepts `on` or `off`.
 
 ### Validation and live reload
 

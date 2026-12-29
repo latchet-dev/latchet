@@ -230,5 +230,5 @@ child is an entry in the [Approval log](approvals.md).
 
 The gateway holds every child's node key and sees device traffic in plaintext
 between the device link and the child's session. See [Threat
-model](../threat-model.md) section 6.3 for what a compromised gateway can and
+model](../threat-model.md) section 6.4 for what a compromised gateway can and
 cannot do.

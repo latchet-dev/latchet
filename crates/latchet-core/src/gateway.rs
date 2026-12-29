@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::node::{unix_now, NetmapSink, NodeEvent, WeakNode};
+use crate::own_ports::OwnPort;
 
 /// Most public connections one ingress carries at the same time.
 ///
@@ -153,6 +154,8 @@ type DialFuture =
 pub(crate) trait IngressHost: fmt::Debug + Send + Sync {
     /// Opens a `TCP_CONNECT` stream to `port` on `target`.
     fn dial(&self, target: NodeId, port: u16) -> DialFuture;
+    /// Takes the place of one more local socket, held until it is dropped.
+    fn place(&self) -> Option<Box<dyn Send>>;
     /// Records one served or refused public connection.
     fn record(&self, connection: &IngressConnection);
 }
@@ -171,8 +174,27 @@ impl IngressHost for NodeHost {
                 ErrorObject::new(ErrorCode::Cancelled, "The node has already stopped.")
             })?;
             let stream = node.dial_tcp(target, port).await?;
+            // The target may answer for ports it never listed (every port
+            // published at once). Opening one to the public takes a port the
+            // target published by name. Checked after the dial, so a target that
+            // is offline is still reported as unreachable.
+            let listed = node.netmap().is_some_and(|map| {
+                map.peers
+                    .iter()
+                    .filter(|peer| peer.key == target)
+                    .flat_map(|peer| &peer.services)
+                    .any(|service| service.proto == Proto::Tcp && service.port == port)
+            });
+            if !listed {
+                return Err(ErrorObject::from_code(ErrorCode::PortNotPublished));
+            }
             Ok(Box::new(stream) as Box<dyn BridgeIo>)
         })
+    }
+
+    fn place(&self) -> Option<Box<dyn Send>> {
+        let place = self.node.upgrade()?.session().ok()?.local_socket()?;
+        Some(Box::new(place))
     }
 
     fn record(&self, connection: &IngressConnection) {
@@ -428,7 +450,7 @@ fn reconcile(inner: &Arc<GatewayInner>) {
 /// even if a map asks for more.
 fn desired_listeners(endpoints: &[IngressEndpoint], now: u64) -> Vec<(u16, IngressEndpoint)> {
     let mut sorted: Vec<&IngressEndpoint> = endpoints.iter().collect();
-    sorted.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    latchet_proto::sort::sort_by(&mut sorted, |left, right| left.name.cmp(&right.name));
     if sorted.len() > MAX_INGRESS_PER_GATEWAY {
         warn!(
             assigned = sorted.len(),
@@ -528,6 +550,7 @@ async fn serve_ingress(
         return;
     };
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let _own = OwnPort::claim(Proto::Tcp, bind);
     let listener = match TcpListener::bind(bind).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -570,9 +593,10 @@ async fn serve_ingress(
                     drop(public);
                     continue;
                 }
-                let permit = match permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
+                let permit = permits.clone().try_acquire_owned().ok();
+                let permit = match permit.zip(inner.host.place()) {
+                    Some(permit) => permit,
+                    None => {
                         debug!(ingress = %entry.name, source = %source, limit = inner.connections, "public ingress connection limit reached");
                         record(&inner, &entry, source, IngressResult::Denied);
                         drop(public);
@@ -601,7 +625,7 @@ async fn bridge(
     entry: IngressEndpoint,
     source: SocketAddr,
     mut public: TcpStream,
-    permit: OwnedSemaphorePermit,
+    permit: (OwnedSemaphorePermit, Box<dyn Send>),
 ) {
     // Holding the permit here, not in the accept loop, is what makes the
     // concurrency limit cover the whole life of a bridged connection.
@@ -754,6 +778,10 @@ mod tests {
                     .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
                 Ok(Box::new(stream) as Box<dyn BridgeIo>)
             })
+        }
+
+        fn place(&self) -> Option<Box<dyn Send>> {
+            Some(Box::new(()))
         }
 
         fn record(&self, connection: &IngressConnection) {

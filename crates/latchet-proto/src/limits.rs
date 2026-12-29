@@ -73,6 +73,9 @@ pub const MAX_TRUSTED_SERVER_KEYS: usize = 4;
 /// one at a character boundary instead of refusing the registration.
 pub const MAX_NOTICE_LEN: usize = 512;
 
+/// Longest `network_name` of a register result, in bytes.
+pub const MAX_NETWORK_NAME_LEN: usize = 128;
+
 /// Largest number of additional control endpoints one join key may carry.
 ///
 /// The token's own address `u` is not counted. Bounded so that a node's
@@ -277,6 +280,19 @@ pub const MAX_TICKET_PAYLOAD: usize = 512;
 
 /// Smallest relay ticket payload accepted in one AUTH message, in bytes.
 pub const MIN_TICKET_PAYLOAD: usize = 1;
+
+/// Largest number of networks one node may be shared into at the same time,
+/// which is the longest `xn` claim of a relay ticket.
+pub const MAX_SHARED_NETWORKS: usize = 8;
+
+/// Largest number of ports one share may name.
+pub const MAX_SHARE_PORTS: usize = 64;
+
+/// Largest number of relays the control plane adds to a shared node's map.
+pub const MAX_SHARED_RELAYS: usize = 8;
+
+/// Largest number of peers from other networks in one shared node's map.
+pub const MAX_SHARED_PEERS: usize = 1000;
 
 /// Largest number of neighbor relays listed in one signed routing table.
 pub const MAX_ROUTING_NEIGHBORS: usize = 128;

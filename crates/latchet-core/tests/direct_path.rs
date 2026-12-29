@@ -129,6 +129,7 @@ fn peer_entry(index: usize, node: &Node, endpoints: &[Endpoint], home_relay: Opt
         allow_out: AllowList::canonicalise(Vec::new()),
         lock: None,
         offers: Default::default(),
+        shared: false,
     }
 }
 
@@ -397,10 +398,11 @@ fn ping_is_answered_only_when_valid() {
         .is_empty());
     assert!(me.state.stats().dropped_not_for_us >= 1);
 
-    // Outside the timestamp window, in both directions.
+    // Outside the timestamp window, in both directions. The clock can move on
+    // before the ping is checked, so the later one keeps some distance.
     for ts in [
         unix_now() - TIMESTAMP_WINDOW_SECS - 1,
-        unix_now() + TIMESTAMP_WINDOW_SECS + 1,
+        unix_now() + TIMESTAMP_WINDOW_SECS + 60,
     ] {
         let stale = ping(&peer, me.id, tx, ts, me.addr);
         assert!(me.state.on_path_datagram(now, peer.addr, &stale).is_empty());

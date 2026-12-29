@@ -384,7 +384,7 @@ error = json.loads(body).get("error") or {}
 print(error.get("code"), "|", error.get("message"), "|", error.get("hint"))
 PY
 }
-explain_ip="$(raw_call '{"v": 2, "id": 1, "method": "policy_explain", "params": {"src": "100.64.0.2", "dst": "b", "port": "tcp:8000"}}')"
+explain_ip="$(raw_call '{"v": 3, "id": 1, "method": "policy_explain", "params": {"src": "100.64.0.2", "dst": "b", "port": "tcp:8000"}}')"
 if printf '%s' "$explain_ip" | grep -q "^invalid_argument | .*IPv4.* | .*name"; then
     pass_step "policy-explain-refuses-an-address"
 else
@@ -591,8 +591,8 @@ report_out="$(as_nobody "'$LATCHET' doctor --report /tmp/state-a-report.json --s
 report_body="$(lab_compose exec -T node_a cat /tmp/state-a-report.json 2>/dev/null || true)"
 node_a_key="$(lab_compose exec -T node_a python3 -c 'import json; print(json.load(open("/tmp/state-a/state.json"))["node_id"])' 2>/dev/null | tr -d '\r' || true)"
 node_a_seed="$(lab_compose exec -T node_a python3 -c 'print(open("/tmp/state-a/node.key", "rb").read().hex())' 2>/dev/null | tr -d '\r' || true)"
-if printf '%s' "$report_out" | grep -q 'Diagnostic report (nothing is sent automatically)' \
-   && printf '%s' "$report_out" | grep -q 'Saved diagnostic report to /tmp/state-a-report.json' \
+if printf '%s' "$report_out" | grep -q 'Summary:' \
+   && printf '%s' "$report_out" | grep -q 'report   saved to /tmp/state-a-report.json' \
    && printf '%s' "$report_body" | python3 -c '
 import json, sys
 raw = sys.stdin.read()

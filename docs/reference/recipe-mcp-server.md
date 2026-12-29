@@ -51,7 +51,7 @@ const exposed = await node.expose(8080, '127.0.0.1:8080')   // keep it while ser
 ## 3. Publish only the tools needed
 
 Publish only the tools the calling node needs. Never expose administrative
-actions through a tool wrapper; see [Guardrails](guardrails.md).
+actions through a tool wrapper.
 
 ## 4. Prove it from a client node
 

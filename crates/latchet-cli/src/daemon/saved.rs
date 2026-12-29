@@ -30,12 +30,15 @@ pub struct SavedPublications {
     /// Forwards started by `latchet forward`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward: Vec<ForwardView>,
+    /// Whether `latchet expose add all` published every TCP port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_tcp: bool,
 }
 
 impl SavedPublications {
     /// True when nothing is saved.
     pub fn is_empty(&self) -> bool {
-        self.expose.is_empty() && self.forward.is_empty()
+        self.expose.is_empty() && self.forward.is_empty() && !self.all_tcp
     }
 
     /// Reads the file; a missing file means nothing is saved.
@@ -70,6 +73,8 @@ impl SavedPublications {
     /// Writes the file, or removes it when nothing is saved.
     pub fn store(&self, state_dir: &Path) -> Result<(), ErrorObject> {
         let path = state_dir.join(PUBLISHED_FILE);
+        // What a file that cannot be read has would be lost.
+        Self::load(state_dir)?;
         if self.is_empty() {
             return match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -182,6 +187,24 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
 mod tests {
     use super::*;
 
+    /// What a file that cannot be read holds is not replaced by what the
+    /// daemon has now, which is less.
+    #[test]
+    fn saved_ports_that_cannot_be_read_are_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("latchet-saved-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("directory");
+        SavedPublications::default().store(&dir).expect("no file");
+        for damaged in ["{", "null"] {
+            fs::write(dir.join(PUBLISHED_FILE), damaged).expect("write");
+            let error = SavedPublications::default().store(&dir).expect_err("kept");
+            assert_eq!(error.code, ErrorCode::StateCorrupt);
+            let kept = fs::read_to_string(dir.join(PUBLISHED_FILE)).expect("read");
+            assert_eq!(kept, damaged);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_proxy_address_round_trips_stays_private_and_rejects_damage() {
         let dir = std::env::temp_dir().join(format!("latchet-saved-proxy-{}", std::process::id()));
@@ -230,7 +253,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
         assert!(SavedPublications::load(&dir).expect("missing").is_empty());
-        let mut saved = SavedPublications::default();
+        let mut saved = SavedPublications {
+            all_tcp: true,
+            ..SavedPublications::default()
+        };
+        saved.store(&dir).expect("store");
+        assert!(SavedPublications::load(&dir).expect("load").all_tcp);
+        saved.all_tcp = false;
         saved.expose.push(view(8080));
         saved.store(&dir).expect("store");
         assert_eq!(SavedPublications::load(&dir).expect("load"), saved);

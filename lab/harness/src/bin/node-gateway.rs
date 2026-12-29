@@ -92,7 +92,7 @@ async fn main() -> ExitCode {
         if !restored {
             let token = match parent
                 .runtime_unstable()
-                .mint_persistent_child_token(&tags, admission)
+                .mint_persistent_child_key(&tags, admission)
                 .await
             {
                 Ok(token) => token,
@@ -105,7 +105,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            builder = builder.join_token(token);
+            builder = builder.join_token(token.token);
         }
         let node = match builder.build().await {
             Ok(node) => node,

@@ -14,7 +14,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use latchet_proto::naming::{ALPN, CONTROL_ALPN, RELAY_ALPN};
 use ring::rand::SystemRandom;
@@ -88,8 +88,7 @@ impl rustls::crypto::KeyProvider for Ed25519KeyProvider {
 /// features on every call, so the gate is checked here once and never left to
 /// the handshake. Other targets are ring-only at compile time.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| {
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
         let mut kx_groups: Vec<&'static dyn SupportedKxGroup> = Vec::with_capacity(2);
         if let Some(hybrid) = hybrid_group() {
             kx_groups.push(hybrid);
@@ -102,7 +101,8 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
             secure_random: &RingRandom,
             key_provider: &Ed25519KeyProvider,
         })
-    }))
+    });
+    Arc::clone(&PROVIDER)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

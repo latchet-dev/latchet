@@ -20,7 +20,7 @@ use std::time::Duration;
 use latchet_proto::limits::MAX_RELAY_TCP_MESSAGE;
 use latchet_proto::relay::{encode_tcp_frame, RelayMessage, TcpFrameDecoder};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -57,6 +57,8 @@ pub(crate) struct TcpLink {
     writer: WriteHalf<TlsStream<TcpStream>>,
     inbound: mpsc::Receiver<RelayMessage>,
     reader: JoinHandle<()>,
+    /// The relay, when the connection goes through another network.
+    carried: Option<SocketAddr>,
 }
 
 /// The two halves of a TCP link, for the session loop.
@@ -64,6 +66,8 @@ pub(crate) struct TcpParts {
     pub(crate) writer: WriteHalf<TlsStream<TcpStream>>,
     pub(crate) inbound: mpsc::Receiver<RelayMessage>,
     pub(crate) reader: JoinHandle<()>,
+    /// See [TcpLink::carried].
+    pub(crate) carried: Option<SocketAddr>,
 }
 
 impl TcpLink {
@@ -93,7 +97,11 @@ impl TcpLink {
                     .await
                     .map_err(io::Error::other)?
             }
-            None => within(timeout, crate::egress::connect_tcp(addr)).await?,
+            None => {
+                within(timeout, crate::egress::connect_relay(vec![addr]))
+                    .await?
+                    .0
+            }
         };
         Self::from_stream(relay_key, stream, timeout, shutdown).await
     }
@@ -112,14 +120,15 @@ impl TcpLink {
         timeout: Duration,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(Self, SocketAddr), (Option<SocketAddr>, io::Error)> {
-        let (stream, peer) = within(
-            timeout,
-            crate::egress::connect_tcp_addrs_with_peer(addrs.iter().copied()),
-        )
-        .await
-        .map_err(|error| (None, error))?;
+        let (stream, peer) = within(timeout, crate::egress::connect_relay(addrs.to_vec()))
+            .await
+            .map_err(|error| (None, error))?;
+        let carried = crate::egress::went_into_tunnel(&stream).then_some(peer);
         match Self::from_stream(relay_key, stream, timeout, shutdown).await {
-            Ok(link) => Ok((link, peer)),
+            Ok(mut link) => {
+                link.carried = carried;
+                Ok((link, peer))
+            }
             Err(error) => Err((Some(peer), error)),
         }
     }
@@ -149,6 +158,7 @@ impl TcpLink {
             writer: write_half,
             inbound,
             reader,
+            carried: None,
         })
     }
 
@@ -166,9 +176,14 @@ impl TcpLink {
         send_encoded_frame(&mut self.writer, message).await
     }
 
-    /// The next message from the relay, or None when the connection is gone.
-    pub(crate) async fn recv(&mut self) -> Option<RelayMessage> {
-        self.inbound.recv().await
+    /// Borrows the writer and inbound queue for an in-place handshake exchange.
+    pub(crate) fn parts_mut(
+        &mut self,
+    ) -> (
+        &mut WriteHalf<TlsStream<TcpStream>>,
+        &mut mpsc::Receiver<RelayMessage>,
+    ) {
+        (&mut self.writer, &mut self.inbound)
     }
 
     /// Splits the link so the session loop can read and write independently.
@@ -177,6 +192,7 @@ impl TcpLink {
             writer: self.writer,
             inbound: self.inbound,
             reader: self.reader,
+            carried: self.carried,
         }
     }
 }
@@ -190,6 +206,34 @@ pub(crate) async fn send_frame(
         .encode()
         .map_err(|_| io::Error::other("the relay message does not encode"))?;
     send_encoded_frame(writer, &bytes).await
+}
+
+/// Appends one length-prefixed TCP relay frame into a caller-owned buffer.
+pub(crate) fn append_tcp_frame(out: &mut Vec<u8>, message: &[u8]) -> io::Result<()> {
+    if message.is_empty() || message.len() > MAX_RELAY_TCP_MESSAGE {
+        return Err(io::Error::other(
+            "the relay message does not fit one TCP frame",
+        ));
+    }
+    out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    out.extend_from_slice(message);
+    Ok(())
+}
+
+/// Writes a batch of already encoded relay messages as coalesced TCP frames.
+pub(crate) async fn send_encoded_frames<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    messages: &[Vec<u8>],
+) -> io::Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let total_bytes: usize = messages.iter().map(|message| 2 + message.len()).sum();
+    let mut buffer = Vec::with_capacity(total_bytes);
+    for message in messages {
+        append_tcp_frame(&mut buffer, message)?;
+    }
+    writer.write_all(&buffer).await
 }
 
 /// Writes one already encoded relay message inside the length prefix framing.

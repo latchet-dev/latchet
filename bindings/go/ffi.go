@@ -392,6 +392,21 @@ func ffiDialUDP(node uint64, target string, port uint16, timeoutMS int32) (uint6
 	return uint64(socket), nil
 }
 
+// ffiDialUDPVia opens one routed UDP association through a router member.
+func ffiDialUDPVia(node uint64, router, target string, port uint16, timeoutMS int32) (uint64, *Error) {
+	routerText, freeRouter := cText(router)
+	defer freeRouter()
+	targetText, freeTarget := cText(target)
+	defer freeTarget()
+	var socket C.latchet_udp_socket
+	var object *C.char
+	status := C.latchet_dial_udp_via(C.latchet_node(node), routerText, targetText, C.uint16_t(port), C.int32_t(timeoutMS), &socket, &object)
+	if status != C.LATCHET_OK {
+		return 0, takeError(status, object)
+	}
+	return uint64(socket), nil
+}
+
 // ffiUDPSocketClose releases a UDP association and reports any internal failure.
 func ffiUDPSocketClose(socket uint64) *Error {
 	var object *C.char
@@ -532,6 +547,58 @@ func ffiStatus(node uint64) (string, *Error) {
 	return takeText(json), nil
 }
 
+// ffiRoutes returns the node's available routes as a JSON array.
+func ffiRoutes(node uint64) (string, *Error) {
+	var object *C.char
+	var json *C.char
+	status := C.latchet_routes_json(C.latchet_node(node), &json, &object)
+	if status != C.LATCHET_OK {
+		return "", takeError(status, object)
+	}
+	return takeText(json), nil
+}
+
+// ffiEventsSubscribe opens a pull-handle event stream on the node.
+func ffiEventsSubscribe(node uint64) (uint64, *Error) {
+	var stream C.latchet_event_stream
+	var object *C.char
+	status := C.latchet_events_subscribe(C.latchet_node(node), &stream, &object)
+	if status != C.LATCHET_OK {
+		return 0, takeError(status, object)
+	}
+	return uint64(stream), nil
+}
+
+// ffiEventsNext waits for the next event JSON payload on an event stream.
+func ffiEventsNext(stream uint64, timeoutMS int32) (string, bool, *Error) {
+	var eventJSON *C.char
+	var ended C.int32_t
+	var object *C.char
+	status := C.latchet_events_next(C.latchet_event_stream(stream), C.int32_t(timeoutMS), &eventJSON, &ended, &object)
+	if status != C.LATCHET_OK {
+		return "", false, takeError(status, object)
+	}
+	if ended != 0 {
+		return "", true, nil
+	}
+	return takeText(eventJSON), false, nil
+}
+
+// ffiEventsClose closes an event stream handle and wakes any waiting reader.
+func ffiEventsClose(stream uint64) *Error {
+	var object *C.char
+	status := C.latchet_events_close(C.latchet_event_stream(stream), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiEventsFree releases an event stream handle when no error can be returned.
+func ffiEventsFree(stream uint64) {
+	C.latchet_events_free(C.latchet_event_stream(stream))
+}
+
 // The power modes of latchet_set_power_mode.
 const (
 	powerForeground = C.LATCHET_POWER_FOREGROUND
@@ -550,15 +617,27 @@ func ffiSetPowerMode(node uint64, mode int32) *Error {
 	return nil
 }
 
-// ffiMint asks the node for a narrower join key.
-func ffiMint(node uint64, tags string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
+// ffiMintChildKey asks the node for a narrower join key and returns its JSON object.
+func ffiMintChildKey(node uint64, tags string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
 	text, free := cText(tags)
 	defer free()
-	var token *C.char
+	var payload *C.char
 	var object *C.char
-	status := C.latchet_mint_join_token(C.latchet_node(node), text, C.uint32_t(ttlSeconds), C.uint32_t(maxUses), C.int32_t(timeoutMS), &token, &object)
+	status := C.latchet_mint_child_key(C.latchet_node(node), text, C.uint32_t(ttlSeconds), C.uint32_t(maxUses), C.int32_t(timeoutMS), &payload, &object)
 	if status != C.LATCHET_OK {
 		return "", takeError(status, object)
 	}
-	return takeText(token), nil
+	return takeText(payload), nil
+}
+
+// ffiRevokeChildKey revokes an unused child join key minted by this node.
+func ffiRevokeChildKey(node uint64, keyID string, timeoutMS int32) *Error {
+	text, free := cText(keyID)
+	defer free()
+	var object *C.char
+	status := C.latchet_revoke_child_key(C.latchet_node(node), text, C.int32_t(timeoutMS), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }

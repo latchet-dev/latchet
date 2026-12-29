@@ -60,7 +60,7 @@ if [[ $phase == programs ]]; then
     exit $?
 elif [[ $phase == cli ]]; then
     build_programs gnu-cli x86_64-unknown-linux-gnu/release || exit 1
-    if selected profiles get-script get-upgrade; then
+    if selected profiles get-script get-upgrade update; then
         build_programs musl-cli x86_64-unknown-linux-musl/release || exit 1
     fi
     if selected systemd; then
@@ -74,7 +74,7 @@ elif [[ $phase == build ]]; then
     if selected agent-kit node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages router; then
         lab_dev_run /work/bindings/node bash build.sh --pack || exit 1
     fi
-    if selected go-sdk go-pure sdk-regressions udp-languages; then
+    if selected go-sdk go-pure go-pure-lock sdk-regressions udp-languages; then
         go_image="${LATCHET_GO_IMAGE:-latchet-lab-go:local}"
         if ! docker image inspect "$go_image" >/dev/null 2>&1; then
             docker build --build-arg GO_IMAGE="${LATCHET_GO_BASE_IMAGE:-$(lab_registry_prefix)golang:1.25-bookworm}" \

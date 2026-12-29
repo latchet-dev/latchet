@@ -10,12 +10,24 @@
 #   route, resolver rule or hosts block is left. Then get.ps1 -Tun installs a
 #   locally served release with wintun.dll, and its scheduled task reaches the
 #   service by name too.
+# exit-node: turns an exit node on and off on Windows, adds a temporary second
+#   Wintun adapter with a lower effective default-route metric to simulate a
+#   network change while the exit node stays on, checks with pktmon that the
+#   daemon's own transport leaves on the physical (then alternate, then
+#   physical) interface while other programs' packets to the same relay address
+#   enter latchet0, checks IPv6 partial status reporting, and checks cleanup.
 name: windows-tun
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,7 +36,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   device:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Wintun device (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -34,7 +51,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -61,14 +78,18 @@ jobs:
           if (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) { throw 'the adapter is left after the test' }
       - name: Unit tests of the CLI
         run: cargo test --locked -p latchet-cli
+      - name: Windows socket-binding unit test
+        run: cargo test --locked -p latchet-core --features daemon --lib a_socket_of_either_family_is_bound_to_an_interface_and_unbound
 
   server-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -87,12 +108,13 @@ jobs:
 
   nodes:
     name: TUN node reaches a node by its bare name
-    needs: server-linux
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -300,13 +322,23 @@ jobs:
               # gives no administrator rights.
               Add-LocalGroupMember -SID 'S-1-5-32-559' -Member $account
             }
+            # Any account may create folders in ProgramData. One that another
+            # account prepared is refused, and nothing is put in it.
+            $data = Join-Path $env:ProgramData 'Latchet'
+            Invoke-AsAccount 'latchetother' "New-Item -ItemType Directory -Path '$data\state'" | Out-Null
+            if (-not (Test-Path -LiteralPath $data)) { throw 'could not prepare the folder as another account' }
+            $refused = powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$installer' -Tun -Name laptop; if (`$global:LatchetFailed) { exit 1 }" 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or ($refused -replace '\s+', '') -notlike '*notcreatedbytheLatchetinstaller*') { throw "the installer used a folder of another account: $refused" }
+            if (Get-ChildItem -LiteralPath (Join-Path $data 'state')) { throw 'the installer wrote to a folder of another account' }
+            Remove-Item -LiteralPath $data -Recurse -Force
+            Write-Output 'a ProgramData folder of another account is refused'
             $operatorSid = ([Security.Principal.NTAccount]::new("$env:COMPUTERNAME\latchetop")).Translate([Security.Principal.SecurityIdentifier]).Value
             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer' -Tun -Name laptop; if (`$global:LatchetFailed) { exit 1 }"
             if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
             $installed = Join-Path $env:ProgramFiles 'Latchet'
             if (-not (Test-Path -LiteralPath (Join-Path $installed 'wintun.dll'))) { throw 'the installer did not put wintun.dll next to latchet.exe' }
             $installedExe = Join-Path $installed 'latchet.exe'
-            $installedState = Join-Path $installed 'state'
+            $installedState = Join-Path $data 'state'
             $view = & $installedExe status --json --state-dir $installedState | Out-String | ConvertFrom-Json
             if (-not $view.settings.tun) { throw 'the installed node does not have TUN on' }
             Wait-Until 'the installed node to run TUN' { Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue }
@@ -332,9 +364,38 @@ jobs:
             $refusal = $other.text -replace '\s+', ' '
             if ($other.code -eq 0 -or $refusal -notlike '*permission_denied*' -or $refusal -notlike '*Only the account that installed Latchet and administrators can control Latchet on this computer*') { throw "latchet status as another account: $($other | ConvertTo-Json)" }
             Write-Output "another account is refused: $($refusal.Trim())"
-            & $installedExe down --state-dir $installedState
+            $acl = Get-Acl -LiteralPath $data
+            $others = @($acl.Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544' })
+            if (-not $acl.AreAccessRulesProtected -or $others) { throw "other accounts have access to $data`: $($acl.Sddl)" }
+
+            # A node of an earlier release has its state in Program Files. The
+            # next run of the installer moves it and the node stays the same.
+            $before = (& $installedExe status --json | Out-String | ConvertFrom-Json).node
+            if (-not $before) { throw 'latchet status gives no node' }
+            & $installedExe down
             if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
-            Unregister-ScheduledTask -TaskName Latchet -Confirm:$false
+            Wait-Until 'the task to end' { (Get-ScheduledTask -TaskName Latchet).State -ne 'Running' } 30
+            $earlier = Join-Path $installed 'state'
+            [IO.Directory]::Move($installedState, $earlier)
+            Remove-Item -LiteralPath $data
+            $launcherFile = Join-Path $installed 'daemon.ps1'
+            [IO.File]::WriteAllText($launcherFile, [IO.File]::ReadAllText($launcherFile).Replace($installedState, $earlier))
+            Start-ScheduledTask -TaskName Latchet
+            Wait-Until 'the node to run from the earlier folder' { & $installedExe status --json --state-dir $earlier 2>$null | Out-Null; $LASTEXITCODE -eq 0 } 40
+            Remove-Item Env:LATCHET_JOIN
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer'; if (`$global:LatchetFailed) { exit 1 }"
+            if ($LASTEXITCODE -ne 0) { throw 'the installer failed to move the state' }
+            if ((Test-Path -LiteralPath $earlier) -or -not (Test-Path -LiteralPath (Join-Path $installedState 'state.json'))) { throw 'the state did not move to ProgramData' }
+            $after = (& $installedExe status --json | Out-String | ConvertFrom-Json).node
+            if ($after -ne $before) { throw "the node changed from $before to $after" }
+            Write-Output 'an upgrade moves the state to ProgramData and keeps the node'
+
+            # Uninstalling leaves nothing in Program Files and keeps the state.
+            & $installedExe uninstall --yes
+            if ($LASTEXITCODE -ne 0) { throw 'latchet uninstall failed' }
+            Wait-Until 'the program folder to go' { -not (Test-Path -LiteralPath $installed) } 30
+            if (Get-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue) { throw 'the scheduled task is left' }
+            if (-not (Test-Path -LiteralPath (Join-Path $installedState 'state.json'))) { throw 'uninstalling removed the state' }
             Wait-Until 'the installed node to clean up' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) -and (Our-Rules).Count -eq 0 } 30
             Stop-Process -Id $web.Id -Force
 
@@ -343,6 +404,399 @@ jobs:
             Dump
             throw
           } finally {
+            Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            wsl.exe -- pkill latchet-server 2>$null
+          }
+
+  exit-node:
+    name: Exit node on Windows (socket binding, network change, pktmon)
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: latchet-server-musl-tun
+          path: ${{ runner.temp }}/server
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.22
+          wsl-version: 1
+
+      - name: Build the CLI
+        run: cargo build --locked -p latchet-cli
+      - name: Fetch wintun.dll the way the installer does
+        shell: pwsh
+        run: |
+          $text = Get-Content -Raw scripts/get.ps1
+          $start = $text.IndexOf('$wintunUri = ')
+          $end = $text.IndexOf('# The message and hint of the error the daemon printed last')
+          . ([scriptblock]::Create($text.Substring($start, $end - $start)))
+          Invoke-WebRequest -Uri $wintunUri -OutFile "$env:RUNNER_TEMP\wintun.zip" -UseBasicParsing
+          Expand-LatchetWintun -Zip "$env:RUNNER_TEMP\wintun.zip" -Architecture amd64 -Destination target\debug\wintun.dll
+
+      - name: Turn exit node on, change network, check packet paths with pktmon, turn off
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $latchet = (Resolve-Path target\debug\latchet.exe).Path
+          $wintunDll = (Resolve-Path target\debug\wintun.dll).Path
+          $D = Join-Path $env:RUNNER_TEMP 'exit-node'
+          New-Item -ItemType Directory -Force -Path $D | Out-Null
+
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WintunAlt {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibrary(string lpFileName);
+            [DllImport("wintun.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr WintunCreateAdapter(string Name, string TunnelType, IntPtr RequestedGUID);
+            [DllImport("wintun.dll", SetLastError = true)]
+            public static extern IntPtr WintunStartSession(IntPtr Adapter, uint Capacity);
+            [DllImport("wintun.dll", SetLastError = true)]
+            public static extern void WintunEndSession(IntPtr Session);
+            [DllImport("wintun.dll", SetLastError = true)]
+            public static extern void WintunCloseAdapter(IntPtr Adapter);
+          }
+          "@
+          if ([WintunAlt]::LoadLibrary($wintunDll) -eq [IntPtr]::Zero) {
+            throw "could not load $wintunDll"
+          }
+
+          function Wait-Until([string]$What, [scriptblock]$Check, [int]$Seconds = 60) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
+              if (& $Check) { return }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "timed out waiting for: $What"
+          }
+          function Status([string]$Node) {
+            $json = & $latchet status --json --state-dir (Join-Path $D $Node) 2>$null
+            if ($LASTEXITCODE -ne 0) { return $null }
+            return ($json | Out-String | ConvertFrom-Json)
+          }
+          function Start-Node([string]$Node, [string[]]$Extra) {
+            $arguments = @('up', '--state-dir', (Join-Path $D $Node), '--name', $Node) + $Extra
+            $process = Start-Process -FilePath $latchet -ArgumentList $arguments -PassThru -NoNewWindow `
+              -RedirectStandardOutput (Join-Path $D "$Node.log") -RedirectStandardError (Join-Path $D "$Node.err")
+            Wait-Until "$Node to register" { $s = Status $Node; $s -and $s.control.state -eq 'registered' }
+            return $process
+          }
+          function Leaves-By([string]$Ip) {
+            $route = Find-NetRoute -RemoteIPAddress $Ip | Select-Object -Last 1
+            return $route.InterfaceAlias
+          }
+          function To-WslPath([string]$WinPath) {
+            return "/mnt/" + $WinPath.Substring(0, 1).ToLower() + ($WinPath.Substring(2) -replace '\\', '/')
+          }
+          function Admin([string[]]$AdminArgs) {
+            $out = wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server admin @AdminArgs
+            if ($LASTEXITCODE -ne 0) { throw "admin $($AdminArgs -join ' ') failed: $out" }
+            return ($out | Out-String)
+          }
+          function Send-AppProbe([string]$Ip, [int]$Port) {
+            $udp = [System.Net.Sockets.UdpClient]::new(0)
+            try {
+              $localPort = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
+              $bytes = [System.Text.Encoding]::ASCII.GetBytes('latchet-exit-probe')
+              $udp.Send($bytes, $bytes.Length, $Ip, $Port) | Out-Null
+              $udp.Send($bytes, $bytes.Length, $Ip, $Port) | Out-Null
+              return $localPort
+            } finally {
+              $udp.Dispose()
+            }
+          }
+          function Capture-Packets([string]$Tag, [string]$FarIp, [int]$FarPort, [int]$Seconds, [scriptblock]$During) {
+            $etl = Join-Path $D "$Tag.etl"
+            $txt = Join-Path $D "$Tag.txt"
+            pktmon.exe stop 2>$null | Out-Null
+            pktmon.exe reset | Out-Null
+            pktmon.exe filter add FarRelay -i $FarIp -t UDP -p $FarPort | Out-Null
+            pktmon.exe start --capture --pkt-size 128 --file-name $etl | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pktmon start failed for $Tag" }
+            try {
+              if ($During) { & $During }
+              Start-Sleep -Seconds $Seconds
+            } finally {
+              pktmon.exe stop | Out-Null
+            }
+            pktmon.exe etl2txt $etl --out $txt | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "pktmon etl2txt failed for $Tag" }
+            return (Get-Content -LiteralPath $txt -Raw)
+          }
+          function Client-UdpPorts([int]$ProcessId) {
+            return @(Get-NetUDPEndpoint -OwningProcess $ProcessId -ErrorAction SilentlyContinue |
+              Where-Object { $_.LocalPort -ne 53 } |
+              Select-Object -ExpandProperty LocalPort -Unique)
+          }
+          function Has-Flow([string]$Capture, [string]$SrcIp, [int[]]$SrcPorts, [string]$DstIp, [int]$DstPort) {
+            foreach ($p in $SrcPorts) {
+              $pattern = "$([regex]::Escape($SrcIp))\.$p > $([regex]::Escape($DstIp))\.$DstPort"
+              if ($Capture -match $pattern) { return $true }
+            }
+            return $false
+          }
+          function Dump {
+            Get-ChildItem $D -File | Where-Object Name -match '\.(log|err|txt)$' | ForEach-Object {
+              "== $($_.Name)"; Get-Content $_.FullName -Tail 80
+            }
+            Get-NetAdapter | Format-Table -AutoSize | Out-String
+            Get-NetRoute -AddressFamily IPv4 | Where-Object DestinationPrefix -in '0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','1.1.1.1/32' | Format-Table -AutoSize | Out-String
+            Get-NetIPInterface -AddressFamily IPv4 | Format-Table InterfaceIndex,InterfaceAlias,InterfaceMetric,ConnectionState -AutoSize | Out-String
+          }
+
+          $altAdapter = [IntPtr]::Zero
+          $altSession = [IntPtr]::Zero
+          $origPhysMetric = $null
+          $physIdx = $null
+
+          try {
+            $server = To-WslPath (Join-Path $env:RUNNER_TEMP 'server\latchet-server')
+            wsl.exe -- install -m 0755 $server /usr/local/bin/latchet-server
+            $network = wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1
+            $env:LATCHET_JOIN = ($network | Out-String | ConvertFrom-Json).join_key
+            Start-Process -FilePath wsl.exe -ArgumentList '--', '/usr/local/bin/latchet-server', '--data', '/root/latchet-server', 'run' `
+              -NoNewWindow -RedirectStandardOutput (Join-Path $D 'server.log') -RedirectStandardError (Join-Path $D 'server.err') | Out-Null
+
+            Set-Content -LiteralPath (Join-Path $D 'index.html') -Value 'hello from db' -NoNewline
+            Start-Process -FilePath python -ArgumentList '-m', 'http.server', '18080', '--bind', '127.0.0.1', '--directory', $D -NoNewWindow `
+              -RedirectStandardOutput (Join-Path $D 'web.log') -RedirectStandardError (Join-Path $D 'web.err') | Out-Null
+
+            $db = Start-Node 'db' @()
+            & $latchet expose add 18080 --target 127.0.0.1:18080 --state-dir (Join-Path $D 'db')
+            if ($LASTEXITCODE -ne 0) { throw 'expose failed' }
+            & $latchet set router on --state-dir (Join-Path $D 'db')
+            if ($LASTEXITCODE -ne 0) { throw 'set router on failed' }
+
+            $policyPath = Join-Path $D 'policy.json'
+            Set-Content -LiteralPath $policyPath -Value '{"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:db","targets":["0.0.0.0/0"],"ports":["tcp:8080"],"src":["*"]}]}'
+            $proposal = Admin @('policy', 'propose', (To-WslPath $policyPath)) | ConvertFrom-Json
+            Admin @('policy', 'apply', $proposal.id, '--yes-i-reviewed', $proposal.id) | Out-Null
+
+            $client = Start-Node 'client' @('--tun', '--dns')
+            Wait-Until 'exit route to appear on client' {
+              $r = & $latchet routes --state-dir (Join-Path $D 'client') 2>$null | Out-String
+              $r -match '0\.0\.0\.0/0'
+            }
+            Wait-Until 'latchet0 adapter and bare name' {
+              (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) -and
+              ((curl.exe -fsS --max-time 10 http://db:18080/) -eq 'hello from db')
+            }
+
+            $physRoute = Find-NetRoute -RemoteIPAddress '9.9.9.9' | Select-Object -Last 1
+            $physIdx = $physRoute.InterfaceIndex
+            $physAlias = $physRoute.InterfaceAlias
+            $physIp = (Get-NetIPAddress -InterfaceIndex $physIdx -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+            $tunIp = (Get-NetIPAddress -InterfaceAlias 'latchet0' -AddressFamily IPv4 | Select-Object -First 1).IPAddress
+            Write-Output "physical=$physAlias (idx=$physIdx, ip=$physIp), tun=$tunIp"
+
+            # Ensure the physical adapter's effective metric (route + interface)
+            # is strictly greater than 2 so alt0 (1 + 1) wins during the network
+            # change test.
+            $physIf = Get-NetIPInterface -InterfaceIndex $physIdx -AddressFamily IPv4
+            $physEff = $physRoute.RouteMetric + $physIf.InterfaceMetric
+            if ($physEff -le 2) {
+              $origPhysMetric = $physIf.InterfaceMetric
+              Set-NetIPInterface -InterfaceIndex $physIdx -InterfaceMetric 20
+            }
+
+            # 1. Turn exit node ON.
+            & $latchet set exit-node on --state-dir (Join-Path $D 'client')
+            if ($LASTEXITCODE -ne 0) { throw 'set exit-node on failed' }
+            Wait-Until '9.9.9.9 to route via latchet0' { (Leaves-By '9.9.9.9') -eq 'latchet0' } 20
+            if (-not (Get-NetRoute -DestinationPrefix '0.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)) {
+              throw 'missing 0.0.0.0/1 on latchet0'
+            }
+            if (-not (Get-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)) {
+              throw 'missing 128.0.0.0/1 on latchet0'
+            }
+            $st = Status 'client'
+            if ($st.exit_node.state -ne 'active') {
+              throw "expected exit_node.state == active, got $($st.exit_node | ConvertTo-Json -Compress)"
+            }
+            if ((curl.exe -fsS --max-time 20 http://db:18080/) -ne 'hello from db') {
+              throw 'db unreachable with exit node on'
+            }
+
+            # 2. Add a remote relay while exit node is ON and verify with pktmon:
+            #    - no /32 host bypass route for the relay IP
+            #    - daemon transport leaves via physical NIC ($physIp), never $tunIp
+            #    - a normal program's packet to the relay IP enters latchet0 ($tunIp)
+            $far = '1.1.1.1'
+            $appPort1 = 0
+            $cap1 = Capture-Packets 'phase1' $far 7301 15 {
+              Admin @('relay', 'add', 'far', 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', '--udp', "${far}:7301", '--region', 'far') | Out-Null
+              $script:appPort1 = Send-AppProbe $far 7301
+            }
+            if ((Leaves-By $far) -ne 'latchet0') {
+              throw "expected $far to leave via latchet0, got $(Leaves-By $far)"
+            }
+            if (@(Get-NetRoute -DestinationPrefix "$far/32" -ErrorAction SilentlyContinue).Count -ne 0) {
+              throw "unexpected /32 host bypass route for $far"
+            }
+            $clientPorts = Client-UdpPorts $client.Id
+            Write-Output "phase1 client UDP ports=$($clientPorts -join ','), appPort=$appPort1"
+            if (-not (Has-Flow $cap1 $physIp $clientPorts $far 7301)) {
+              throw "phase1: daemon transport did not leave via physical interface $physIp"
+            }
+            if (Has-Flow $cap1 $tunIp $clientPorts $far 7301) {
+              throw "phase1: daemon transport entered latchet0 ($tunIp)"
+            }
+            if (-not (Has-Flow $cap1 $tunIp @($appPort1) $far 7301)) {
+              throw "phase1: normal app packet did not enter latchet0 (${tunIp}:$appPort1)"
+            }
+            if (Has-Flow $cap1 $physIp @($appPort1) $far 7301) {
+              throw "phase1: normal app packet bypassed latchet0 via $physIp"
+            }
+            Write-Output 'phase1 verified: daemon transport uses physical NIC, normal app uses latchet0'
+
+            # 3. Simulate a network change while exit node is ON by bringing up a
+            #    second Wintun adapter alt0 with a lower effective metric (1 + 1).
+            $altAdapter = [WintunAlt]::WintunCreateAdapter('alt0', 'LatchetTest', [IntPtr]::Zero)
+            if ($altAdapter -eq [IntPtr]::Zero) { throw 'WintunCreateAdapter(alt0) failed' }
+            $altSession = [WintunAlt]::WintunStartSession($altAdapter, 0x400000)
+            if ($altSession -eq [IntPtr]::Zero) { throw 'WintunStartSession(alt0) failed' }
+            $altIp = '198.51.100.2'
+            New-NetIPAddress -InterfaceAlias 'alt0' -IPAddress $altIp -PrefixLength 24 | Out-Null
+            Set-NetIPInterface -InterfaceAlias 'alt0' -InterfaceMetric 1
+            New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias 'alt0' -NextHop '198.51.100.1' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+
+            # Wait for ExitNode::check (10s period) to detect alt0 and rebind sockets.
+            Start-Sleep -Seconds 15
+            if ((Leaves-By '9.9.9.9') -ne 'latchet0') { throw 'half routes did not stay on latchet0 after network change' }
+
+            $appPort2 = 0
+            $cap2 = Capture-Packets 'phase2' $far 7301 15 {
+              $script:appPort2 = Send-AppProbe $far 7301
+            }
+            $clientPorts = Client-UdpPorts $client.Id
+            Write-Output "phase2 client UDP ports=$($clientPorts -join ','), appPort=$appPort2"
+            if (-not (Has-Flow $cap2 $altIp $clientPorts $far 7301)) {
+              throw "phase2: daemon transport did not rebind to alt0 ($altIp)"
+            }
+            if (Has-Flow $cap2 $tunIp $clientPorts $far 7301) {
+              throw "phase2: daemon transport entered latchet0 ($tunIp) after network change"
+            }
+            if (-not (Has-Flow $cap2 $tunIp @($appPort2) $far 7301)) {
+              throw "phase2: normal app packet did not stay on latchet0 (${tunIp}:$appPort2)"
+            }
+            Write-Output 'phase2 verified: daemon rebound to alt0 while half routes stayed on latchet0'
+
+            # 4. Verify IPv6 partial status reporting on Windows when a public IPv6
+            #    default route exists outside latchet0 and ::/1, 8000::/1 are absent,
+            #    then verify the daemon repairs the lost IPv6 halves.
+            New-NetIPAddress -InterfaceAlias 'alt0' -IPAddress '2001:db8::2' -PrefixLength 64 -SkipAsSource $false | Out-Null
+            New-NetRoute -DestinationPrefix '::/0' -InterfaceAlias 'alt0' -NextHop '2001:db8::1' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+            $stV6 = $null
+            for ($try = 0; $try -lt 10; $try++) {
+              netsh.exe interface ipv6 delete route '::/1' 'latchet0' 2>$null | Out-Null
+              netsh.exe interface ipv6 delete route '8000::/1' 'latchet0' 2>$null | Out-Null
+              $stV6 = Status 'client'
+              if ($stV6 -and $stV6.exit_node.state -eq 'partial') { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $stV6 -or $stV6.exit_node.state -ne 'partial' -or ($stV6.exit_node.reason -notmatch 'IPv6' -or $stV6.exit_node.reason -notmatch 'alt0')) {
+              throw "expected partial IPv6 status naming alt0, got $($stV6.exit_node | ConvertTo-Json -Compress)"
+            }
+            Write-Output "phase3 verified: IPv6 leak reported in status ($($stV6.exit_node.reason))"
+            Wait-Until '::/1 and 8000::/1 to be repaired on latchet0' {
+              (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue) -and
+              (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '8000::/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)
+            } 20
+            Write-Output 'phase3 verified: lost IPv6 half routes repaired'
+
+            # 5. Remove alt0 and verify the daemon rebinds back to the physical NIC.
+            [WintunAlt]::WintunEndSession($altSession); $altSession = [IntPtr]::Zero
+            [WintunAlt]::WintunCloseAdapter($altAdapter); $altAdapter = [IntPtr]::Zero
+            Start-Sleep -Seconds 15
+
+            $cap3 = Capture-Packets 'phase3' $far 7301 15 $null
+            $clientPorts = Client-UdpPorts $client.Id
+            if (-not (Has-Flow $cap3 $physIp $clientPorts $far 7301)) {
+              throw "phase3: daemon transport did not rebind back to physical interface $physIp"
+            }
+            if (Has-Flow $cap3 $tunIp $clientPorts $far 7301) {
+              throw "phase3: daemon transport entered latchet0 ($tunIp) after returning to physical NIC"
+            }
+            Write-Output 'phase4 verified: daemon rebound back to physical NIC'
+
+            # 6. End the daemon hard while the exit node is ON, verify active
+            #    exit routes disappear with the Wintun adapter, then start it again.
+            Stop-Process -Id $client.Id -Force
+            $client.WaitForExit()
+            Wait-Until 'latchet0 to disappear after hard kill' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) } 30
+            if (Get-NetRoute -DestinationPrefix '0.0.0.0/1' -ErrorAction SilentlyContinue) {
+              throw '0.0.0.0/1 left after hard kill'
+            }
+            if (Get-NetRoute -DestinationPrefix '128.0.0.0/1' -ErrorAction SilentlyContinue) {
+              throw '128.0.0.0/1 left after hard kill'
+            }
+            if (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/1' -ErrorAction SilentlyContinue) {
+              throw '::/1 left after hard kill'
+            }
+            if (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '8000::/1' -ErrorAction SilentlyContinue) {
+              throw '8000::/1 left after hard kill'
+            }
+            if ((Leaves-By '9.9.9.9') -ne $physAlias) {
+              throw "expected 9.9.9.9 to return to $physAlias after hard kill, got $(Leaves-By '9.9.9.9')"
+            }
+            Write-Output 'phase5 verified: hard kill left no active exit routes'
+
+            $client = Start-Node 'client' @('--tun', '--dns')
+            Wait-Until '9.9.9.9 to route via latchet0 after restart' { (Leaves-By '9.9.9.9') -eq 'latchet0' } 30
+            if (-not (Get-NetRoute -DestinationPrefix '0.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)) {
+              throw 'missing 0.0.0.0/1 on latchet0 after restart'
+            }
+            if (-not (Get-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)) {
+              throw 'missing 128.0.0.0/1 on latchet0 after restart'
+            }
+            Wait-Until 'exit_node.state == active after restart' {
+              $s = Status 'client'
+              $s -and $s.exit_node.state -eq 'active'
+            } 20
+            if ((curl.exe -fsS --max-time 20 http://db:18080/) -ne 'hello from db') {
+              throw 'db unreachable after hard kill and restart'
+            }
+            Write-Output 'phase5 verified: daemon restarted with exit node active again'
+
+            # 7. Turn exit node OFF and verify cleanup.
+            & $latchet set exit-node off --state-dir (Join-Path $D 'client')
+            if ($LASTEXITCODE -ne 0) { throw 'set exit-node off failed' }
+            Wait-Until '9.9.9.9 to return to physical NIC' { (Leaves-By '9.9.9.9') -eq $physAlias } 20
+            if (Get-NetRoute -DestinationPrefix '0.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue) {
+              throw '0.0.0.0/1 left after exit-node off'
+            }
+            if (Get-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue) {
+              throw '128.0.0.0/1 left after exit-node off'
+            }
+            if ((curl.exe -fsS --max-time 20 http://db:18080/) -ne 'hello from db') {
+              throw 'db unreachable after exit-node off'
+            }
+
+            & $latchet down --state-dir (Join-Path $D 'client')
+            if ($LASTEXITCODE -ne 0) { throw 'client down failed' }
+            Wait-Until 'latchet0 to disappear' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) } 30
+            & $latchet down --state-dir (Join-Path $D 'db')
+            Write-Output 'exit node turned off and cleaned up cleanly'
+          } catch {
+            Dump
+            throw
+          } finally {
+            pktmon.exe stop 2>$null | Out-Null
+            if ($altSession -ne [IntPtr]::Zero) { [WintunAlt]::WintunEndSession($altSession) }
+            if ($altAdapter -ne [IntPtr]::Zero) { [WintunAlt]::WintunCloseAdapter($altAdapter) }
+            if ($null -ne $origPhysMetric -and $null -ne $physIdx) {
+              Set-NetIPInterface -InterfaceIndex $physIdx -InterfaceMetric $origPhysMetric -ErrorAction SilentlyContinue
+            }
             Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             wsl.exe -- pkill latchet-server 2>$null
           }

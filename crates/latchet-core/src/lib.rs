@@ -26,6 +26,7 @@ pub mod dataplane;
 pub mod discovery;
 #[doc(hidden)]
 pub mod egress;
+mod foreign;
 #[doc(hidden)]
 pub mod gateway;
 #[cfg(feature = "daemon")]
@@ -36,6 +37,9 @@ pub mod lock;
 pub mod netmap_view;
 #[doc(hidden)]
 pub mod node;
+#[doc(hidden)]
+pub mod own_ports;
+pub mod pace;
 #[doc(hidden)]
 pub mod path;
 #[doc(hidden)]

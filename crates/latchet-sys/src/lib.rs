@@ -41,7 +41,7 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockEr
         file.try_lock()
     }
 
-    // Rust 1.89 does not implement File::try_lock on Android.
+    // Rust 1.91 does not implement File::try_lock on Android.
     #[cfg(target_os = "android")]
     {
         use std::os::fd::AsRawFd;

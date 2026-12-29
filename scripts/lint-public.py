@@ -119,11 +119,12 @@ PLAN_LITERAL = {"X25519", "L2", "L3", "L4", "L7", "L8", "Q1", "Q3", "S1", "S2", 
 CHINESE_DOCS = {"README.zh.md"}
 LOCALE_PREFIXES = ("docs/zh/",)
 SITE_LOCALE_PREFIXES = ("zh/",)
+SITE_BILINGUAL_PAGES = {"404.html"}
 LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')
 SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")
 LATCHET_SUBCOMMANDS = {
-    "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set",
-    "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "admin", "events", "doctor", "audit", "cross-org",
+    "up", "login", "status", "peers", "services", "expose", "forward", "nc", "routes", "exit-node", "set", "policy",
+    "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "update", "admin", "events", "doctor", "completion", "request", "audit", "cross-org",
     "version", "help", "--version", "-V", "--help", "-h",
 }
 LATCHET_SERVER_SUBCOMMANDS = {
@@ -248,7 +249,7 @@ def allowed(rule, match, file, line, allowlist=PROSE_ALLOWLIST):
         return token in PLAN_LITERAL or (file.endswith("crates/latchet-audit/tests/vectors.rs") and
                                         token in {"L" + "123456", "N" + "123", "N" + "456"})
     if rule == "CJK text":
-        if file in CHINESE_DOCS or file.startswith(LOCALE_PREFIXES) or file.startswith(SITE_LOCALE_PREFIXES):
+        if file in CHINESE_DOCS or file in SITE_BILINGUAL_PAGES or file.startswith(LOCALE_PREFIXES) or file.startswith(SITE_LOCALE_PREFIXES):
             return True
         # The Terms table names each term in every language.
         if file == TERMS_FILE and line.startswith("|"):
@@ -557,6 +558,34 @@ def banned_terms(root):
 TERM_SCOPES = ("docs/", "agent-kit/", "README")
 
 
+AGENT_ONLY_REFERENCE_DOCS = {
+    "docs/reference/guardrails.md",
+    "docs/reference/workflow.md",
+}
+AGENT_DIRECTIVE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bthe human\b|"
+    r"\bprompt injection\b|"
+    r"scripts/profile\b|"
+    r"scripts/detect-project\b|"
+    r"\bWhat an agent must not do\b|"
+    r"\bWhat the human does\b"
+    r")"
+)
+
+
+def agent_directive_errors(name, text):
+    """Reject leaked AI-agent directives in human-facing docs/reference pages."""
+    if not (name.startswith("docs/reference/") and name.endswith(".md")):
+        return
+    if name in AGENT_ONLY_REFERENCE_DOCS:
+        return
+    for n, line in enumerate(text.splitlines(), 1):
+        match = AGENT_DIRECTIVE_RE.search(line)
+        if match:
+            yield f"{name}:{n}: leaked agent directive {match.group(0)!r}"
+
+
 def term_errors(name, text, terms):
     if name == TERMS_FILE or not name.startswith(TERM_SCOPES) or name.startswith(("docs/spec/", "docs/llms-full-spec")):
         return
@@ -591,6 +620,7 @@ def content_errors(root, files, allowlist=PROSE_ALLOWLIST):
         yield from style_errors(name, text, allowlist)
         yield from cli_command_errors(name, text)
         yield from term_errors(name, text, terms)
+        yield from agent_directive_errors(name, text)
     yield from translation_freshness_errors(root, files)
 
 
@@ -761,6 +791,83 @@ def prebuilt_errors(root, names):
         yield "lib/SOURCE: missing next to lib/SHA256SUMS"
 
 
+API_PARITY_DOC = "docs/api-parity.md"
+API_PARITY_COLUMNS = {
+    "Rust": "agent-kit/skills/latchet/reference/api-rust.md",
+    "Python": "agent-kit/skills/latchet/reference/api-python.md",
+    "Node.js": "agent-kit/skills/latchet/reference/api-node.md",
+    "Go": "agent-kit/skills/latchet/reference/api-go.md",
+    "Kotlin": "agent-kit/skills/latchet/reference/api-kotlin.md",
+    "Swift": "agent-kit/skills/latchet/reference/api-swift.md",
+}
+
+
+def _parity_identifiers(cell):
+    stripped = cell.strip()
+    if not stripped or stripped.lower().startswith("not available"):
+        return []
+    result = []
+    for raw in re.findall(r"\x60([^\x60]+)\x60", stripped):
+        parts = raw.split("...") if "..." in raw else [raw]
+        for part in parts:
+            ident = re.sub(r"\([^)]*\)$", "", part.strip())
+            ident = ident.rsplit("::", 1)[-1].rsplit(".", 1)[-1].strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                result.append((raw, ident))
+    return result
+
+
+def api_parity_errors(root):
+    parity_path = root / API_PARITY_DOC
+    if not parity_path.is_file():
+        return
+    in_names = False
+    col_idx = {}
+    rows = []
+    for line_no, line in markdown_lines(parity_path.read_text(encoding="utf-8")):
+        heading = HEADING.match(line)
+        if heading:
+            level = len(line.lstrip()) - len(line.lstrip().lstrip("#"))
+            if not in_names and level == 2 and heading[1].strip() == "Names":
+                in_names = True
+                continue
+            if in_names and level <= 2:
+                break
+        if not in_names:
+            continue
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if col_idx:
+                break
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not col_idx:
+            col_idx = {name: i for i, name in enumerate(cells) if name in API_PARITY_COLUMNS}
+            continue
+        if all(set(cell) <= {"-", ":", " "} for cell in cells):
+            continue
+        rows.append((line_no, cells))
+
+    ref_texts = {}
+    for lang in col_idx:
+        ref_rel = API_PARITY_COLUMNS[lang]
+        ref_path = root / ref_rel
+        if not ref_path.is_file():
+            yield f"{ref_rel}: missing SDK reference file listed in {API_PARITY_DOC}"
+        else:
+            ref_texts[ref_rel] = ref_path.read_text(encoding="utf-8")
+
+    for line_no, cells in rows:
+        for lang, idx in col_idx.items():
+            ref_rel = API_PARITY_COLUMNS[lang]
+            if ref_rel not in ref_texts or idx >= len(cells):
+                continue
+            text = ref_texts[ref_rel]
+            for raw, ident in _parity_identifiers(cells[idx]):
+                if not re.search(rf"\b{re.escape(ident)}\b", text):
+                    yield f"{ref_rel}: missing {lang} API symbol `{raw}` listed in {API_PARITY_DOC}:{line_no}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--static", action="store_true", help="used by the shell wrapper to skip external tools")
@@ -772,6 +879,7 @@ def main():
         errors = list(content_errors(root, text)) + site_errors(root)
         errors += list(prebuilt_errors(root, set(public)))
         errors += list(link_errors(root, {name: name for name in public}, generated=()))
+        errors += list(api_parity_errors(root))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1

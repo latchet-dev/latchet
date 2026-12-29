@@ -6,7 +6,7 @@
 #
 # Built by the Go SDK lab scenario; nothing is published.
 ARG GO_IMAGE=golang:1.25-bookworm
-FROM rust:1.89.0-bookworm AS rust
+FROM rust:1.91.0-bookworm AS rust
 FROM ${GO_IMAGE}
 
 COPY --from=rust /usr/local/rustup /usr/local/rustup

@@ -129,9 +129,9 @@ h1, h2, h3, h4 {
   margin-top: 1.1em;
 }
 
-/* Links in running text use the accent ink; the focus ring is the panel's. */
+/* Links in running text use the accent ink; focus rings use the opaque strong accent for contrast. */
 :focus-visible {
-  outline: 2px solid var(--accent-ring);
+  outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
 .sl-markdown-content a:not(.sl-anchor-link, .not-content *) {

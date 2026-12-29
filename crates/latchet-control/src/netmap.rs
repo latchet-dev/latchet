@@ -3,7 +3,7 @@
 
 //! Network map assembly, version tracking, and delivery.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -12,8 +12,8 @@ use latchet_proto::control::{encode_frame, PushEvent, LENGTH_PREFIX_LEN, MIN_FRA
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::limits::{
-    MAX_MULTIHOP_OFFERS, MAX_MULTIHOP_SHARE, MAX_NETMAP_PARTS, MAX_NETMAP_PART_PAYLOAD,
-    MAX_NETMAP_REASSEMBLY,
+    MAX_ALLOW_ENTRIES, MAX_MULTIHOP_OFFERS, MAX_MULTIHOP_SHARE, MAX_NETMAP_PARTS,
+    MAX_NETMAP_PART_PAYLOAD, MAX_NETMAP_REASSEMBLY,
 };
 use latchet_proto::lock::GRANT_ID_LEN;
 use latchet_proto::names::{
@@ -23,18 +23,24 @@ use latchet_proto::netmap::{
     Endpoint, IngressEndpoint, MultihopOffer, Netmap, NetmapDelta, NetmapPart, Network, Offers,
     Peer, PeerLock, Relay, RelayId, RelayTicket, SelfNode, ServerKeyNext, Service,
 };
+use latchet_proto::policy::AllowList;
 use latchet_proto::relay::relay_wire_id;
 
 use crate::{NetmapKind, NetmapPush, NetmapRequest};
 
 mod buffers;
 mod changes;
+mod foreign;
 mod shared;
 #[cfg(test)]
 mod tests;
 pub use buffers::recycle;
 pub use changes::{
     change_between, change_is_full, Chain, ChangeLog, NetmapChange, SnapshotVersion,
+};
+pub use foreign::{
+    foreign_name, network_label, push_with_shared, ActiveShare, ForeignNode, LeftOut,
+    ReceiverRelays, ReceiverState, SharedNode, SharedPush, SharedSource, SharedView,
 };
 pub use shared::SharedPeers;
 
@@ -118,6 +124,7 @@ pub struct NetmapContext<'a, N> {
     index: &'a HashMap<NodeId, usize>,
     inputs: MapInputs<'a>,
     multihop_offers: &'a [MultihopOffer],
+    left_out: Option<&'a LeftOut>,
 }
 
 impl<'a, N: NodeSource> NetmapContext<'a, N> {
@@ -127,7 +134,15 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
             index,
             inputs,
             multihop_offers: &[],
+            left_out: None,
         }
+    }
+
+    /// Hides shared nodes from the nodes that did not fit in their maps
+    /// ([`ReceiverState::left_out`]).
+    pub fn with_left_out(mut self, left_out: &'a LeftOut) -> Self {
+        self.left_out = Some(left_out);
+        self
     }
 
     /// Attaches candidate multihop relay-pair offers evaluated for this snapshot.
@@ -178,11 +193,36 @@ impl<'a, N: NodeSource> NetmapContext<'a, N> {
     }
 }
 
+/// Tells the operator which pair lost ports, at most once a minute: every map
+/// of every node in such a pair comes through here.
+fn warn_ports_left_out(node: &NodeName, peer: &NodeName) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_some_and(|last| now.duration_since(last).as_secs() < 60) {
+        return;
+    }
+    *last = Some(now);
+    tracing::warn!(
+        node = node.as_str(),
+        peer = peer.as_str(),
+        limit = MAX_ALLOW_ENTRIES,
+        "the access policy has too many separate ports for these two nodes; the rest are not allowed. Use port ranges or fewer rules"
+    );
+}
+
 impl<N: NodeSource> NetmapContext<'_, N> {
     /// The record of one node, if this version has it.
     fn node(&self, node_id: NodeId) -> Option<NodeRecord<'_>> {
         let position = self.index.get(&node_id)?;
         Some(self.nodes[*position].netmap_node())
+    }
+
+    /// True when a shared node's map has no room for this receiver.
+    fn is_left_out(&self, shared: NodeId, receiver: NodeId) -> bool {
+        self.left_out
+            .and_then(|left_out| left_out.get(&shared))
+            .is_some_and(|nodes| nodes.contains(&receiver))
     }
 
     /// The relays every receiver sees, and their ids.
@@ -205,7 +245,19 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         peer: NodeRecord<'_>,
         relay_ids: &BTreeSet<RelayId>,
     ) -> Option<Peer> {
-        let peer_allow = self.inputs.compiled.peer_allow(self_node.id, peer.id);
+        if self.is_left_out(peer.id, self_node.id) {
+            return None;
+        }
+        let mut peer_allow = self.inputs.compiled.peer_allow(self_node.id, peer.id);
+        // A stored policy can name more port ranges for one pair than a map may
+        // carry, for example after a node got another tag. The node would refuse
+        // the whole map and reconnect without end, so the rest is left out.
+        for list in [&mut peer_allow.allow_in, &mut peer_allow.allow_out] {
+            if list.len() > MAX_ALLOW_ENTRIES {
+                *list = AllowList::canonicalise(list.as_slice()[..MAX_ALLOW_ENTRIES].to_vec());
+                warn_ports_left_out(self_node.name, peer.name);
+            }
+        }
         // A route makes a source and its router visible to each other even
         // though neither grants the other a port: the source must be able to
         // open a session to the router, and the router must know who dialled.
@@ -244,6 +296,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             lock: peer_lock_of(self.inputs.lock, peer.id),
             offers: peer.offers.clone(),
             paused: peer.paused,
+            shared: false,
         })
     }
 
@@ -268,7 +321,16 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         peers.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-        self.assemble(self_node, peers, map_relays, material)
+        let names = visible_names(
+            self.inputs.names,
+            self_node.id,
+            self_node.tags,
+            peers
+                .iter()
+                .filter(|peer| !peer.allow_out.is_empty())
+                .map(|peer| (peer.key, peer.tags.as_slice())),
+        );
+        self.assemble(self_node, peers, map_relays, material, names)
     }
 
     /// Wraps a receiver's peer list into its whole map and validates it.
@@ -278,6 +340,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         peers: Vec<Peer>,
         map_relays: Vec<Relay>,
         material: MapCredentials,
+        names: Vec<NameEntry>,
     ) -> Result<Netmap, ErrorObject> {
         let mut self_tags = self_node.tags.to_vec();
         self_tags.sort();
@@ -298,7 +361,6 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             }
         }
         let routes_in = self.inputs.compiled.routes_in_for(self_node.id).to_vec();
-        let names = visible_names(self.inputs.names, self_node.id, &self_tags, &peers);
         let ticket_mh = material
             .relay_ticket
             .decoded_payload()
@@ -343,6 +405,9 @@ impl<N: NodeSource> NetmapContext<'_, N> {
 
     /// Builds a delta from the receiver's version when the chain is still
     /// available and the relay ticket carried by that version remains fresh.
+    ///
+    /// `last_version` is a version of the network: use [`Delivery::delta_base`],
+    /// not what a connection reports.
     pub fn delta_since(
         &self,
         node_id: NodeId,
@@ -466,38 +531,57 @@ impl ChainSteps {
 /// or a peer in the receiver's map, and its target list keeps only those. A tag
 /// expands to the visible nodes that carry it. Visibility, not presence, decides:
 /// a node going offline never changes what a name resolves to.
-fn visible_names(
+fn visible_names<'a>(
     defs: &[NameDef],
     receiver: NodeId,
-    receiver_tags: &[Tag],
-    peers: &[Peer],
+    receiver_tags: &'a [Tag],
+    outbound_peers: impl IntoIterator<Item = (NodeId, &'a [Tag])>,
 ) -> Vec<NameEntry> {
     if defs.is_empty() {
         return Vec::new();
     }
-    let visible: HashMap<NodeId, &[Tag]> = peers
-        .iter()
-        .filter(|p| !p.allow_out.is_empty())
-        .map(|peer| (peer.key, peer.tags.as_slice()))
+    let mut need_nodes = false;
+    let mut by_tag: HashMap<&Tag, Vec<NodeId>> = HashMap::new();
+    for def in defs {
+        for source in &def.targets {
+            match source {
+                NameSource::Node { .. } => need_nodes = true,
+                NameSource::Tag { tag } => {
+                    by_tag.entry(tag).or_default();
+                }
+            }
+        }
+    }
+    let mut visible: HashSet<NodeId> = HashSet::new();
+    for (key, tags) in outbound_peers
+        .into_iter()
         .chain(std::iter::once((receiver, receiver_tags)))
-        .collect();
+    {
+        if need_nodes {
+            visible.insert(key);
+        }
+        if !by_tag.is_empty() {
+            for tag in tags {
+                if let Some(nodes) = by_tag.get_mut(tag) {
+                    nodes.push(key);
+                }
+            }
+        }
+    }
     let mut entries = Vec::new();
     for def in defs {
         let mut targets: BTreeSet<NodeId> = BTreeSet::new();
         for source in &def.targets {
             match source {
                 NameSource::Node { key } => {
-                    if visible.contains_key(key) {
+                    if visible.contains(key) {
                         targets.insert(*key);
                     }
                 }
                 NameSource::Tag { tag } => {
-                    targets.extend(
-                        visible
-                            .iter()
-                            .filter(|(_, tags)| tags.contains(tag))
-                            .map(|(key, _)| *key),
-                    );
+                    if let Some(nodes) = by_tag.get(tag) {
+                        targets.extend(nodes.iter().copied());
+                    }
                 }
             }
         }
@@ -873,7 +957,14 @@ pub struct Delivery {
 }
 
 /// Chooses a delivery for this connection, if the snapshot can advance it.
-pub fn delivery(version: u64, request: &NetmapRequest) -> Option<Delivery> {
+///
+/// `version` is the network's and `lead` how far the node is ahead of it
+/// ([`crate::Handler::subscribe_node`]), zero for a node without one. The change
+/// log counts in the network's versions, so the last version of a node with a
+/// lead is no base for a delta: it would skip changes. Such a node always gets
+/// whole maps.
+pub fn delivery(version: u64, lead: u64, request: &NetmapRequest) -> Option<Delivery> {
+    let version = version + lead;
     let newer = version > request.last_version;
     if request.force_full {
         if version < request.last_version {
@@ -886,6 +977,7 @@ pub fn delivery(version: u64, request: &NetmapRequest) -> Option<Delivery> {
         delta_base: (!request.first_map
             && !request.force_full
             && newer
+            && lead == 0
             && request.last_version > 0)
             .then_some(request.last_version),
     })

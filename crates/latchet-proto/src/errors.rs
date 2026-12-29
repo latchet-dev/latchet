@@ -34,6 +34,8 @@ pub enum ErrorCode {
     AmbiguousRoute,
     /// Another node in this network already uses the requested name.
     NameTaken,
+    /// The node key is registered in a different network.
+    NodeKeyInUse,
     /// A join key is required for this public key but none was supplied.
     JoinSecretRequired,
     /// The join key is malformed.
@@ -168,6 +170,7 @@ impl ErrorCode {
         ErrorCode::NotFound,
         ErrorCode::AmbiguousRoute,
         ErrorCode::NameTaken,
+        ErrorCode::NodeKeyInUse,
         ErrorCode::JoinSecretRequired,
         ErrorCode::JoinSecretInvalid,
         ErrorCode::JoinSecretExpired,
@@ -240,6 +243,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::AmbiguousRoute => "ambiguous_route",
             ErrorCode::NameTaken => "name_taken",
+            ErrorCode::NodeKeyInUse => "node_key_in_use",
             ErrorCode::JoinSecretRequired => "join_secret_required",
             ErrorCode::JoinSecretInvalid => "join_secret_invalid",
             ErrorCode::JoinSecretExpired => "join_secret_expired",
@@ -313,6 +317,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "The requested object was not found.",
             ErrorCode::AmbiguousRoute => "More than one route reaches this destination.",
             ErrorCode::NameTaken => "That name is already used by another node.",
+            ErrorCode::NodeKeyInUse => "This node key already belongs to another network.",
             ErrorCode::JoinSecretRequired => "This node needs a join key to register.",
             ErrorCode::JoinSecretInvalid => "The join key is not valid.",
             ErrorCode::JoinSecretExpired => "The join key has expired.",
@@ -412,6 +417,9 @@ impl ErrorCode {
             ErrorCode::NotFound => "Check the name or id and try again.",
             ErrorCode::AmbiguousRoute => "Choose a router explicitly with dial_via or dial_udp_via, or ask an administrator to adjust the routes.",
             ErrorCode::NameTaken => "Pick another name that is not in use.",
+            ErrorCode::NodeKeyInUse => {
+                "Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key."
+            }
             ErrorCode::JoinSecretRequired => "Run latchet login to sign in with your account, or ask an administrator for a join key and set LATCHET_JOIN.",
             ErrorCode::JoinSecretInvalid => "Copy the join key again; it may be mistyped or truncated.",
             ErrorCode::JoinSecretExpired => "Ask an administrator for a new join key.",
@@ -497,6 +505,7 @@ impl ErrorCode {
             "not_found" => ErrorCode::NotFound,
             "ambiguous_route" => ErrorCode::AmbiguousRoute,
             "name_taken" => ErrorCode::NameTaken,
+            "node_key_in_use" => ErrorCode::NodeKeyInUse,
             "join_secret_required" => ErrorCode::JoinSecretRequired,
             "join_secret_invalid" => ErrorCode::JoinSecretInvalid,
             "join_secret_expired" => ErrorCode::JoinSecretExpired,
@@ -617,10 +626,32 @@ pub struct ErrorObject {
     /// Stable machine readable code.
     pub code: ErrorCode,
     /// What happened, in one sentence.
+    #[serde(deserialize_with = "short_text")]
     pub message: String,
     /// What the user can do about it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "short_text")]
     pub hint: String,
+}
+
+/// Longest text kept of a decoded error, in bytes. A server chooses it, and it
+/// is repeated in every status until the server answers otherwise.
+const MAX_TEXT: usize = 4096;
+
+/// A control character, or one that reverses the order of what follows.
+fn is_unprintable(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn short_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mut text = String::deserialize(deserializer)?;
+    if text.len() > MAX_TEXT {
+        let end = (0..=MAX_TEXT).rev().find(|end| text.is_char_boundary(*end));
+        text.truncate(end.unwrap_or(0));
+    }
+    // It is printed to a terminal, which obeys control characters, also next
+    // to what is said about other networks.
+    Ok(text.replace(is_unprintable, " "))
 }
 
 impl ErrorObject {
@@ -670,6 +701,19 @@ impl From<ErrorCode> for ErrorObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_error_keeps_a_bounded_text() {
+        let text = "é".repeat(500_000);
+        let error: ErrorObject =
+            serde_json::from_value(serde_json::json!({ "code": "io_error", "message": text }))
+                .expect("decode");
+        assert_eq!(error.message, "é".repeat(MAX_TEXT / 2));
+
+        let sent = "{\"code\":\"node_limit\",\"message\":\"a\\u001b[2Jb\\n\\u009bc\\u202ed\"}";
+        let error: ErrorObject = serde_json::from_str(sent).unwrap();
+        assert_eq!(error.message, "a [2Jb  c d");
+    }
 
     #[test]
     fn every_code_has_a_distinct_wire_string_and_hint() {

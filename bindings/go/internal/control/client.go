@@ -55,6 +55,9 @@ type Config struct {
 	Name      string
 	Ephemeral bool
 	Version   string
+	// Lock is the signed admission grant and member declaration for a locked
+	// network, sent with registration so the control plane can distribute it.
+	Lock *wire.PeerLock
 	// Handle receives every event, one at a time. It must not wait for a
 	// request to this client.
 	Handle func(Event)
@@ -432,21 +435,23 @@ func permanent(code string) bool {
 	switch code {
 	case wire.CodeJoinSecretInvalid, wire.CodeJoinSecretExpired, wire.CodeJoinSecretRevoked, wire.CodeJoinSecretExhausted,
 		wire.CodeInvalidJoinToken, wire.CodeNodeRemoved, wire.CodeNodeExpired, wire.CodeNodeLimit,
-		wire.CodeVersionUnsupported, wire.CodeNameTaken:
+		wire.CodeVersionUnsupported, wire.CodeNameTaken,
+		wire.CodeNodeKeyInUse:
 		return true
 	}
 	return false
 }
 
 type registerParams struct {
-	JoinSecret string `json:"join_secret,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Hostname   string `json:"hostname"`
-	OS         string `json:"os"`
-	Arch       string `json:"arch"`
-	Version    string `json:"version"`
-	Ephemeral  bool   `json:"ephemeral,omitempty"`
-	Protocol   int    `json:"protocol"`
+	JoinSecret string         `json:"join_secret,omitempty"`
+	Name       string         `json:"name,omitempty"`
+	Hostname   string         `json:"hostname"`
+	OS         string         `json:"os"`
+	Arch       string         `json:"arch"`
+	Version    string         `json:"version"`
+	Ephemeral  bool           `json:"ephemeral,omitempty"`
+	Protocol   int            `json:"protocol"`
+	Lock       *wire.PeerLock `json:"lock,omitempty"`
 }
 
 func hostname() string {
@@ -593,6 +598,7 @@ func (s *session) serve(changed <-chan struct{}) ended {
 	params := registerParams{
 		JoinSecret: c.config.Secret, Hostname: hostname(), OS: system, Arch: arch,
 		Version: c.config.Version, Ephemeral: c.config.Ephemeral, Protocol: wire.ProtocolVersion,
+		Lock: c.config.Lock,
 	}
 	c.config.Secret = ""
 	if !c.registered {

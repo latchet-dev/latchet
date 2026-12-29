@@ -14,11 +14,11 @@
 //! Windows uses protected access control lists in place of POSIX modes.
 
 use std::collections::HashSet;
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 use std::time::Duration;
 
 #[cfg(feature = "daemon")]
@@ -34,7 +34,7 @@ pub(crate) struct Ipv6AddressFlags {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo sent from this host.
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpEchoOutcome {
     /// Round-trip time measured by this host.
@@ -44,7 +44,7 @@ pub struct IcmpEchoOutcome {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo or TTL-limited traceroute probe.
-#[cfg(feature = "daemon")]
+#[cfg(feature = "routed-icmp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmpProbeOutcome {
     /// The target itself answered with an ICMP echo reply.
@@ -90,9 +90,14 @@ pub struct IcmpSupport {
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]
-pub(crate) use unix::set_socket_mark;
+pub(crate) use unix::leads_to_guests;
+#[cfg(all(unix, feature = "daemon"))]
+pub(crate) use unix::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
 #[cfg(unix)]
-pub use unix::{create_private_dir, file_mode, write_atomic_private, write_new_private};
+pub use unix::{
+    create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
+    write_new_private,
+};
 #[cfg(unix)]
 pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, set_reuse_port, NetworkMonitor};
 #[cfg(all(unix, feature = "daemon"))]
@@ -112,16 +117,24 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(all(windows, feature = "daemon"))]
-pub(crate) use windows::set_socket_mark;
+pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
+/// Whether an interface leads only to containers and virtual machines of this
+/// host. The exit node, which this is for, is not available on Windows.
 #[cfg(all(windows, feature = "daemon"))]
-pub use windows::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe};
+pub(crate) fn leads_to_guests(_name: &str) -> bool {
+    false
+}
+#[cfg(all(windows, feature = "daemon"))]
+pub use windows::{
+    create_private_pipe, open_daemon_pipe, pipe_client_is_administrator, probe_daemon_pipe,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
     NetworkMonitor,
 };
 #[cfg(windows)]
-pub use windows::{is_account_sid, OperatorSid};
+pub use windows::{is_account_sid, owned_by_administrators, OperatorSid};
 
 #[cfg(unix)]
 pub(crate) use unix::secure_existing_node_key;
@@ -129,7 +142,10 @@ pub(crate) use unix::secure_existing_node_key;
 #[cfg(feature = "daemon")]
 pub use forward::connect_local_forward;
 #[cfg(windows)]
-pub use windows::{create_private_dir, file_mode, write_atomic_private, write_new_private};
+pub use windows::{
+    create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
+    write_new_private,
+};
 #[cfg(all(windows, feature = "daemon"))]
 pub use windows::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 

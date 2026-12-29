@@ -8,6 +8,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,6 +49,8 @@ type Config struct {
 	Flowing func(peer wire.NodeID) bool
 	// Changed is called when Published may return something new.
 	Changed func()
+	// PathChanged is called when the active path to a peer changes.
+	PathChanged func(peer wire.NodeID, kind string, rtt uint32, fallbackReason string)
 }
 
 type peer struct {
@@ -100,6 +103,9 @@ type Layer struct {
 	mode         Mode
 	paused       bool
 	closed       bool
+	lastPath     map[wire.NodeID]lastPathState
+	readHost     func([]netip.AddrPort, netip.Addr) (*host, bool)
+	routeSource  func(netip.AddrPort) netip.Addr
 
 	injectMu sync.Mutex
 	injected []injected
@@ -320,25 +326,86 @@ func (l *Layer) Opened(key wire.NodeID) (closed func()) {
 func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	kind, rtt, _ = l.infoLocked(key, time.Now())
+	return kind, rtt
+}
+
+func (l *Layer) infoLocked(key wire.NodeID, now time.Time) (kind string, rtt uint32, fallbackReason string) {
 	if d := l.direct.peers[key]; d != nil {
 		if c := d.find(d.selected); c != nil {
-			return "direct", c.rtt
+			return "direct", c.rtt, ""
 		}
 	}
 	p := l.peers[key]
 	if p == nil || p.homeRelay == "" {
-		return "", 0
+		return "", 0, ""
 	}
 	kind = "relay:" + p.homeRelay
+	tcpRelay := false
 	if client := l.relays[p.homeRelay]; client != nil {
 		if session := client.ready(); session != nil {
 			rtt = uint32(session.rtt.Milliseconds())
 			if session.tcp != nil {
 				kind = "relay-tcp:" + p.homeRelay
+				tcpRelay = true
 			}
 		}
 	}
-	return kind, rtt
+	if tcpRelay || l.config.Proxy != nil {
+		fallbackReason = FallbackUDPBlocked
+	} else {
+		fallbackReason = l.direct.fallbackReason(key, now)
+	}
+	return kind, rtt, fallbackReason
+}
+
+type lastPathState struct {
+	kind           string
+	fallbackReason string
+}
+
+type pathChange struct {
+	peer           wire.NodeID
+	kind           string
+	rtt            uint32
+	fallbackReason string
+}
+
+func (l *Layer) notifyPathChanges() {
+	if l.config.PathChanged == nil {
+		return
+	}
+	var changes []pathChange
+	now := time.Now()
+	l.mu.Lock()
+	if l.lastPath == nil {
+		l.lastPath = map[wire.NodeID]lastPathState{}
+	}
+	for key := range l.peers {
+		kind, rtt, reason := l.infoLocked(key, now)
+		state := lastPathState{kind: kind, fallbackReason: reason}
+		if prev, seen := l.lastPath[key]; !seen {
+			if kind != "" {
+				l.lastPath[key] = state
+				changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt, fallbackReason: reason})
+			}
+		} else if prev != state {
+			l.lastPath[key] = state
+			changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt, fallbackReason: reason})
+		}
+	}
+	for key, prev := range l.lastPath {
+		if _, ok := l.peers[key]; !ok {
+			delete(l.lastPath, key)
+			if prev.kind != "" {
+				changes = append(changes, pathChange{peer: key, kind: "", rtt: 0, fallbackReason: ""})
+			}
+		}
+	}
+	l.mu.Unlock()
+	for _, change := range changes {
+		l.config.PathChanged(change.peer, change.kind, change.rtt, change.fallbackReason)
+	}
 }
 
 // Published returns what other nodes need to reach this one.
@@ -409,6 +476,7 @@ func (l *Layer) loop() {
 		}
 		l.chooseHome()
 		l.tick()
+		l.notifyPathChanges()
 		if l.config.Changed != nil {
 			l.config.Changed()
 		}
@@ -518,12 +586,14 @@ func (l *Layer) localCandidates() []wire.Candidate {
 
 func (l *Layer) setLocal(now time.Time) {
 	if l.host != nil {
-		l.direct.setLocal(now, l.localCandidates(), l.host.temporary)
+		l.direct.setLocal(now, l.localCandidates(), l.host.hints)
 	}
 }
 
-// checkHost looks for new addresses and routes. After a change the relay
-// sessions start over, because they belong to the old source address.
+// checkHost looks for new addresses and routes. After a route change the relay
+// sessions start over, because they belong to the old source address. Any host
+// address change still updates direct paths through networkChanged so paths
+// the host keeps routing the same way survive.
 func (l *Layer) checkHost(reported bool) {
 	l.mu.Lock()
 	var relays []netip.AddrPort
@@ -535,9 +605,17 @@ func (l *Layer) checkHost(reported bool) {
 		}
 	}
 	selected := l.direct.selectedPaths()
+	read := l.readHost
+	if read == nil {
+		read = readHost
+	}
+	route := l.routeSource
+	if route == nil {
+		route = routeSource
+	}
 	l.mu.Unlock()
 
-	current, ok := readHost(relays, own)
+	current, ok := read(relays, own)
 	if !ok {
 		return
 	}
@@ -549,18 +627,23 @@ func (l *Layer) checkHost(reported bool) {
 	}
 	previous := l.host
 	l.host = current
-	changed := previous != nil && previous.differs(current)
-	if changed || reported {
+	routeChanged := previous != nil && previous.differs(current)
+	addrsChanged := previous != nil && !slices.Equal(previous.addrs, current.addrs)
+	if routeChanged || reported {
 		l.changedAt = now
-	} else if !within(l.changedAt, now, settling) {
+	}
+	restart := routeChanged || reported || within(l.changedAt, now, settling)
+	if !restart && !addrsChanged {
 		l.setLocal(now)
 		out := l.direct.take()
 		l.mu.Unlock()
 		l.dispatch(out)
 		return
 	}
-	l.dropRelays()
-	l.ensureRelays()
+	if restart {
+		l.dropRelays()
+		l.ensureRelays()
+	}
 	l.mu.Unlock()
 
 	// A path survives only if the host still routes it from an address it had
@@ -575,12 +658,12 @@ func (l *Layer) checkHost(reported bool) {
 	}
 	var keep []netip.AddrPort
 	for _, path := range selected[:min(len(selected), maxRouteChecks)] {
-		if ip := routeSource(path); previous != nil && has(previous, ip) && has(current, ip) {
+		if ip := route(path); previous != nil && has(previous, ip) && has(current, ip) {
 			keep = append(keep, path)
 		}
 	}
 	l.mu.Lock()
-	l.direct.networkChanged(now, l.localCandidates(), current.temporary, keep)
+	l.direct.networkChanged(now, l.localCandidates(), current.hints, keep)
 	l.announce = true
 	out := l.direct.take()
 	l.mu.Unlock()
@@ -745,7 +828,11 @@ func (l *Layer) send(data []byte, size int, addr *net.UDPAddr) {
 	}
 	l.mu.Unlock()
 	if target.IsValid() {
-		l.socket.write(data, size, target)
+		if err := l.socket.write(data, size, target); err != nil {
+			l.mu.Lock()
+			l.direct.noteSendError(p.key)
+			l.mu.Unlock()
+		}
 		if client != nil && len(data) <= dualMaxLen && time.Now().Before(dualUntil) {
 			client.send(p.key, data)
 		}

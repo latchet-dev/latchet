@@ -24,12 +24,14 @@ path = "src/main.rs"
 test-panic = []
 
 [dependencies]
-latchet = { version = "0.2.5", path = "../latchet" }
-latchet-audit = { version = "0.2.5", path = "../latchet-audit" }
-latchet-core = { version = "0.2.5", path = "../latchet-core", features = ["cross-org", "daemon"] }
-latchet-proto = { version = "0.2.5", path = "../latchet-proto", features = ["cross-org", "daemon"] }
-latchet-relay-core = { version = "0.2.5", path = "../latchet-relay-core" }
-clap = { workspace = true }
+latchet = { version = "0.2.7", path = "../latchet" }
+latchet-audit = { version = "0.2.7", path = "../latchet-audit" }
+latchet-core = { version = "0.2.7", path = "../latchet-core", features = ["cross-org", "daemon"] }
+latchet-policy = { version = "0.2.7", path = "../latchet-policy" }
+latchet-proto = { version = "0.2.7", path = "../latchet-proto", features = ["cross-org", "daemon"] }
+latchet-relay-core = { version = "0.2.7", path = "../latchet-relay-core" }
+clap = { workspace = true, features = ["string"] }
+clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
@@ -45,24 +47,28 @@ ring = { workspace = true }
 # The Kubernetes secret output encodes its values with the standard alphabet.
 base64 = { workspace = true }
 webpki-roots = { workspace = true }
+zeroize = { workspace = true }
 
 # The packet stack of TUN mode, on every platform that has a device layer.
-latchet-tun = { version = "0.2.5", path = "../latchet-tun" }
+latchet-tun = { version = "0.2.7", path = "../latchet-tun" }
 
 # The Unix TUN device. Windows uses Wintun through its own small binding.
 [target.'cfg(unix)'.dependencies]
 tokio-tun = { workspace = true }
 
 # The Wintun binding loads wintun.dll and waits on its events, and reads the
-# interface index and alias of the adapter. windows-sys is already in the tree
-# through latchet-core and tokio.
+# interface index and alias of the adapter; `sys::terminal` enables virtual
+# terminal processing on stdout/stderr consoles. windows-sys is already in the
+# tree through latchet-core and tokio.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

@@ -121,6 +121,7 @@ fn map(self_key: [u8; 32], peer_key: [u8; 32]) -> Netmap {
             allow_out: AllowList::canonicalise(vec![PortSpec::tcp(PORT)]),
             lock: None,
             offers: Default::default(),
+            shared: false,
         }],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),

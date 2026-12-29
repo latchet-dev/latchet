@@ -101,7 +101,7 @@ fn realistic_peer(index: usize) -> Peer {
         key: node_id(index),
         name: NodeName::parse(&format!("node-{:07}", index)).expect("test name is valid"),
         tags: vec![],
-        online: index % 2 == 0,
+        online: index.is_multiple_of(2),
         endpoints: Vec::new(),
         home_relay: None,
         services: vec![Service {
@@ -114,6 +114,7 @@ fn realistic_peer(index: usize) -> Peer {
         lock: None,
         offers: Default::default(),
         paused: false,
+        shared: false,
     }
 }
 
@@ -182,6 +183,7 @@ fn the_widest_possible_peer_exceeds_the_frame_and_the_count_bound_decides() {
         lock: None,
         offers: Default::default(),
         paused: false,
+        shared: false,
     };
     let one = serde_json::to_vec(&widest).expect("the widest peer encodes");
     // How many widest peers fit the frame: the count is small, which is the

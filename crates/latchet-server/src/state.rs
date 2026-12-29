@@ -10,7 +10,7 @@
 //! next to the server key. Admissions and policy activations publish their
 //! state and network maps after the atomic state-file replacement succeeds.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,12 +19,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use latchet_core::sys::write_atomic_private;
+use latchet_core::sys::{replace_private, sync_parent, write_atomic_private};
 use latchet_proto::control::{
     AccessRequestUpdate, EventDirection, EventResult, ListAccessRequestsResult, MintChildKeyParams,
     MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult,
     ReportEventsParams, ReportPathsParams, RequestAccessParams, RequestAccessResult,
-    SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    RevokeChildKeyParams, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -76,8 +76,9 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
-/// Expired child join keys kept so that their holder is told the key expired,
-/// not that it is wrong. The newest are kept, for the whole network.
+/// Expired, revoked, or exhausted child join keys kept so that their holder is
+/// told why the key failed rather than that it is wrong. The newest are kept,
+/// for the whole network.
 const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
@@ -281,9 +282,10 @@ pub struct NodeRecord {
     /// Delegation scope granted by the join key that admitted the node.
     ///
     /// Only a node whose key was created with a scope can mint child keys, and
-    /// only inside this scope. The scope is copied at registration, so revoking
-    /// the key later does not silently take the capability away; removing the
-    /// node does, together with its children.
+    /// only inside this scope. The scope is copied at registration, but
+    /// revoking the admitting key later stops the node from minting further
+    /// keys and revokes its unused child keys; removing the node also removes
+    /// its live children.
     pub delegation: Option<DelegableScope>,
     /// Node that minted the key this node joined with, for a child node.
     pub parent: Option<NodeId>,
@@ -680,6 +682,8 @@ struct Compile {
     /// The compiled policy to build maps from.
     policy: Arc<CompiledPolicy>,
     policy_generation: u64,
+    /// The generation of the nodes and their tags it was computed from.
+    selector_generation: u64,
     /// When a lagging compile may be retried, in UNIX milliseconds.
     ///
     /// Only set when the cache answered with a compile that is older than the
@@ -1184,6 +1188,10 @@ pub struct Server {
     /// Wakes the writer as soon as a registration is queued; the one-second
     /// tick is a fallback, not the latency of every join.
     registration_wake: tokio::sync::Notify,
+    /// Serialises every durable commit (check, write, publish and approval-log
+    /// append) so `state` can be released during disk I/O without racing two
+    /// durable writers or interleaving policy commits with approval-log entries.
+    commit_gate: Mutex<()>,
     /// Serialises every state-file write, so a stale snapshot can never
     /// overwrite a newer one and two writers never share the temp file.
     write_gate: Mutex<()>,
@@ -1202,6 +1210,17 @@ pub struct Server {
     /// Test-only switch that makes the next state write fail.
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
+    /// Test-only switch that makes the next flush of the data directory fail.
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
+    /// Test-only callback invoked inside `write_state` before writing to disk.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_write_state: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only callback invoked after a policy commit and before its approval-log append.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    on_before_policy_approval: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The verifiable approval log of this data directory.
     audit: Mutex<crate::audit::AuditLog>,
     /// Reused buffer for encoding the state file.
@@ -1308,6 +1327,22 @@ struct PeerRelayHub {
     index: RelayIndex,
     runtimes: HashMap<NodeId, RuntimeNodeState>,
     subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
+    /// Until when an expensive rebuild keeps the next one waiting.
+    rebuild_after: Option<Instant>,
+    /// A rebuild was put off; the reaper runs it.
+    rebuild_due: bool,
+}
+
+impl PeerRelayHub {
+    /// Whether the last rebuild was too expensive to follow with another one
+    /// yet. Every joining and leaving node asks for a rebuild, so without the
+    /// wait a burst holds this lock, and the control workers with it, for
+    /// longer than a start waits.
+    fn put_off_rebuild(&mut self) -> bool {
+        let wait = self.rebuild_after.is_some_and(|at| Instant::now() < at);
+        self.rebuild_due |= wait;
+        wait
+    }
 }
 
 impl Server {
@@ -1383,6 +1418,7 @@ impl Server {
             compile_threshold_nanos: AtomicU64::new(POLICY_COMPILE_THRESHOLD.as_nanos() as u64),
             registrations: Mutex::default(),
             registration_wake: tokio::sync::Notify::new(),
+            commit_gate: Mutex::new(()),
             write_gate: Mutex::new(()),
             write_generation: std::sync::atomic::AtomicU64::new(0),
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1392,6 +1428,12 @@ impl Server {
             candidate_clones: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_write_state: Mutex::new(None),
+            #[cfg(test)]
+            on_before_policy_approval: Mutex::new(None),
             persist_buffer: Mutex::new(Vec::new()),
             netmap_snapshot: Mutex::new(None),
             snapshot_gate: Mutex::new(()),
@@ -1423,8 +1465,9 @@ impl Server {
                 .reap_locked(&mut guard, now)
                 .map_err(|error| StartupError::Corrupt(error.message))?;
             server.publish_node_counts(&guard);
+            drop(guard);
             server
-                .persist_now(&guard)
+                .flush()
                 .map_err(|error| StartupError::Corrupt(error.message))?;
         }
         Ok(server)
@@ -1538,6 +1581,147 @@ impl Server {
         guard
     }
 
+    fn lock_commit_gate(&self) -> MutexGuard<'_, ()> {
+        self.commit_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clones `Server::state` under the state lock so validation and disk I/O
+    /// can run without holding `Server::state`.
+    fn begin_durable_commit(&self) -> (ServerState, u64) {
+        let guard = self.lock();
+        #[cfg(test)]
+        self.candidate_clones.fetch_add(1, Ordering::Relaxed);
+        let base_generation = self.write_generation.load(Ordering::Acquire);
+        let candidate = guard.clone();
+        drop(guard);
+        (candidate, base_generation)
+    }
+
+    /// Copies runtime fields that can change while `Server::state` is unlocked
+    /// during disk I/O from the live state onto the committed candidate.
+    fn merge_runtime_state(candidate: &mut ServerState, live: &mut ServerState) {
+        candidate.events = std::mem::take(&mut live.events);
+        candidate.config.peer_relay_enabled = live.config.peer_relay_enabled;
+        candidate.config.last_run_address = std::mem::take(&mut live.config.last_run_address);
+        let mut live_nodes: HashMap<NodeId, &mut NodeRecord> =
+            live.nodes.iter_mut().map(|node| (node.id, node)).collect();
+        for node in &mut candidate.nodes {
+            let Some(live_node) = live_nodes.get_mut(&node.id) else {
+                continue;
+            };
+            node.endpoints = std::mem::take(&mut live_node.endpoints);
+            node.home_relay = live_node
+                .home_relay
+                .take()
+                .filter(|id| candidate.relays.iter().any(|r| &r.id == id));
+            node.services = std::mem::take(&mut live_node.services);
+            node.offers = std::mem::take(&mut live_node.offers);
+            node.last_seen = live_node.last_seen;
+            node.online = live_node.online;
+            node.paused = live_node.paused;
+            node.offline_since = live_node.offline_since;
+            node.peer_relay_excluded = live_node.peer_relay_excluded;
+        }
+    }
+
+    /// Publishes a persisted candidate into `Server::state`, preserving runtime
+    /// updates that landed while `Server::state` was unlocked during I/O.
+    fn finish_durable_commit(&self, mut candidate: ServerState, bump_maps: bool, force_full: bool) {
+        let mut state = self.lock();
+        Self::merge_runtime_state(&mut candidate, &mut state);
+        let min_version = if bump_maps {
+            state.netmap_version.saturating_add(1)
+        } else {
+            state.netmap_version
+        };
+        if candidate.netmap_version < min_version {
+            candidate.netmap_version = min_version;
+        }
+        if force_full {
+            self.force_full
+                .fetch_max(candidate.netmap_version, Ordering::Relaxed);
+        }
+        self.mark_changed();
+        *state = candidate;
+        if bump_maps {
+            self.publish_node_counts(&state);
+            self.publish_netmap_version(&state);
+        }
+    }
+
+    /// Runs a durable mutation under the caller's `commit_gate`, releasing
+    /// `Server::state` during validation, JSON encoding and disk writes.
+    fn commit_durable_if<T>(
+        &self,
+        _commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        let (result, synced) = self.commit_published(bump_maps, force_full, change)?;
+        synced?;
+        Ok(result)
+    }
+
+    /// Commits a durable mutation and reports separately whether it is flushed.
+    ///
+    /// The outer error means that nothing changed. The inner one means that the
+    /// new state file is in place and in effect, but the directory could not be
+    /// flushed. Memory has to follow the file then: keeping the old state would
+    /// go on admitting a node whose removal is already on disk, and the next
+    /// background write would put that node back.
+    fn commit_published<T>(
+        &self,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<(T, bool), ErrorObject>,
+    ) -> Result<(T, Result<(), ErrorObject>), ErrorObject> {
+        let (mut candidate, base_generation) = self.begin_durable_commit();
+        let (result, should_commit) = change(&mut candidate)?;
+        if !should_commit {
+            return Ok((result, Ok(())));
+        }
+        if bump_maps {
+            candidate.netmap_version = candidate.netmap_version.saturating_add(1);
+        }
+        let bytes = self.encode_state(&candidate)?;
+        let synced = match self.write_state(base_generation + 1, &bytes) {
+            Ok(()) => Ok(()),
+            Err(StateWriteError::NotReplaced(error)) => return Err(error),
+            Err(StateWriteError::NotSynced(error)) => Err(error.with_hint(
+                "The change is in effect. The server keeps trying to save it; check the disk that holds its data directory.",
+            )),
+        };
+        self.finish_durable_commit(candidate, bump_maps, force_full);
+        Ok((result, synced))
+    }
+
+    fn commit_durable<T>(
+        &self,
+        commit: &MutexGuard<'_, ()>,
+        bump_maps: bool,
+        force_full: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<T, ErrorObject> {
+        self.commit_durable_if(commit, bump_maps, force_full, |state| {
+            Ok((change(state)?, true))
+        })
+    }
+
+    /// [`Self::commit_published`] for a change whose later steps have to run
+    /// once it is in effect: a repeated call would find the change made already
+    /// and never reach them.
+    fn update_published<T>(
+        &self,
+        bump_maps: bool,
+        change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
+    ) -> Result<(T, Result<(), ErrorObject>), ErrorObject> {
+        let _commit = self.lock_commit_gate();
+        self.commit_published(bump_maps, false, |state| Ok((change(state)?, true)))
+    }
+
     /// Applies one change, optionally persists it and bumps the map generation.
     fn update<T>(
         &self,
@@ -1545,15 +1729,11 @@ impl Server {
         bump_maps: bool,
         change: impl FnOnce(&mut ServerState) -> Result<T, ErrorObject>,
     ) -> Result<T, ErrorObject> {
-        let mut guard = self.lock();
         if persist {
-            #[cfg(test)]
-            self.candidate_clones.fetch_add(1, Ordering::Relaxed);
-            let mut candidate = guard.clone();
-            let result = change(&mut candidate)?;
-            self.commit_candidate(&mut guard, candidate, bump_maps)?;
-            return Ok(result);
+            let commit = self.lock_commit_gate();
+            return self.commit_durable(&commit, bump_maps, false, change);
         }
+        let mut guard = self.lock();
         let result = change(&mut guard)?;
         self.mark_changed();
         if bump_maps {
@@ -1599,21 +1779,23 @@ impl Server {
 
     /// Writes runtime changes not already included in a committed generation.
     pub fn flush_dirty(&self) -> Result<(), ErrorObject> {
-        let (generation, bytes) = {
+        let _commit = self.lock_commit_gate();
+        let (generation, candidate) = {
             let guard = self.lock();
             let generation = self.write_generation.load(Ordering::Acquire);
             if generation <= self.persisted_generation.load(Ordering::Acquire) {
                 return Ok(());
             }
-            (generation, self.encode_state(&guard)?)
+            (generation, guard.clone())
         };
+        let bytes = self.encode_state(&candidate)?;
         let result = self.write_state(generation, &bytes);
         if result.is_err() {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
         } else {
             self.write_failures.store(0, Ordering::Relaxed);
         }
-        result
+        Ok(result?)
     }
 
     /// Runs the flusher until the task is aborted.
@@ -1655,16 +1837,26 @@ impl Server {
     }
 
     /// Writes encoded state atomically, skipping an older snapshot.
-    fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), ErrorObject> {
+    fn write_state(&self, generation: u64, bytes: &[u8]) -> Result<(), StateWriteError> {
         #[cfg(test)]
-        if self
-            .fail_next_write
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Err(ErrorObject::new(
-                ErrorCode::IoError,
-                "a test made this write fail".to_owned(),
-            ));
+            let hook = self
+                .on_write_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self
+                .fail_next_write
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(StateWriteError::NotReplaced(ErrorObject::new(
+                    ErrorCode::IoError,
+                    "a test made this write fail".to_owned(),
+                )));
+            }
         }
         let _gate = self.write_gate.lock().expect("write gate");
         if generation
@@ -1674,11 +1866,26 @@ impl Server {
         {
             return Ok(());
         }
-        write_atomic_private(&self.data_dir.join(SERVER_STATE_FILE), bytes).map_err(|error| {
-            ErrorObject::new(
+        let path = self.data_dir.join(SERVER_STATE_FILE);
+        replace_private(&path, bytes).map_err(|error| {
+            StateWriteError::NotReplaced(ErrorObject::new(
                 ErrorCode::IoError,
                 format!("The server state file could not be written: {error}."),
-            )
+            ))
+        })?;
+        let synced = sync_parent(&path);
+        #[cfg(test)]
+        let synced = if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+            Err(std::io::Error::other("a test made this flush fail"))
+        } else {
+            synced
+        };
+        // The generation stays unpersisted on failure, so the next write runs.
+        synced.map_err(|error| {
+            StateWriteError::NotSynced(ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The server state file was replaced but not flushed to disk: {error}."),
+            ))
         })?;
         self.persisted_generation
             .store(generation, std::sync::atomic::Ordering::Release);
@@ -1688,19 +1895,23 @@ impl Server {
     /// Writes the state file atomically.
     fn persist(&self, state: &ServerState, generation: u64) -> Result<(), ErrorObject> {
         let bytes = self.encode_state(state)?;
-        self.write_state(generation, &bytes)
+        Ok(self.write_state(generation, &bytes)?)
     }
 
-    /// Persists a mutation that did not go through `update`.
-    fn persist_now(&self, state: &ServerState) -> Result<(), ErrorObject> {
-        let generation = self.mark_changed();
-        self.persist(state, generation)
+    fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
+        let (generation, candidate) = {
+            let guard = self.lock();
+            let generation = self.mark_changed();
+            (generation, guard.clone())
+        };
+        let bytes = self.encode_state(&candidate)?;
+        Ok(self.write_state(generation, &bytes)?)
     }
 
     /// Flushes the state file on shutdown.
     pub fn flush(&self) -> Result<(), ErrorObject> {
-        let guard = self.lock();
-        self.persist_now(&guard)
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)
     }
 
     /// Records this run's control address in the state.
@@ -1761,7 +1972,10 @@ impl Server {
         self.compile_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let started = Instant::now();
-        let compiled = policy::compile(&document, &nodes, now);
+        // Compile the already-applied policy without the per-pair port bound so
+        // a server restarted with a previously accepted over-limit policy can
+        // still serve maps to unaffected nodes while an operator replaces it.
+        let compiled = policy::compile_applied(&document, &nodes, now);
         let cost = started.elapsed();
         #[cfg(feature = "lab-counters")]
         self.lab_counters
@@ -1774,6 +1988,7 @@ impl Server {
         Ok(Compile {
             policy: compiled,
             policy_generation: key.policy_generation,
+            selector_generation: key.selector_generation,
             lagging_until_ms: None,
         })
     }
@@ -1807,6 +2022,7 @@ impl Server {
             return Some(Compile {
                 policy: Arc::clone(&entry.compiled),
                 policy_generation: key.policy_generation,
+                selector_generation: entry.key.selector_generation,
                 lagging_until_ms: None,
             });
         }
@@ -1815,11 +2031,7 @@ impl Server {
         // one waits, or a registration burst would compile back to back and
         // starve everything else. The wait is remembered so the reaper can pull
         // the map again when the wait is over, even on an idle network.
-        #[cfg(not(test))]
-        let threshold = POLICY_COMPILE_THRESHOLD;
-        #[cfg(test)]
-        let threshold = Duration::from_nanos(self.compile_threshold_nanos.load(Ordering::Relaxed));
-        if entry.cost >= threshold {
+        if entry.cost >= self.expensive_build() {
             let spacing = POLICY_COMPILE_SPACING.max(entry.cost);
             let elapsed = entry.finished_at.elapsed();
             if elapsed < spacing {
@@ -1827,11 +2039,21 @@ impl Server {
                 return Some(Compile {
                     policy: Arc::clone(&entry.compiled),
                     policy_generation: key.policy_generation,
+                    selector_generation: entry.key.selector_generation,
                     lagging_until_ms: Some(retry_time(remaining)),
                 });
             }
         }
         None
+    }
+
+    /// The cost from which a build over the whole network is spaced out.
+    fn expensive_build(&self) -> Duration {
+        #[cfg(not(test))]
+        let threshold = POLICY_COMPILE_THRESHOLD;
+        #[cfg(test)]
+        let threshold = Duration::from_nanos(self.compile_threshold_nanos.load(Ordering::Relaxed));
+        threshold
     }
 
     /// Stores a compile and raises the map generation when it is news.
@@ -1873,7 +2095,7 @@ impl Server {
         // A tag edit can change relay scopes even when the policy document
         // stays the same. Use the compile that reached the map, including a deferred one.
         if guard.policy_generation == key.policy_generation {
-            self.rebuild_peer_relays(guard, compiled, false);
+            self.rebuild_peer_relays(guard, compiled, false, true);
         }
     }
 
@@ -2461,6 +2683,7 @@ impl Server {
         if pending.is_empty() {
             return Ok(());
         }
+        let _commit = self.lock_commit_gate();
         // Match the disconnect path's lock order. The committed online state
         // and its connection count must move together.
         let mut live = self.live_connections.lock().expect("live connections");
@@ -2740,7 +2963,8 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
         }
         // A child key is only usable while the parent that minted it is in
-        // the network, and only while that node is below its child limit.
+        // the network, its admitting key has not been revoked, and it is below
+        // its child limit.
         if let Some(parent_id) = join_key.parent {
             let parent = state
                 .nodes
@@ -2757,6 +2981,16 @@ impl Server {
                 .is_some_and(|expires_at| now >= expires_at)
             {
                 return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let parent_key_still_valid = parent
+                .join_key_id
+                .and_then(|id| state.join_keys.iter().find(|record| record.id == id))
+                .is_some_and(|record| !record.revoked);
+            if !parent_key_still_valid {
+                return Err(ErrorObject::new(
+                    ErrorCode::JoinSecretRevoked,
+                    "The join key that admitted the parent node was revoked, so its child keys can no longer be used.",
+                ));
             }
             let scope = parent.delegation.clone().ok_or_else(|| {
                 ErrorObject::new(
@@ -2998,7 +3232,7 @@ impl Server {
                 }
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -3115,7 +3349,7 @@ impl Server {
             self.mark_changed();
         }
         drop(guard);
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -3130,7 +3364,6 @@ impl Server {
         let mut changed = false;
         if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
             if node.online && !node.paused {
-                node.online = false;
                 node.online = false;
                 node.offline_since = Some(now);
                 changed = true;
@@ -3149,22 +3382,37 @@ impl Server {
     pub fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
         let now = unix_now();
-        self.update(true, true, |state| {
+        let commit = self.lock_commit_gate();
+        let permanent = self.commit_durable(&commit, true, false, |state| {
             let Some(index) = state.nodes.iter().position(|node| node.id == node_id) else {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             };
             if state.nodes[index].ephemeral {
                 let removed = state.nodes[index].id;
                 remove_node_and_children(state, removed, TombstoneReason::Expired, now);
+                Ok(false)
             } else {
                 let node = &mut state.nodes[index];
                 node.online = false;
                 node.paused = false;
                 node.offline_since = Some(now);
                 node.last_seen = now;
+                Ok(true)
             }
-            Ok(())
-        })
+        })?;
+        if permanent {
+            let mut guard = self.lock();
+            if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
+                node.online = false;
+                node.paused = false;
+                node.offline_since = Some(now);
+                node.last_seen = node.last_seen.max(now);
+                self.publish_node_counts(&guard);
+                guard.netmap_version = guard.netmap_version.saturating_add(1);
+                self.publish_netmap_version(&guard);
+            }
+        }
+        Ok(())
     }
 
     /// Removes a node by name.
@@ -3181,7 +3429,7 @@ impl Server {
     ) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
-        self.update(true, true, |state| {
+        let (open_key, synced) = self.update_published(true, |state| {
             let node = state
                 .nodes
                 .iter()
@@ -3202,7 +3450,16 @@ impl Server {
                 .iter()
                 .find(|record| Some(record.id) == join_key_id && record.check(now).is_ok())
                 .map(JoinKeyRecord::display_id))
-        })
+        })?;
+        if let (Err(error), Some(id)) = (&synced, &open_key) {
+            let hint = format!(
+                "{} The join key {id} is still valid, so whoever holds it can join again.",
+                error.hint
+            );
+            return Err(error.clone().with_hint(hint));
+        }
+        synced?;
+        Ok(open_key)
     }
 
     /// Adds and removes tags of a registered node while it stays registered.
@@ -3229,6 +3486,7 @@ impl Server {
                 format!("The tag {tag} is in both the add and the remove list."),
             ));
         }
+        let commit = self.lock_commit_gate();
         let (node_id, before) = {
             let state = self.lock();
             if state.lock.is_some() {
@@ -3285,7 +3543,7 @@ impl Server {
         // entry was written, and then the entry only records a change that
         // found nothing to change.
         let applied = after.clone();
-        self.update(true, true, move |state| {
+        self.commit_durable(&commit, true, false, move |state| {
             let node = state
                 .nodes
                 .iter_mut()
@@ -3367,17 +3625,15 @@ impl Server {
     /// Returns the number of changes, so the caller can log one line per pass
     /// instead of one per node.
     pub fn reap(&self) -> Result<usize, ErrorObject> {
-        let mut guard = self.lock();
         let now = unix_now();
-        let changes = self.reap_locked(&mut guard, now)?;
-        if changes > 0 {
-            self.publish_node_counts(&guard);
-            guard.netmap_version = guard.netmap_version.saturating_add(1);
-            self.persist_now(&guard)?;
-            self.publish_netmap_version(&guard);
-        }
-        drop(guard);
+        let commit = self.lock_commit_gate();
+        let changes = self.commit_durable_if(&commit, true, false, |state| {
+            let changes = self.reap_locked(state, now)?;
+            Ok((changes, changes > 0))
+        })?;
+        drop(commit);
         self.retry_lagging_builds();
+        self.retry_peer_relays();
         Ok(changes)
     }
 
@@ -3443,29 +3699,11 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
-        // A delegated key can only admit a node before it expires, and a node
-        // may mint any number of them, so only a bounded number of expired ones
-        // is kept. Operator keys are kept until the operator revokes them.
-        let mut expired: Vec<u64> = state
-            .join_keys
-            .iter()
-            .filter(|record| {
-                record.parent.is_some()
-                    && record
-                        .expires_at
-                        .is_some_and(|expires_at| now >= expires_at)
-            })
-            .map(|record| record.id)
-            .collect();
-        if expired.len() > MAX_EXPIRED_CHILD_KEYS {
-            // Key ids only grow, so the smallest are the oldest.
-            expired.sort_unstable();
-            expired.truncate(expired.len() - MAX_EXPIRED_CHILD_KEYS);
-            state
-                .join_keys
-                .retain(|record| expired.binary_search(&record.id).is_err());
-            changes += expired.len();
-        }
+        // A delegated key can only admit a node before it expires, is revoked,
+        // or exhausts its uses, and a node may mint and revoke any number of
+        // them, so only a bounded number of inactive child keys is kept.
+        // Operator keys are kept until the operator revokes them.
+        changes += prune_child_join_keys(state, now);
         let before = state.tombstones.len();
         state
             .tombstones
@@ -3663,7 +3901,7 @@ impl Server {
         // Asked first: a persisted change copies the whole state, which a node
         // that may not mint must not be able to cause.
         check_delegation(&self.lock(), parent_id, &params, now)?;
-        let (record, secret) = self.update(true, false, |state| {
+        let ((record, secret), synced) = self.update_published(false, |state| {
             let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_child_key(
@@ -3697,8 +3935,14 @@ impl Server {
             }
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
+            prune_child_join_keys(state, now);
             Ok((record, secret))
         })?;
+        // The key works and holds one of the parent's child slots. Without its
+        // token the parent could neither use it nor free the slot.
+        if let Err(error) = synced {
+            tracing::warn!(%error, "a child key is in effect but not flushed to disk");
+        }
         let config = self.config();
         let endpoints = control_endpoints(&config)
             .map_err(|message| ErrorObject::new(ErrorCode::Internal, message))?;
@@ -3706,6 +3950,70 @@ impl Server {
         Ok(MintChildKeyResult {
             token: token.encode(),
             expires_at: record.node_expiry_at,
+            key_id: Some(format!("k{}", record.id)),
+        })
+    }
+
+    /// Revokes a child join key previously minted by the calling parent node.
+    ///
+    /// Strictly parent-scoped: a node may only revoke child keys whose `parent`
+    /// matches its own `NodeId`. Already-joined live nodes are unaffected; only
+    /// further uses of the key are blocked and its unused child slot is freed.
+    pub fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        let id = params.parse_id()?;
+        if self.lock().lock.is_some() {
+            return Err(locked_unsupported("revoke_child_key"));
+        }
+        let parent_id = NodeId::from_bytes(key);
+        let now = unix_now();
+        // Pre-check under read lock so unauthorized or idempotent calls do not
+        // persist a full state snapshot.
+        {
+            let guard = self.lock();
+            let parent = guard
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let record = guard
+                .join_keys
+                .iter()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            if record.revoked {
+                return Ok(());
+            }
+        }
+        self.update(true, false, |state| {
+            let parent = state
+                .nodes
+                .iter()
+                .find(|node| node.id == parent_id)
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+            if parent
+                .expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+            {
+                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+            }
+            let record = state
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == id && record.parent == Some(parent_id))
+                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            record.revoked = true;
+            prune_child_join_keys(state, now);
+            Ok(())
         })
     }
 
@@ -3719,6 +4027,26 @@ impl Server {
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             record.revoked = true;
             let record = record.clone();
+            // Revoking a parent's admitting key also revokes its delegation
+            // right, so cascade revocation to any child keys minted by nodes
+            // admitted under this key. Already admitted nodes keep access.
+            let affected_parents: Vec<NodeId> = state
+                .nodes
+                .iter()
+                .filter(|node| node.join_key_id == Some(id))
+                .map(|node| node.id)
+                .collect();
+            if !affected_parents.is_empty() {
+                for child_key in &mut state.join_keys {
+                    if !child_key.revoked
+                        && child_key
+                            .parent
+                            .is_some_and(|parent_id| affected_parents.contains(&parent_id))
+                    {
+                        child_key.revoked = true;
+                    }
+                }
+            }
             // A locked network also revokes the grant, so the chain cannot be
             // used again even while the replayable signed policy does not list
             // it yet. The next signed policy carries the entry.
@@ -4063,10 +4391,39 @@ impl Server {
     ) -> Result<(), ErrorObject> {
         let source = NodeId::from_bytes(key);
         let now = unix_now();
+        let mut unknown_peers: HashSet<NodeId> = params
+            .events
+            .iter()
+            .filter(|event| {
+                event.dir == EventDirection::Inbound
+                    && event.peer != source
+                    && event.ts.saturating_add(EVENT_RETENTION_SECS) >= now
+                    && event.ts <= now.saturating_add(60)
+            })
+            .map(|event| event.peer)
+            .collect();
         self.update(false, false, |state| {
-            if !state.nodes.iter().any(|node| node.id == source) {
+            let mut source_known = false;
+            for node in &state.nodes {
+                if node.id == source {
+                    source_known = true;
+                } else if !unknown_peers.is_empty() {
+                    unknown_peers.remove(&node.id);
+                }
+                if source_known && unknown_peers.is_empty() {
+                    break;
+                }
+            }
+            if !source_known {
                 return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
             }
+            if params.events.is_empty() {
+                return Ok(());
+            }
+            let mut event_index = self
+                .event_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in &params.events {
                 if event.ts.saturating_add(EVENT_RETENTION_SECS) < now
                     || event.ts > now.saturating_add(60)
@@ -4076,15 +4433,11 @@ impl Server {
                     continue;
                 }
                 if event.dir == EventDirection::Inbound
-                    && (event.peer == source
-                        || !state.nodes.iter().any(|node| node.id == event.peer))
+                    && (event.peer == source || unknown_peers.contains(&event.peer))
                 {
                     continue;
                 }
-                self.event_index
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .note(&mut state.events, source, event, now);
+                event_index.note(&mut state.events, source, event, now);
             }
             Ok(())
         })
@@ -4352,6 +4705,7 @@ impl Server {
             version: leaf.authorization_version,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4380,6 +4734,7 @@ impl Server {
             body_sha256: leaf.body_sha256,
             recorded_at: leaf.recorded_at,
         };
+        let _commit = self.lock_commit_gate();
         let state = self.lock();
         let mut audit = self.audit.lock().expect("audit log");
         Self::reconcile_approval(&state, &mut audit)?;
@@ -4425,14 +4780,14 @@ impl Server {
         signed: Option<(String, latchet_proto::lock::SignedPolicy)>,
         operator_uid: u32,
     ) -> Result<ProposalSummary, ErrorObject> {
-        let mut guard = self.lock();
-        let mut audit = self.audit.lock().expect("audit log");
-        Self::reconcile_approval(&guard, &mut audit)?;
-        audit.reserve_policy_entry()?;
-        let mut candidate = guard.clone();
-        let state = &mut candidate;
-        let compiled;
-        let summary = {
+        let commit = self.lock_commit_gate();
+        {
+            let guard = self.lock();
+            let mut audit = self.audit.lock().expect("audit log");
+            Self::reconcile_approval(&guard, &mut audit)?;
+            audit.reserve_policy_entry()?;
+        }
+        let ((summary, compiled), synced) = self.commit_published(true, false, |state| {
             let index = pending_proposal(state, id)?;
             let proposal = state.proposals[index].clone();
             if let Some(expected) = expected_sha256 {
@@ -4537,7 +4892,7 @@ impl Server {
             // The node set may have grown since the proposal was created, so the
             // frame size limit is checked again for the document that is about to
             // become effective.
-            compiled = policy::compile(&proposal.document, &nodes, now)
+            let compiled = policy::compile(&proposal.document, &nodes, now)
                 .map_err(|error| error.to_error_object())?;
             check_map_sizes(
                 state,
@@ -4590,7 +4945,7 @@ impl Server {
             let entry = &mut state.proposals[index];
             entry.status = ProposalStatus::Applied;
             entry.decided_at = Some(now);
-            ProposalSummary {
+            let summary = ProposalSummary {
                 id,
                 created_at: proposal.created_at,
                 widening: proposal.widening,
@@ -4599,13 +4954,33 @@ impl Server {
                 removed: proposal.diff.removed.len(),
                 status: ProposalStatus::Applied,
                 policy_sha256: proposal.policy_sha256,
+            };
+            Ok(((summary, compiled), true))
+        })?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .on_before_policy_approval
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
             }
+        }
+        // The approval log must not get ahead of the state a crash would leave.
+        // An entry that waits is added by the next apply or the next start.
+        let approval = if synced.is_ok() {
+            let guard = self.lock();
+            let mut audit = self.audit.lock().expect("audit log");
+            Self::reconcile_approval(&guard, &mut audit)
+        } else {
+            Ok(())
         };
-        self.commit_candidate(&mut guard, candidate, true)?;
-        let approval = Self::reconcile_approval(&guard, &mut audit);
-        drop(audit);
         // The policy is already active even if publishing its approval failed.
-        self.rebuild_peer_relays(guard, Arc::new(compiled), false);
+        self.rebuild_peer_relays(self.lock(), Arc::new(compiled), false, false);
+        drop(commit);
+        synced?;
         approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
@@ -4969,6 +5344,7 @@ impl Server {
             lock,
             ticket_lifetime_secs,
             names,
+            compile_due_ms,
         ) = {
             let guard = self.lock();
             // Applying a new document while compilation runs must not label
@@ -5011,6 +5387,11 @@ impl Server {
                 guard.lock.clone(),
                 guard.config.ticket_lifetime_secs,
                 map_names(&guard, &guard.policy_document),
+                // A node that joined after the compile was taken is hidden as
+                // by a deferred one, and this version is not built again.
+                compile.lagging_until_ms.or_else(|| {
+                    (guard.selector_generation != compile.selector_generation).then(unix_millis)
+                }),
             )
         };
         let snapshot = Arc::new(NetmapSnapshot {
@@ -5056,7 +5437,7 @@ impl Server {
         *cache = Some(Arc::clone(&snapshot));
         // The reaper retries a lagging compile even on an idle network.
         self.compile_due_ms
-            .store(compile.lagging_until_ms.unwrap_or(0), Ordering::Relaxed);
+            .store(compile_due_ms.unwrap_or(0), Ordering::Relaxed);
         Some(snapshot)
     }
 
@@ -5203,7 +5584,14 @@ impl Server {
             // contains this node, and the next wake-up sends it.
             return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
         }
-        let Some(delivery) = netmap::delivery(snapshot.version, request) else {
+        if snapshot.compiled.selector_input(node_id).is_none() {
+            // The compile is older than this node, so its map would show no
+            // peer at all, and a start that waits for the first map would
+            // return a node that cannot find anyone. The deferred compile
+            // wakes the connection when it is done.
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+        }
+        let Some(delivery) = netmap::delivery(snapshot.version, 0, request) else {
             return Ok(None);
         };
         let lock_ms = checked.elapsed().as_secs_f64() * 1000.0;
@@ -5455,13 +5843,8 @@ impl Server {
     /// only be sent as a whole map: a refresh that arrived as a delta would
     /// leave every node with the ticket it was refreshing.
     pub fn refresh_maps(&self) -> Result<(), ErrorObject> {
-        let mut guard = self.lock();
-        guard.netmap_version = guard.netmap_version.saturating_add(1);
-        self.force_full
-            .fetch_max(guard.netmap_version, Ordering::Relaxed);
-        self.persist_now(&guard)?;
-        self.publish_netmap_version(&guard);
-        Ok(())
+        let commit = self.lock_commit_gate();
+        self.commit_durable(&commit, true, true, |_| Ok(()))
     }
 
     /// Saves the current state to disk, for a graceful shutdown.
@@ -5477,25 +5860,33 @@ impl Server {
 
     /// Takes a snapshot of every file a restore needs, at one instant.
     ///
-    /// The state lock is the lock every persistence write holds, and the first
-    /// step writes the current state through it, so the file the bundle carries
-    /// is exactly what a restart would read. The audit lock is held while the
+    /// The commit lock serialises every persistence write and approval-log
+    /// append, and the first step writes the current state through it without
+    /// holding `state` during the disk write, so the file the bundle carries is
+    /// exactly what a restart would read. The audit lock is held while the
     /// leaves and the checkpoint are read, so the two cannot come from either
     /// side of an append.
     fn backup_snapshot(&self) -> Result<crate::backup::Snapshot, ErrorObject> {
-        let guard = self.lock();
-        self.persist_now(&guard)?;
-        let mut files = vec![(
-            latchet_proto::naming::POLICY_FILE.to_owned(),
-            guard.policy_json.as_bytes().to_vec(),
-        )];
+        let commit = self.lock_commit_gate();
+        self.flush_with_commit_gate(&commit)?;
+        let (policy_json, network_id, schema_version) = {
+            let guard = self.lock();
+            (
+                guard.policy_json.as_bytes().to_vec(),
+                guard.network.id.to_text(),
+                guard.schema_version,
+            )
+        };
+        let mut files = vec![(latchet_proto::naming::POLICY_FILE.to_owned(), policy_json)];
         for name in [SERVER_STATE_FILE, keys::SERVER_KEY_FILE] {
             let bytes = read_data_file(&self.data_dir, name, true)?.expect("required file");
             files.push((name.to_owned(), bytes));
         }
         {
+            let guard = self.lock();
             let mut audit = self.audit.lock().expect("audit log");
             Self::reconcile_approval(&guard, &mut audit)?;
+            drop(guard);
             for name in [
                 latchet_proto::naming::AUDIT_KEY_FILE,
                 latchet_proto::naming::AUDIT_LEAVES_FILE,
@@ -5511,8 +5902,8 @@ impl Server {
             }
         }
         Ok(crate::backup::Snapshot {
-            network_id: guard.network.id.to_text(),
-            schema_version: guard.schema_version,
+            network_id,
+            schema_version,
             files,
         })
     }
@@ -5625,7 +6016,7 @@ impl Server {
                 return Ok(());
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -5671,7 +6062,7 @@ impl Server {
                 return Ok(());
             }
         }
-        self.reconcile_peer_relays(false);
+        self.reconcile_peer_relays_spaced();
         Ok(())
     }
 
@@ -5844,7 +6235,10 @@ impl Server {
             drop(live);
             // No planner may see a host without its runtime. Keep the current
             // policy and rebuild membership before releasing the relay lock.
-            self.replan_peer_relays(&mut hub, snapshot, false);
+            // While that has to wait, planners skip the missing runtime.
+            if !hub.put_off_rebuild() {
+                self.replan_peer_relays(&mut hub, snapshot, false);
+            }
         }
     }
 
@@ -5854,7 +6248,33 @@ impl Server {
         let Ok(compile) = self.compiled() else {
             return;
         };
-        self.rebuild_peer_relays(self.lock(), compile.policy, force_ticket_refresh);
+        self.rebuild_peer_relays(self.lock(), compile.policy, force_ticket_refresh, false);
+    }
+
+    /// [Server::reconcile_peer_relays] for a node that joined, paused or left:
+    /// a rebuild may be put off, and one then covers a whole burst of them.
+    fn reconcile_peer_relays_spaced(&self) {
+        let Ok(compile) = self.compiled() else {
+            return;
+        };
+        self.rebuild_peer_relays(self.lock(), compile.policy, false, true);
+    }
+
+    /// Runs a rebuild that was put off, once the wait is over.
+    fn retry_peer_relays(&self) {
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !hub.rebuild_due || hub.put_off_rebuild() {
+                return;
+            }
+            // Before the snapshot is taken: a node that changes after it asks
+            // for another rebuild.
+            hub.rebuild_due = false;
+        }
+        self.reconcile_peer_relays_spaced();
     }
 
     fn rebuild_peer_relays(
@@ -5862,12 +6282,16 @@ impl Server {
         guard: MutexGuard<'_, ServerState>,
         policy: Arc<CompiledPolicy>,
         force_ticket_refresh: bool,
+        spaced: bool,
     ) {
         let snapshot = Self::relay_snapshot(guard);
         let mut hub = self
             .peer_relay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if spaced && hub.put_off_rebuild() {
+            return;
+        }
         hub.index.set_policy(policy);
         self.replan_peer_relays(&mut hub, snapshot, force_ticket_refresh);
     }
@@ -5895,10 +6319,14 @@ impl Server {
         (net, enabled, nodes): (NetworkId, bool, Vec<NodeSnapshot>),
         force_ticket_refresh: bool,
     ) {
+        let started = Instant::now();
         let assignments = hub
             .index
-            .rebuild(net, enabled, nodes, &hub.runtimes, Instant::now());
+            .rebuild(net, enabled, nodes, &hub.runtimes, started);
         self.push_assignments(hub, net, assignments, force_ticket_refresh);
+        let cost = started.elapsed();
+        hub.rebuild_after = (cost >= self.expensive_build())
+            .then(|| Instant::now() + POLICY_COMPILE_SPACING.max(cost));
     }
 
     fn relay_settings(&self) -> (NetworkId, bool) {
@@ -6108,7 +6536,13 @@ impl crate::control::Handler for Server {
     }
 
     async fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
-        Server::logout(self, key)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::logout(&server, key))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::logout(self, key)
+        }
     }
 
     async fn mint_child_key(
@@ -6116,7 +6550,27 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: MintChildKeyParams,
     ) -> Result<MintChildKeyResult, ErrorObject> {
-        Server::mint_child_key(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::mint_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::mint_child_key(self, key, params)
+        }
+    }
+
+    async fn revoke_child_key(
+        &self,
+        key: [u8; 32],
+        params: RevokeChildKeyParams,
+    ) -> Result<(), ErrorObject> {
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::revoke_child_key(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::revoke_child_key(self, key, params)
+        }
     }
 
     async fn request_access(
@@ -6124,7 +6578,13 @@ impl crate::control::Handler for Server {
         key: [u8; 32],
         params: RequestAccessParams,
     ) -> Result<RequestAccessResult, ErrorObject> {
-        Server::request_access(self, key, params)
+        if let Some(server) = self.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || Server::request_access(&server, key, params))
+                .await
+                .map_err(|_| ErrorObject::from_code(ErrorCode::Internal))?
+        } else {
+            Server::request_access(self, key, params)
+        }
     }
 
     async fn list_access_requests(
@@ -6396,6 +6856,8 @@ fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, 
         expires_at: node.expires_at,
         notice: None,
         control_endpoints: advertised,
+        network_name: None,
+        latest_version: Some(latchet_proto::naming::PRODUCT_VERSION.to_owned()),
     })
 }
 
@@ -6425,6 +6887,23 @@ fn clear_ephemeral_owner_for_name(tombstones: &mut [Tombstone], name: &NodeName)
             .is_some_and(|owner| owner.name == *name)
         {
             tombstone.ephemeral_owner = None;
+        }
+    }
+}
+
+/// How far a write of the state file got before it failed.
+#[derive(Debug)]
+enum StateWriteError {
+    /// The file still holds the old state.
+    NotReplaced(ErrorObject),
+    /// The file holds the new state, but a crash may still bring the old one back.
+    NotSynced(ErrorObject),
+}
+
+impl From<StateWriteError> for ErrorObject {
+    fn from(error: StateWriteError) -> Self {
+        match error {
+            StateWriteError::NotReplaced(error) | StateWriteError::NotSynced(error) => error,
         }
     }
 }
@@ -6788,6 +7267,30 @@ fn check_delegation(
         ));
     }
     Ok(parent.expires_at)
+}
+
+/// Removes expired, revoked, or exhausted child join keys past
+/// [`MAX_EXPIRED_CHILD_KEYS`], keeping the newest by monotonic id.
+///
+/// Operator-created keys (`parent.is_none()`) are kept on purpose and never
+/// pruned here.
+fn prune_child_join_keys(state: &mut ServerState, now: u64) -> usize {
+    let mut inactive: Vec<u64> = state
+        .join_keys
+        .iter()
+        .filter(|record| record.parent.is_some() && record.check(now).is_err())
+        .map(|record| record.id)
+        .collect();
+    if inactive.len() <= MAX_EXPIRED_CHILD_KEYS {
+        return 0;
+    }
+    // Key ids only grow, so the smallest are the oldest.
+    inactive.sort_unstable();
+    inactive.truncate(inactive.len() - MAX_EXPIRED_CHILD_KEYS);
+    state
+        .join_keys
+        .retain(|record| inactive.binary_search(&record.id).is_err());
+    inactive.len()
 }
 
 fn trim_proposals(state: &mut ServerState) {
@@ -7635,6 +8138,158 @@ mod tests {
     }
 
     #[test]
+    fn report_events_validates_membership_and_batch_filtering() {
+        let (directory, report) = initialized("events-membership");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let make_inbound = |peer: [u8; 32], port: u16, ts: u64| ConnectionEvent {
+            peer: NodeId::from_bytes(peer),
+            dir: EventDirection::Inbound,
+            proto: latchet_proto::policy::Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+            ts,
+        };
+
+        // Unknown reporter is rejected with Unauthorized.
+        let err = server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect_err("unknown reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+
+        // Register nodes a and b.
+        server
+            .register(
+                key(30),
+                registration(Some("a"), Some(secret.as_str()), "host-a"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join a");
+        server
+            .register(
+                key(31),
+                registration(Some("b"), Some(secret.as_str()), "host-b"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join b");
+
+        // Empty batch from an authorized node succeeds.
+        server
+            .report_events(key(30), ReportEventsParams { events: Vec::new() })
+            .expect("empty batch");
+        assert!(server.event_summaries().is_empty());
+
+        // Valid inbound event is recorded; self, unknown peer, stale, and
+        // far-future events are silently dropped.
+        let now = unix_now();
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(30), 8080, now),
+                        make_inbound(key(31), 8081, now),
+                        make_inbound(key(99), 8082, now),
+                        make_inbound(key(30), 8083, now.saturating_sub(EVENT_RETENTION_SECS + 60)),
+                        make_inbound(key(30), 8084, now.saturating_add(120)),
+                    ],
+                },
+            )
+            .expect("mixed batch");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].source, NodeId::from_bytes(key(30)));
+        assert_eq!(summaries[0].destination, NodeId::from_bytes(key(31)));
+        assert_eq!(summaries[0].port, 8080);
+
+        // Newly registered node is immediately recognized as reporter and peer.
+        let (_, ephemeral_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: Vec::new(),
+                ephemeral: true,
+                reusable: true,
+                max_uses: None,
+                ttl_secs: Some(3600),
+                delegable: None,
+            })
+            .expect("ephemeral join key");
+        server
+            .register(
+                key(32),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join c");
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(32), 8085, now)],
+                },
+            )
+            .expect("inbound from c");
+        assert_eq!(server.event_summaries().len(), 2);
+
+        // Replacing node c with a new key immediately rejects the replaced key
+        // and accepts the new key.
+        server
+            .register(
+                key(33),
+                registration(Some("c"), Some(ephemeral_secret.as_str()), "host-c"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("replace c");
+        let err = server
+            .report_events(
+                key(32),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8086, now)],
+                },
+            )
+            .expect_err("replaced reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![
+                        make_inbound(key(32), 8087, now),
+                        make_inbound(key(33), 8088, now),
+                    ],
+                },
+            )
+            .expect("post-replace inbound");
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.port != 8087));
+        assert!(summaries.iter().any(|s| s.port == 8088));
+
+        // Removing node a immediately rejects a as both reporter and inbound peer.
+        let name_a = NodeName::parse("a").expect("name a");
+        server.remove_node(&name_a, 0).expect("remove a");
+        let err = server
+            .report_events(
+                key(30),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(31), 8089, now)],
+                },
+            )
+            .expect_err("removed reporter");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        server
+            .report_events(
+                key(31),
+                ReportEventsParams {
+                    events: vec![make_inbound(key(30), 8090, now)],
+                },
+            )
+            .expect("inbound from removed a");
+        assert_eq!(server.event_summaries().len(), 3);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_map_above_one_frame_is_delivered_in_parts() {
         let (directory, _report) = initialized("map-parts");
         let server = Server::open(&directory).expect("open");
@@ -7825,6 +8480,7 @@ mod tests {
             udp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("udp")],
             tcp: vec![EndpointAddr::parse(&format!("127.0.0.1:{port}")).expect("tcp")],
             region: "default".to_owned(),
+            shared: false,
         };
         server
             .register_embedded_relay(entry(7301, 1))
@@ -8230,6 +8886,21 @@ mod tests {
     }
 
     #[test]
+    fn a_minted_key_that_is_not_flushed_is_still_returned() {
+        let (directory, _) = initialized("mint-not-flushed");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+        server.fail_next_sync.store(true, Ordering::Release);
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("the only child slot must not go to a key nobody has");
+        let child_secret = secret_from_token(&minted.token);
+        register_node(&server, 2, "child", child_secret.as_str());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_refused_mint_does_not_copy_the_state() {
         let (directory, report) = initialized("mint-refused");
         let secret = secret_from_token(&report.token);
@@ -8261,6 +8932,287 @@ mod tests {
             .expect_err("a plain key may not mint");
         assert_eq!(error.code, ErrorCode::DelegationDenied);
         assert!(error.message.contains("delegate"), "{}", error.message);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parent_can_revoke_its_own_child_key_and_free_the_slot() {
+        let (directory, report) = initialized("revoke-child-key");
+        let root_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+        register_node(&server, 2, "other-node", root_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.clone().expect("key_id");
+        assert!(key_id.starts_with('k'), "{key_id}");
+
+        // Slot is full (max_children == 1).
+        assert_eq!(
+            server
+                .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+                .expect_err("slot full")
+                .code,
+            ErrorCode::DelegationLimit
+        );
+
+        // Another node cannot revoke a sibling's child key or an admin key.
+        for target in [key_id.clone(), "k1".to_owned()] {
+            assert_eq!(
+                server
+                    .revoke_child_key(key(2), RevokeChildKeyParams { key_id: target })
+                    .expect_err("non-parent must not revoke")
+                    .code,
+                ErrorCode::NotFound
+            );
+        }
+        // Parent cannot revoke an admin key (k1) either.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(1),
+                    RevokeChildKeyParams {
+                        key_id: "k1".to_owned(),
+                    }
+                )
+                .expect_err("parent must not revoke admin key")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Unknown/unregistered caller is rejected with Unauthorized.
+        assert_eq!(
+            server
+                .revoke_child_key(
+                    key(99),
+                    RevokeChildKeyParams {
+                        key_id: key_id.clone(),
+                    }
+                )
+                .expect_err("unknown caller must be unauthorized")
+                .code,
+            ErrorCode::Unauthorized
+        );
+
+        // Parent revokes its own unused child key.
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: key_id.clone(),
+                },
+            )
+            .expect("revoke");
+        // Idempotent second revoke succeeds without error.
+        server
+            .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
+            .expect("idempotent revoke");
+
+        // Reopen the server from disk to verify the revocation is persisted.
+        drop(server);
+        let server = Server::open(&directory).expect("reopen");
+
+        // Revoked child key can no longer admit a node after reopen.
+        let child_secret = secret_from_token(&minted.token);
+        assert_eq!(
+            server
+                .register(
+                    key(3),
+                    registration(Some("svc-a"), Some(child_secret.as_str()), "k8s-svc:a"),
+                    "127.0.0.1:1003".parse().unwrap(),
+                )
+                .expect_err("revoked child key")
+                .code,
+            ErrorCode::JoinSecretRevoked
+        );
+
+        // Slot is now free again for a fresh child key.
+        let replacement = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint after revoke");
+        assert_ne!(replacement.key_id, minted.key_id);
+
+        // Revoking a child key after a child has already joined keeps the live
+        // child node intact.
+        let repl_secret = secret_from_token(&replacement.token);
+        server
+            .register(
+                key(4),
+                registration(Some("svc-b"), Some(repl_secret.as_str()), "k8s-svc:b"),
+                "127.0.0.1:1004".parse().unwrap(),
+            )
+            .expect("register svc-b");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: replacement.key_id.expect("replacement key_id"),
+                },
+            )
+            .expect("revoke used child key");
+        assert!(
+            server
+                .snapshot()
+                .nodes
+                .iter()
+                .any(|node| node.id == NodeId::from_bytes(key(4))),
+            "revoking a child key must not remove already-joined live nodes"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn handler_revoke_child_key_offloads_blocking_commit() {
+        use crate::control::Handler;
+        use std::sync::mpsc;
+
+        let (directory, _report) = initialized("revoke-child-key-offload");
+        let server = Server::open(&directory).expect("open");
+        let parent_secret = delegable_key(&server, agent_scope(900, 1), None);
+        register_node(&server, 1, "operator", parent_secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 300, 1))
+            .expect("mint");
+        let key_id = minted.key_id.expect("key_id");
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_server = Arc::clone(&server);
+        let holder = std::thread::spawn(move || {
+            let _commit = holder_server.lock_commit_gate();
+            acquired_tx.send(()).expect("signal commit_gate held");
+            release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        acquired_rx.recv().expect("commit_gate acquired");
+
+        // On the single-threaded runtime, this task can only run while
+        // Handler::revoke_child_key is suspended on spawn_blocking.
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = release_tx.send(());
+        });
+
+        let result = Handler::revoke_child_key(
+            server.as_ref(),
+            key(1),
+            RevokeChildKeyParams {
+                key_id: key_id.clone(),
+            },
+        )
+        .await;
+        releaser.await.expect("releaser task");
+        let released_by_sibling = holder.join().expect("holder thread");
+
+        assert!(
+            released_by_sibling,
+            "Handler::revoke_child_key blocked the Tokio worker thread while waiting on commit_gate"
+        );
+        assert!(result.is_ok(), "revoke_child_key failed: {result:?}");
+        let parsed_id = RevokeChildKeyParams { key_id }.parse_id().expect("id");
+        assert!(
+            server
+                .lock()
+                .join_keys
+                .iter()
+                .any(|record| record.id == parsed_id && record.revoked),
+            "child key must be marked revoked"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn revoked_child_keys_count_toward_the_expired_child_key_bound() {
+        let (directory, _report) = initialized("child-revoked-bound");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+
+        let first = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint first");
+        let first_secret = secret_from_token(&first.token);
+        let first_key_id = first.key_id.expect("first key_id");
+        server
+            .revoke_child_key(
+                key(1),
+                RevokeChildKeyParams {
+                    key_id: first_key_id,
+                },
+            )
+            .expect("revoke first");
+
+        // Keep one live (unrevoked, unexpired) child key to ensure reaping
+        // leaves active child keys untouched.
+        let live = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint live");
+        let live_id = RevokeChildKeyParams {
+            key_id: live.key_id.expect("live key_id"),
+        }
+        .parse_id()
+        .expect("live id");
+
+        {
+            let mut guard = server.lock();
+            let template = guard
+                .join_keys
+                .iter()
+                .find(|record| record.parent.is_some() && record.revoked)
+                .expect("the revoked child key")
+                .clone();
+            let base_id = guard
+                .join_keys
+                .iter()
+                .map(|record| record.id)
+                .max()
+                .unwrap_or(0);
+            // Fill the bound with a mix of unexpired revoked child keys and
+            // expired child keys so both are counted together.
+            let half = MAX_EXPIRED_CHILD_KEYS as u64 / 2;
+            for extra in 1..=MAX_EXPIRED_CHILD_KEYS as u64 {
+                let mut newer = template.clone();
+                newer.id = base_id + extra;
+                newer.secret_sha256 = format!("{extra:064x}");
+                if extra <= half {
+                    newer.revoked = true;
+                } else {
+                    newer.revoked = false;
+                    newer.expires_at = Some(1);
+                }
+                guard.join_keys.push(newer);
+            }
+        }
+
+        let register_first = |server: &Server| {
+            server
+                .register(
+                    key(2),
+                    registration(None, Some(first_secret.as_str()), "host"),
+                    "127.0.0.1:1001".parse().expect("address"),
+                )
+                .expect_err("revoked")
+                .code
+        };
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretRevoked);
+
+        // One more inactive (revoked or expired) child key than the 256 bound:
+        // the oldest revoked key is pruned while the live child key remains.
+        server.reap().expect("reap");
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
+            .iter()
+            .filter(|record| record.parent.is_some())
+            .collect();
+        assert_eq!(child_keys.len(), MAX_EXPIRED_CHILD_KEYS + 1);
+        assert!(
+            child_keys.iter().any(|record| record.id == live_id),
+            "live child key must not be pruned"
+        );
+        assert_eq!(register_first(&server), ErrorCode::JoinSecretInvalid);
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -8312,6 +9264,107 @@ mod tests {
     }
 
     #[test]
+    fn revoking_parent_join_key_cascades_to_child_keys_and_blocks_join() {
+        let (directory, _report) = initialized("revoke-parent-key-cascade");
+        let server = Server::open(&directory).expect("open");
+        let (parent_key_record, parent_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("orchestrator")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: Some(agent_scope(900, 4)),
+            })
+            .expect("delegable key");
+        let parent_id = NodeId::from_bytes(key(1));
+        register_node(&server, 1, "orchestrator", parent_secret.as_str());
+
+        // Mint two child keys and admit one child before revoking the parent's key.
+        let used_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint used key");
+        let used_secret = secret_from_token(&used_minted.token);
+        register_node(&server, 2, "existing-child", used_secret.as_str());
+
+        let pre_minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 2))
+            .expect("mint unused key");
+        let pre_minted_secret = secret_from_token(&pre_minted.token);
+        let pre_minted_id =
+            JoinKeyRecord::parse_id(pre_minted.key_id.as_deref().expect("child key id"))
+                .expect("parse child key id");
+
+        // Revoking the parent's admitting key cascades to its child keys,
+        // without disconnecting already admitted parent or child nodes.
+        server
+            .revoke_join_key(parent_key_record.id)
+            .expect("revoke parent key");
+
+        let nodes = server.snapshot().nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "orchestrator"),
+            "already admitted parent must remain in the network"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.name.as_str() == "existing-child"),
+            "already admitted child must remain in the network"
+        );
+
+        let keys = server.list_join_keys();
+        let child_keys: Vec<_> = keys
+            .iter()
+            .filter(|record| record.parent == Some(parent_id))
+            .collect();
+        assert!(!child_keys.is_empty());
+        assert!(
+            child_keys.iter().all(|record| record.revoked),
+            "all child keys of the affected parent must be reported as revoked"
+        );
+
+        // Attempting to join with the pre-minted child key must fail as revoked.
+        let error = server
+            .register(
+                key(3),
+                registration(Some("late-child"), Some(pre_minted_secret.as_str()), "host"),
+                "127.0.0.1:1001".parse().expect("address"),
+            )
+            .expect_err("pre-minted child key must be rejected");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
+        // Defense-in-depth: even if the child key record is unrevoked (e.g. from
+        // persisted state written before cascading existed), Server::join still
+        // rejects it because parent.join_key_id is revoked.
+        {
+            let mut guard = server.lock();
+            let child_record = guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == pre_minted_id)
+                .expect("child key record");
+            child_record.revoked = false;
+        }
+        let error = server
+            .register(
+                key(4),
+                registration(
+                    Some("bypass-child"),
+                    Some(pre_minted_secret.as_str()),
+                    "host",
+                ),
+                "127.0.0.1:1002".parse().expect("address"),
+            )
+            .expect_err("Server::join must check parent.join_key_id revocation");
+        assert_eq!(error.code, ErrorCode::JoinSecretRevoked);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn an_expired_child_key_says_it_expired_and_only_so_many_are_kept() {
         let (directory, _report) = initialized("child-expired");
         let server = Server::open(&directory).expect("open");
@@ -8357,6 +9410,94 @@ mod tests {
             .count();
         assert_eq!(kept, MAX_EXPIRED_CHILD_KEYS);
         assert_eq!(register(&server), ErrorCode::JoinSecretInvalid);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn repeated_mint_and_revoke_cycles_bound_child_join_keys_without_touching_operator_keys() {
+        let (directory, _report) = initialized("child-churn-bound");
+        let server = Server::open(&directory).expect("open");
+
+        // Operator-created keys (even expired or revoked) must be left alone
+        // and must not share the MAX_EXPIRED_CHILD_KEYS bound with child keys.
+        let (revoked_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("revoked admin key");
+        server
+            .revoke_join_key(revoked_admin.id)
+            .expect("revoke admin key");
+        let (expired_admin, _) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("web")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: Some(60),
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("expired admin key");
+        {
+            let mut guard = server.lock();
+            guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.id == expired_admin.id)
+                .expect("expired admin record")
+                .expires_at = Some(1);
+        }
+
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+
+        let cycles = MAX_EXPIRED_CHILD_KEYS + 40;
+        let mut last_id = 0u64;
+        for _ in 0..cycles {
+            let minted = server
+                .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+                .expect("mint");
+            let key_id = minted.key_id.expect("key_id");
+            let parsed = RevokeChildKeyParams {
+                key_id: key_id.clone(),
+            }
+            .parse_id()
+            .expect("parse id");
+            assert!(
+                parsed > last_id,
+                "join key ids must stay strictly monotonic"
+            );
+            last_id = parsed;
+            server
+                .revoke_child_key(key(1), RevokeChildKeyParams { key_id })
+                .expect("revoke");
+        }
+
+        // Without calling reap(), mint/revoke pruning keeps child keys bounded
+        // while preserving all operator-created keys.
+        let keys = server.list_join_keys();
+        let child_keys = keys.iter().filter(|record| record.parent.is_some()).count();
+        assert_eq!(child_keys, MAX_EXPIRED_CHILD_KEYS);
+        assert!(
+            keys.iter().any(|record| record.id == revoked_admin.id),
+            "revoked operator key must not be pruned"
+        );
+        assert!(
+            keys.iter().any(|record| record.id == expired_admin.id),
+            "expired operator key must not be pruned"
+        );
+        assert!(server.lock().next_join_key_id > last_id);
+
+        // reap() also leaves operator keys untouched.
+        assert_eq!(server.reap().expect("reap"), 0);
+        let keys_after_reap = server.list_join_keys();
+        assert!(keys_after_reap.iter().any(|r| r.id == revoked_admin.id));
+        assert!(keys_after_reap.iter().any(|r| r.id == expired_admin.id));
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -8933,7 +10074,7 @@ mod tests {
                 .expect("version"),
             3
         );
-        // Minting is not offered by a locked network.
+        // Minting and child-key revocation are not offered by a locked network.
         let minted = server.mint_child_key(
             key(1),
             latchet_proto::control::MintChildKeyParams {
@@ -8954,6 +10095,13 @@ mod tests {
             },
         );
         assert_eq!(minted.expect_err("mint").code, ErrorCode::Unsupported);
+        let revoked = server.revoke_child_key(
+            key(1),
+            RevokeChildKeyParams {
+                key_id: "k1".to_owned(),
+            },
+        );
+        assert_eq!(revoked.expect_err("revoke").code, ErrorCode::Unsupported);
         cleanup_locked(&directory, &key_file);
     }
 
@@ -9601,6 +10749,7 @@ mod tests {
             force_full,
             last_version,
             route_standby: true,
+            shared_peers: false,
         }
     }
 
@@ -10001,6 +11150,7 @@ mod tests {
             udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
             tcp: Vec::new(),
             region: "default".to_owned(),
+            shared: false,
         });
         assert!(change_is_full(&base, &relays, 0));
 
@@ -10136,6 +11286,22 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidPolicy);
         assert!(
             error.message.contains("more than one router"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// This server has one network, so nothing can be shared into it.
+    #[test]
+    fn a_rule_for_a_shared_node_is_refused() {
+        let (directory, _report) = initialized("shared-selector");
+        let server = Server::open(&directory).expect("open");
+        let error = server
+            .propose(br#"{"rules":[{"src":["*"],"dst":["shared:db-acme"],"ports":["tcp:5432"]}],"tests":[],"endpoints":[]}"#)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPolicy);
+        assert!(
+            error.message.contains("shared:db-acme"),
             "{}",
             error.message
         );
@@ -10284,6 +11450,7 @@ mod tests {
                 udp: vec![EndpointAddr::parse("198.51.100.1:7301").expect("address")],
                 tcp: Vec::new(),
                 region: "default".to_owned(),
+                shared: false,
             })
             .expect("relay");
         rebuild_snapshot(&server);
@@ -10810,7 +11977,9 @@ mod tests {
         let admin = tokio::spawn(crate::admin::serve(Arc::clone(&server), receiver));
         let socket = crate::admin::socket_path(&directory);
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !socket.exists() {
+            // The file appears before the socket listens, so only a connection
+            // that is accepted shows that the server answers.
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -11014,6 +12183,64 @@ mod tests {
             "the retried compile must contain the node that joined"
         );
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_the_compile_does_not_know_yet_gets_no_map_instead_of_an_empty_one() {
+        // A start returns once the first map is applied, so a map without the
+        // peers the node may reach makes the first dial fail with `not_found`.
+        let (directory, server) = loaded_server("first-map-lag", 4);
+        server.compile_threshold_nanos.store(1, Ordering::Relaxed);
+        server.netmap_for(node_key(1)).expect("warm map");
+        add_node(&server, 5);
+        rebuild_snapshot(&server);
+        let request = || delta_request(true, false, 0);
+        let error = server
+            .netmap_push(node_key(5), request())
+            .await
+            .expect_err("the compile lags");
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        let due = server.compile_due_ms.load(Ordering::Relaxed);
+        assert!(due > 0, "the wait must end on an idle network too");
+        while unix_millis() < due {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.reap().expect("reap");
+        let push = server
+            .netmap_push(node_key(5), request())
+            .await
+            .expect("push")
+            .expect("map");
+        let PushEvent::Netmap(map) = push_event(&push) else {
+            panic!("the first push is a whole map");
+        };
+        assert_eq!(map.peers.len(), 4);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_node_that_joins_between_the_compile_and_the_snapshot_is_not_forgotten() {
+        let (directory, server) = loaded_server("compile-gap", 4);
+        let compile = server.compiled().expect("compile");
+        add_node(&server, 5);
+        server.compile_due_ms.store(0, Ordering::Relaxed);
+        server.build_netmap_snapshot(compile).expect("snapshot");
+        assert!(
+            server.compile_due_ms.load(Ordering::Relaxed) > 0,
+            "nothing else would build this version again"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    fn add_node(server: &Server, index: u32) {
+        let mut guard = server.lock();
+        guard.nodes.push(test_node_record(
+            node_key(index),
+            &format!("node-{index:05}"),
+        ));
+        guard.selector_generation += 1;
+        guard.netmap_version += 1;
+        server.publish_netmap_version(&guard);
     }
 
     #[test]
@@ -11615,6 +12842,30 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_that_is_not_flushed_is_active_and_logged_later() {
+        let (directory, _) = initialized("policy-not-flushed");
+        let server = Server::open(&directory).expect("open");
+        let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#;
+        let proposal = server.propose(body).expect("propose");
+        server.fail_next_sync.store(true, Ordering::Release);
+        let error = server
+            .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 42)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(server.policy_show().1, proposal.policy_sha256);
+        // An entry ahead of the state would keep the server from starting if a
+        // crash brought the old state file back.
+        assert_eq!(server.audit_summary().leaves, 0);
+        server.flush_dirty().expect("retry");
+        drop(server);
+        let reopened = Server::open(&directory).expect("reopen");
+        assert_eq!(reopened.policy_show().1, proposal.policy_sha256);
+        assert_eq!(reopened.audit_summary().leaves, 1);
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn group_commit_policy_replays_audit_only_after_commit() {
         use latchet_proto::naming::{AUDIT_EXPORT_LEAVES_FILE, AUDIT_LEAVES_FILE};
         let (directory, _) = initialized("group-commit-policy");
@@ -11659,6 +12910,61 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_is_not_flushed_stays_removed_and_is_retried() {
+        let (directory, report) = initialized("removal-not-flushed");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        for (pair, name) in [(1, "gone"), (2, "kept")] {
+            server
+                .register(
+                    key(pair),
+                    registration(Some(name), Some(secret.as_str()), "host"),
+                    "127.0.0.1:1000".parse().expect("address"),
+                )
+                .expect("register");
+        }
+        server.flush_dirty().expect("settle");
+        let gone = NodeName::parse("gone").expect("name");
+        let on_disk = || {
+            fs::read_to_string(directory.join(SERVER_STATE_FILE))
+                .expect("state file")
+                .contains("\"name\":\"gone\"")
+        };
+        let in_memory = || server.snapshot().nodes.iter().any(|node| node.name == gone);
+        assert!(on_disk());
+
+        // The file was not replaced: nothing changed anywhere.
+        server.fail_next_write.store(true, Ordering::Release);
+        assert_eq!(
+            server.remove_node(&gone, 0).unwrap_err().code,
+            ErrorCode::IoError
+        );
+        assert!(on_disk() && in_memory());
+
+        // The file was replaced: the removal holds, and the caller still hears
+        // that it is not safely stored.
+        let before = server.current_netmap_version();
+        server.fail_next_sync.store(true, Ordering::Release);
+        let error = server.remove_node(&gone, 0).unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert!(error.hint.contains("is still valid"), "{}", error.hint);
+        assert!(!on_disk() && !in_memory());
+        assert!(server.current_netmap_version() > before);
+        assert!(
+            server.persisted_generation.load(Ordering::Acquire)
+                < server.write_generation.load(Ordering::Acquire)
+        );
+
+        server.flush_dirty().expect("retry");
+        assert!(!on_disk() && !in_memory());
+        assert_eq!(
+            server.persisted_generation.load(Ordering::Acquire),
+            server.write_generation.load(Ordering::Acquire)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_failed_background_write_stays_dirty_and_is_retried() {
         let (directory, _) = initialized("failed-write-retry");
         let server = Server::open(&directory).expect("open");
@@ -11693,6 +12999,7 @@ mod tests {
                 udp: vec![latchet_proto::ip::EndpointAddr::parse("127.0.0.1:7301").expect("addr")],
                 tcp: Vec::new(),
                 region: "local".to_owned(),
+                shared: false,
             })
             .expect("relay");
         let register = |pair: u8, name: &str| {
@@ -12221,6 +13528,67 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_joins_does_not_plan_the_peer_relays_once_per_join() {
+        const NODES: u32 = 20;
+        let (directory, server) = loaded_server("relay-burst", NODES);
+        server.compile_threshold_nanos.store(1, Ordering::Relaxed);
+        let net = server.snapshot().network.id;
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let mut receivers: Vec<_> = (1..=NODES)
+            .map(|index| server.subscribe_peer_relay(&net, node_key(index)).unwrap())
+            .collect();
+        for index in 1..=NODES {
+            let endpoints = SetEndpointsParams {
+                candidates: vec![Endpoint {
+                    kind: latchet_proto::netmap::EndpointKind::Host,
+                    addr: EndpointAddr::parse(&format!("198.51.100.{index}:50000")).unwrap(),
+                }],
+                home_relay: None,
+            };
+            let relay = SetPeerRelayParams {
+                capable: true,
+                offer_host: true,
+            };
+            server.set_endpoints(node_key(index), &endpoints).unwrap();
+            server.set_peer_relay(node_key(index), relay, addr).unwrap();
+        }
+        let mut drain = || -> Vec<Vec<usize>> {
+            receivers
+                .iter_mut()
+                .map(|receiver| {
+                    std::iter::from_fn(|| receiver.try_recv().ok())
+                        .map(|event| match event {
+                            PushEvent::PeerRelays(event) => event.relays.len(),
+                            other => panic!("unexpected {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        // Every plan of the network tells the nodes that joined before about
+        // the newest one.
+        let pushed: usize = drain().iter().map(Vec::len).sum();
+        assert!(pushed <= 2, "{pushed} events for {NODES} joins");
+
+        std::thread::sleep(POLICY_COMPILE_SPACING + Duration::from_millis(100));
+        server.reap().expect("reap");
+        for (index, events) in drain().iter().enumerate() {
+            assert_eq!(events.last(), Some(&4), "node {} of the burst", index + 1);
+        }
+
+        // The nodes that leave together are planned for together too.
+        for index in 1..NODES {
+            server.connection_closed(node_key(index), true);
+            server.cleanup_peer_relay_connection(node_key(index), || {});
+        }
+        assert!(drain().iter().all(Vec::is_empty));
+        std::thread::sleep(POLICY_COMPILE_SPACING + Duration::from_millis(100));
+        server.reap().expect("reap");
+        assert_eq!(drain().last(), Some(&vec![0]), "every host has left");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn concurrent_reconnect_set_peer_relay_receives_initial_snapshot() {
         let (directory, report) = initialized("peer-relay-reconnect");
         let secret = secret_from_token(&report.token);
@@ -12300,6 +13668,537 @@ mod tests {
         };
         assert!(pr2.host_allowed);
         assert!(pr2.version > pr1.version, "version must stay monotonic");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn stored_over_limit_policy_serves_unaffected_nodes_and_can_be_replaced() {
+        let non_adjacent_ports = |start: u16, count: usize| -> Vec<String> {
+            (0..count)
+                .map(|i| format!("tcp:{}", start + (i as u16) * 2))
+                .collect()
+        };
+        let p0 = non_adjacent_ports(1000, 64);
+        let p1 = non_adjacent_ports(2000, 64);
+        let p2 = non_adjacent_ports(3000, 64);
+        let p3 = non_adjacent_ports(4000, 64);
+        let p4 = non_adjacent_ports(5000, 64);
+        let over_limit_json = serde_json::json!({
+            "rules": [
+                { "src": ["*"], "dst": ["*"], "ports": p0 },
+                { "src": ["*"], "dst": ["*"], "ports": p1 },
+                { "src": ["*"], "dst": ["*"], "ports": p2 },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": p3 },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": p4 },
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+        let corrected_json = serde_json::json!({
+            "rules": [
+                { "src": ["*"], "dst": ["*"], "ports": ["tcp:1000-1126", "tcp:2000-2126", "tcp:3000-3126"] },
+                { "src": ["tag:a"], "dst": ["tag:b"], "ports": ["tcp:4000-4126", "tcp:5000-5126"] },
+            ],
+            "tests": [],
+            "endpoints": [],
+        })
+        .to_string();
+
+        let (directory, report) = initialized("over-limit-stored-policy");
+        let default_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let (_, secret_a) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("a").expect("tag a")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("join key a");
+        let (_, secret_b) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("b").expect("tag b")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("join key b");
+
+        // Register `other` first so proposing the 3 + 2 policy succeeds before
+        // `tag:a` and `tag:b` nodes join; this lets us verify `apply_proposal`
+        // still enforces the limit once the affected pair exists.
+        server
+            .register(
+                key(3),
+                registration(Some("other"), Some(default_secret.as_str()), "host-other"),
+                "127.0.0.1:1003".parse().expect("address"),
+            )
+            .expect("register other");
+        let pending_over_limit = server
+            .propose(over_limit_json.as_bytes())
+            .expect("propose succeeds before tag:a and tag:b nodes exist");
+
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret_a.as_str()), "host-alpha"),
+                "127.0.0.1:1001".parse().expect("address"),
+            )
+            .expect("register alpha");
+        server
+            .register(
+                key(2),
+                registration(Some("beta"), Some(secret_b.as_str()), "host-beta"),
+                "127.0.0.1:1002".parse().expect("address"),
+            )
+            .expect("register beta");
+
+        // Both apply and propose must still enforce the per-pair port bound.
+        assert_eq!(
+            server
+                .apply_proposal(
+                    pending_over_limit.id,
+                    &pending_over_limit.policy_sha256,
+                    unix_now(),
+                    0,
+                )
+                .expect_err("apply must reject over-limit policy")
+                .code,
+            ErrorCode::InvalidPolicy
+        );
+        assert_eq!(
+            server
+                .propose(over_limit_json.as_bytes())
+                .expect_err("propose must reject over-limit policy")
+                .code,
+            ErrorCode::InvalidPolicy
+        );
+
+        // Simulate the 3 + 2 policy already stored on disk before a restart.
+        {
+            let mut guard = server.lock();
+            guard.policy_document =
+                PolicyDocument::parse_json(over_limit_json.as_bytes()).expect("parse policy");
+            guard.policy_sha256 = sha256_hex(over_limit_json.as_bytes());
+            guard.policy_json = over_limit_json.clone();
+            guard.policy_generation = guard.policy_generation.saturating_add(1);
+        }
+        server.save().expect("save");
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen with stored over-limit policy");
+
+        // A node outside the affected (alpha -> beta) pair still gets its map.
+        let other_map = reopened
+            .netmap_for(key(3))
+            .expect("node outside the over-limit pair must still get its map");
+        assert_eq!(other_map.peers.len(), 2);
+
+        // The affected nodes get a map they can read, or they would drop the
+        // connection and come back for the same map without end.
+        for affected in [key(1), key(2)] {
+            let map = reopened.netmap_for(affected).expect("affected map");
+            let text = serde_json::to_vec(&map).expect("encode");
+            let read: Netmap = serde_json::from_slice(&text).expect("a node reads its map");
+            assert_eq!(read.peers.len(), 2);
+            let ports: Vec<usize> = read
+                .peers
+                .iter()
+                .map(|peer| peer.allow_in.len().max(peer.allow_out.len()))
+                .collect();
+            assert!(ports.contains(&256), "the pair keeps what fits: {ports:?}");
+        }
+
+        // A corrected policy can be proposed and applied to replace the stored one.
+        let fix = reopened
+            .propose(corrected_json.as_bytes())
+            .expect("corrected policy must be proposable");
+        reopened
+            .apply_proposal(fix.id, &fix.policy_sha256, unix_now(), 0)
+            .expect("corrected policy must be applicable");
+
+        // After applying the fix, every node builds its map cleanly.
+        assert_eq!(
+            reopened.netmap_for(key(1)).expect("alpha map").peers.len(),
+            2
+        );
+        assert_eq!(
+            reopened.netmap_for(key(2)).expect("beta map").peers.len(),
+            2
+        );
+        assert_eq!(
+            reopened.netmap_for(key(3)).expect("other map").peers.len(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_policy_apply_keeps_approval_log_atomic_across_restart() {
+        let (directory, _) = initialized("concurrent-policy-apply-restart");
+        let server = Server::open(&directory).expect("open");
+
+        let make_policy = |port: u16| {
+            serde_json::json!({
+                "rules": [
+                    { "src": ["tag:a"], "dst": ["tag:b"], "ports": [format!("tcp:{port}")] }
+                ],
+                "tests": [],
+                "endpoints": [],
+            })
+            .to_string()
+        };
+
+        let now = unix_now();
+        let baseline = server
+            .propose(make_policy(7070).as_bytes())
+            .expect("propose baseline");
+        server
+            .apply_proposal(baseline.id, &baseline.policy_sha256, now, 1000)
+            .expect("apply baseline");
+
+        let first = server
+            .propose(make_policy(8080).as_bytes())
+            .expect("propose first");
+        let second = server
+            .propose(make_policy(9090).as_bytes())
+            .expect("propose second");
+
+        let start_second = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_wrote = Arc::new((Mutex::new(false), Condvar::new()));
+        let second_raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes_seen = Arc::new(AtomicU64::new(0));
+        let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let start_second = Arc::clone(&start_second);
+            let second_wrote = Arc::clone(&second_wrote);
+            let writes_seen = Arc::clone(&writes_seen);
+            *server.on_write_state.lock().expect("write hook") = Some(Arc::new(move || {
+                let n = writes_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (lock, cvar) = &*start_second;
+                    *lock.lock().expect("start_second") = true;
+                    cvar.notify_all();
+                } else {
+                    let (lock, cvar) = &*second_wrote;
+                    *lock.lock().expect("second_wrote") = true;
+                    cvar.notify_all();
+                }
+            }));
+        }
+        {
+            let second_wrote = Arc::clone(&second_wrote);
+            let second_raced = Arc::clone(&second_raced);
+            let paused_once = Arc::clone(&paused_once);
+            *server
+                .on_before_policy_approval
+                .lock()
+                .expect("approval hook") = Some(Arc::new(move || {
+                if paused_once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (lock, cvar) = &*second_wrote;
+                let guard = lock.lock().expect("second_wrote");
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_millis(80), |wrote| !*wrote)
+                    .expect("wait");
+                if *guard {
+                    second_raced.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let (r1, r2) = std::thread::scope(|scope| {
+            let s1 = Arc::clone(&server);
+            let sha1 = first.policy_sha256.clone();
+            let h1 = scope.spawn(move || s1.apply_proposal(first.id, &sha1, now + 1, 1000));
+
+            let s2 = Arc::clone(&server);
+            let start_second = Arc::clone(&start_second);
+            let sha2 = second.policy_sha256.clone();
+            let h2 = scope.spawn(move || {
+                let (lock, cvar) = &*start_second;
+                let guard = lock.lock().expect("start_second");
+                let _guard = cvar
+                    .wait_while(guard, |started| !*started)
+                    .expect("wait start_second");
+                s2.apply_proposal(second.id, &sha2, now + 2, 1000)
+            });
+
+            (h1.join().expect("thread 1"), h2.join().expect("thread 2"))
+        });
+
+        *server.on_write_state.lock().expect("write hook") = None;
+        *server
+            .on_before_policy_approval
+            .lock()
+            .expect("approval hook") = None;
+
+        r1.expect("first concurrent apply");
+        r2.expect("second concurrent apply");
+        assert!(
+            !second_raced.load(Ordering::SeqCst),
+            "second policy apply must not write before the first approval-log entry is appended"
+        );
+
+        let export_path = directory.join("audit-export.json");
+        let exported = server.audit_export(&export_path).expect("audit export");
+        assert!(
+            exported.leaves >= 3,
+            "all three policy applications must be recorded in the approval log"
+        );
+        let active_version = server.lock().policy_version;
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen after concurrent policy apply");
+        assert_eq!(reopened.lock().policy_version, active_version);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn state_lock_is_not_held_during_durable_disk_write() {
+        let (directory, _) = initialized("state-unlocked-during-write");
+        let server = Server::open(&directory).expect("open");
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let hook_server = Arc::clone(&server);
+            let hook_ran = Arc::clone(&hook_ran);
+            let state_unlocked = Arc::clone(&state_unlocked);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                hook_ran.store(true, Ordering::SeqCst);
+                if hook_server.state.try_lock().is_ok() {
+                    state_unlocked.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("web").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(hook_ran.load(Ordering::SeqCst));
+        assert!(
+            state_unlocked.load(Ordering::SeqCst),
+            "Server::state must not be held during write_state"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn durable_commit_preserves_concurrent_batched_updates() {
+        let (directory, report) = initialized("durable-preserves-batched");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        for (i, name) in [(1u8, "alpha"), (2u8, "beta"), (3u8, "gamma")] {
+            server
+                .register(
+                    key(i),
+                    registration(Some(name), Some(secret.as_str()), &format!("host-{name}")),
+                    format!("127.0.0.1:410{i}").parse().expect("address"),
+                )
+                .expect("register node");
+        }
+
+        let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let hook_server = Arc::clone(&server);
+            let injected = Arc::clone(&injected);
+            *server.on_write_state.lock().expect("hook") = Some(Arc::new(move || {
+                if injected.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                hook_server
+                    .set_endpoints(
+                        key(1),
+                        &SetEndpointsParams {
+                            candidates: vec![Endpoint {
+                                addr: latchet_proto::ip::EndpointAddr::parse("198.51.100.10:51820")
+                                    .expect("ep"),
+                                kind: latchet_proto::netmap::EndpointKind::Host,
+                            }],
+                            home_relay: None,
+                        },
+                    )
+                    .expect("set_endpoints during write_state");
+                hook_server
+                    .set_services(
+                        key(1),
+                        &SetServicesParams {
+                            services: vec![Service {
+                                proto: latchet_proto::policy::Proto::Tcp,
+                                port: 8080,
+                                available: None,
+                            }],
+                            offers: Offers::default(),
+                        },
+                    )
+                    .expect("set_services during write_state");
+                hook_server
+                    .set_node_peer_relay(&NodeName::parse("alpha").expect("name"), false)
+                    .expect("set_node_peer_relay during write_state");
+                hook_server.pause(key(2)).expect("pause during write_state");
+                hook_server.offline(key(3));
+                hook_server
+                    .set_network_peer_relay(false)
+                    .expect("set_network_peer_relay during write_state");
+                hook_server
+                    .set_last_run_address("10.0.0.1:7443")
+                    .expect("set_last_run_address during write_state");
+            }));
+        }
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("worker").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("create join key");
+        *server.on_write_state.lock().expect("hook") = None;
+
+        assert!(injected.load(Ordering::SeqCst));
+        {
+            let guard = server.lock();
+            let alpha = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(1)))
+                .expect("alpha node");
+            assert_eq!(alpha.endpoints.len(), 1);
+            assert_eq!(alpha.services.len(), 1);
+            assert_eq!(alpha.services[0].port, 8080);
+            assert!(alpha.peer_relay_excluded);
+
+            let beta = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(2)))
+                .expect("beta node");
+            assert!(beta.paused);
+            assert!(!beta.online);
+            assert!(beta.offline_since.is_none());
+
+            let gamma = guard
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId::from_bytes(key(3)))
+                .expect("gamma node");
+            assert!(!gamma.online);
+            assert!(!gamma.paused);
+            assert!(gamma.offline_since.is_some());
+
+            assert!(!guard.config.peer_relay_enabled);
+            assert_eq!(guard.config.last_run_address, "10.0.0.1:7443");
+        }
+        assert!(
+            server.write_generation.load(Ordering::Acquire)
+                > server.persisted_generation.load(Ordering::Acquire),
+            "merged runtime updates must remain dirty until flushed"
+        );
+        server.flush_dirty().expect("flush merged updates");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn failed_durable_action_leaves_no_changes_in_state() {
+        let (directory, _) = initialized("failed-durable-no-leak");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let err = server
+            .update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-error".to_owned();
+                Err::<(), _>(ErrorObject::from_code(ErrorCode::InvalidArgument))
+            })
+            .expect_err("expected error");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert_eq!(server.lock().config.last_run_address, before);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn panic_in_durable_action_does_not_stop_subsequent_commits() {
+        let (directory, _) = initialized("panic-durable-recovery");
+        let server = Server::open(&directory).expect("open");
+        let before = server.lock().config.last_run_address.clone();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = server.update(true, false, |state| {
+                state.config.last_run_address = "mutated-before-panic".to_owned();
+                panic!("simulated durable action panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(server.lock().config.last_run_address, before);
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("after-panic").expect("tag")],
+                ephemeral: false,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("subsequent durable commit must succeed after panic");
+        server.flush_dirty().expect("flush_dirty after panic");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn logout_works_after_stop_registrations() {
+        let (directory, report) = initialized("logout-after-stop-registrations");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server
+            .register(
+                key(1),
+                registration(Some("alpha"), Some(secret.as_str()), "host-alpha"),
+                "127.0.0.1:4201".parse().expect("address"),
+            )
+            .expect("register alpha");
+
+        server.stop_registrations();
+        server
+            .logout(key(1))
+            .expect("logout must keep working after stop_registrations");
+        let guard = server.lock();
+        let node = guard
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId::from_bytes(key(1)))
+            .expect("persistent node remains registered");
+        assert!(!node.online, "logged out node must be offline");
+        assert!(node.offline_since.is_some());
+        drop(guard);
 
         let _ = fs::remove_dir_all(&directory);
     }

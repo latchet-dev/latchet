@@ -14,6 +14,7 @@ functions for scripts and frameworks that do not run an event loop, and
 from __future__ import annotations
 
 from ._latchet import (
+    ChildKey,
     Conn,
     ConnReader,
     ConnWriter,
@@ -46,6 +47,7 @@ async def up(
     ephemeral: bool | None = None,
     state_dir: str | None = None,
     shutdown_timeout: float | None = None,
+    router: bool | None = None,
 ) -> Node:
     """Join the network and return a node.
 
@@ -59,6 +61,11 @@ async def up(
     `shutdown_timeout` bounds how long `node.shutdown()` waits for the peers to
     acknowledge data that was already written (default 2 seconds).
 
+    `router=True` opts this node into serving administrator-approved subnet
+    routes (default False). With `state_dir`, turning it on persists across
+    restarts even if a later start omits `router` or passes `router=False`;
+    call `node.set_router(False)` to turn it off.
+
     This is a plain Python coroutine so the call can be made before the event
     loop exists, which asyncio.run(latchet.up(...)) depends on.
     """
@@ -68,6 +75,7 @@ async def up(
         ephemeral=ephemeral,
         state_dir=state_dir,
         shutdown_timeout=shutdown_timeout,
+        router=router,
     )
     node._claim()
     return node
@@ -88,6 +96,7 @@ LatchetError.__str__ = _error_text
 Error = LatchetError
 
 __all__ = [
+    "ChildKey",
     "Conn",
     "ConnReader",
     "ConnWriter",

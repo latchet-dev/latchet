@@ -11,16 +11,13 @@ name = "latchet-relay"
 path = "src/main.rs"
 
 [dependencies]
-latchet-core = { version = "0.2.5", path = "../latchet-core" }
-latchet-proto = { version = "0.2.5", path = "../latchet-proto" }
-latchet-relay-core = { version = "0.2.5", path = "../latchet-relay-core" }
-latchet-sys = { version = "0.2.5", path = "../latchet-sys" }
+latchet-core = { version = "0.2.7", path = "../latchet-core" }
+latchet-proto = { version = "0.2.7", path = "../latchet-proto" }
+latchet-relay-core = { version = "0.2.7", path = "../latchet-relay-core" }
+latchet-sys = { version = "0.2.7", path = "../latchet-sys" }
 clap = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }
-rustls = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 tokio-rustls = { workspace = true }
@@ -31,3 +28,5 @@ tracing-subscriber = { workspace = true }
 # The node-side relay client tests poll the QUIC facing socket directly; that
 # socket type implements the QUIC transport trait, so the trait is needed here.
 quinn = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }

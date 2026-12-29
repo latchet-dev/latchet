@@ -661,6 +661,11 @@ else
     lab_compose exec -T systemd journalctl -u latchet-relay --no-pager -n 20 >&2 2>/dev/null || true
     fail_step "relay.start" "the relay unit did not start"
 fi
+relay_env="$(lab_compose exec -T systemd systemctl show -p Environment --value latchet-relay.service 2>/dev/null | tr -d "$(printf '\\r')")"
+case " $relay_env " in
+    *" MALLOC_ARENA_MAX=2 "*) pass_step "relay.malloc-arena-max" ;;
+    *) fail_step "relay.malloc-arena-max" "Environment='$relay_env'" ;;
+esac
 if lab_compose exec -T systemd sh -c 'systemctl stop latchet-server.service latchet-relay.service' \
     && ! lab_compose exec -T systemd sh -c 'systemctl is-active --quiet latchet-server.service' \
     && ! lab_compose exec -T systemd sh -c 'systemctl is-active --quiet latchet-relay.service'; then

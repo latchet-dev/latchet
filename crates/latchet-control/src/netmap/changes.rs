@@ -94,6 +94,21 @@ pub fn change_between<N: NodeSource>(
                 );
             }
         }
+        // Who a shared node has room for decides who sees it, and neither its
+        // record nor the policy shows a change there.
+        for left_out in [previous.left_out, current.left_out].into_iter().flatten() {
+            for &shared in left_out.keys() {
+                let nodes = |context: &NetmapContext<'_, Arc<N>>| {
+                    context.left_out.and_then(|all| all.get(&shared)).cloned()
+                };
+                if keys.contains(&shared)
+                    && nodes(previous) != nodes(current)
+                    && changed_set.insert(shared)
+                {
+                    changed.push(shared);
+                }
+            }
+        }
         // A node record can be unchanged while the map a node receives
         // changes: routes_in/routes_out and ingress come from the compiled
         // policy, not from the record, and a new or removed route source

@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_core::node::Node;
+use latchet_core::own_ports::OwnPort;
 
 use latchet_core::services::{
-    ExposeHandle, ForwardHandle, LocalTarget, ProxyUrl, UnixForwardHandle,
+    ExposeAllHandle, ExposeHandle, ForwardHandle, LocalTarget, ProxyUrl, UnixForwardHandle,
 };
 use latchet_core::udp::{UdpDatagram, UdpListener};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -194,7 +195,7 @@ impl Forwarded {
 
     /// A loopback UDP forward that is not yet in the table. Dropping it stops
     /// the task and closes the socket.
-    pub fn udp(socket: UdpSocket, node: Node, peer: NodeId, view: &ForwardView) -> Self {
+    pub fn udp(listener: UdpForwardSocket, node: Node, peer: NodeId, view: &ForwardView) -> Self {
         Self {
             local: view.local.clone(),
             node: view.node.clone(),
@@ -206,7 +207,7 @@ impl Forwarded {
             _tcp: None,
             _unix: None,
             udp: Some(tokio::spawn(run_udp_forward(
-                socket,
+                listener,
                 node,
                 peer,
                 view.port,
@@ -278,6 +279,7 @@ impl Forwarded {
 pub struct Publications {
     exposed: Vec<Exposed>,
     udp: Vec<UdpExposed>,
+    all_tcp: Option<ExposeAllHandle>,
     forwarded: Vec<Forwarded>,
     /// An egress pod must listen on every configured port before it gets traffic.
     pub(super) required_forwards: usize,
@@ -289,6 +291,16 @@ impl Publications {
     pub(super) fn forwards_ready(&self) -> bool {
         let declared = self.forwarded.iter().filter(|f| f.declarative.is_some());
         self.required_forwards == 0 || declared.count() == self.required_forwards
+    }
+
+    /// The helper that publishes every TCP port, while it runs.
+    pub fn all_tcp(&self) -> Option<&ExposeAllHandle> {
+        self.all_tcp.as_ref()
+    }
+
+    /// Starts or stops publishing every TCP port.
+    pub fn set_all_tcp(&mut self, handle: Option<ExposeAllHandle>) {
+        self.all_tcp = handle;
     }
 
     /// What the commands added and the next start restores.
@@ -461,7 +473,7 @@ impl Publications {
         overlay_port: u16,
         local: LocalTarget,
     ) -> Result<(), ErrorObject> {
-        if self.exposed.len() >= MAX_EXPOSE {
+        if self.exposed.len() + self.udp.len() >= MAX_EXPOSE {
             return Err(ErrorObject::new(
                 ErrorCode::ResourceLimit,
                 format!("This daemon already publishes {MAX_EXPOSE} ports."),
@@ -550,7 +562,7 @@ impl Publications {
     /// Adds a UDP forward and keeps the loopback socket alive until daemon shutdown.
     pub fn add_udp_forward(
         &mut self,
-        socket: UdpSocket,
+        listener: UdpForwardSocket,
         node: Node,
         peer: NodeId,
         view: &ForwardView,
@@ -563,7 +575,7 @@ impl Publications {
             .with_hint("Stop one of the forwards first, then add this one."));
         }
         self.forwarded
-            .push(Forwarded::udp(socket, node, peer, view));
+            .push(Forwarded::udp(listener, node, peer, view));
         Ok(())
     }
 
@@ -786,10 +798,31 @@ fn proxy_view(proxy: &ProxyUrl) -> ProxyView {
     }
 }
 
+/// The local socket of a UDP forward, marked as this process's own.
+pub struct UdpForwardSocket {
+    socket: UdpSocket,
+    _own: OwnPort,
+}
+
+impl UdpForwardSocket {
+    /// Listens on the address the user named.
+    pub async fn bind(local: SocketAddr) -> Result<Self, ErrorObject> {
+        let own = OwnPort::claim(Proto::Udp, local);
+        let socket = UdpSocket::bind(local).await.map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not listen for UDP on {local}: {error}."),
+            )
+            .with_hint("Choose a free local UDP port.")
+        })?;
+        Ok(Self { socket, _own: own })
+    }
+}
+
 /// Each local source gets its own overlay association so replies have a socket
 /// address to return to, and dialing one association cannot block other sources.
 async fn run_udp_forward(
-    socket: UdpSocket,
+    listener: UdpForwardSocket,
     node: Node,
     peer: NodeId,
     port: u16,
@@ -797,6 +830,7 @@ async fn run_udp_forward(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    let UdpForwardSocket { socket, _own } = listener;
     let socket = Arc::new(socket);
     let mut buffer = vec![0; latchet_core::udp::MAX_PAYLOAD + 1];
     let mut associations: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -929,6 +963,10 @@ async fn run_udp_expose_association(
 ) {
     use latchet_core::node::UdpDropReason;
 
+    let Some(_place) = reply.local_socket() else {
+        reply.record_drop(UdpDropReason::ReceiveDropped);
+        return;
+    };
     let bind = if local.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -945,12 +983,18 @@ async fn run_udp_expose_association(
     // A local IPv6 datagram can exceed the overlay limit. Leave enough room to
     // detect an oversized reply without forwarding a truncated prefix.
     let mut buffer = vec![0; usize::from(u16::MAX)];
+    let mut checked = None;
     loop {
         tokio::select! {
             _ = reply.closed() => return,
             payload = inbound.recv() => match payload {
                 Some(payload) => {
-                    if socket.send(&payload).await.is_err() {
+                    // Looked at again when a route appears while it is open.
+                    let routes = latchet_core::routes::own_routes_version();
+                    let inside = checked != Some(routes)
+                        && latchet_core::routes::enters_own_tunnel(local);
+                    checked = Some(routes);
+                    if inside || socket.send(&payload).await.is_err() {
                         reply.record_drop(UdpDropReason::ReceiveDropped);
                         return;
                     }

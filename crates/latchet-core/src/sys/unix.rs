@@ -54,6 +54,30 @@ pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(_socket: &S, _mark: u32) -> 
     ))
 }
 
+/// Whether [bind_to_interface] works here.
+#[cfg(feature = "daemon")]
+pub(crate) const BINDS_TO_INTERFACE: bool = cfg!(target_os = "macos");
+
+/// Keeps what a socket sends on one interface, whatever the routing table says;
+/// index zero undoes it.
+#[cfg(all(target_os = "macos", feature = "daemon"))]
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(socket: &S, index: u32) -> io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    let index = std::num::NonZeroU32::new(index);
+    if socket.local_addr()?.is_ipv6() {
+        socket.bind_device_by_index_v6(index)
+    } else {
+        socket.bind_device_by_index_v4(index)
+    }
+}
+
+/// The other systems keep the transport out of the tunnel by a socket mark or
+/// have no exit routing.
+#[cfg(all(not(target_os = "macos"), feature = "daemon"))]
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(_socket: &S, _index: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// Creates the directory and restricts it to the current user.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
@@ -89,10 +113,25 @@ fn create_temporary(path: &Path) -> io::Result<File> {
 
 /// Replaces a file atomically: temporary file, flush, rename, flush directory.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Flushes the directory that holds `path`.
+///
+/// This makes a rename durable; without it a crash can leave the old name in
+/// place even though the data was written.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+/// The first half of [`write_atomic_private`]: an error means that `path` still
+/// has its old contents. [`sync_parent`] is the second half.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path);
     // The temporary file is created with its final mode, so the contents are
     // never readable by other users, not even before the rename. A leftover
@@ -108,10 +147,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        // Flushing the directory makes the rename durable; without it a crash
-        // can leave the old name in place even though the data was written.
-        File::open(parent)?.sync_all()
+        fs::rename(&temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -526,6 +562,34 @@ fn parse_dgram_icmp_reply(packet: &[u8], expected_seq: u16) -> Option<Vec<u8>> {
 mod icmp_tests {
     use super::*;
 
+    #[cfg(all(target_os = "macos", feature = "daemon"))]
+    #[test]
+    fn a_socket_of_either_family_is_bound_to_an_interface_and_unbound() {
+        let index = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find(|interface| interface.is_loopback())
+            .and_then(|interface| interface.index)
+            .expect("loopback index");
+        for any in ["0.0.0.0:0", "[::]:0"] {
+            let socket = UdpSocket::bind(any).expect("bind");
+            let read = || {
+                let socket = socket2::SockRef::from(&socket);
+                if any.starts_with('[') {
+                    socket.device_index_v6()
+                } else {
+                    socket.device_index_v4()
+                }
+                .expect("index")
+                .map_or(0, u32::from)
+            };
+            bind_to_interface(&socket, index).expect("bound");
+            assert_eq!(read(), index);
+            bind_to_interface(&socket, 0).expect("unbound");
+            assert_eq!(read(), 0);
+        }
+    }
+
     #[cfg(feature = "daemon")]
     #[test]
     fn parses_linux_bare_and_macos_ip_prefixed_echo_replies() {
@@ -597,6 +661,86 @@ mod icmp_tests {
         assert!(flags
             .temporary
             .contains(&"240e:0:0:2::2".parse::<Ipv6Addr>().unwrap()));
+    }
+}
+
+/// Whether an interface leads only to containers and virtual machines of this
+/// host. What they send follows the routes of this host.
+#[cfg(feature = "daemon")]
+pub(crate) fn leads_to_guests(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        // bridge0 joins the Thunderbolt ports. The system numbers those of
+        // virtual machines and Internet Sharing from 100.
+        let number = name.strip_prefix("bridge");
+        let number = number.and_then(|number| number.parse::<u32>().ok());
+        return number.is_some_and(|number| number >= 100);
+    }
+    is_guest_bridge(Path::new("/sys/class/net"), name)
+}
+
+/// Whether an interface is a Linux bridge without a port to the outside. A
+/// physical card is not below `virtual`, and one that stands on another card,
+/// a VLAN or a bond, has a `lower_` link.
+#[cfg(feature = "daemon")]
+fn is_guest_bridge(net: &Path, name: &str) -> bool {
+    let Ok(ports) = fs::read_dir(net.join(name).join("brif")) else {
+        return false;
+    };
+    ports.flatten().all(|port| {
+        let Ok(device) = fs::canonicalize(net.join(port.file_name())) else {
+            return false;
+        };
+        let is_virtual = device
+            .components()
+            .any(|part| part.as_os_str() == "virtual");
+        let on_a_card = fs::read_dir(&device).map_or(true, |entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))
+        });
+        is_virtual && !on_a_card
+    })
+}
+
+#[cfg(all(test, feature = "daemon"))]
+mod guest_bridge_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_bridge_leads_to_guests_when_no_port_leads_outside() {
+        let root = std::env::temp_dir().join(format!("latchet-bridges-{}", std::process::id()));
+        let net = root.join("class");
+        fs::create_dir_all(&net).unwrap();
+        let device = |name: &str, place: &str| {
+            let dir = root.join("devices").join(place).join(name);
+            fs::create_dir_all(&dir).unwrap();
+            symlink(&dir, net.join(name)).unwrap();
+            dir
+        };
+        device("eth0", "pci0");
+        device("veth1", "virtual");
+        device("wg0", "virtual");
+        let vlan = device("eth0.5", "virtual");
+        fs::create_dir(vlan.join("lower_eth0")).unwrap();
+        for (bridge, ports) in [
+            ("docker0", vec!["veth1"]),
+            ("virbr0", vec![]),
+            ("br0", vec!["veth1", "eth0"]),
+            ("br5", vec!["eth0.5"]),
+        ] {
+            let ports_dir = device(bridge, "virtual").join("brif");
+            fs::create_dir(&ports_dir).unwrap();
+            for port in ports {
+                fs::create_dir(ports_dir.join(port)).unwrap();
+            }
+        }
+        let guests = |name: &str| is_guest_bridge(&net, name);
+        assert!(guests("docker0") && guests("virbr0"));
+        for name in ["br0", "br5", "eth0", "wg0"] {
+            assert!(!guests(name), "{name}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 

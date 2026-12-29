@@ -10,6 +10,7 @@
 # Usage: scripts/build-release.sh
 #        scripts/build-release.sh --stage-installer TARGET [BINARY]
 #        scripts/build-release.sh --stage-skill
+#        scripts/build-release.sh --stage-sbom
 #        scripts/build-release.sh --finalize-installer
 #        scripts/build-release.sh --package-helm [OUT_DIR]
 #        scripts/build-release.sh --build-linux TARGET CARGO_BUILD_ARGS...
@@ -27,6 +28,9 @@
 # Use the toolchain for each installer target or pass its prebuilt binary.
 # Set SIGN_KEY (an unencrypted ssh private key) to sign and SIGN_PUBLIC_KEY to the
 # allowed_signers file that holds its public key.
+# LATCHET_RELEASE_SIGNERS holds the allowed_signers lines of a site that signs with
+# other keys, for the CLI and the installers alike (default: the lines in
+# crates/latchet-cli/src/release-signers).
 # DOWNLOAD_BASE is the site the installers download from (default https://get.latchet.dev).
 # RELEASE_IMAGE overrides the container image repository in generated k8s.yaml
 # (default: CONTAINER_IMAGE from NAMING.md).
@@ -45,9 +49,9 @@ sign_sums() {
     ssh-keygen -Y verify -f "$signers" -I "$identity" -n latchet-release -s "$file.sig" < "$file" >/dev/null
 }
 
-BUILD_IMAGE="${BUILD_IMAGE:-latchet-release-build:debian11}"
+BUILD_IMAGE="${BUILD_IMAGE:-}"
 MIN_GLIBC=2.31
-BUILD_IMAGE_RISCV64="${BUILD_IMAGE_RISCV64:-latchet-rv-build:bookworm}"
+BUILD_IMAGE_RISCV64="${BUILD_IMAGE_RISCV64:-}"
 # The RISC-V binary is linked on Debian 12 (2.36) but references nothing newer than
 # glibc 2.34; stage_installer checks that, so the installer's floor stays true.
 MIN_GLIBC_RISCV64=2.34
@@ -67,10 +71,15 @@ BUILD_SUFFIX="${RELEASE_RUSTFLAGS:+-flags}"
 # Run a command in the target's pinned Linux build image with /work mounted.
 in_build_image() {
     local target="$1"; shift
-    local image="$BUILD_IMAGE" dockerfile="$ROOT/scripts/release-build.Dockerfile"
+    # The default tags carry the pinned compiler: an image made for an older one
+    # lacks the new compiler's targets and is only rebuilt when its tag is missing.
+    local toolchain
+    toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
+    local image="${BUILD_IMAGE:-latchet-release-build:debian11-$toolchain}"
+    local dockerfile="$ROOT/scripts/release-build.Dockerfile"
     local target_dir="/work/target/build-image$BUILD_SUFFIX"
     if [ "$target" = riscv64gc-unknown-linux-gnu ]; then
-        image="$BUILD_IMAGE_RISCV64"
+        image="${BUILD_IMAGE_RISCV64:-latchet-rv-build:bookworm-$toolchain}"
         dockerfile="$ROOT/scripts/release-build-riscv64.Dockerfile"
         # Debian 12 proc macros/build scripts cannot execute in Debian 11 later.
         target_dir="/work/target/build-image-riscv64$BUILD_SUFFIX"
@@ -96,7 +105,7 @@ in_build_image() {
     # The lab invokes this image once per manifest. Select the pinned
     # compiler directly so rustup does not fetch lint tools on every run.
     if [[ ${LAB_PARALLEL:-0} == 1 ]]; then
-        flags+=(-e "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")")
+        flags+=(-e "RUSTUP_TOOLCHAIN=$toolchain")
     fi
     commit="${LATCHET_BUILD_COMMIT:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || true)}"
     if [ -n "$commit" ]; then
@@ -275,8 +284,14 @@ PY
         install -m 0644 "$ROOT/packaging/$unit" "$scratch/payload/$unit"
     fi
     archive="latchet-$os-$arch$libc.$format"
-    if [ "$target" = x86_64-unknown-linux-gnu ]; then
-        COPYFILE_DISABLE=1 tar -cf - -C "$scratch/payload" "$exe" "$unit" | gzip -9 >"$scratch/$archive"
+    if [ "$os" = linux ]; then
+        # zopfli writes ordinary gzip data that is about 3% smaller than gzip -9.
+        if ! command -v zopfli >/dev/null 2>&1; then
+            echo "zopfli is needed to pack the Linux archives; install the zopfli package" >&2
+            return 1
+        fi
+        COPYFILE_DISABLE=1 tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
+        zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     elif [ "$format" = zip ]; then
         python3 -m zipfile -c "$scratch/$archive" "$scratch/payload/$exe"
     else
@@ -328,8 +343,22 @@ with open(out, "wb") as handle:
 PY
 }
 
+workspace_version() {
+    python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["workspace"]["package"]["version"])' "$ROOT/Cargo.toml"
+}
+
+# The dependency list published beside the archives. It needs cargo, so it is
+# staged like an archive and finalize only lists it.
+stage_sbom() {
+    local out
+    mkdir -p "$INSTALLER_DIST"
+    out="$INSTALLER_DIST/latchet-$(workspace_version).cdx.json"
+    python3 "$ROOT/scripts/sbom.py" --manifest-path "$ROOT/Cargo.toml" --output "$out"
+    printf 'staged %s\n' "$out"
+}
+
 finalize_installer() (
-    local file public_key_file="${SIGN_PUBLIC_KEY:-}" signers_line version
+    local file public_key_file="${SIGN_PUBLIC_KEY:-}" signers signers_line version
     local -a expected=(
         latchet-linux-amd64.tar.gz
         latchet-linux-arm64.tar.gz
@@ -342,6 +371,8 @@ finalize_installer() (
         latchet-windows-arm64.zip
     )
     local -a archives=() missing=()
+    version=$(workspace_version)
+    local sbom="latchet-$version.cdx.json"
     for file in "${expected[@]}"; do
         if [ -s "$INSTALLER_DIST/$file" ]; then
             archives+=("$file")
@@ -354,6 +385,10 @@ finalize_installer() (
             "${#missing[@]}" "${#expected[@]}" "${missing[*]}" >&2
         return 1
     fi
+    if [ "${REQUIRE_ALL_PLATFORMS:-0}" = 1 ] && [ ! -s "$INSTALLER_DIST/$sbom" ]; then
+        echo "missing $sbom; run scripts/build-release.sh --stage-sbom" >&2
+        return 1
+    fi
     if [ "${#archives[@]}" -eq 0 ]; then
         echo 'no installer archives found; stage at least one target first' >&2
         return 1
@@ -361,6 +396,10 @@ finalize_installer() (
     python3 "$ROOT/scripts/check-size-budgets.py" --budgets "$ROOT/scripts/size-budgets.json" --installer-dir "$INSTALLER_DIST"
     build_skill_archive "$INSTALLER_DIST/latchet-skill.tar.gz"
     archives+=(latchet-skill.tar.gz)
+    # Listed with the archives, so the same checksum and signature cover it.
+    if [ -s "$INSTALLER_DIST/$sbom" ]; then
+        archives+=("$sbom")
+    fi
     scratch="$(mktemp -d "$INSTALLER_DIST/.finalize.XXXXXXXX")"
     trap 'rm -rf -- "$scratch"' EXIT
     local base="${DOWNLOAD_BASE:-https://get.latchet.dev}"
@@ -385,6 +424,23 @@ finalize_installer() (
             -e "s|@LATCHET_MIN_GLIBC_RISCV64@|$MIN_GLIBC_RISCV64|g" \
             "$ROOT/scripts/$file" > "$scratch/$file"
     done
+    # One line per signer, joined with "~"; the installers split it again.
+    if [ -n "$public_key_file" ]; then
+        signers="$(cat "$public_key_file")"
+    else
+        signers="${LATCHET_RELEASE_SIGNERS:-$(cat "$ROOT/crates/latchet-cli/src/release-signers")}"
+    fi
+    signers_line="$(awk 'NF && $1 !~ /^#/' <<<"$signers" | tr -d '\r' | paste -sd '~' -)"
+    if [ -z "$signers_line" ]; then
+        echo 'there is no release signer to put into the installers' >&2
+        return 1
+    fi
+    for file in get.sh get.ps1; do
+        # Keys use base64 and the fixed namespaces option: no sed delimiter or replacement metacharacters.
+        sed "s|@LATCHET_ALLOWED_SIGNERS@|$signers_line|g" "$scratch/$file" > "$INSTALLER_DIST/$file"
+    done
+    # The installers are listed too: latchet update runs only one that is.
+    archives+=(get.sh get.ps1)
     (
         cd "$INSTALLER_DIST"
         if command -v sha256sum >/dev/null 2>&1; then
@@ -394,25 +450,13 @@ finalize_installer() (
         fi
     ) > "$scratch/SHA256SUMS"
     if [ -n "${SIGN_KEY:-}" ]; then
-        if [ -z "$public_key_file" ] || [ ! -f "$public_key_file" ]; then
+        if [ -z "$public_key_file" ]; then
             echo 'SIGN_PUBLIC_KEY must name the allowed_signers file for SIGN_KEY' >&2
             return 1
         fi
-        # One line per signer, joined with "~"; the installers split it again.
-        signers_line="$(awk 'NF && $1 !~ /^#/' "$public_key_file" | tr -d '\r' | paste -sd '~' -)"
-        if [ -z "$signers_line" ]; then
-            echo 'SIGN_PUBLIC_KEY holds no signer' >&2
-            return 1
-        fi
-        for file in get.sh get.ps1; do
-            # Keys use base64 and the fixed namespaces option: no sed delimiter or replacement metacharacters.
-            sed "s|@LATCHET_ALLOWED_SIGNERS@|$signers_line|g" "$scratch/$file" > "$scratch/$file.signed"
-            mv -f -- "$scratch/$file.signed" "$scratch/$file"
-        done
         sign_sums "$SIGN_KEY" "$public_key_file" "$scratch/SHA256SUMS"
     fi
     rm -f "$INSTALLER_DIST/SHA256SUMS.sig"
-    version=$(python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["workspace"]["package"]["version"])' "$ROOT/Cargo.toml")
     local container_image target_image target_tag
     container_image=$(awk -F'|' '/`CONTAINER_IMAGE`/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3; exit}' "$ROOT/NAMING.md")
     if [ -z "$container_image" ]; then
@@ -438,7 +482,7 @@ finalize_installer() (
     sed -e "s|https://get\.latchet\.dev|$base|g" \
         -e "s|image: ${container_image}:${version}|image: ${target_image}:${target_tag}|g" \
         "$ROOT/packaging/kubernetes/latchet.yaml" > "$scratch/k8s.yaml"
-    mv -f -- "$scratch/get.sh" "$scratch/get.ps1" "$scratch/k8s.yaml" "$scratch/SHA256SUMS" "$INSTALLER_DIST/"
+    mv -f -- "$scratch/k8s.yaml" "$scratch/SHA256SUMS" "$INSTALLER_DIST/"
     if [ -n "${SIGN_KEY:-}" ]; then
         mv -f -- "$scratch/SHA256SUMS.sig" "$INSTALLER_DIST/"
     fi
@@ -485,6 +529,10 @@ case "${1:-}" in
         mkdir -p "$INSTALLER_DIST"
         build_skill_archive "$INSTALLER_DIST/latchet-skill.tar.gz"
         printf 'staged %s\n' "$INSTALLER_DIST/latchet-skill.tar.gz"
+        exit ;;
+    --stage-sbom)
+        [ "$#" -eq 1 ] || exit 2
+        stage_sbom
         exit ;;
     --finalize-installer)
         [ "$#" -eq 1 ] || exit 2

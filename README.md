@@ -22,7 +22,7 @@ The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
 
 ## Install
 
-[Install the Android app](docs/operator/android.md) to reach private services through the phone’s VPN.
+[Install the Android app](docs/operator/android.md) to reach private services through the system VPN.
 
 Add a Linux, macOS, or Windows host to the hosted service at
 [app.latchet.dev](https://app.latchet.dev) with one command:
@@ -68,7 +68,7 @@ and [Operating a relay](docs/operator/relay.md).
 - [Quick start](docs/quickstart.md): join two Python processes to a hosted network and reach an HTTP service from one to the other.
 - [SDK install](docs/reference/install-sdk.md) and [CLI reference](docs/reference/cli.md).
 - [Agent guide](docs/AGENT.md): integrate an app and draft a policy for review.
-- [Verify a release](docs/verify.md), [Troubleshooting](docs/troubleshooting.md), and [Threat model](docs/threat-model.md).
+- [Changelog](docs/changelog.md), [Verify a release](docs/verify.md), [Troubleshooting](docs/troubleshooting.md), and [Threat model](docs/threat-model.md).
 - [SDK memory use](docs/resource-usage.md): measured footprint across network sizes.
 
 ## What is where

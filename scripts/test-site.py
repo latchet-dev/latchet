@@ -27,6 +27,7 @@ def load(name, filename):
 
 sync = load("site_sync", "site-sync.py")
 postbuild = load("site_postbuild", "site-postbuild.py")
+gendocs = load("gen_docs", "gen-docs.py")
 DIST = os.path.join(sync.ROOT, "target", "site")
 FRONT = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 
@@ -44,6 +45,28 @@ def run_sync(**kwargs):
     kwargs.setdefault("site_dir", site)
     sync.sync(**kwargs)
     return site
+
+
+class AudienceTests(unittest.TestCase):
+    OPEN, CLOSE = "<!-- agent-only -->", "<!-- /agent-only -->"
+
+    def test_readers_lose_agent_blocks_and_agents_lose_only_markers(self):
+        text = f"a {self.OPEN}inline{self.CLOSE}.\n\n{self.OPEN}\nblock\n{self.CLOSE}\n\nz\n"
+        self.assertEqual(gendocs.filter_audience(text, "x"), "a .\n\nz\n")
+        self.assertEqual(gendocs.filter_audience(text, "x", for_agents=True), "a inline.\n\nblock\n\nz\n")
+
+    def test_bad_markers_stop_the_generation(self):
+        for text in (
+            f"{self.OPEN}\nx\n",
+            f"x\n{self.CLOSE}\n",
+            f"{self.OPEN}\n{self.OPEN}\nx\n{self.CLOSE}\n{self.CLOSE}\n",
+            "<!--agent-only-->\nx\n<!--/agent-only-->\n",
+            "<!-- Agent-Only -->\nx\n",
+            "<!-- human-only\nx\n-->\n",
+        ):
+            for for_agents in (False, True):
+                with self.subTest(text=text), self.assertRaises(SystemExit):
+                    gendocs.filter_audience(text, "x", for_agents=for_agents)
 
 
 class CheckTests(unittest.TestCase):
@@ -138,10 +161,13 @@ class SyncTests(unittest.TestCase):
         by_label = {g["label"]: g for g in self.config["sidebar"]}
         reference = by_label["Reference"]
         self.assertEqual([g["label"] for g in reference["items"]], ["SDK", "CLI", "Recipes", "Guides"])
-        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 37)
+        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 36)
+        self.assertIn("reference/firewall-ports", {i["slug"] for i in reference["items"][3]["items"]})
         self.assertEqual(reference["translations"]["zh-CN"], "\u53c2\u8003")
         self.assertEqual(reference["items"][2]["translations"]["zh-CN"], "\u793a\u4f8b")
         self.assertIn("Full text", by_label)
+        operate = {i["slug"] for i in by_label["Operate"]["items"]}
+        self.assertLessEqual({"reference/cold-standby", "reference/recipe-public-tcp-udp"}, operate)
         for group in reference["items"]:
             self.assertTrue(all(i["slug"].startswith("reference/") or i["slug"] in ("resource-usage", "c-abi", "troubleshooting") for i in group["items"]))
 
@@ -256,6 +282,7 @@ class SyncTests(unittest.TestCase):
                     self.assertIn('data-stale-translation="true"', banner)
                     self.assertIn(sync.UI[locale]["stale_link"], banner)
                     self.assertIn('href="/quickstart"', banner)
+                    self.assertIn('data-lang="en"', banner)
                     self.assertNotIn("banner", front(os.path.join(content, locale, "operator", "install.md")))
             finally:
                 shutil.rmtree(site)
@@ -270,6 +297,28 @@ class SyncTests(unittest.TestCase):
                     if bare.search(sync.CODE_SPAN.sub("", line)) and not line.startswith("- [llms-full"):
                         found.append(os.path.join(locale, path) + ": " + line.strip()[:80])
         self.assertEqual(found, [])
+
+    def test_ui_defines_async_state_strings_for_every_locale(self):
+        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry")
+        for locale in ("en",) + sync.LOCALES:
+            strings = self.config["ui"][locale]
+            for key in required:
+                self.assertTrue(strings.get(key), f"missing ui.{locale}.{key}")
+
+    def test_404_page_has_no_md_source_is_unindexed_and_has_recovery_links(self):
+        path = os.path.join(self.content, "404.md")
+        self.assertTrue(os.path.isfile(path))
+        data = front(path)
+        self.assertNotIn("mdSource", data)
+        self.assertIs(data["pagefind"], False)
+        with open(path, encoding="utf-8") as handle:
+            body = handle.read()
+        for target in ("(/)", "(/zh)", "(/quickstart)", "(/zh/quickstart)"):
+            self.assertIn(target, body)
+        self.assertFalse(os.path.exists(os.path.join(self.site, ".generated", "raw", "404.md")))
+        with open(os.path.join(self.site, ".generated", "manifest.json"), encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        self.assertFalse(any(p["route"] == "/404" or p["path"] == "404.md" for p in manifest["pages"]))
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(DIST, "index.html")), "site not built (scripts/site.sh)")
@@ -292,6 +341,17 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertEqual(top.count("<a "), 1)
         self.assertEqual(top.count("<button"), 1)
 
+    def test_search_and_copy_controls_include_async_state_markup(self):
+        for rel, locale in (("index.html", "en"), ("zh/quickstart", "zh")):
+            page = self.page(rel)
+            ui = sync.UI[locale]
+            self.assertIn('data-loading-label="' + ui["search_loading"] + '"', page)
+            self.assertIn('data-error-label="' + ui["search_error"] + '"', page)
+            self.assertIn("data-search-status", page)
+            self.assertIn("data-search-retry", page)
+            self.assertIn(ui["search_retry"], page)
+            self.assertIn('data-copy-failed="' + ui["copy_failed"] + '"', page)
+
     def test_multilingual_pages_hreflang_and_fallback(self):
         self.assertTrue(os.path.isfile(os.path.join(DIST, "llms.txt")))
         self.assertFalse(os.path.exists(os.path.join(DIST, "zh", "llms.txt")))
@@ -299,6 +359,7 @@ class BuiltSiteTests(unittest.TestCase):
         for locale, tag in (("zh", "zh-CN"),):
             for rel, en_url, own in (
                 ("index.html", base + "/", base + "/" + locale),
+                ("changelog", base + "/changelog", base + "/" + locale + "/changelog"),
                 ("quickstart", base + "/quickstart", base + "/" + locale + "/quickstart"),
                 ("operator/install", base + "/operator/install", base + "/" + locale + "/operator/install"),
             ):
@@ -320,6 +381,11 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertIn("latchet-docs-lang", home)
         self.assertIn("if(s==='en')return;", home)
         self.assertIn("bot|crawl|spider", home)
+        self.assertIn("[data-lang]", home)
+        self.assertIn("getAttribute('data-lang')", home)
+        zh_page = self.page("zh/quickstart")
+        self.assertIn("[data-lang]", zh_page)
+        self.assertIn("getAttribute('data-lang')", zh_page)
 
     def test_build_leftovers_are_not_published(self):
         found = [f for _b, _d, names in os.walk(DIST) for f in names if f.endswith(".map")]
@@ -338,6 +404,15 @@ class BuiltSiteTests(unittest.TestCase):
         problems, widest, _pages = postbuild.check(DIST, manifest)
         self.assertEqual(problems, [])
         self.assertLessEqual(widest[1], postbuild.JS_BUDGET_BYTES)
+
+    def test_404_page_omits_markdown_actions_and_locale_redirect_and_has_recovery_links(self):
+        page = self.page("404.html")
+        self.assertNotIn('class="doc-actions"', page)
+        self.assertNotIn('data-copy-md="', page)
+        self.assertNotIn("data-lang-redirect", page)
+        self.assertNotIn("location.replace", page)
+        for href in ('href="/"', 'href="/zh"', 'href="/quickstart"', 'href="/zh/quickstart"'):
+            self.assertIn(href, page)
 
 
 class ExternalScanTests(unittest.TestCase):

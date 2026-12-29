@@ -19,6 +19,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.selects.select
@@ -501,7 +503,10 @@ class LabTest {
         runBlocking {
             val extra = Latchet.up(name = "kotlinextra", ephemeral = true, timeout = 90.seconds)
             val listener = extra.listen(9430)
+            val states = async { extra.nativeEvents().mapNotNull { it.state }.toList() }
+            kotlinx.coroutines.delay(1_000)
             extra.shutdown()
+            assertEquals("stopped", withTimeout(20.seconds) { states.await() }.lastOrNull(), "the last event of a node says that it stopped")
             assertTrue(extra.isClosed)
             assertTrue(listener.isClosed, "closing the node closes its listeners")
             assertEquals("closed", assertFailsWith<LatchetException> { extra.dial(echoTarget, echoPort) }.code)

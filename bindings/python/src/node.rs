@@ -26,7 +26,7 @@ use crate::udp::{UdpListener, UdpSocket};
 /// keeps it across runs, `ephemeral=True` keeps it in memory and gives the node
 /// a new identity on every run. Passing neither is an error.
 #[pyfunction]
-#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None))]
+#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None, router=None))]
 pub fn up(
     py: Python<'_>,
     join: Option<String>,
@@ -34,6 +34,7 @@ pub fn up(
     ephemeral: Option<bool>,
     state_dir: Option<PathBuf>,
     shutdown_timeout: Option<f64>,
+    router: Option<bool>,
 ) -> PyResult<Bound<'_, PyAny>> {
     validate_location(ephemeral, &state_dir)?;
     let shutdown_duration = match shutdown_timeout {
@@ -71,6 +72,9 @@ pub fn up(
         };
         if let Some(duration) = shutdown_duration {
             builder = builder.shutdown_timeout(duration);
+        }
+        if router == Some(true) {
+            builder = builder.router(true);
         }
         let node = builder.build().await.map_err(from_error)?;
         Ok(Node::new(node))
@@ -404,16 +408,49 @@ impl Node {
         Ok(list.unbind())
     }
 
-    /// Mint a narrower, shorter lived join key for a child node.
+    /// True when this node currently has the router role enabled.
+    pub fn is_router(&self) -> bool {
+        self.inner.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
     ///
-    /// Only a node whose join key carries a delegation scope can mint, and only
-    /// inside that scope: the tags must be a non-empty subset of the allowed
-    /// tags, ttl must not exceed the allowed lifetime and the node must stay
-    /// below its child limit. The child token is ephemeral and cannot itself be
-    /// delegated further.
+    /// This is this node's own opt-in; an administrator-approved route through
+    /// this node is still required before any traffic is forwarded.
+    pub fn set_router(&self, enabled: bool) -> PyResult<()> {
+        self.inner.set_router(enabled).map_err(from_error)
+    }
+
+    /// Mint a narrower, shorter lived join key for a child node and return its
+    /// token, optional `key_id`, and optional `expires_at`.
     ///
-    /// The returned token is a credential: pass it to the child in an
+    /// Store `key_id` (a non-secret identifier such as "k42") to revoke an
+    /// unused child key with `revoke_child_key` if the child fails to boot or
+    /// is cancelled. The `token` is a credential: pass it to the child in an
     /// environment variable or through a secret store, never through a log.
+    #[pyo3(signature = (tags, ttl, max_uses=1))]
+    pub fn mint_child_key<'py>(
+        &self,
+        py: Python<'py>,
+        tags: Vec<String>,
+        ttl: u64,
+        max_uses: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let node = self.inner.clone();
+        py_future(py, async move {
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+            node.mint_child_key(&tags, std::time::Duration::from_secs(ttl), max_uses)
+                .await
+                .map(crate::types::ChildKey::from_child_key)
+                .map_err(from_error)
+        })
+    }
+
+    /// Mint a narrower, shorter lived join key for a child node and return
+    /// only the token string.
+    ///
+    /// Prefer `mint_child_key` when you need `key_id` for revocation or
+    /// `expires_at` for lifecycle tracking.
     #[pyo3(signature = (tags, ttl, max_uses=1))]
     pub fn mint_join_token<'py>(
         &self,
@@ -425,9 +462,26 @@ impl Node {
         let node = self.inner.clone();
         py_future(py, async move {
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-            node.mint_join_token(&tags, std::time::Duration::from_secs(ttl), max_uses)
+            node.mint_child_key(&tags, std::time::Duration::from_secs(ttl), max_uses)
                 .await
+                .map(|key| key.token)
                 .map_err(from_error)
+        })
+    }
+
+    /// Revoke an unused child join key previously minted by this node.
+    ///
+    /// Revoking a key blocks further joins with that key and frees its unused
+    /// delegation slot immediately. Child nodes that already joined remain
+    /// connected. Calling this twice for the same `key_id` succeeds idempotently.
+    pub fn revoke_child_key<'py>(
+        &self,
+        py: Python<'py>,
+        key_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let node = self.inner.clone();
+        py_future(py, async move {
+            node.revoke_child_key(&key_id).await.map_err(from_error)
         })
     }
 

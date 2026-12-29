@@ -180,10 +180,20 @@ async fn auth_udp(
     mh: Option<bool>,
     cp: Option<u8>,
 ) {
-    let challenge = node.challenge(relay_addr).await;
     let mut ticket = RelayTicketPayload::new(node.id, node.net, exp);
     ticket.mh = mh;
     ticket.cp = cp;
+    auth_udp_with(node, relay_addr, relay_key, server, ticket).await;
+}
+
+async fn auth_udp_with(
+    node: &TestNode,
+    relay_addr: SocketAddr,
+    relay_key: NodeId,
+    server: &Ed25519KeyPair,
+    ticket: RelayTicketPayload,
+) {
+    let challenge = node.challenge(relay_addr).await;
     let payload = serde_json::to_vec(&ticket).expect("ticket");
     let mut sig = [0u8; 64];
     sig.copy_from_slice(
@@ -651,6 +661,40 @@ async fn exit_enforces_sender_network_and_never_leaks_peer_gone_across_relays() 
     sender.expect_silence().await;
     assert_eq!(relay_c.relay.multihop_drops().network_mismatch, 2);
 
+    // A node shared into the sender's network is reached by the claim in its
+    // own ticket, and by nobody else's.
+    let shared = TestNode::new(0x33, net_b).await;
+    let mut ticket = RelayTicketPayload::new(shared.id, net_b, exp).shared_into(vec![sender.net]);
+    ticket.mh = Some(true);
+    auth_udp_with(&shared, relay_c.udp(), relay_c.key, &server, ticket).await;
+    send_mh(
+        &sender,
+        relay_a.udp(),
+        relay_c.key,
+        shared.id,
+        b"to the share",
+    )
+    .await;
+    let recv = expect_recv(shared.recv_message().await.expect("recv"));
+    assert_eq!(
+        (recv.src, recv.payload.as_slice()),
+        (sender.id, &b"to the share"[..])
+    );
+    let stranger = TestNode::new(0x34, NetworkId::from_bytes([0xcc; 16])).await;
+    auth_udp(
+        &stranger,
+        relay_a.udp(),
+        relay_a.key,
+        &server,
+        exp,
+        Some(true),
+        None,
+    )
+    .await;
+    send_mh(&stranger, relay_a.udp(), relay_c.key, shared.id, b"third").await;
+    shared.expect_silence().await;
+    assert_eq!(relay_c.relay.multihop_drops().network_mismatch, 3);
+
     // Unauthenticated raw 0x2C forging net_b directly against relay_c is dropped silently.
     let rogue = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -668,7 +712,7 @@ async fn exit_enforces_sender_network_and_never_leaks_peer_gone_across_relays() 
     .unwrap();
     rogue.send_to(&forged, relay_c.udp()).await.unwrap();
     victim.expect_silence().await;
-    assert_eq!(relay_c.relay.multihop_drops().network_mismatch, 2);
+    assert_eq!(relay_c.relay.multihop_drops().network_mismatch, 3);
 
     relay_a.relay.shutdown().await;
     relay_c.relay.shutdown().await;

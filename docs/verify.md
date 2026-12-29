@@ -43,3 +43,7 @@ On Windows (PowerShell), compare the output of
 
 Each archive you downloaded must print `OK` or match its line in `SHA256SUMS`.
 `--ignore-missing` skips the archives for platforms you did not download.
+
+From 0.2.6, `latchet-<version>.cdx.json` is published and
+listed in `SHA256SUMS` too: a CycloneDX SBOM of the Rust dependencies, which you
+can download and check the same way.

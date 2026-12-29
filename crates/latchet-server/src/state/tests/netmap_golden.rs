@@ -111,6 +111,7 @@ fn full_and_delta_wire_bytes_for_each_node() {
             ],
             tcp: Vec::new(),
             region: "west".to_owned(),
+            shared: false,
         }],
         network: Network {
             id: NetworkId::from_slice(&[11; 16]).expect("network id"),

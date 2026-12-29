@@ -41,9 +41,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.5 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.7 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.5
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.7
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named
@@ -73,7 +73,8 @@ network, replace that starting rule with least-privilege rules using
 [Policy guide](../reference/policy-guide.md#self-hosted)).
 
 Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
-built-in relay. Run `latchet-server run` under systemd or another supervisor.
+built-in relay (see [Firewall ports and NAT traversal](../reference/firewall-ports.md)).
+Run `latchet-server run` under systemd or another supervisor.
 
 Make a join key for each node or group of nodes and install the nodes with it
 ([Install a Latchet node](install.md)). A key admits one node unless you pass
@@ -145,6 +146,29 @@ docker compose -f packaging/docker/compose.yml exec server latchet-server \
 [Operating a relay](relay.md) covers relays behind NAT, standalone relays and
 moving a relay.
 
+## Upgrade the server
+
+Upgrade nodes that run 0.2.3 or older first, by running the installer again
+([Install a Latchet node](install.md)). These releases lose every connection that
+uses the built-in relay when the server restarts with a new relay key, and get it
+back only after the nodes at both ends are restarted or upgraded. Server releases
+up to 0.2.5 create a new relay key at every start; later ones keep it in the data
+directory.
+
+Then [make a backup](#backup-and-restore) and start the new release on the same
+data directory. With the container image:
+
+```sh
+docker pull ghcr.io/latchet-dev/latchet-server:0.2.7
+docker stop latchet-server
+docker rm latchet-server
+docker run -d --name latchet-server --restart unless-stopped --network host \
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.7
+```
+
+Nodes reconnect on their own. Upgrade standalone relays at the same time; they
+keep their key.
+
 ## Open-file limit
 
 The default open-file limit of 1024 caps a network at roughly 900 concurrent
@@ -174,6 +198,7 @@ The server owns a data directory (mode `0700`) with these files:
 |---|---|---|
 | `server.key` | 64 lowercase hex characters of the server Ed25519 seed and one `\n` | `0600` |
 | `server.key.next` | Announced next server key and switch time, present while a rotation is scheduled | `0600` |
+| `relay.key` | Key of the built-in relay: 64 lowercase hex characters and one `\n`. Created on first start | `0600` |
 | `server.json` | Server state JSON | `0600` |
 | `policy.json` | Active policy document JSON | `0600` |
 | `audit.key` | PKCS#8 Ed25519 key that signs approval log checkpoints | `0600` |
@@ -196,8 +221,10 @@ latchet-server --data /var/lib/latchet admin backup --out backup.json
 
 The bundle (mode `0600`) contains `server.json`, `policy.json`, `server.key`,
 the approval log (`audit.key`, `audit-leaves.bin`, `audit-checkpoint.txt`), and
-`server.key.next` when present. Protect it like `server.key`: anyone who can
-read it can operate as the control server for the network.
+`server.key.next` when present. The built-in relay's `relay.key` is not
+included: a server restored into an empty directory creates a new one. Protect
+the bundle like `server.key`: anyone who can read it can operate as the control
+server for the network.
 
 Restore a data directory with the server stopped:
 

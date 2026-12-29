@@ -118,6 +118,7 @@ typedef uint64_t latchet_service;
 typedef uint64_t latchet_udp_listener;
 typedef uint64_t latchet_udp_socket;
 typedef uint64_t latchet_stream;
+typedef uint64_t latchet_event_stream;
 
 /*
  * How to start a node, for latchet_up().
@@ -288,7 +289,7 @@ void latchet_listener_free(latchet_listener listener);
  * caller as a file descriptor.
  *
  * On success out_fd holds a close-on-exec descriptor and out_peer_json
- * holds the peer identity as {"key","name","tags","ip6"}. The caller owns
+ * holds the peer identity as {"key","name","tags","ip6","shared"}. The caller owns
  * the descriptor: reading, writing, setting deadlines, half-closing and
  * closing it are ordinary socket operations, and closing it ends the network
  * stream. out_stream receives the stream handle for
@@ -454,7 +455,7 @@ void latchet_udp_listener_free(latchet_udp_listener listener);
  * Waits for the next datagram on a published UDP port.
  *
  * On success buffer receives the payload, out_len its length and
- * out_peer_json the sender as {"key","name","tags","ip6"}, exactly the
+ * out_peer_json the sender as {"key","name","tags","ip6","shared"}, exactly the
  * object latchet_accept returns. A timeout_ms of zero waits up to the
  * default deadline of 30 seconds and reports timeout when nothing arrived;
  * call again to keep waiting.
@@ -499,6 +500,24 @@ int32_t latchet_udp_send_to(latchet_udp_listener listener, const char * peer, co
  * handle.
  */
 int32_t latchet_dial_udp(latchet_node node, const char * target, uint16_t port, int32_t timeout_ms, latchet_udp_socket * out_socket, char ** out_error);
+
+/*
+ * Opens a UDP association to an external target through a router member.
+ *
+ * router names the member that routes, target is an address or a host name
+ * outside the network and port is the destination port. The route has to be
+ * in this node's route list and the router has to serve it; either failure is
+ * reported before an association is opened. On success out_socket holds a
+ * latchet_udp_socket handle usable with latchet_udp_send,
+ * latchet_udp_recv, latchet_udp_socket_close, and
+ * latchet_udp_socket_free.
+ *
+ * Safety:
+ *
+ * router and target must be NUL terminated UTF-8 and out_socket writable
+ * for one handle.
+ */
+int32_t latchet_dial_udp_via(latchet_node node, const char * router, const char * target, uint16_t port, int32_t timeout_ms, latchet_udp_socket * out_socket, char ** out_error);
 
 /*
  * Releases a UDP association, reporting any internal failure through
@@ -584,6 +603,79 @@ int32_t latchet_whois(latchet_node node, const char * addr, char ** out_peer_jso
 int32_t latchet_status_json(latchet_node node, char ** out_json, char ** out_error);
 
 /*
+ * Returns the routes this node may use as a JSON array.
+ *
+ * Each element is an object with name, via (hex node id), targets,
+ * ports, and standby (array of hex node ids). A node that no route admits
+ * receives an empty array []. The string is owned by the caller and must be
+ * released with latchet_string_free.
+ *
+ * Safety:
+ *
+ * out_json must be writable for one string pointer.
+ */
+int32_t latchet_routes_json(latchet_node node, char ** out_json, char ** out_error);
+
+/*
+ * Subscribes to the node's bounded event stream.
+ *
+ * Events are pulled with latchet_events_next. Release the handle with
+ * latchet_events_close or latchet_events_free; doing so wakes any waiting
+ * latchet_events_next call immediately.
+ *
+ * Safety:
+ *
+ * out_stream must be writable for one handle.
+ */
+int32_t latchet_events_subscribe(latchet_node node, latchet_event_stream * out_stream, char ** out_error);
+
+/*
+ * Waits for the next event on an event stream.
+ *
+ * On success with an event, out_event_json receives a newly allocated
+ * kind-tagged JSON string (release with latchet_string_free) and
+ * out_ended (when non-null) is set to zero. When the stream ended or was
+ * closed, out_event_json is set to null and out_ended (when non-null) is
+ * set to one. When no event arrives before timeout_ms expires, returns
+ * LATCHET_TIMEOUT. A timeout_ms of zero uses the default deadline of 30
+ * seconds.
+ *
+ * Safety:
+ *
+ * out_event_json must be writable for one string pointer and out_ended
+ * null or writable for one integer.
+ */
+int32_t latchet_events_next(latchet_event_stream stream, int32_t timeout_ms, char ** out_event_json, int32_t * out_ended, char ** out_error);
+
+/*
+ * Closes and releases an event stream handle, reporting any internal failure
+ * through out_error.
+ *
+ * Any latchet_events_next call waiting on this handle wakes immediately and
+ * reports stream end (out_ended = 1). Closing an invalid or already-closed
+ * handle succeeds without error.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_events_subscribe or zero,
+ * and out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_events_close(latchet_event_stream stream, char ** out_error);
+
+/*
+ * Closes and releases an event stream handle.
+ *
+ * Any latchet_events_next call waiting on this handle wakes immediately and
+ * reports stream end (out_ended = 1). Releasing an invalid handle does
+ * nothing.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_events_subscribe or zero.
+ */
+void latchet_events_free(latchet_event_stream stream);
+
+/*
  * Tells the node whether the application is in the foreground, the background,
  * or silent mode.
  *
@@ -606,12 +698,48 @@ int32_t latchet_status_json(latchet_node node, char ** out_json, char ** out_err
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
 
 /*
- * Mints a shorter lived, narrower join key for a child node.
+ * Round trips a small encrypted message to another member.
  *
- * tags_json is a JSON array of tag strings, ttl_secs the lifetime of the
- * token and max_uses how often it may be redeemed. The tags must be a
- * subset of the tags the network lets this node delegate, and the lifetime
- * must not exceed what the network allows.
+ * This opens the session to the peer if there is none, checking the path, the
+ * peer identity and that the peer answers without requiring a published port.
+ * target may be a member name, a suffixed name or a node id. A timeout_ms
+ * of zero uses the default deadline of 30 seconds.
+ *
+ * Safety:
+ *
+ * target must be NUL terminated UTF-8, and out_error must be null or
+ * writable for one string pointer.
+ */
+int32_t latchet_ping(latchet_node node, const char * target, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Mints a narrower, shorter lived join key for a child node and writes a
+ * caller-owned JSON object ({"token":...,"key_id":...,"expires_at":...}) to
+ * out_json.
+ *
+ * The caller must release out_json with [latchet_string_free].
+ *
+ * Safety:
+ *
+ * tags_json must be NUL terminated UTF-8 and out_json writable for one
+ * string pointer.
+ */
+int32_t latchet_mint_child_key(latchet_node node, const char * tags_json, uint32_t ttl_secs, uint32_t max_uses, int32_t timeout_ms, char ** out_json, char ** out_error);
+
+/*
+ * Revokes an unused child join key previously minted by this node.
+ *
+ * Revoking a key blocks further joins and immediately frees its unused
+ * delegation slot; child nodes that already joined remain connected.
+ *
+ * Safety:
+ *
+ * key_id must be NUL terminated UTF-8.
+ */
+int32_t latchet_revoke_child_key(latchet_node node, const char * key_id, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Mints a narrower, shorter lived join key for a child node.
  *
  * The call reaches the control plane, which checks the request against the
  * delegation scope a human set on this node's join key.

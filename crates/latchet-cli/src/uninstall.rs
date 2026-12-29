@@ -537,6 +537,45 @@ fn build_plan(layout: InstallLayout, state_dir: PathBuf, purge: bool) -> Uninsta
     }
 }
 
+/// Gives up the registration in one network's directory without a daemon.
+async fn offline_logout(dir: &Path, expected_uid: Option<u32>, warnings: &mut Vec<String>) -> bool {
+    let verify = |name| sys_uninstall::verify_state_file(dir, name, expected_uid);
+    if verify(latchet_proto::naming::STATE_FILE) != VerifyStatus::Ours
+        || matches!(
+            verify(latchet_proto::naming::NODE_KEY_FILE),
+            VerifyStatus::Skipped(_)
+        )
+    {
+        return false;
+    }
+    let location = StateLocation::directory(dir.to_path_buf());
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        latchet_core::control::logout_saved(&location),
+    )
+    .await
+    {
+        Ok(Ok(
+            latchet_core::control::SavedLogout::LoggedOut
+            | latchet_core::control::SavedLogout::Removed,
+        )) => true,
+        Ok(Ok(latchet_core::control::SavedLogout::Nothing)) => false,
+        Ok(Err(err)) => {
+            warnings.push(format!(
+                "Could not notify the control server to log out ({}); local state will still be removed.",
+                err.message
+            ));
+            false
+        }
+        Err(_) => {
+            warnings.push(String::from(
+                "Timed out notifying the control server to log out; local state will still be removed.",
+            ));
+            false
+        }
+    }
+}
+
 fn confirm_or_abort(plan: &UninstallPlan, yes: bool, json: bool) -> Result<(), ErrorObject> {
     if yes {
         return Ok(());
@@ -689,7 +728,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     // 1. Ask a running daemon to shut down cleanly (and log out when --purge).
     if plan.daemon_running {
         let params = if plan.purge {
-            json!({ "logout": true })
+            json!({ "logout": true, "all": true })
         } else {
             json!({})
         };
@@ -780,49 +819,13 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     }
 
     // 4. On --purge, if the daemon was not running or did not finish logout, try offline logout.
-    if plan.purge
-        && !logged_out
-        && sys_uninstall::verify_state_dir(&state_dir, expected_uid) == VerifyStatus::Ours
-        && sys_uninstall::verify_state_file(
-            &state_dir,
-            latchet_proto::naming::STATE_FILE,
-            expected_uid,
-        ) == VerifyStatus::Ours
-        && !matches!(
-            sys_uninstall::verify_state_file(
-                &state_dir,
-                latchet_proto::naming::NODE_KEY_FILE,
-                expected_uid,
-            ),
-            VerifyStatus::Skipped(_)
-        )
-        && sys_state_dir::has_registration(&state_dir)
+    if plan.purge && sys_uninstall::verify_state_dir(&state_dir, expected_uid) == VerifyStatus::Ours
     {
-        let location = StateLocation::directory(state_dir.clone());
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            latchet_core::control::logout_saved(&location),
-        )
-        .await
-        {
-            Ok(Ok(
-                latchet_core::control::SavedLogout::LoggedOut
-                | latchet_core::control::SavedLogout::Removed,
-            )) => {
-                logged_out = true;
-            }
-            Ok(Ok(latchet_core::control::SavedLogout::Nothing)) => {}
-            Ok(Err(err)) => {
-                warnings.push(format!(
-                    "Could not notify the control server to log out ({}); local state will still be removed.",
-                    err.message
-                ));
-            }
-            Err(_) => {
-                warnings.push(String::from(
-                    "Timed out notifying the control server to log out; local state will still be removed.",
-                ));
-            }
+        if !logged_out {
+            logged_out = offline_logout(&state_dir, expected_uid, &mut warnings).await;
+        }
+        for dir in latchet_tun::joined::further_dirs(&state_dir) {
+            logged_out |= offline_logout(&dir, expected_uid, &mut warnings).await;
         }
     }
 
@@ -932,13 +935,8 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
 
     // 7. Remove the verified Latchet binary.
     let mut bin_skipped = Vec::new();
-    let (binary_removed, binary_deferred) = sys_uninstall::remove_binary(
-        &plan.layout,
-        plan.purge,
-        &mut removed,
-        &mut bin_skipped,
-        &mut warnings,
-    );
+    let (binary_removed, binary_deferred) =
+        sys_uninstall::remove_binary(&plan.layout, &mut removed, &mut bin_skipped, &mut warnings);
     for item in bin_skipped {
         push_skipped_unique(&mut skipped, item);
     }
@@ -968,6 +966,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         for item in purge_skipped {
             push_skipped_unique(&mut skipped, item);
         }
+        sys_uninstall::try_remove_empty_state_parent(&plan.layout, &mut removed);
         if !binary_deferred {
             sys_uninstall::try_remove_empty_install_dir(&plan.layout, &mut removed);
         }

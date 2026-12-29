@@ -3,6 +3,7 @@
 
 import { maxUdpPayload, up, version } from '../index.js'
 import type {
+  FallbackReason,
   Node,
   NodeEvent,
   NodeStatus,
@@ -20,7 +21,7 @@ import type {
 } from '../index.js'
 
 async function useApi(): Promise<void> {
-  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true }
+  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true, router: true }
   const node: Node = await up(options)
   const nodeId: string = node.nodeId
   const name: string | null = node.name
@@ -101,6 +102,12 @@ async function useApi(): Promise<void> {
   routedSocket.send(Buffer.from('ping'))
   await routedSocket.close()
   const routes: RouteInfo[] = node.routes()
+  const routerActive: boolean = node.isRouter()
+  void routerActive
+  node.setRouter(true)
+  node.setRouter(false)
+  // @ts-expect-error setRouter expects a boolean
+  node.setRouter('true')
   for (const route of routes) {
     const routeName: string = route.name
     const router: string = route.via
@@ -117,6 +124,16 @@ async function useApi(): Promise<void> {
   await node.dialUdpVia('connector1', '10.20.0.7', '9300')
   const minted: string = await node.mintJoinToken(['db'], 60)
   void minted
+  const childKey = await node.mintChildKey(['db'], 60)
+  const childToken: string = childKey.token
+  const childKeyId: string | null = childKey.keyId
+  const childExpiresAt: number | null = childKey.expiresAt
+  void childToken
+  void childKeyId
+  void childExpiresAt
+  if (childKey.keyId !== null) {
+    await node.revokeChildKey(childKey.keyId)
+  }
   const udpSocket2: UdpSocket = udpSocket
   void udpSocket2
   await udpListener.close()
@@ -147,7 +164,23 @@ async function useApi(): Promise<void> {
       }
       case 'path_changed': {
         const path: string | null = event.path
+        const fallbackReason: FallbackReason | undefined = event.fallbackReason
         void path
+        void fallbackReason
+        break
+      }
+      case 'udp_drop': {
+        const dropPeer: string | null = event.peer
+        const dropPort: number | null = event.port
+        void dropPeer
+        void dropPort
+        break
+      }
+      case 'shutdown_incomplete': {
+        const undelivered: number = event.undeliveredBytes
+        const streams: number = event.streams
+        void undelivered
+        void streams
         break
       }
       case 'control': {

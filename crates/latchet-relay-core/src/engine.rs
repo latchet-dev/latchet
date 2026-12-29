@@ -185,8 +185,8 @@ impl<O> ForwardEngine<O> {
     /// Runs periodic expiry for sessions, pre-auth source entries, and idle networks.
     pub fn expire(&mut self, now_ms: u64, unix_secs: u64) -> Vec<Session<O>> {
         let expired = self.sessions.expire(now_ms, self.expiry_ms, unix_secs);
-        let live: Vec<NetworkId> = self.sessions.networks_in_use().copied().collect();
-        self.networks.prune(&live, now_ms);
+        self.networks
+            .prune(now_ms, |net| self.sessions.count_in_net(net) > 0);
         self.preauth.expire(now_ms);
         expired
     }

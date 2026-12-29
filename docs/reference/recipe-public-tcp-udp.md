@@ -1,4 +1,3 @@
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: publish a private TCP or UDP service with your own nginx
 
 Make a TCP or UDP service inside a private Latchet network, such as a game

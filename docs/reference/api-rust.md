@@ -1,7 +1,7 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Rust SDK quick reference
 
-Crate: `latchet` (Apache-2.0), Rust 1.89 or newer. Install per [Installing an SDK](install-sdk.md).
+Crate: `latchet` (Apache-2.0), Rust 1.91 or newer. Install per [Installing an SDK](install-sdk.md).
 
 ## Join
 
@@ -94,8 +94,9 @@ Payloads above `latchet::MAX_UDP_PAYLOAD` (65,507 bytes) fail with
 node.node_id();               // NodeId
 node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
-node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6 }
+node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
+node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit
@@ -133,29 +134,40 @@ node.set_router(true)?;   // switch the role on or off while the node runs
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-Build a router node with `.router(true)`. See [Recipe: deploy a router node](recipe-router.md).
+Build a router node with `.router(true)`. With a state directory, `.router(true)`
+is saved across restarts: a later start without `.router(true)` or with
+`.router(false)` keeps the role on; call `node.set_router(false)` to turn it off.
+See [Recipe: deploy a router node](recipe-router.md).
 
 ## Delegation
 
 ```rust
 use std::time::Duration;
 
+let key = node.mint_child_key(&["agent"], Duration::from_secs(300), 1).await?;
+// Store key.key_id (non-secret) to revoke the unused key if the child fails to boot.
+if let Some(key_id) = key.key_id.as_deref() {
+    node.revoke_child_key(key_id).await?;
+}
+// Token-only convenience wrapper (delegates to mint_child_key):
 let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
 ```
 
 Pass the minted token in the child's environment or secret store; never log or
-commit it.
+commit it. `Debug` on `ChildKey` redacts `token`. Revoking a key blocks further
+joins and immediately frees its unused `max_children` slot without disconnecting
+child nodes that already joined.
 
 ## Errors
 
 Every failure is `latchet::Error` with `code: ErrorCode`, `message: String`,
 and `hint: String`. Match on `code` (`code.as_str()`); see
-[Handling errors](error-codes.md) and [Guardrails](guardrails.md).
+[Handling errors](error-codes.md).
 
 ## Size and memory
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 

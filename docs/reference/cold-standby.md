@@ -1,4 +1,3 @@
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Running a standby control plane
 
 This page applies to **self-hosted** `latchet-server` deployments (hosted

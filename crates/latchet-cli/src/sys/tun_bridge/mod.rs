@@ -25,8 +25,8 @@ use tokio::sync::watch;
 use crate::daemon::view::TunView;
 use crate::tun_guard::{BlockMove, TunGuard};
 use crate::tun_names::LocalNames;
-use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::networks::Networks;
 use latchet_tun::{Blocked, LocalBlock, Responder};
 
 /// A running TUN bridge of either termination mode.
@@ -114,19 +114,30 @@ impl Attachment {
     }
 }
 
-/// The socket mark the daemon uses with --exit-node when no --bypass-mark is
+/// The socket mark the daemon uses with an exit node when no --bypass-mark is
 /// given; it also numbers the routing table of the exit node.
 pub const EXIT_MARK: u32 = 0x4c54;
 
 /// True when this build can send all traffic through an exit node: Linux with
-/// socket marks and policy routing, macOS with two half routes and host routes
-/// for the daemon's own transport.
+/// socket marks and policy routing, macOS and Windows with two half routes and
+/// daemon sockets bound to the physical interface.
 pub fn exit_available() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+}
+
+/// True when exit routing on this platform also covers IPv6 (Linux policy
+/// routing); macOS only installs IPv4 half-space routes.
+pub fn exit_covers_ipv6() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// True when the exit node keeps the daemon's traffic out of the tunnel with a
-/// socket mark (Linux); macOS has no marks and uses host routes instead.
+/// socket mark (Linux); macOS and Windows have no marks and bind the daemon's
+/// own sockets to the physical interface instead.
 pub fn exit_uses_mark() -> bool {
     cfg!(target_os = "linux")
 }
@@ -266,30 +277,30 @@ pub fn system_stack_available() -> bool {
 /// `system_stack` selects the rewrite mode and needs the platform's own TCP
 /// stack to terminate the connections; without it the userspace stack runs.
 /// The answerer always runs on the block's DNS address; `dns` connects it to
-/// the system resolver and serves it on the extra addresses. `exit_mark` is
-/// the socket mark of the daemon when the traffic no other route claims should
-/// go through an exit node. `state_dir` keeps the chosen block and the address
-/// seed across restarts; without one both are chosen anew on every start.
+/// the system resolver and serves it on the extra addresses. `exit`
+/// says whether the traffic no other route claims should go through an exit
+/// node. `state_dir` keeps the chosen block and the address seed across
+/// restarts; without one both are chosen anew on every start.
 /// `given_up` are the blocks this daemon already gave up while it ran; they are
 /// not chosen again.
 ///
 /// Every address TUN mode hands out comes from the local block, so the bridge
 /// needs nothing from the node but its names.
 pub async fn start(
-    node: Node,
+    networks: Arc<Networks>,
     settings: &TunSettings,
     given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
     first_block_that_starts(given_up, |given_up| {
-        let node = node.clone();
+        let networks = Arc::clone(&networks);
         let settings = settings.clone();
         async move {
             if settings.system_stack && system_stack_available() {
-                system::start_system(node, settings, &given_up)
+                system::start_system(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::System(Box::new(bridge)))
             } else {
-                userspace::start(node, settings, &given_up)
+                userspace::start(networks, settings, &given_up)
                     .await
                     .map(|bridge| Bridge::Userspace(Box::new(bridge)))
             }
@@ -336,10 +347,9 @@ pub struct TunSettings {
     pub dns: DnsSettings,
     /// The rewrite mode instead of the userspace stack, where available.
     pub system_stack: bool,
-    /// Control plane host name or address.
-    pub control_host: Option<String>,
-    /// The daemon's socket mark with an exit node.
-    pub exit_mark: Option<u32>,
+    /// Whether this machine's traffic goes through an exit node; it can change
+    /// while the bridge runs.
+    pub exit: Arc<exit::ExitSwitch>,
     /// Where the block and the address seed are kept.
     pub state_dir: Option<PathBuf>,
 }
@@ -495,6 +505,10 @@ async fn serve_dns_on(
         }
     }
     for listen in addresses {
+        let own = latchet_core::own_ports::OwnPort::claim(
+            latchet_proto::policy::Proto::Udp,
+            listen.into(),
+        );
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
@@ -507,12 +521,16 @@ async fn serve_dns_on(
                         forward::own_addresses(listen, reserved),
                     )
                 });
-                listeners.push(tokio::spawn(serve_dns(
+                let serving = serve_dns(
                     socket,
                     Arc::clone(responder),
                     !listen.ip().is_loopback(),
                     forwarder,
-                )));
+                );
+                listeners.push(tokio::spawn(async move {
+                    let _own = own;
+                    serving.await;
+                }));
             }
             Err(error) => {
                 for listener in listeners {
@@ -743,9 +761,15 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         task.abort();
         let _ = task.await;
-        tokio::net::UdpSocket::bind(address)
-            .await
-            .expect("the address is free right after the abort");
+        // A child process that another test starts holds a copy of every socket
+        // until it runs its program, so the address may be busy for a moment.
+        // The silent upstream would keep it busy for far longer.
+        let mut attempts = 0;
+        while let Err(error) = tokio::net::UdpSocket::bind(address).await {
+            attempts += 1;
+            assert!(attempts < 50, "the address is still in use: {error}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[test]

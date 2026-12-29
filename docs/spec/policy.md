@@ -49,13 +49,19 @@ At most 4096 rules per document. Policy is the unordered union of all rules
 
 | Form | Matches |
 |---|---|
-| `*` | every node |
+| `*` | every node of this network |
 | `tag:<t>` | every node carrying tag `<t>` |
 | `node:<name>` | node with assigned name `<name>` |
+| `shared:<name>` | the node of another network that is shared into this one under `<name>` |
 
 `<t>` and `<name>` follow node-name grammar (`1..63` chars `[a-z0-9-]`, no
 leading or trailing `-`, [Identity and credentials](identity.md)). Invalid syntax produces
 `invalid_policy`.
+
+`shared:` is allowed only in `rules[].dst` and `tests[].dst`, and is the only
+selector that matches a node of another network ([Sharing a node](sharing.md)
+section 3). A control plane without sharing, like `latchet-server`, refuses a
+document that uses it.
 
 ### 2.2 Port specifications
 
@@ -159,8 +165,10 @@ the gateway without rewriting the stored policy document.
 | `ports` | array (`1..64`) | Unique port specs as in section 2.2, plus `icmp` |
 | `src` | array (`1..64`) | Unique selectors identifying source nodes |
 
-At most 256 routes per document (`invalid_policy` if `src` resolves to any
-router in `via`, or `via` names a router twice). Traffic through a route
+At most 256 routes per document (`invalid_policy` if `src` names a router of
+`via` as `node:<name>`, or `via` names a router twice). When `*` or a tag in
+`src` matches a router of `via`, that router is left out of the sources, so
+`"src": ["*"]` means every node except the routers of the route. Traffic through a route
 requires both an approved route entry in the map and the router node's own
 `router` offer ([Control channel](control.md) section 6.4); see [Peer sessions
 (QUIC)](session.md) section 5.1 for router enforcement order.

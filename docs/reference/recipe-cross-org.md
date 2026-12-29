@@ -57,20 +57,18 @@ version it has accepted, so an older one is refused after a restart.
 
 ## 3. Sign an authorization
 
-The `customer-connector` program used below is described in
-[Recipe: a customer-side connector](recipe-customer-connector.md); it is built
-from `examples/customer-connector/connector`.
-
 ```sh
 # The body: build it once from a JSON draft.
-customer-connector body --draft auth.json --out auth.body.coa
+latchet cross-org draft --draft auth.json --out auth.body.coa
 
 # The customer signs first.
 latchet cross-org sign --key /secure/cak.pem \
   --input auth.body.coa --out auth.signed-by-cust.coa --role customer
 
-# Send auth.signed-by-cust.coa to the vendor, who co-signs it after checking
-# the customer signature with the public half they were given.
+# Send auth.signed-by-cust.coa to the vendor, who inspects every field and
+# verifies the customer signature before co-signing.
+latchet cross-org inspect --input auth.signed-by-cust.coa --customer-key cak.pub
+
 latchet cross-org sign --key /secure/vak.pem \
   --input auth.signed-by-cust.coa --out auth.final.coa \
   --role vendor --peer-key cak.pub
@@ -104,20 +102,34 @@ requirement, not a replacement.
 ## 5. Narrow or revoke
 
 ```sh
-# Revoke the whole authorization (either side may).
-customer-connector revocation --draft rev.json --out rev.corev \
+# Revoke the whole authorization from a JSON draft (either side may).
+latchet cross-org revoke --draft rev.json --out rev.corev \
   --key /secure/cak.pem --role customer
 
-# Drop one vendor node key (vendor only).
-customer-connector revocation --draft rev.json --out rev.corev \
-  --key /secure/vak.pem --role vendor
+# Or issue an emergency revocation directly with flags. Always use a
+# --list-version higher than any version the connector has already accepted
+# (connectors ignore versions they have already passed) and repeat every
+# earlier entry that must stay revoked.
+latchet cross-org revoke --key /secure/cak.pem --role customer --out rev.corev \
+  --list-version <next-version> --network-id <customer-network-id> \
+  --authorization-id <32-hex-authorization-id>
+
+# Drop one vendor node key (vendor only). Again, raise --list-version above
+# the last accepted version and keep all earlier entries.
+latchet cross-org revoke --key /secure/vak.pem --role vendor --out rev.corev \
+  --list-version <next-version> --network-id <vendor-network-id> \
+  --vendor-subject <64-hex-vendor-node-key>
 ```
 
 Put the signed list into the connector's `customer/` or `vendor/`
-subdirectory. It takes effect once the file arrives; a lower list version is
-refused, and narrowing means signing a new authorization.
+subdirectory. It takes effect once the file arrives. Revocation lists are
+cumulative and monotonic: connectors ignore versions they have already passed,
+so each new list must use a higher `--list-version` and keep all earlier
+entries that should remain revoked (use `--draft` or repeat the flags).
+Narrowing an active authorization means signing a new authorization with a
+higher `version`.
 
-## What an agent must not do
+## Security rules
 
 - Never put a private key file in the connector's directory, an image, a
   compose file or a repository; the directory holds public objects only.

@@ -125,7 +125,7 @@ Failure:
 * Permanent failures (stop retrying): `join_secret_invalid`,
   `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`,
   `invalid_join_token`, `node_removed`, `node_expired`, `node_limit`,
-  `version_unsupported`, `name_taken`.
+  `version_unsupported`, `name_taken`, `node_key_in_use`.
 * Transient failures (retry per section 4.4): `internal`, `rate_limited`,
   `resource_limit`, `control_unavailable`, and TCP/TLS errors.
 
@@ -196,9 +196,11 @@ Result:
 | `network` | object | `{"id": <22 base64url chars>, "suffix": <string>}`, both required |
 | `expires_at` | integer or null | UNIX seconds of node expiry, or null |
 | `notice` | string | Optional. One line for the person who runs the node, for example that the node's protocol version will stop being supported. A node shows it in `latchet status` (the `notice` member of `--json`). At most 512 bytes of printable characters: a notice that is longer, or contains a control character (a line break, an escape sequence), is dropped whole and shown as nothing. A self-hosted server leaves it out |
+| `network_name` | string | Optional. What people call the network, for a client to show; it can differ from the suffix and never takes part in name lookup. At most 128 bytes of printable characters, otherwise it is dropped whole. A changed name arrives with the next `register`. A self-hosted server leaves it out |
+| `latest_version` | string | Optional. The release the control plane suggests its nodes run, such as `0.2.7`. A node that runs an older one says so in `latchet status`; it never updates by itself. A value that is not a release number of at most 32 bytes, or names a pre-release, is ignored. A self-hosted server sends its own release |
 | `control_endpoints` | array of string | Optional. The control endpoints (`host:port`, validated like `u` in [Identity and credentials](identity.md) section 6.1) the node keeps for reconnecting, in the order to try them. `1..5` entries; a list that is empty, too long or has an invalid entry is ignored whole |
 
-Both optional members are ordinary result members: a node that does not know
+The optional members are ordinary result members: a node that does not know
 them ignores them, and a server that does not send them changes nothing.
 
 A node keeps the control endpoints in its state file, the one that answered
@@ -236,8 +238,13 @@ Behaviour:
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
-`node_expired`, `node_limit`, `name_taken`, `invalid_params`, `rate_limited`,
-`resource_limit`, `unauthorized`, `internal`.
+`node_expired`, `node_limit`, `name_taken`, `node_key_in_use`, `invalid_params`,
+`rate_limited`, `resource_limit`, `unauthorized`, `internal`.
+
+`node_key_in_use` means the node key is registered in a different network. A
+control plane that holds one network never sends it. Releases up to 0.2.5 do
+not know the code: they treat it as transient and keep retrying, so a control
+plane should answer those nodes with `name_taken` and the same hint.
 
 ### 6.2 `watch_netmap`
 
@@ -360,6 +367,7 @@ Result:
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](identity.md) section 6.1) |
 | `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
+| `key_id` | string | Optional. Parent-scoped identifier for the minted child join key (`k<u64>`), for passing to `revoke_child_key` (section 6.16); omitted by older servers |
 
 Minted tokens admit non-delegable nodes whose membership ends when the parent is
 removed or expires. Without `persistent` the node is `ephemeral` and expires
@@ -374,8 +382,8 @@ administrative removal of a persistent child, in the approval log
 Persistent and ephemeral children count toward the same `max_children` limit,
 at most 256.
 
-Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
-second.
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
 
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
@@ -541,6 +549,52 @@ the maps of this connection. Parameters: `{}`. Result: `{}`.
   node then uses `via` alone.
 
 Errors: `invalid_params`, `unknown_method` (from older servers).
+
+### 6.15 `accept_shared_peers`
+
+Tells the control plane that this node understands peers of other networks
+([Sharing a node](sharing.md)). Parameters: `{}`. Result: `{}`.
+
+* A node calls it once per connection, before `watch_netmap`, and does not wait
+  for the answer.
+* Only a connection that called it receives a peer or relay marked `shared`, or
+  a relay ticket with `xn`.
+* The control plane remembers the declaration for the node. `watch_netmap` on a
+  connection that did not call it clears it. A call that failed is not a missing
+  call: the control plane tries to record it again at `watch_netmap`.
+* The declaration shares nothing. Only an administrator can share a node.
+* A control plane that serves one network, like `latchet-server`, and an older
+  one answer `unknown_method` and keep the connection open.
+
+Errors: `invalid_params`, `unknown_method`.
+
+### 6.16 `revoke_child_key`
+
+Revokes a child join key previously minted by the calling parent node via
+`mint_child_key` (section 6.8). A locked network returns `unsupported`.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `key_id` | string | required | Child join key identifier (`k<u64>`, at most 24 ASCII bytes) returned by `mint_child_key` |
+
+Result: `{}`.
+
+* Strictly parent-scoped: a node may only revoke child keys whose `parent`
+  matches its own `NodeId`. Unknown identifiers, admin-created keys, and child
+  keys minted by another node return `not_found`.
+* Already-joined live nodes are unaffected; further uses of the key are blocked
+  with `join_secret_revoked` and its unused child slot is freed immediately.
+* Revoking an already-revoked child key is idempotent and returns `{}`.
+* An older server answers `unknown_method` and keeps the connection open.
+
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
+
+Errors: `invalid_params`, `unauthorized`, `node_expired`, `not_found`,
+`rate_limited`, `unsupported`, `unknown_method` (from older servers),
+`internal`.
 
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
@@ -732,5 +786,6 @@ deterministic behaviour in both mixed-version directions:
 | `request_access` caps | 16 pending per node / 256 pending per network / 1000 stored per network |
 | `request_access` default expiry | 7 days (604800 s) |
 | `mint_child_key` rate limit | burst 256, then 1 per second |
+| `revoke_child_key` rate limit | burst 256, then 1 per second |
 | `list_access_requests` max entries / rate limit | 32 entries / 1 per second |
 | node-side cached access request updates | 32 entries |

@@ -73,6 +73,7 @@ impl Harness {
         if relay {
             let relay = latchet_server::embedded::EmbeddedRelay::bind(
                 &harness.server.config(),
+                harness.server.data_dir(),
                 vec![harness
                     .server
                     .keys()
@@ -144,15 +145,18 @@ impl Harness {
                 }
             }
         });
-        // The admin client connects to the socket file, so wait until it exists.
+        // The socket file exists a moment before the server listens on it, so wait
+        // for a connection, not for the file.
         let socket = admin::socket_path(&directory);
+        let mut listening = false;
         for _ in 0..500 {
-            if socket.exists() {
+            listening = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+            if listening {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(socket.exists(), "the admin socket must appear");
+        assert!(listening, "the admin socket must accept connections");
         Self {
             directory,
             server,
@@ -414,6 +418,70 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegating_node_can_revoke_its_child_key_over_control() {
+    let harness = Harness::start("revoke-child-key-e2e").await;
+    let created = harness.admin(
+        "key.create",
+        json!({
+            "tags": ["orchestrator"],
+            "reusable": true,
+            "delegable": {"tags": ["agent"], "max_ttl": 600, "max_children": 1},
+        }),
+    );
+    let parent_token = created["token"].as_str().expect("token").to_owned();
+    let (parent, _) = Node::start(harness.config(&parent_token, node_identity())).await;
+    let (other, _) = Node::start(harness.config(harness.token(), node_identity())).await;
+
+    let minted = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
+        .await
+        .expect("mint child key");
+    let key_id = minted.key_id.clone().expect("key_id");
+    assert!(key_id.starts_with('k'), "{key_id}");
+
+    // Another node cannot revoke this parent's child key.
+    let err = other
+        .handle
+        .revoke_child_key(key_id.clone())
+        .await
+        .expect_err("non-parent must not revoke");
+    assert_eq!(err.code, latchet_proto::errors::ErrorCode::NotFound);
+
+    // Slot is full while the unused child key is live.
+    let full = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
+        .await
+        .expect_err("slot full");
+    assert_eq!(full.code, latchet_proto::errors::ErrorCode::DelegationLimit);
+
+    // Parent revokes its child key (idempotent on repeat) and frees the slot.
+    parent
+        .handle
+        .revoke_child_key(key_id.clone())
+        .await
+        .expect("revoke child key");
+    parent
+        .handle
+        .revoke_child_key(key_id)
+        .await
+        .expect("idempotent revoke");
+
+    // Replacement key mints cleanly now that the slot is free.
+    let replacement = parent
+        .handle
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
+        .await
+        .expect("mint replacement");
+    assert_ne!(replacement.key_id, minted.key_id);
+
+    other.shutdown().await;
+    parent.shutdown().await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_node_asking_for_a_taken_name_gets_a_suffix() {
     let harness = Harness::start("name-conflict").await;
     let first = harness.config(harness.token(), node_identity());
@@ -467,6 +535,61 @@ async fn a_reconnecting_node_keeps_its_identity_without_a_secret() {
     let listed = harness.admin("node.list", json!({}));
     assert_eq!(listed["nodes"].as_array().expect("nodes").len(), 1);
     second.shutdown().await;
+    harness.stop().await;
+}
+
+/// The connection is replaced when the way to the server changes. What a node
+/// publishes at that moment must not fail for it, whether the request goes with
+/// the old connection or finds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_is_published_although_its_connection_is_replaced() {
+    let harness = Harness::start("replaced-connection").await;
+    let secret = JoinToken::parse(harness.token()).expect("token");
+    for with_request in [true, false] {
+        // Forwards one connection until told to cut it; the node then goes to the
+        // address the server gave it.
+        let between = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = between.local_addr().expect("address").to_string();
+        let token = JoinToken::new(
+            latchet_proto::identity::ControlEndpoint::parse(&address).expect("endpoint"),
+            harness.server_key,
+            secret.secret().clone(),
+        );
+        let (cut, cutting) = tokio::sync::oneshot::channel::<()>();
+        let server = harness.address;
+        let forwarding = tokio::spawn(async move {
+            let (mut near, _) = between.accept().await.expect("the node connects");
+            let mut far = tokio::net::TcpStream::connect(server)
+                .await
+                .expect("server");
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                _ = cutting => {}
+            }
+            if with_request {
+                let _ = near.readable().await;
+            }
+        });
+        let mut config =
+            latchet_core::node::NodeConfig::new(latchet_core::state::StateLocation::Memory);
+        config.token = Some(token);
+        let node = latchet_core::node::Node::start(config).await.expect("node");
+        cut.send(()).expect("the connection is there");
+        let offline = || node.status().state != latchet_core::node::ConnectionState::Registered;
+        for _ in 0..5000 {
+            if with_request || offline() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(with_request || offline(), "the connection ends");
+        let _listener = tokio::time::timeout(Duration::from_secs(10), node.listen_tcp(8080))
+            .await
+            .expect("in time")
+            .expect("published on the next connection");
+        let _ = node.shutdown().await;
+        forwarding.await.expect("forwarding");
+    }
     harness.stop().await;
 }
 
@@ -655,6 +778,23 @@ async fn a_removed_node_has_to_join_again_with_a_secret() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_whose_first_join_the_server_dropped_joins_on_a_later_attempt() {
+    let mut harness = Harness::start("dropped-join").await;
+    // Without its writer the server gives up on the registration, as it does
+    // when a burst of joins keeps the writer busy.
+    harness.persistence.abort();
+    let token = JoinToken::parse(harness.token()).expect("token");
+    let config = latchet_core::node::NodeConfig::new(latchet_core::state::StateLocation::Memory)
+        .with_token(token);
+    let join = tokio::spawn(latchet_core::node::Node::start(config));
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    harness.persistence = harness.server.start_persistence();
+    let node = join.await.expect("task").expect("the node joins");
+    node.shutdown().await.expect("shutdown");
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_node_sending_a_join_secret_is_rejected() {
     // The specification forbids a join key on a reconnect, and the server
     // must say so instead of silently accepting it.
@@ -825,9 +965,10 @@ async fn an_embedded_relay_refuses_a_busy_address() {
     let occupied = std::net::UdpSocket::bind("127.0.0.1:0").expect("occupy a udp port");
     let occupied_address = occupied.local_addr().expect("address");
     config.relay = Some(occupied_address.to_string());
-    let error = latchet_server::embedded::EmbeddedRelay::bind(&config, vec![server_key])
-        .await
-        .expect_err("a busy relay address must be refused");
+    let error =
+        latchet_server::embedded::EmbeddedRelay::bind(&config, &directory, vec![server_key])
+            .await
+            .expect_err("a busy relay address must be refused");
     assert_eq!(error.code, latchet_proto::errors::ErrorCode::IoError);
     assert!(
         error.message.contains("embedded relay could not bind"),
@@ -840,9 +981,10 @@ async fn an_embedded_relay_refuses_a_busy_address() {
     let occupied_tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a tcp port");
     let tcp_address = occupied_tcp.local_addr().expect("address");
     config.relay = Some(tcp_address.to_string());
-    let error = latchet_server::embedded::EmbeddedRelay::bind(&config, vec![server_key])
-        .await
-        .expect_err("a busy tcp fallback address must be refused");
+    let error =
+        latchet_server::embedded::EmbeddedRelay::bind(&config, &directory, vec![server_key])
+            .await
+            .expect_err("a busy tcp fallback address must be refused");
     assert_eq!(error.code, latchet_proto::errors::ErrorCode::IoError);
 
     let _ = std::fs::remove_dir_all(&directory);
@@ -903,7 +1045,8 @@ async fn a_registered_node_reconnects_to_the_restored_second_address() {
     );
     let socket = admin::socket_path(&primary_dir);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !socket.exists() {
+        // The file appears at bind, a moment before the server listens on it.
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

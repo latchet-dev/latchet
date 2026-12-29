@@ -48,7 +48,12 @@ EOF
         --namespace latchet \
         --set namespace.create=true \
         | sed '/^# Source:/d' \
-        | awk 'NR==1 && $0=="---" { next } { print }'
+        | awk '
+            NR == 1 && $0 == "---" { next }
+            # Some Helm releases put an empty line before each separator.
+            $0 == "" { blank = blank "\n"; next }
+            $0 != "---" { printf "%s", blank }
+            { blank = ""; print }'
 }
 
 tmp="$(mktemp)"

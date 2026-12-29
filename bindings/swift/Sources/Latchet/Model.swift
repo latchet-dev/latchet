@@ -8,12 +8,16 @@ public struct Peer: Hashable, Sendable {
     public var tags: [String]
     /// The network address (IPv6).
     public var ip6: String
+    /// True when the member belongs to another network that this node is shared
+    /// with. Check this instead of the name.
+    public var shared: Bool
 
-    public init(key: String = "", name: String = "", tags: [String] = [], ip6: String = "") {
+    public init(key: String = "", name: String = "", tags: [String] = [], ip6: String = "", shared: Bool = false) {
         self.key = key
         self.name = name
         self.tags = tags
         self.ip6 = ip6
+        self.shared = shared
     }
 
     init(json: String?) {
@@ -29,7 +33,8 @@ public struct Peer: Hashable, Sendable {
             key: object.text("key"),
             name: object.text("name"),
             tags: (object["tags"] as? [Any])?.compactMap { $0 as? String } ?? [],
-            ip6: object.text("ip6")
+            ip6: object.text("ip6"),
+            shared: (object["shared"] as? Bool) ?? false
         )
     }
 }
@@ -38,6 +43,14 @@ public struct Peer: Hashable, Sendable {
 public struct Network: Hashable, Sendable {
     public let id: String
     public let suffix: String
+    /// What people call the network, which can differ from its suffix. Nil when the control plane keeps no such name.
+    public let name: String?
+
+    public init(id: String, suffix: String, name: String? = nil) {
+        self.id = id
+        self.suffix = suffix
+        self.name = name
+    }
 }
 
 /// Whether the app embedding a node is in front of the user; see `Node.setPowerMode`.
@@ -95,7 +108,7 @@ public struct Status: Hashable, Sendable {
     /// The reconnect attempt number while `state` is `reconnecting`.
     public let attempt: Int
     public let delayMs: Int
-    /// The error code that ended the last attempt, when there is one.
+    /// The error code that ended the last attempt, or the node itself when `state` is `failed`.
     public let code: String?
 
     init(json: String) throws {
@@ -103,7 +116,7 @@ public struct Status: Hashable, Sendable {
             throw LatchetError(status: 1, code: "unknown", detail: "The node status was not readable.", hint: "Retry; report the version if it persists.")
         }
         let stats = object["stats"] as? [String: Any] ?? [:]
-        let network = (object["network"] as? [String: Any]).map { Network(id: $0.text("id"), suffix: $0.text("suffix")) }
+        let network = (object["network"] as? [String: Any]).map { Network(id: $0.text("id"), suffix: $0.text("suffix"), name: $0["name"] as? String) }
         self.state = object.text("state")
         self.nodeId = object.text("node_id")
         self.name = object.text("name")
@@ -128,7 +141,44 @@ public struct Status: Hashable, Sendable {
         )
         self.attempt = object.int("attempt")
         self.delayMs = object.int("delay_ms")
-        self.code = object["code"] as? String
+        self.code = object["code"] as? String ?? (object["error"] as? [String: Any])?["code"] as? String
+    }
+}
+
+/// One route advertised by a router member and visible to this node.
+public struct RouteInfo: Hashable, Sendable {
+    public let name: String
+    public let via: String
+    public let targets: [String]
+    public let ports: [String]
+    public let standby: [String]
+
+    public init(name: String, via: String, targets: [String], ports: [String], standby: [String] = []) {
+        self.name = name
+        self.via = via
+        self.targets = targets
+        self.ports = ports
+        self.standby = standby
+    }
+
+    static func parseList(json: String) throws -> [RouteInfo] {
+        guard let list = Json.array(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node route list was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        return list.map { obj in
+            RouteInfo(
+                name: obj.text("name"),
+                via: obj.text("via"),
+                targets: (obj["targets"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                ports: (obj["ports"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                standby: (obj["standby"] as? [Any])?.compactMap { $0 as? String } ?? []
+            )
+        }
     }
 }
 
@@ -146,6 +196,129 @@ public enum NodeEvent: Sendable {
     case resumed(pausedMs: Int)
     /// A member came online or went offline.
     case peerChanged(Peer, online: Bool)
+}
+
+/// One live event delivered by `Node.nativeEvents()`.
+///
+/// `kind` identifies the event variant: `"netmap"`, `"netmap_rejected"`,
+/// `"control"`, `"path"`, `"connection"`, `"udp_drop"`, `"ingress"`,
+/// `"shutdown_incomplete"`, `"lagged"`, or `"unknown"`. Future releases may
+/// introduce additional kinds without breaking callers.
+public struct NativeEvent: Hashable, Sendable {
+    public let kind: String
+    public let version: Int?
+    public let state: String?
+    public let attempt: Int?
+    public let delayMs: Int?
+    public let code: String?
+    public let message: String?
+    public let hint: String?
+    public let peer: String?
+    public let path: String?
+    public let rttMs: Int?
+    public let fallbackReason: String?
+    public let proto: String?
+    public let port: Int?
+    public let result: String?
+    public let ts: Int64?
+    public let reason: String?
+    public let ingress: String?
+    public let source: String?
+    public let target: String?
+    public let undeliveredBytes: Int64?
+    public let streams: Int?
+    public let missed: Int?
+    public let rawJSON: String
+
+    public init(
+        kind: String,
+        version: Int? = nil,
+        state: String? = nil,
+        attempt: Int? = nil,
+        delayMs: Int? = nil,
+        code: String? = nil,
+        message: String? = nil,
+        hint: String? = nil,
+        peer: String? = nil,
+        path: String? = nil,
+        rttMs: Int? = nil,
+        fallbackReason: String? = nil,
+        proto: String? = nil,
+        port: Int? = nil,
+        result: String? = nil,
+        ts: Int64? = nil,
+        reason: String? = nil,
+        ingress: String? = nil,
+        source: String? = nil,
+        target: String? = nil,
+        undeliveredBytes: Int64? = nil,
+        streams: Int? = nil,
+        missed: Int? = nil,
+        rawJSON: String = ""
+    ) {
+        self.kind = kind
+        self.version = version
+        self.state = state
+        self.attempt = attempt
+        self.delayMs = delayMs
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.peer = peer
+        self.path = path
+        self.rttMs = rttMs
+        self.fallbackReason = fallbackReason
+        self.proto = proto
+        self.port = port
+        self.result = result
+        self.ts = ts
+        self.reason = reason
+        self.ingress = ingress
+        self.source = source
+        self.target = target
+        self.undeliveredBytes = undeliveredBytes
+        self.streams = streams
+        self.missed = missed
+        self.rawJSON = rawJSON
+    }
+
+    static func parse(json: String) throws -> NativeEvent {
+        guard let obj = Json.object(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The node event was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        let kind = obj.text("kind")
+        return NativeEvent(
+            kind: kind.isEmpty ? "unknown" : kind,
+            version: (obj["version"] as? NSNumber)?.intValue,
+            state: obj["state"] as? String,
+            attempt: (obj["attempt"] as? NSNumber)?.intValue,
+            delayMs: (obj["delay_ms"] as? NSNumber)?.intValue,
+            code: obj["code"] as? String,
+            message: obj["message"] as? String,
+            hint: obj["hint"] as? String,
+            peer: obj["peer"] as? String,
+            path: obj["path"] as? String,
+            rttMs: (obj["rtt_ms"] as? NSNumber)?.intValue,
+            fallbackReason: obj["fallback_reason"] as? String,
+            proto: obj["proto"] as? String,
+            port: (obj["port"] as? NSNumber)?.intValue,
+            result: obj["result"] as? String,
+            ts: (obj["ts"] as? NSNumber)?.int64Value,
+            reason: obj["reason"] as? String,
+            ingress: obj["ingress"] as? String,
+            source: obj["source"] as? String,
+            target: obj["target"] as? String,
+            undeliveredBytes: (obj["undelivered_bytes"] as? NSNumber)?.int64Value,
+            streams: (obj["streams"] as? NSNumber)?.intValue,
+            missed: (obj["missed"] as? NSNumber)?.intValue,
+            rawJSON: json
+        )
+    }
 }
 
 /// The loopback proxy of a node.
@@ -185,4 +358,51 @@ public struct LoopbackProxy: Sendable, CustomStringConvertible {
 
     // The URLs are credentials: keep them out of logs.
     public var description: String { "LoopbackProxy(\(host):\(port))" }
+}
+
+/// A delegated child join key minted by a parent node.
+///
+/// `token` is a credential: pass it to the child through an environment
+/// variable or a secret store, never through a log. `description` and
+/// `debugDescription` redact `token`.
+public struct ChildKey: Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    /// The complete join key for the child node.
+    public let token: String
+    /// Parent-scoped identifier for this child key (for example `"k42"`), or `nil` if omitted by an older server.
+    public let keyId: String?
+    /// UNIX timestamp in seconds when the child node expires, or `nil` when it does not expire.
+    public let expiresAt: UInt64?
+
+    public init(token: String, keyId: String? = nil, expiresAt: UInt64? = nil) {
+        self.token = token
+        self.keyId = keyId
+        self.expiresAt = expiresAt
+    }
+
+    init(json: String) throws {
+        guard let object = Json.object(json) else {
+            throw LatchetError(
+                status: 1,
+                code: "unknown",
+                detail: "The minted child key was not readable.",
+                hint: "Retry; report the version if it persists."
+            )
+        }
+        self.token = object.text("token")
+        self.keyId = object["key_id"] as? String
+        if let raw = object["expires_at"], !(raw is Bool), let number = raw as? NSNumber {
+            let value = number.int64Value
+            self.expiresAt = value >= 0 ? UInt64(value) : nil
+        } else {
+            self.expiresAt = nil
+        }
+    }
+
+    public var description: String {
+        let id = keyId.map { "\"\($0)\"" } ?? "nil"
+        let exp = expiresAt.map(String.init) ?? "nil"
+        return "ChildKey(token: <redacted>, keyId: \(id), expiresAt: \(exp))"
+    }
+
+    public var debugDescription: String { description }
 }

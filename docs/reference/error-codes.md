@@ -3,8 +3,7 @@
 # Handling errors
 
 Branch on the stable `code`, not on `message` prose. Use `hint` to help the
-operator recover, and never log credentials when reporting a failure. Follow
-[Guardrails](guardrails.md) when an access is denied.
+operator recover, and never log credentials when reporting a failure.
 
 For step-by-step diagnosis by code, see [troubleshooting](../troubleshooting.md);
 for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).
@@ -20,6 +19,7 @@ for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).
 | `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. |
 | `not_found` | The requested object was not found. | Check the name or id and retry. |
 | `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. |
+| `node_key_in_use` | This node key already belongs to another network. | Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key. |
 | `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. |
 | `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. |
 | `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. |
@@ -88,10 +88,6 @@ for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. |
-| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. |
-| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. |
-| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. |
-| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. |
 | `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. |
 | `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. |
 | `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. |

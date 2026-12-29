@@ -229,6 +229,9 @@ async fn handle_conn(
                     tokio::select! {
                         _ = rx => {
                             let _ = write_event(&mut write_half, PushEvent::MapError { error: removal.clone() }).await;
+                            // Closing with a request still unread resets the
+                            // connection, and the daemon may then lose the event.
+                            while let Ok(Some(_)) = reader.next_payload().await {}
                             return Ok(());
                         }
                         payload = reader.next_payload() => {
@@ -267,6 +270,8 @@ async fn handle_conn(
                             expires_at: None,
                             notice: None,
                             control_endpoints: None,
+                            network_name: None,
+                            latest_version: None,
                         };
                         write_response(
                             &mut write_half,
@@ -442,6 +447,83 @@ fn cli_json(state_dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("JSON output")
 }
 
+/// The exit node setting is off until someone turns it on. Without TUN mode a
+/// running node refuses it and keeps the old setting. A saved one is in force
+/// after a start with the unchanged command, and `off` takes effect on the
+/// running node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_exit_node_setting_is_explicit_saved_and_reported() {
+    let addr = spawn_control_mock(Arc::new(ControlMode::PushRemovalOnSignal {
+        name: "exit-setting".to_owned(),
+        removal: ErrorObject::from_code(ErrorCode::NodeRemoved),
+        trigger: tokio::sync::Mutex::new(None),
+    }))
+    .await;
+    let dir = support::TempDir::new("exit-setting");
+    let state_dir = dir.path().join("state");
+    let location = StateLocation::directory(state_dir.clone());
+    let saved = || latchet_core::state::load_preferences(&location).expect("preferences");
+    let start = || {
+        let child = Command::new(env!("CARGO_BIN_EXE_latchet"))
+            .args(["up", "--state-dir"])
+            .arg(&state_dir)
+            .env("LATCHET_JOIN", join_token_for(addr))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn latchet up");
+        let status = wait_for_registered(&state_dir, Duration::from_secs(15));
+        (child, status)
+    };
+    let stop = |mut child: std::process::Child| {
+        cli_json(&state_dir, &["down"]);
+        assert!(wait_for_exit(&mut child, Duration::from_secs(10)).is_some());
+    };
+
+    let (child, status) = start();
+    assert_eq!(status["exit_node"]["enabled"], false, "{status}");
+    assert_eq!(status["exit_node"]["state"], "off", "{status}");
+    let refused = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["set", "exit-node", "on", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .expect("set");
+    assert!(!refused.status.success());
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(text.contains("latchet set tun on"), "{text}");
+    assert!(!saved().exit_node);
+    stop(child);
+
+    let settings = cli_json(&state_dir, &["set", "exit-node", "on"]);
+    assert_eq!(settings["exit_node"], true, "{settings}");
+    assert!(saved().exit_node);
+    let (child, status) = start();
+    assert_eq!(status["settings"]["exit_node"], true, "{status}");
+    assert_eq!(status["exit_node"]["state"], "not_working", "{status}");
+    let reason = status["exit_node"]["reason"].as_str().expect("a reason");
+    assert!(reason.contains("TUN mode is off"), "{reason}");
+
+    let started = status["started_unix"].clone();
+    let settings = cli_json(&state_dir, &["set", "exit-node", "off"]);
+    assert_eq!(settings["exit_node"], false, "{settings}");
+    assert!(!saved().exit_node);
+    let status = cli_json(&state_dir, &["status"]);
+    assert_eq!(status["exit_node"]["state"], "off", "{status}");
+    assert_eq!(status["started_unix"], started, "the node kept running");
+    stop(child);
+
+    let flag = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["up", "--exit-node", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .expect("up");
+    assert!(!flag.status.success());
+    let text = String::from_utf8_lossy(&flag.stderr);
+    assert!(text.contains("--exit-node needs --tun"), "{text}");
+    assert!(!saved().exit_node);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_daemon_exits_cleanly_with_rejoined_message_when_replaced() {
     let (tx, rx) = oneshot::channel();
@@ -474,8 +556,12 @@ async fn running_daemon_exits_cleanly_with_rejoined_message_when_replaced() {
     let status = wait_for_exit(&mut child, Duration::from_secs(10));
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
-        panic!("old daemon stayed alive after being replaced by a newer registration");
+        let output = child.wait_with_output().expect("wait output");
+        panic!(
+            "old daemon stayed alive after being replaced by a newer registration\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "expected clean exit 0");
@@ -537,6 +623,8 @@ async fn running_daemon_does_not_delete_newer_identity_on_removal() {
             expires_at: None,
             notice: None,
             control_endpoints: None,
+            network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -586,6 +674,8 @@ async fn startup_node_removed_exits_78_and_clears_stale_identity() {
             expires_at: None,
             notice: None,
             control_endpoints: None,
+            network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -717,6 +807,8 @@ async fn login_recovers_when_running_daemon_reports_node_removed() {
             expires_at: None,
             notice: None,
             control_endpoints: None,
+            network_name: None,
+            latest_version: None,
         },
         &[ControlEndpoint::parse("127.0.0.1:7300").expect("endpoint")],
     );
@@ -806,6 +898,7 @@ impl LocalHandler for HealthyDaemonHandler {
                     "socket": state_dir.join("daemon.sock").display().to_string(),
                     "started_unix": 1_790_000_000u64
                 })),
+                LocalMethod::Networks => Ok(json!([])),
                 _ => Ok(json!({})),
             }
         })

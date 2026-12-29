@@ -12,7 +12,7 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::limits::{MAX_INGRESS_PER_GATEWAY, MAX_ROUTES_PER_NODE};
 use latchet_proto::netmap::IngressEndpoint;
 use latchet_proto::policy::{
-    AllowList, NodeIdent, PortSpec, Proto, Selector, UtcTimestamp, DEFAULT_INGRESS_PORT_MAX,
+    AllowList, NodeIdent, PortSpec, Proto, Rule, Selector, UtcTimestamp, DEFAULT_INGRESS_PORT_MAX,
     DEFAULT_INGRESS_PORT_MIN,
 };
 use latchet_proto::routes::{RouteIn, RouteOut, RouteTarget};
@@ -37,6 +37,12 @@ pub struct NodeInfo {
     pub name: NodeName,
     /// The tags granted at registration.
     pub tags: Vec<Tag>,
+    /// The ports shared with this network, for a node registered in another
+    /// one; `None` for a node of this network.
+    ///
+    /// Only a `shared:` selector matches a node that has a scope, and whatever
+    /// the rules allow is cut down to it.
+    pub scope: Option<AllowList>,
 }
 
 impl NodeInfo {
@@ -44,15 +50,63 @@ impl NodeInfo {
     pub fn new(id: NodeId, name: NodeName, mut tags: Vec<Tag>) -> Self {
         tags.sort_unstable();
         tags.dedup();
-        Self { id, name, tags }
+        Self {
+            id,
+            name,
+            tags,
+            scope: None,
+        }
     }
 
-    /// The view selectors are evaluated against.
-    pub(crate) fn ident(&self) -> NodeIdent<'_> {
-        NodeIdent {
-            name: &self.name,
-            tags: &self.tags,
+    /// Builds the view of a node of another network that is shared into this
+    /// one, under the name it has here.
+    ///
+    /// The scope is a list of single ports, at most
+    /// [`latchet_proto::limits::MAX_SHARE_PORTS`] of them, so one pair never
+    /// needs more allow entries than a map may carry.
+    pub fn foreign(id: NodeId, name: NodeName, scope: AllowList) -> Self {
+        Self {
+            id,
+            name,
+            tags: Vec::new(),
+            scope: Some(scope),
         }
+    }
+
+    /// True for a node that is shared into this network from another one.
+    pub fn is_foreign(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    /// True when a selector applies to this node.
+    pub(crate) fn matched_by(&self, selector: &Selector) -> bool {
+        match selector {
+            Selector::Shared(name) => self.is_foreign() && self.name == *name,
+            _ => {
+                !self.is_foreign()
+                    && selector.matches(&NodeIdent {
+                        name: &self.name,
+                        tags: &self.tags,
+                    })
+            }
+        }
+    }
+
+    /// True when a rule allows this node to reach a port on another one,
+    /// before the scope of a shared destination is applied.
+    pub(crate) fn may_reach(
+        &self,
+        destination: &NodeInfo,
+        rule: &Rule,
+        proto: Proto,
+        port: u16,
+    ) -> bool {
+        rule.src.iter().any(|selector| self.matched_by(selector))
+            && rule
+                .dst
+                .iter()
+                .any(|selector| destination.matched_by(selector))
+            && rule.ports.iter().any(|spec| spec.allows(proto, port))
     }
 
     /// True when the node carries the given tag.
@@ -68,7 +122,11 @@ impl NodeInfo {
 pub struct NodeIndex<'a> {
     nodes: &'a [NodeInfo],
     by_id: BTreeMap<NodeId, usize>,
+    /// Nodes registered in this network.
     by_name: BTreeMap<&'a NodeName, usize>,
+    /// Nodes shared into it. A separate index, so that no lookup of a
+    /// registered node can return one of another network.
+    by_shared_name: BTreeMap<&'a NodeName, usize>,
 }
 
 impl<'a> NodeIndex<'a> {
@@ -76,6 +134,7 @@ impl<'a> NodeIndex<'a> {
     pub fn new(nodes: &'a [NodeInfo]) -> Result<Self, PolicyError> {
         let mut by_id: BTreeMap<NodeId, usize> = BTreeMap::new();
         let mut by_name: BTreeMap<&'a NodeName, usize> = BTreeMap::new();
+        let mut by_shared_name: BTreeMap<&'a NodeName, usize> = BTreeMap::new();
         for (index, node) in nodes.iter().enumerate() {
             if let Some(previous) = by_id.insert(node.id, index) {
                 return Err(PolicyError::invalid(format!(
@@ -83,7 +142,14 @@ impl<'a> NodeIndex<'a> {
                     nodes[previous].name, node.name
                 )));
             }
-            if let Some(previous) = by_name.insert(&node.name, index) {
+            // A map lists both kinds together, so a name is unique over both.
+            let (names, others) = if node.is_foreign() {
+                (&mut by_shared_name, &by_name)
+            } else {
+                (&mut by_name, &by_shared_name)
+            };
+            let previous = others.get(&node.name).copied();
+            if let Some(previous) = previous.or(names.insert(&node.name, index)) {
                 return Err(PolicyError::invalid(format!(
                     "nodes {} and {} have the same name",
                     nodes[previous].name, node.name
@@ -94,6 +160,7 @@ impl<'a> NodeIndex<'a> {
             nodes,
             by_id,
             by_name,
+            by_shared_name,
         })
     }
 
@@ -107,7 +174,14 @@ impl<'a> NodeIndex<'a> {
         self.by_id.get(&id).map(|&index| &self.nodes[index])
     }
 
-    /// Looks a node up by name.
+    /// Looks a node shared into this network up by its name here.
+    pub(crate) fn by_shared_name(&self, name: &NodeName) -> Option<&'a NodeInfo> {
+        self.by_shared_name
+            .get(name)
+            .map(|&index| &self.nodes[index])
+    }
+
+    /// Looks a node registered in this network up by name.
     pub(crate) fn by_name(&self, name: &NodeName) -> Option<&'a NodeInfo> {
         self.by_name.get(name).map(|&index| &self.nodes[index])
     }
@@ -119,16 +193,17 @@ impl<'a> NodeIndex<'a> {
     /// to a node that was removed or expired after the policy was applied, and
     /// compiling must keep working so that the removal takes effect and a
     /// corrected policy can still be proposed. A tag: selector may match
-    /// nothing, because a later join key can grant it.
+    /// nothing, because a later join key can grant it. A shared: selector
+    /// matches nothing once the share has ended.
     pub fn resolve(&self, selector: &Selector) -> Result<Vec<&'a NodeInfo>, PolicyError> {
         match selector {
-            Selector::Any => Ok(self.nodes.iter().collect()),
-            Selector::Tag(tag) => Ok(self
+            Selector::Any | Selector::Tag(_) => Ok(self
                 .nodes
                 .iter()
-                .filter(|node| node.tags.contains(tag))
+                .filter(|node| node.matched_by(selector))
                 .collect()),
             Selector::Node(name) => Ok(self.by_name(name).into_iter().collect()),
+            Selector::Shared(name) => Ok(self.by_shared_name(name).into_iter().collect()),
         }
     }
 
@@ -515,7 +590,15 @@ impl CompiledPolicy {
     /// Project mixed-version relay scopes without expanding policy groups into pairs.
     /// An empty vector means wildcard. A legacy witness keeps an empty mixed
     /// scope distinct from a wildcard when there are no capable destinations.
+    ///
+    /// A shared node is left out: no peer relay is ever planned for it, and it
+    /// must not narrow what the others may use one for.
     pub fn relay_scopes(&self, capable: impl Fn(NodeId) -> bool) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let foreign = |id: &NodeId| {
+            self.selector_inputs
+                .get(id)
+                .is_some_and(NodeInfo::is_foreign)
+        };
         let limit = latchet_proto::limits::MAX_PEER_RELAY_SCOPED_PEERS;
         let mut mixed = BTreeMap::new();
         for group in &self.groups {
@@ -523,9 +606,9 @@ impl CompiledPolicy {
                 (&group.sources, &group.destinations),
                 (&group.destinations, &group.sources),
             ] {
-                if let Some(&legacy) = right.iter().find(|p| !capable(**p)) {
+                if let Some(&legacy) = right.iter().find(|p| !foreign(p) && !capable(**p)) {
                     for &id in left {
-                        if capable(id) {
+                        if !foreign(&id) && capable(id) {
                             mixed.insert(id, legacy);
                         }
                     }
@@ -551,7 +634,7 @@ impl CompiledPolicy {
                 let sample: Vec<_> = right
                     .iter()
                     .copied()
-                    .filter(|p| capable(*p))
+                    .filter(|p| !foreign(p) && capable(*p))
                     .take(limit + 1)
                     .collect();
                 for &id in left {
@@ -1261,13 +1344,19 @@ pub struct Validation {
     pub warnings: Vec<PolicyWarning>,
 }
 
-/// The server's configured public ingress port range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What only the server knows about a document: the public ingress port range
+/// it is configured with and the shares that are no longer active.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyLimits {
     /// Smallest port a public ingress may listen on.
     pub ingress_port_min: u16,
     /// Largest port a public ingress may listen on.
     pub ingress_port_max: u16,
+    /// Names of nodes that were shared into this network and are not now.
+    ///
+    /// A document may keep naming them, so that the end of a share never
+    /// blocks a later policy change.
+    pub inactive_shares: BTreeSet<NodeName>,
 }
 
 impl PolicyLimits {
@@ -1281,6 +1370,7 @@ impl PolicyLimits {
         Ok(Self {
             ingress_port_min: min,
             ingress_port_max: max,
+            inactive_shares: BTreeSet::new(),
         })
     }
 
@@ -1295,6 +1385,7 @@ impl Default for PolicyLimits {
         Self {
             ingress_port_min: DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: DEFAULT_INGRESS_PORT_MAX,
+            inactive_shares: BTreeSet::new(),
         }
     }
 }

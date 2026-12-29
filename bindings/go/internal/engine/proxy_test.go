@@ -89,7 +89,7 @@ func TestResolve(t *testing.T) {
 	self, alpha, beta := wire.NodeID{1}, wire.NodeID{2}, wire.NodeID{3}
 	netmap := &wire.Netmap{Suffix: "latchet.internal", Self: self, SelfName: "me", Peers: []wire.Peer{{Key: alpha, Name: "alpha"}, {Key: beta, Name: "beta"}}}
 	for target, want := range map[string]wire.NodeID{"alpha": alpha, "ALPHA.latchet.internal.": alpha, "beta": beta, "me": self} {
-		keys, _, err := resolve(netmap, target)
+		keys, _, err := resolve(netmap, nil, target)
 		if err != nil || len(keys) != 1 || keys[0] != want {
 			t.Errorf("%s: %v, %v", target, keys, err)
 		}
@@ -98,7 +98,7 @@ func TestResolve(t *testing.T) {
 		"gamma": wire.CodeNotFound, "alpha.example.com": wire.CodeInvalidName, "": wire.CodeInvalidName,
 		strings.Repeat("a", 300): wire.CodeInvalidName, wire.NodeID{9}.String(): wire.CodeNotFound,
 	} {
-		if _, _, err := resolve(netmap, target); err == nil || err.Code != code {
+		if _, _, err := resolve(netmap, nil, target); err == nil || err.Code != code {
 			t.Errorf("%.20s: %v, want %s", target, err, code)
 		}
 	}

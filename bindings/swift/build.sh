@@ -65,7 +65,7 @@ var_name="CARGO_TARGET_${upper_target}_RUSTFLAGS"
 cur_flags="${!var_name:-}"
 remap_flags="--remap-path-prefix=${ROOT}=latchet --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=/usr/local/cargo=cargo --remap-path-prefix=/work=latchet"
 ( cd "$ROOT" && export "$var_name=${cur_flags:+$cur_flags }${remap_flags}" && CARGO_PROFILE_RELEASE_LTO=fat \
-    cargo rustc "${flags[@]}" --target "$triple" -p latchet-ffi --lib --crate-type staticlib ) \
+    cargo rustc ${flags[@]+"${flags[@]}"} --target "$triple" -p latchet-ffi --lib --crate-type staticlib ) \
     || { echo "build.sh: the Rust library did not build" >&2; exit 1; }
 
 archive="$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a"

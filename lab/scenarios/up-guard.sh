@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# up-guard: `latchet up` refuses to start a second daemon when a system or
+# up-guard: `latchet up` never starts a second daemon when a system or
 # per-user installation already exists unless `--state-dir` is explicit, and
 # foreground daemons print next-step or connected-network lines.
 #
 #   system-running   after a systemd system install is running, root running
 #                    `latchet up` without `--state-dir` exits non-zero, says the
 #                    system service is running, and creates no second socket
-#   system-stopped   when the system service is stopped, `latchet up` exits
-#                    non-zero and gives the `systemctl start latchet` command
+#   system-stopped   when the system service of a joined node is stopped,
+#                    `latchet up` starts that service and no second daemon
 #   system-unjoined  when the system service is installed, stopped, and has not
 #                    joined a network yet, `latchet up` gives `latchet login` and
 #                    the installer command that takes a join key
@@ -210,19 +210,22 @@ else
     fail_step "explicit-dir.connected" "socket did not appear; log=$(printf '%s' "$explicit_log" | tr '\n' ' ' | head -c 160)"
 fi
 
-# --- 5. stopped system service (joined) gives start command ------------------
+# --- 5. stopped system service (joined) is started again --------------------
 lab_compose exec -T systemd systemctl stop latchet.service >/dev/null 2>&1 || true
 stop_rc=0
 stop_out="$(lab_compose exec -T systemd sh -c 'cd /var/lib/latchet && unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet up' 2>&1)" || stop_rc=$?
-if [ "$stop_rc" -ne 0 ] \
-    && printf '%s' "$stop_out" | grep -qi 'system service.*not running' \
-    && printf '%s' "$stop_out" | grep -q 'systemctl start latchet'; then
-    pass_step "system-stopped.refused"
+stop_active="$(lab_compose exec -T systemd systemctl is-active latchet.service 2>/dev/null | tr -d '\r\n')"
+stop_daemons="$(lab_compose exec -T systemd pgrep -fc '^[^ ]*latchet up' 2>/dev/null | tr -d '\r\n')"
+if [ "$stop_rc" -eq 0 ] \
+    && printf '%s' "$stop_out" | grep -q 'started Latchet system service' \
+    && [ "$stop_active" = active ] && [ "$stop_daemons" = 1 ]; then
+    pass_step "system-stopped.started"
 else
-    fail_step "system-stopped.refused" "rc=$stop_rc out=$(printf '%s' "$stop_out" | tr '\n' ' ' | head -c 160)"
+    fail_step "system-stopped.started" "active=$stop_active daemons=$stop_daemons rc=$stop_rc out=$(printf '%s' "$stop_out" | tr '\n' ' ' | head -c 160)"
 fi
 
 # --- 6. stopped unjoined system service prompts `latchet login` --------------
+lab_compose exec -T systemd systemctl stop latchet.service >/dev/null 2>&1 || true
 lab_compose exec -T systemd sh -c 'rm -f /var/lib/latchet/state.json /var/lib/latchet/node.key /var/lib/latchet/daemon.sock' >/dev/null 2>&1 || true
 unjoined_sys_rc=0
 unjoined_sys_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet up' 2>&1)" || unjoined_sys_rc=$?
@@ -293,8 +296,9 @@ else
     fail_step "system-deleted.explicit-override" "flag=$(printf '%s' "$exp_flag_out" | tr '\n' ' ' | head -c 100) env=$(printf '%s' "$exp_env_out" | tr '\n' ' ' | head -c 100)"
 fi
 
-# An installed service cannot adopt a foreground exit route. Reject it before sign-in.
-unsupported=$(lab_compose exec -T systemd env -u LATCHET_JOIN /usr/local/bin/latchet login --tun --exit-node --json --no-browser --server http://127.0.0.1:7400)
+# The service runs the plain start command, so an option that is not a saved
+# setting would be lost. Reject it before sign-in.
+unsupported=$(lab_compose exec -T systemd env -u LATCHET_JOIN /usr/local/bin/latchet login --tun --bypass-mark 0x4c54 --json --no-browser --server http://127.0.0.1:7400)
 if [[ $? != 0 && $unsupported == *'"invalid_argument"'* ]]; then
     pass_step "system-login.start-options"
 else
@@ -366,7 +370,7 @@ if lab_compose exec -T node_a timeout 30 sh -c '
         sleep 0.2
     done
 ' sh "$LATCHET"; then
-    if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'Peer relay: off' | grep -Fq 'start command'; then
+    if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'relay    off' | grep -Fq 'start command'; then
         pass_step "user-install.declared-relay"
     else
         fail_step "user-install.declared-relay" "status should explain where to change relay"

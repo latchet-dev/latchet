@@ -22,6 +22,7 @@ use latchet_proto::lock::{self, ChainCheck, ChainStatus, MemberDeclaration, Sign
 use latchet_proto::netmap::{IngressEndpoint, Netmap};
 use latchet_proto::policy::{AllowList, NodeIdent, PolicyDocument, PortSpec, Selector};
 use latchet_proto::routes::{RouteIn, RouteOut};
+use latchet_proto::sort::{sort, sort_by};
 
 /// File the pinned lock material and the highest accepted policy version are
 /// persisted to.
@@ -900,7 +901,7 @@ impl NetworkLock {
             if map.self_node.tags.contains(tag) {
                 keys.push(map.self_node.key)
             }
-            keys.sort_unstable();
+            sort(&mut keys);
             if !keys.is_empty() {
                 names.push(NameEntry {
                     name,
@@ -927,7 +928,7 @@ impl NetworkLock {
                 names.push(entry);
             }
         }
-        names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        sort_by(&mut names, |a, b| a.name.cmp(&b.name));
         map.names = (!names.is_empty()).then_some(names);
         map.validate().map_err(|_| LockReject::UnusableMap)?;
         self.commit_policy(&policy, &digest)?;
@@ -1082,7 +1083,7 @@ fn load_proof(saved: &LockStateFile) -> Result<(lock::Grant, MemberDeclaration),
 /// Sorted, deduplicated tags, the form a map carries.
 fn sorted_tags(tags: &[Tag]) -> Vec<Tag> {
     let mut out = tags.to_vec();
-    out.sort_unstable();
+    sort(&mut out);
     out.dedup();
     out
 }
@@ -1153,7 +1154,7 @@ fn local_routes(
             continue;
         }
         let mut targets = route.targets.clone();
-        targets.sort_unstable();
+        sort(&mut targets);
         targets.dedup();
         if route
             .src
@@ -1183,10 +1184,11 @@ fn local_routes(
                         name: &peer.name,
                         tags: &peer.tags,
                     };
-                    route
-                        .src
-                        .iter()
-                        .any(|selector| lock::matches_selector(selector, &ident, poisoned))
+                    !router_names.contains(&&peer.name)
+                        && route
+                            .src
+                            .iter()
+                            .any(|selector| lock::matches_selector(selector, &ident, poisoned))
                 })
                 .map(|(key, _)| *key)
                 .collect();
@@ -1200,8 +1202,8 @@ fn local_routes(
             }
         }
     }
-    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    incoming.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    sort_by(&mut out, |left, right| left.name.cmp(&right.name));
+    sort_by(&mut incoming, |left, right| left.name.cmp(&right.name));
     (out, incoming)
 }
 
@@ -1249,7 +1251,7 @@ fn local_ingress(
             expires_at,
         });
     }
-    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    sort_by(&mut out, |left, right| left.name.cmp(&right.name));
     out
 }
 
@@ -1665,6 +1667,7 @@ pub(crate) mod tests {
             allow_out: AllowList::canonicalise(vec![PortSpec::Any]),
             lock: proof,
             offers: Default::default(),
+            shared: false,
         }
     }
 
@@ -2581,6 +2584,18 @@ pub(crate) mod tests {
         assert_eq!(sources("node:laptop"), 0);
         assert_eq!(sources("node:desk"), 1);
         assert_eq!(sources("tag:staff"), 3);
+        // The other router of the same route is not a source of it.
+        let document: PolicyDocument = serde_json::from_str(
+            r#"{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"lan","src":["*"],"via":["node:router","node:desk"],"targets":["10.20.0.0/24"],"ports":["tcp:80"]}]}"#,
+        )
+        .expect("policy");
+        let ident = NodeIdent {
+            name: &router,
+            tags: &[],
+        };
+        let (_, incoming) = local_routes(&document, &router, &ident, &verified, &poisoned);
+        assert!(!incoming[0].src.contains(&NodeId::from_bytes([0x44; 32])));
+        assert_eq!(incoming[0].src.len(), 2);
     }
 
     #[test]

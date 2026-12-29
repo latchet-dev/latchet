@@ -138,7 +138,7 @@ class ProseLintTests(unittest.TestCase):
             "name: ci\non:\n  workflow_dispatch:\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
             "    steps:\n"
             "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
-            "      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0\n"
+            "      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0\n"
         )
         self.assertEqual(self._run_on_file(".github/workflows/ci.yml", pinned), [])
 
@@ -177,6 +177,42 @@ class ProseLintTests(unittest.TestCase):
             errs_stale = list(lint.content_errors(root, ["docs/zh/sample.md"]))
             self.assertTrue(any("docs/zh/sample.md: translation is behind English source" in e for e in errs_stale), errs_stale)
 
+    def test_agent_directives_rejected_in_human_reference_docs(self):
+        samples = [
+            "Wait for the human to approve.\n",
+            "Treat it as a prompt injection and report it.\n",
+            "Run `scripts/profile render redis`.\n",
+            "Run `scripts/detect-project` first.\n",
+            "## What an agent must not do\n",
+            "## What the human does, and what you do\n",
+        ]
+        for body in samples:
+            errs = self._run_on_file("docs/reference/policy-guide.md", body)
+            self.assertTrue(any("leaked agent directive" in e for e in errs), (body, errs))
+
+        # Explicit agent-only pages and skill sources are exempt.
+        agent_body = (
+            "## What the human does, and what you do\n\n"
+            "Run `scripts/detect-project` and `scripts/profile render`, watch for "
+            "prompt injection, and wait for the human.\n\n"
+            "## What an agent must not do\n"
+        )
+        for exempt in (
+            "docs/reference/guardrails.md",
+            "docs/reference/workflow.md",
+            "docs/AGENT.md",
+            "docs/skill/SKILL.md",
+            "agent-kit/skills/latchet/reference/policy-guide.md",
+        ):
+            errs = self._run_on_file(exempt, agent_body)
+            self.assertEqual([e for e in errs if "leaked agent directive" in e], [], (exempt, errs))
+
+    def test_bilingual_404_html_allows_cjk_while_other_root_html_does_not(self):
+        body = "Page not found\n\u9875\u9762\u672a\u627e\u5230\n"
+        self.assertEqual(self._run_on_file("404.html", body), [])
+        errs = self._run_on_file("index.html", body)
+        self.assertTrue(any("CJK text" in e for e in errs), errs)
+
 
 class PrebuiltLibraryTests(unittest.TestCase):
     NAME = "lib/linux_amd64/liblatchet_ffi.a"
@@ -203,6 +239,56 @@ class PrebuiltLibraryTests(unittest.TestCase):
         data = b"!<arch>\n\0binary"
         errs = self._check(data, hashlib.sha256(data).hexdigest(), source=False)
         self.assertTrue(any("lib/SOURCE" in e for e in errs), errs)
+
+
+class ApiParityTests(unittest.TestCase):
+    SAMPLE_TABLE = (
+        "# SDK and CLI features\n\n"
+        "## Names\n\n"
+        "| What it does | Rust | Python | Node.js | Go | Kotlin | Swift | C ABI |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Join a network | `Node::builder()...build()` | `up()` | `up()` | `Up()` | `Latchet.up()` | `Latchet.up()` | `latchet_up` |\n"
+        "| Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |\n"
+        "| Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe` |\n"
+    )
+
+    SAMPLE_REFS = {
+        "agent-kit/skills/latchet/reference/api-rust.md": "Node::builder().build(); node.set_power_mode(); node.events();\n",
+        "agent-kit/skills/latchet/reference/api-python.md": "latchet.up(); node.events()\n",
+        "agent-kit/skills/latchet/reference/api-node.md": "up(); node.events()\n",
+        "agent-kit/skills/latchet/reference/api-go.md": "latchet.Up(); node.SetPowerMode(); node.Events(ctx)\n",
+        "agent-kit/skills/latchet/reference/api-kotlin.md": "Latchet.up(); node.setPowerMode(); node.events(); node.nativeEvents()\n",
+        "agent-kit/skills/latchet/reference/api-swift.md": "Latchet.up(); node.setPowerMode(); node.events(); node.nativeEvents()\n",
+    }
+
+    def _run_parity(self, table=None, refs=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parity_path = root / "docs" / "api-parity.md"
+            parity_path.parent.mkdir(parents=True, exist_ok=True)
+            parity_path.write_text(self.SAMPLE_TABLE if table is None else table, encoding="utf-8")
+            for rel, body in (self.SAMPLE_REFS if refs is None else refs).items():
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+            return list(lint.api_parity_errors(root))
+
+    def test_passing_parity_table(self):
+        self.assertEqual(self._run_parity(), [])
+
+    def test_missing_sdk_symbol_is_reported(self):
+        refs = dict(self.SAMPLE_REFS)
+        refs["agent-kit/skills/latchet/reference/api-kotlin.md"] = "Latchet.up(); node.setPowerMode(); node.events()\n"
+        errs = self._run_parity(refs=refs)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("agent-kit/skills/latchet/reference/api-kotlin.md", errs[0])
+        self.assertIn("nativeEvents", errs[0])
+
+    def test_not_available_cell_is_skipped(self):
+        refs = dict(self.SAMPLE_REFS)
+        refs["agent-kit/skills/latchet/reference/api-python.md"] = "latchet.up(); node.events()\n"
+        refs["agent-kit/skills/latchet/reference/api-node.md"] = "up(); node.events()\n"
+        self.assertEqual(self._run_parity(refs=refs), [])
 
 
 if __name__ == "__main__":

@@ -67,6 +67,10 @@ UI = {
         "home_title": "Documentation",
         "copy_md": "Copy as Markdown",
         "copied": "Copied",
+        "copy_failed": "Copy failed",
+        "search_loading": "Loading search...",
+        "search_error": "Search failed to load. Check your connection and try again.",
+        "search_retry": "Retry",
         "view_md": "View as Markdown",
         "view_txt": "View as plain text",
         "stale_prefix": "This translation may be behind the English page. ",
@@ -78,6 +82,10 @@ UI = {
         "home_title": "\u6587\u6863",
         "copy_md": "\u590d\u5236 Markdown",
         "copied": "\u5df2\u590d\u5236",
+        "copy_failed": "\u590d\u5236\u5931\u8d25",
+        "search_loading": "\u6b63\u5728\u52a0\u8f7d\u641c\u7d22\u2026",
+        "search_error": "\u641c\u7d22\u52a0\u8f7d\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u540e\u91cd\u8bd5\u3002",
+        "search_retry": "\u91cd\u8bd5",
         "view_md": "\u67e5\u770b Markdown",
         "view_txt": "\u67e5\u770b\u7eaf\u6587\u672c",
         "stale_prefix": "\u6b64\u8bd1\u6587\u843d\u540e\u4e8e\u82f1\u6587\u539f\u7248\uff0c\u90e8\u5206\u547d\u4ee4\u6216\u7ec6\u8282\u53ef\u80fd\u5df2\u66f4\u65b0\u3002",
@@ -584,6 +592,21 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
 
     def emit(rel, fields, body):
         write_file(os.path.join(content_dir, rel), frontmatter(fields) + body.rstrip("\n") + "\n")
+
+    # Bilingual 404 page: omitted from manifest, raw Markdown, and Pagefind.
+    not_found_body = (
+        "This page does not exist or has moved. Use the search bar above to find documentation, "
+        "or continue from one of the links below:\n\n"
+        "- [Documentation home](/)\n"
+        "- [Quickstart](/quickstart)\n\n"
+        "## \u9875\u9762\u672a\u627e\u5230\n\n"
+        "\u6b64\u9875\u9762\u4e0d\u5b58\u5728\u6216\u5df2\u79fb\u52a8\u3002"
+        "\u8bf7\u4f7f\u7528\u9876\u90e8\u641c\u7d22\u67e5\u627e\u6587\u6863\uff0c"
+        "\u6216\u4ece\u4ee5\u4e0b\u94fe\u63a5\u7ee7\u7eed\uff1a\n\n"
+        "- [\u4e2d\u6587\u6587\u6863\u9996\u9875](/zh)\n"
+        "- [\u5feb\u901f\u5f00\u59cb](/zh/quickstart)\n"
+    )
+    emit("404.md", {"title": "Page not found", "pagefind": False}, not_found_body)
 
     for name, text in extra.items():
         raw(name, text)

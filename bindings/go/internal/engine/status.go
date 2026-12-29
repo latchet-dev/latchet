@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"slices"
+	"strconv"
 
 	"latchet.dev/latchet/internal/session"
 	"latchet.dev/latchet/internal/wire"
@@ -131,33 +132,132 @@ func (n *Node) Status() Status {
 	return out
 }
 
+// RouteInfo describes one route this node may use.
+type RouteInfo struct {
+	Name    string   `json:"name"`
+	Via     string   `json:"via"`
+	Targets []string `json:"targets"`
+	Ports   []string `json:"ports"`
+	Standby []string `json:"standby"`
+}
+
+// Routes returns the routes this node may use, as the network map compiled them.
+func (n *Node) Routes() []RouteInfo {
+	netmap := n.Netmap()
+	if netmap == nil || len(netmap.RoutesOut) == 0 {
+		return []RouteInfo{}
+	}
+	routes := make([]RouteInfo, 0, len(netmap.RoutesOut))
+	for _, route := range netmap.RoutesOut {
+		targets := make([]string, 0, len(route.Targets))
+		for _, target := range route.Targets {
+			targets = append(targets, target.String())
+		}
+		ports := make([]string, 0, len(route.Ports))
+		for _, port := range route.Ports {
+			ports = append(ports, port.String())
+		}
+		standby := make([]string, 0, len(route.Standby))
+		for _, id := range route.Standby {
+			standby = append(standby, id.String())
+		}
+		routes = append(routes, RouteInfo{
+			Name:    route.Name,
+			Via:     route.Via.String(),
+			Targets: targets,
+			Ports:   ports,
+			Standby: standby,
+		})
+	}
+	return routes
+}
+
 type mintParams struct {
 	Tags    []string `json:"tags"`
 	TTL     uint32   `json:"ttl"`
 	MaxUses uint32   `json:"max_uses"`
 }
 
-// Mint asks for a join key with fewer rights than this node has. Only a node
-// whose own join key allows delegation gets one.
-func (n *Node) Mint(ctx context.Context, tags []string, seconds, uses uint32) (string, *wire.Error) {
+type revokeChildKeyParams struct {
+	KeyID string `json:"key_id"`
+}
+
+// ChildKey is the structured result of mint_child_key.
+type ChildKey struct {
+	Token     string  `json:"token"`
+	KeyID     string  `json:"key_id,omitempty"`
+	ExpiresAt *uint64 `json:"expires_at,omitempty"`
+}
+
+// ValidChildKeyID reports whether id has the parent-scoped k<u64> format.
+func ValidChildKeyID(id string) bool {
+	if len(id) < 2 || len(id) > 24 || id[0] != 'k' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(id[1:], 10, 64)
+	return err == nil
+}
+
+// MintChildKey asks for a join key with fewer rights than this node has and
+// returns the token along with its optional key_id and expires_at.
+func (n *Node) MintChildKey(ctx context.Context, tags []string, seconds, uses uint32) (ChildKey, *wire.Error) {
 	if len(tags) == 0 {
-		return "", wire.Errorf(wire.CodeInvalidArgument, "At least one tag is required for a child node.").
+		return ChildKey{}, wire.Errorf(wire.CodeInvalidArgument, "At least one tag is required for a child node.").
 			WithHint("Pass a non-empty subset of the tags this node's delegation allows.")
 	}
 	for _, tag := range tags {
 		if !wire.ValidLabel(tag) {
-			return "", wire.Errorf(wire.CodeInvalidArgument, "%.64q is not a valid tag.", tag).
+			return ChildKey{}, wire.Errorf(wire.CodeInvalidArgument, "%.64q is not a valid tag.", tag).
 				WithHint("Use lowercase letters, digits and hyphens.")
 		}
+	}
+	if seconds == 0 {
+		return ChildKey{}, wire.Errorf(wire.CodeInvalidArgument, "The lifetime must be at least one second.").
+			WithHint("Pass the lifetime of the child node.")
+	}
+	if uses == 0 {
+		return ChildKey{}, wire.Errorf(wire.CodeInvalidArgument, "max_uses must be at least one.").
+			WithHint("Pass 1 unless the join key should admit several nodes.")
 	}
 	tags = slices.Clone(tags)
 	result, err := n.request(ctx, "mint_child_key", mintParams{tags, seconds, uses})
 	if err != nil {
-		return "", err
+		return ChildKey{}, err
 	}
 	token, _ := result["token"].(string)
 	if _, bad := wire.ParseJoinToken(token); bad != nil && !wire.IsShortKey(token) {
-		return "", wire.Errorf(wire.CodeInternal, "The control plane returned a join key this node cannot read.")
+		return ChildKey{}, wire.Errorf(wire.CodeInternal, "The control plane returned a join key this node cannot read.")
 	}
-	return token, nil
+	keyID, _ := result["key_id"].(string)
+	var expiresAt *uint64
+	if raw, ok := result["expires_at"].(float64); ok && raw >= 0 {
+		v := uint64(raw)
+		expiresAt = &v
+	}
+	return ChildKey{Token: token, KeyID: keyID, ExpiresAt: expiresAt}, nil
+}
+
+// Mint asks for a join key with fewer rights than this node has. Only a node
+// whose own join key allows delegation gets one.
+func (n *Node) Mint(ctx context.Context, tags []string, seconds, uses uint32) (string, *wire.Error) {
+	key, err := n.MintChildKey(ctx, tags, seconds, uses)
+	if err != nil {
+		return "", err
+	}
+	return key.Token, nil
+}
+
+// RevokeChildKey revokes an unused child join key previously minted by this node.
+func (n *Node) RevokeChildKey(ctx context.Context, keyID string) *wire.Error {
+	if !ValidChildKeyID(keyID) {
+		return wire.Errorf(wire.CodeInvalidArgument, "Invalid child key identifier.").
+			WithHint("Pass the key_id returned by MintChildKey, for example \"k42\".")
+	}
+	_, err := n.request(ctx, "revoke_child_key", revokeChildKeyParams{KeyID: keyID})
+	return err
 }

@@ -121,6 +121,8 @@ pub struct NodeOptions {
     pub state_dir: Option<String>,
     /// How long shutdown() waits for in-flight data, in milliseconds.
     pub shutdown_timeout_ms: Option<f64>,
+    /// Serve routed requests to external targets when the network policy approves routes through this node.
+    pub router: Option<bool>,
 }
 
 #[napi(object)]
@@ -139,6 +141,9 @@ pub struct PeerObject {
     pub tags: Vec<String>,
     /// The peer's network address (IPv6), for display only.
     pub ip6: String,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Check this instead of the name.
+    pub shared: bool,
 }
 
 #[napi(object)]
@@ -164,6 +169,14 @@ pub struct NodeStatusObject {
     /// Network map version in force, as a JavaScript number.
     pub map_version: f64,
     pub peers: Vec<PeerStatusObject>,
+}
+
+/// A delegated child join key minted by a parent node.
+#[napi(object)]
+pub struct ChildKeyObject {
+    pub token: String,
+    pub key_id: Option<String>,
+    pub expires_at: Option<f64>,
 }
 
 /// UDP drop counters since the node started.
@@ -204,6 +217,8 @@ pub struct EventObject {
     /// "peer-relay:<id>" or "peer-relay-chained:<id>".
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
+    /// Why traffic is using a relay instead of a direct UDP path, for path_changed.
+    pub fallback_reason: Option<String>,
     /// "tcp" or "udp", for connection.
     pub proto: Option<String>,
     pub port: Option<u16>,
@@ -251,6 +266,7 @@ fn peer_object(peer: &PeerInfo) -> PeerObject {
             .map(|tag| tag.as_str().to_owned())
             .collect(),
         ip6: peer.ip6.to_string(),
+        shared: peer.shared,
     }
 }
 
@@ -301,12 +317,17 @@ fn event_object(event: NodeEvent) -> EventObject {
             },
         },
         NodeEvent::PathChanged {
-            peer, path, rtt_ms, ..
+            peer,
+            path,
+            rtt_ms,
+            fallback_reason,
+            ..
         } => EventObject {
             kind: "path_changed".to_owned(),
             peer: Some(peer.to_hex()),
             path: path.map(|path| path.to_string()),
             rtt_ms,
+            fallback_reason: fallback_reason.map(|reason| reason.as_str().to_owned()),
             ..empty_event()
         },
         NodeEvent::Ingress(connection) => EventObject {
@@ -379,6 +400,7 @@ fn empty_event() -> EventObject {
         peer: None,
         path: None,
         rtt_ms: None,
+        fallback_reason: None,
         proto: None,
         port: None,
         reason: None,
@@ -485,6 +507,9 @@ impl NativeNode {
         }
         if let Some(timeout) = shutdown_timeout {
             builder = builder.shutdown_timeout(timeout);
+        }
+        if options.router == Some(true) {
+            builder = builder.router(true);
         }
         let node = builder
             .build()
@@ -710,20 +735,53 @@ impl NativeNode {
             .collect()
     }
 
+    /// True when this node currently has the router role enabled.
+    #[napi]
+    pub fn is_router(&self) -> bool {
+        self.node.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
+    #[napi]
+    pub fn set_router(&self, enabled: bool) -> napi::Result<()> {
+        self.node
+            .set_router(enabled)
+            .map_err(|error| protocol_error(&error))
+    }
+
     /// The peers this node can see, in network map order.
     #[napi]
     pub fn peers(&self) -> Vec<PeerObject> {
         self.node.peers().iter().map(peer_object).collect()
     }
 
+    /// Mints a narrower, shorter lived join key for a child node and returns
+    /// its token, optional `key_id`, and optional `expires_at`.
+    #[napi]
+    pub async fn mint_child_key(
+        &self,
+        tags: Vec<String>,
+        ttl_secs: u32,
+        max_uses: Option<u32>,
+    ) -> napi::Result<ChildKeyObject> {
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let key = self
+            .node
+            .mint_child_key(
+                &tags,
+                std::time::Duration::from_secs(u64::from(ttl_secs)),
+                max_uses.unwrap_or(1),
+            )
+            .await
+            .map_err(|error| protocol_error(&error))?;
+        Ok(ChildKeyObject {
+            token: key.token,
+            key_id: key.key_id,
+            expires_at: key.expires_at.map(|ts| ts as f64),
+        })
+    }
+
     /// Mints a narrower, shorter lived join key for a child node.
-    ///
-    /// Only a node whose join key carries a delegation scope can mint, and only
-    /// inside that scope: the tags must be a non-empty subset of the allowed
-    /// tags, the lifetime must not exceed the allowed maximum and the node must
-    /// stay below its child limit. The child token is ephemeral and cannot be
-    /// delegated further. The token is a credential: pass it to the child in an
-    /// environment variable or a secret store, never through a log.
     #[napi]
     pub async fn mint_join_token(
         &self,
@@ -731,13 +789,16 @@ impl NativeNode {
         ttl_secs: u32,
         max_uses: Option<u32>,
     ) -> napi::Result<String> {
-        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.mint_child_key(tags, ttl_secs, max_uses)
+            .await
+            .map(|key| key.token)
+    }
+
+    /// Revokes an unused child join key previously minted by this node.
+    #[napi]
+    pub async fn revoke_child_key(&self, key_id: String) -> napi::Result<()> {
         self.node
-            .mint_join_token(
-                &tags,
-                std::time::Duration::from_secs(u64::from(ttl_secs)),
-                max_uses.unwrap_or(1),
-            )
+            .revoke_child_key(&key_id)
             .await
             .map_err(|error| protocol_error(&error))
     }

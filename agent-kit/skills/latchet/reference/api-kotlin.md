@@ -89,6 +89,7 @@ val datagram = listener.recvFrom()             // suspends; datagram.data, datag
 listener.sendTo(datagram.peer, datagram.data)  // reply to that member
 
 val socket = node.dialUdp("dns", 53)
+val routedUdp = node.dialUdpVia("connector1", "10.20.0.7", 9300)
 socket.send(query)
 val reply = socket.recv(5.seconds)             // null once the association ended
 ```
@@ -99,10 +100,17 @@ unpublished ports fail with `port_not_published`.
 ## Delegation
 
 ```kotlin
+val key = node.mintChildKey(listOf("agent"), ttl = 5.minutes)
+key.keyId?.let { node.revokeChildKey(it) }
+
+// Token-only convenience wrapper (delegates to mintChildKey):
 val token = node.mintJoinToken(listOf("agent"), ttl = 5.minutes)
 ```
 
 Pass the minted token to the child through its environment; never log or commit it.
+`ChildKey.toString()` redacts `token`. Revoking a key blocks further joins and
+immediately frees its unused `max_children` slot without disconnecting child nodes
+that already joined.
 
 ## Observe
 
@@ -110,6 +118,9 @@ Pass the minted token to the child through its environment; never log or commit 
 val name = node.name()              // assigned node name (may carry a -2 suffix on collision)
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
+val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
+status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
+node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -123,10 +134,17 @@ node.events().collect { event ->
         is NodeEvent.PeerChanged -> ...
     }
 }
+
+node.nativeEvents().collect { event ->
+    if (event.kind == "lagged") {
+        val snapshot = node.status()       // events were dropped
+    }
+}
 ```
 
-`events()` is a cold flow that polls the node (every second by default) and ends
-when the node closes.
+`events()` ends when the node closes; `interval` (default `1.seconds`) sets the
+clock jump reported as `NodeEvent.Resumed`. `nativeEvents()` emits every native
+event; after `"lagged"`, read `node.status()`.
 
 ## Mobile
 
@@ -160,5 +178,5 @@ supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes & Linux JVM memory, `v0.1.0` Android arm64-v8a memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 15.7 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` Android memory, `v0.2.7` Linux JVM memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 12.7 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:kotlin -->

@@ -22,10 +22,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -35,10 +35,11 @@ use latchet_proto::routes::RouteOut;
 use latchet_tun::dns::{Domains, Responder};
 use latchet_tun::mapping::{
     relay_representative_ipv6, route_for_hostname, MappingTable, HOST_MAPPING_IPV6_NET,
-    HOST_MAPPING_IPV6_PREFIX,
+    HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
 };
 use latchet_tun::{
-    Config as StackConfig, Event, IpPacketIo, LocalBlock, Stack, StackUpdate, TcpFlow, UdpFlow,
+    Config as StackConfig, Event, IpPacketIo, LocalBlock, Resets, Stack, StackUpdate, TcpFlow,
+    UdpFlow,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -192,6 +193,15 @@ pub trait PeerNetwork: Send + Sync + 'static {
     /// Opens a UDP association to a custom name, like [PeerNetwork::dial_tcp_name].
     fn open_udp_name(&self, _name: &str, _port: u16) -> Option<PeerFuture<UdpPipes>> {
         None
+    }
+    /// Optional watch receiver notified whenever the pinned exit router changes.
+    fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+        None
+    }
+    /// True when traffic to `(peer, port, proto)` uses the default (`0.0.0.0/0`)
+    /// exit route and should be closed when the exit router selection changes.
+    fn is_exit_destination(&self, _peer: IpAddr, _port: u16, _proto: Proto) -> bool {
+        false
     }
     /// The measured path to the peer that owns `peer`, if it is visible.
     fn peer_route(&self, _peer: IpAddr) -> Option<latchet_tun::PeerRoute> {
@@ -581,6 +591,20 @@ impl RoutePlan {
         })
     }
 
+    /// Whether the route takes this address.
+    pub fn covers(&self, address: IpAddr) -> bool {
+        let differ = match (self.network, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                (network.to_bits() ^ address.to_bits()).leading_zeros()
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                (network.to_bits() ^ address.to_bits()).leading_zeros()
+            }
+            _ => return false,
+        };
+        differ >= u32::from(self.prefix_len)
+    }
+
     /// The route that sends a whole local address block into the device.
     pub fn block(block: LocalBlock, device: impl Into<String>) -> Result<Self, ErrorObject> {
         Ok(Self::new(block.network(), block.cidr().prefix(), device)?.with_bypass_rule())
@@ -618,11 +642,6 @@ impl RoutePlan {
     /// True for an IPv6 route.
     pub fn is_v6(&self) -> bool {
         self.network.is_ipv6()
-    }
-
-    /// The command that installs the route with this host's route tool.
-    pub fn add_command(&self) -> (String, Vec<String>) {
-        self.command_for(crate::sys::tun::ROUTE_TOOL, true)
     }
 
     /// The command that removes the route again with this host's route tool.
@@ -789,7 +808,12 @@ impl RoutePlan {
             let _ = change_rule_record(path, &self.cidr(), false);
         }
         let (program, args) = self.command_for(tool, false);
-        run_checked(runner, &program, &args)
+        let output = runner.run(&program, &args)?;
+        // Linux takes the routes of a device away with its last address.
+        if tool == RouteTool::Ip && output.stderr.contains("No such process") {
+            return Ok(());
+        }
+        checked(&program, &args, &output)
     }
 
     /// Deletes every copy of the bypass rule; `ip rule del` removes one per call
@@ -818,8 +842,11 @@ pub enum RouteTool {
     Netsh,
 }
 
-/// Makes the installed routes equal to `desired`: removes the ones no longer
-/// wanted, then adds the missing ones.
+/// Makes the installed routes equal to `desired`: adds the missing ones, then
+/// removes the ones no longer wanted. They are added in the order given, which
+/// is that of the networks: many routes of a later one do not hold up those of
+/// an earlier one. The connections that lose their route are reset before it is
+/// removed.
 ///
 /// A route that fails to install is logged and left out, so the next call
 /// tries it again.
@@ -827,36 +854,71 @@ pub fn sync_routes(
     installed: &mut Vec<RoutePlan>,
     desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
+    resets: &Resets,
 ) {
-    sync_routes_with(crate::sys::tun::ROUTE_TOOL, installed, desired, runner);
+    sync_routes_with(
+        crate::sys::tun::ROUTE_TOOL,
+        installed,
+        desired,
+        runner,
+        resets,
+    );
 }
 
 fn sync_routes_with(
     tool: RouteTool,
     installed: &mut Vec<RoutePlan>,
-    mut desired: Vec<RoutePlan>,
+    desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
+    resets: &Resets,
 ) {
-    desired.sort_unstable_by_key(RoutePlan::cidr);
-    desired.dedup();
-    installed.retain(|plan| {
-        if desired.contains(plan) {
-            return true;
-        }
-        if let Err(error) = plan.remove_with(tool, runner) {
-            warn!(route = %plan.cidr(), %error, "a route could not be removed");
-        }
-        false
-    });
+    let unwanted: Vec<RoutePlan> = installed
+        .extract_if(.., |plan| !desired.contains(plan))
+        .collect();
     for plan in desired {
+        // Also when it is there twice.
         if installed.contains(&plan) {
             continue;
         }
         match plan.add_with(tool, runner) {
-            Ok(()) => installed.push(plan),
+            Ok(()) => {
+                installed.push(plan);
+                // At once: the rest can take long, and an open association
+                // must not enter the device meanwhile.
+                latchet_core::routes::own_routes_changed();
+            }
             Err(error) => warn!(route = %plan.cidr(), %error, "a route could not be added"),
         }
     }
+    // Last: one of the new routes can take over a part of an old one, and what
+    // it carries must not leave another way in between.
+    if !unwanted.is_empty() {
+        let (gone, kept) = (unwanted.clone(), installed.clone());
+        resets.reset(move |address| {
+            let covered = |plans: &[RoutePlan]| plans.iter().any(|plan| plan.covers(address));
+            covered(&gone) && !covered(&kept)
+        });
+    }
+    for plan in unwanted {
+        if let Err(error) = plan.remove_with(tool, runner) {
+            warn!(route = %plan.cidr(), %error, "a route could not be removed");
+        }
+    }
+}
+
+/// The routes that keep traffic for the networks that are away on this
+/// machine. Each range comes in two halves: the address of a network that
+/// comes back brings a route for the whole range, and removing one of ours
+/// must not remove that one.
+pub fn away_ipv6_routes(view: &latchet_tun::networks::View, device: &str) -> Vec<RoutePlan> {
+    let halves = view.away_ipv6().into_iter().flat_map(|network| {
+        let mut upper = network.octets();
+        upper[6] = 0x80;
+        [network, Ipv6Addr::from(upper)]
+    });
+    halves
+        .filter_map(|half| RoutePlan::new_v6(half, OVERLAY_V6_PREFIX + 1, device).ok())
+        .collect()
 }
 
 /// Assigns an IPv6 overlay address to the TUN device without duplicate-address
@@ -872,8 +934,133 @@ pub fn configure_ipv6_address(
     run_checked(runner, &program, &args)
 }
 
+/// Gives the device its address, or takes it away, where that is a step of its
+/// own ([crate::sys::tun::ADDRESS_AFTER_ROUTES]).
+///
+/// A connection that is open while the daemon restarts sends again as soon as
+/// its address exists. Without a route into the device that would leave in clear
+/// through another interface, so the address comes after the routes of the
+/// block, the networks and the exit node, and goes before those of the block and
+/// the networks.
+pub fn device_address(
+    runner: &dyn CommandRunner,
+    device: &str,
+    address: Ipv4Addr,
+    add: bool,
+) -> io::Result<()> {
+    if !crate::sys::tun::ADDRESS_AFTER_ROUTES {
+        return Ok(());
+    }
+    let action = if add { "replace" } else { "del" };
+    let address = format!("{address}/32");
+    let args = ["addr", action, &address, "dev", device].map(String::from);
+    run_checked(runner, "ip", &args)
+}
+
 /// The prefix length the IPv6 overlay address is added with.
 pub const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// The metric of the routes of [keep_ipv6_here]: any route into a device wins.
+const UNREACHABLE_METRIC: &str = "4278198272";
+/// The `ip route` protocol number that marks them.
+const UNREACHABLE_PROTOCOL: &str = "76";
+
+/// Makes the /48 around `address` unreachable whenever no device carries it.
+///
+/// Linux goes on sending on an open IPv6 connection when its source address is
+/// gone. So while the daemon is stopped or starts again, what a program sends to
+/// a node would leave in clear through the ordinary default route. The route
+/// therefore stays when the daemon ends; `latchet uninstall` or a restart of the
+/// machine removes it.
+fn keep_ipv6_here(runner: &dyn CommandRunner, address: Ipv6Addr) {
+    if crate::sys::tun::ROUTE_TOOL != RouteTool::Ip {
+        return;
+    }
+    let mut prefix = [0; 6];
+    prefix.copy_from_slice(&address.octets()[..6]);
+    let network = format!("{}/48", overlay_v6_network(prefix));
+    let args = [
+        "-6",
+        "route",
+        "replace",
+        "unreachable",
+        &network,
+        "metric",
+        UNREACHABLE_METRIC,
+        "proto",
+        UNREACHABLE_PROTOCOL,
+    ];
+    if let Err(error) = run_checked(runner, "ip", &args.map(String::from)) {
+        warn!(
+            %network,
+            %error,
+            "open IPv6 connections to nodes are not held back while the daemon is stopped"
+        );
+    }
+}
+
+/// Removes the routes of [keep_ipv6_here].
+pub fn forget_ipv6(runner: &dyn CommandRunner) {
+    if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+        let args = [
+            "-6",
+            "route",
+            "flush",
+            "type",
+            "unreachable",
+            "proto",
+            UNREACHABLE_PROTOCOL,
+        ];
+        let _ = run_checked(runner, "ip", &args.map(String::from));
+    }
+}
+
+/// The prefix length [LOCAL_DEVICE_IPV6] is added with: it routes nothing.
+pub const DEVICE_V6_PREFIX: u8 = 128;
+
+/// The IPv6 addresses of this node on the device, one for each network.
+#[derive(Debug, Default)]
+pub struct OverlayAddresses {
+    on_device: Vec<Ipv6Addr>,
+}
+
+impl OverlayAddresses {
+    /// Makes the device carry exactly `wanted`. An address that could not be
+    /// added is tried again with the next network map.
+    pub fn sync(
+        &mut self,
+        runner: &dyn CommandRunner,
+        device: &str,
+        wanted: &[Ipv6Addr],
+        resets: &Resets,
+    ) {
+        self.on_device.retain(|address| {
+            let kept = wanted.contains(address);
+            if !kept {
+                // With the address goes the route to the nodes of its network.
+                if let Ok(route) = RoutePlan::new_v6(*address, OVERLAY_V6_PREFIX, device) {
+                    resets.reset(move |address| route.covers(address));
+                }
+                remove_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX);
+            }
+            kept
+        });
+        for address in wanted {
+            if self.on_device.contains(address) {
+                continue;
+            }
+            keep_ipv6_here(runner, *address);
+            match configure_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX) {
+                Ok(()) => self.on_device.push(*address),
+                Err(error) => warn!(
+                    device = %device,
+                    %error,
+                    "the IPv6 address of a network could not be added to the TUN device"
+                ),
+            }
+        }
+    }
+}
 
 /// Takes the IPv6 overlay address off the device again; with it goes the
 /// connected route of its prefix. A failure is logged, not returned: the
@@ -975,7 +1162,10 @@ pub fn overlay_v6_network(prefix: [u8; 6]) -> Ipv6Addr {
 }
 
 fn run_checked(runner: &dyn CommandRunner, program: &str, args: &[String]) -> io::Result<()> {
-    let output = runner.run(program, args)?;
+    checked(program, args, &runner.run(program, args)?)
+}
+
+fn checked(program: &str, args: &[String], output: &CommandOutput) -> io::Result<()> {
     if output.success {
         return Ok(());
     }
@@ -1754,8 +1944,18 @@ fn lock_directory_of(path: &Path) -> Option<std::fs::File> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let directory = std::fs::File::open(parent).ok()?;
-    directory.lock().ok()?;
-    Some(directory)
+    // Any user can hold this lock, so it is not waited for without end.
+    for _ in 0..50 {
+        match directory.try_lock() {
+            Ok(()) => return Some(directory),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+    warn!(path = %path.display(), "another program keeps the directory of this file locked; the file is changed without the lock");
+    None
 }
 
 fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -1898,10 +2098,8 @@ pub struct TunOptions {
     /// The local address block: the device gets its adapter address and the
     /// whole block is routed into the device.
     pub block: LocalBlock,
-    /// Optional derived IPv6 overlay address of this node.
-    pub address_v6: Option<Ipv6Addr>,
-    /// Optional IPv6 overlay subnet (network address and prefix length).
-    pub overlay_v6: Option<(Ipv6Addr, u8)>,
+    /// The device carries IPv6; found out when it is created.
+    pub ipv6: bool,
     /// Interface MTU, which bounds the size of one packet.
     pub mtu: usize,
     /// The hosts file whose managed block names the peers.
@@ -1931,8 +2129,7 @@ impl TunOptions {
         Self {
             device_name: String::from(DEVICE_NAME),
             block,
-            address_v6: None,
-            overlay_v6: None,
+            ipv6: false,
             // RFC 8200 and Linux require at least a 1280-byte MTU to attach IPv6
             // addresses and routes to a TUN interface; TCP streams and fragmented
             // UDP datagrams run over smaller QUIC initial MTUs without issue.
@@ -1969,8 +2166,11 @@ pub struct TunBridge {
     closed: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cleaned: AtomicBool,
-    /// True when the stack and the device were given the IPv6 overlay.
+    /// True when the stack and the device carry IPv6.
     ipv6: bool,
+    /// This node's IPv6 address in each network.
+    overlay_v6: Mutex<OverlayAddresses>,
+    resets: Resets,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -2004,8 +2204,24 @@ impl TunBridge {
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
         let owner = reserved_ipv6_owner(&name);
-        give_device_ipv6(runner.as_ref(), &name, &mut options, owner);
+        options.ipv6 = give_device_ipv6(runner.as_ref(), &name, owner);
         start_with_io(device, name, options, network, runner).await
+    }
+
+    /// Gives the device its address: the last step of a start, see
+    /// [device_address].
+    pub fn give_address(&self) -> Result<(), ErrorObject> {
+        device_address(
+            self.runner.as_ref(),
+            &self.device_name,
+            self.block.self_addr(),
+            true,
+        )
+        .map_err(|error| {
+            io_failure(format!(
+                "The address of the TUN device could not be set: {error}."
+            ))
+        })
     }
 
     /// The interface name the kernel assigned.
@@ -2041,8 +2257,12 @@ impl TunBridge {
     /// make for a name. A catch-all (0.0.0.0/0) target is skipped on purpose:
     /// installing it would capture the control channel and the relay traffic
     /// too, so an exit route is used through the proxy instead.
-    pub fn update_routes(&self, targets: &[(Ipv4Addr, u8)]) -> Result<(), ErrorObject> {
-        let mut desired: Vec<RoutePlan> = Vec::new();
+    pub fn update_routes(
+        &self,
+        targets: &[(Ipv4Addr, u8)],
+        further: Vec<RoutePlan>,
+    ) -> Result<(), ErrorObject> {
+        let mut desired = further;
         for (address, prefix) in targets {
             if *prefix == 0 {
                 continue;
@@ -2056,7 +2276,7 @@ impl TunBridge {
             .extra_routes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        sync_routes(&mut installed, desired, self.runner.as_ref());
+        sync_routes(&mut installed, desired, self.runner.as_ref(), &self.resets);
         Ok(())
     }
 
@@ -2066,9 +2286,26 @@ impl TunBridge {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Takes IPv6 off the device: its overlay address and every IPv6 route.
+    /// Gives the device this node's IPv6 address in every network, and takes
+    /// off the ones of networks that are gone.
+    pub fn update_ipv6(&self, addresses: &[Ipv6Addr]) {
+        if self.ipv6 {
+            self.overlay_v6
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .sync(
+                    self.runner.as_ref(),
+                    &self.device_name,
+                    addresses,
+                    &self.resets,
+                );
+        }
+    }
+
+    /// Takes IPv6 off the device: its addresses and every IPv6 route.
     /// Failures are logged; what is left is removed with the device.
-    pub fn withdraw_ipv6(&self, address: Option<Ipv6Addr>) {
+    pub fn withdraw_ipv6(&self) {
+        self.resets.reset(|address| address.is_ipv6());
         self.fixed_routes().retain(|plan| !plan.is_v6());
         let mut installed = self
             .extra_routes
@@ -2084,14 +2321,19 @@ impl TunBridge {
                 true
             }
         });
-        if let Some(address) = address {
-            remove_ipv6_address(
-                self.runner.as_ref(),
-                &self.device_name,
-                address,
-                OVERLAY_V6_PREFIX,
-            );
-        }
+        drop(installed);
+        self.update_ipv6(&[]);
+        remove_ipv6_address(
+            self.runner.as_ref(),
+            &self.device_name,
+            LOCAL_DEVICE_IPV6,
+            DEVICE_V6_PREFIX,
+        );
+    }
+
+    /// Ends connections before their route goes.
+    pub fn resets(&self) -> &Resets {
+        &self.resets
     }
 
     /// The hosts block and the resolver connection, for the name task.
@@ -2142,6 +2384,14 @@ impl TunBridge {
         let first = !self.cleaned.swap(true, Ordering::AcqRel);
         let mut result = Ok(());
         if first {
+            if let Err(error) = device_address(
+                self.runner.as_ref(),
+                &self.device_name,
+                self.block.self_addr(),
+                false,
+            ) {
+                debug!(%error, "the address of the TUN device could not be removed");
+            }
             // Remove the routes first: after this the kernel stops handing
             // overlay and routed packets to the device, so the file edits that
             // follow cannot race new flows. The fixed routes are among the
@@ -2244,38 +2494,29 @@ pub fn reserved_ipv6_owner(device: &str) -> Option<String> {
         .filter(|owner| owner != device)
 }
 
-/// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
-/// when the device refuses it or `owner`, another device, routes the reserved
-/// range already, so the stack, the names and the leak check carry only what
-/// the device really has.
-fn give_device_ipv6(
-    runner: &dyn CommandRunner,
-    device: &str,
-    options: &mut TunOptions,
-    owner: Option<String>,
-) {
-    let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
-        return;
-    };
+/// Adds the device's own IPv6 address, and says whether the device carries
+/// IPv6: not when it refuses the address, or when `owner`, another device,
+/// routes the reserved range already.
+pub fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, owner: Option<String>) -> bool {
     if let Some(owner) = owner {
         warn!(
             device = %device,
             %owner,
             "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
         );
-        options.address_v6 = None;
-        options.overlay_v6 = None;
-        return;
+        return false;
     }
-    if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
+    keep_ipv6_here(runner, LOCAL_DEVICE_IPV6);
+    if let Err(error) = configure_ipv6_address(runner, device, LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX)
+    {
         warn!(
             device = %device,
             %error,
-            "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
+            "an IPv6 address could not be added to the TUN device; continuing with IPv4 only"
         );
-        options.address_v6 = None;
-        options.overlay_v6 = None;
+        return false;
     }
+    true
 }
 
 async fn start_with_io<IO: IpPacketIo + 'static>(
@@ -2322,7 +2563,9 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // no resolver, and a container may query it on the extra address.
     let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
-    stack_config.overlay_v6 = options.overlay_v6;
+    stack_config.overlay_v6 = options
+        .ipv6
+        .then_some((LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX));
     let stack = match Stack::new(stack_config) {
         Ok(stack) => stack,
         Err(error) => {
@@ -2344,7 +2587,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // into the device, or a local application would send the connection to its
     // ordinary network.
     let mut fixed_routes: Vec<RoutePlan> = Vec::new();
-    if options.overlay_v6.is_some() {
+    if options.ipv6 {
         if let Ok(plan) = RoutePlan::new_v6(
             HOST_MAPPING_IPV6_NET,
             HOST_MAPPING_IPV6_PREFIX,
@@ -2362,6 +2605,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let (dns_updates, dns_queue) = mpsc::channel(DNS_UPDATE_QUEUE);
     let packet_closed = closed_tx.clone();
     let mut stack = stack;
+    let resets = stack.resets();
     stack.set_defer_icmp(true);
     stack.set_defer_tcp(true);
     let packet_loop = tokio::spawn(async move {
@@ -2394,12 +2638,14 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed,
         tasks: Mutex::new(vec![packet_loop, supervisor]),
         cleaned: AtomicBool::new(false),
-        ipv6: options.overlay_v6.is_some(),
+        ipv6: options.ipv6,
+        overlay_v6: Mutex::default(),
+        resets,
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
     // bridge, because the kernel's own route for the device address is what ordinary traffic needs.
-    let _ = bridge.update_routes(&[]);
+    let _ = bridge.update_routes(&[], Vec::new());
     Ok(bridge)
 }
 
@@ -2415,44 +2661,31 @@ pub fn route_targets(routes: &[RouteOut]) -> Vec<(Ipv4Addr, u8)> {
 
 /// The shared ping limits of one TUN bridge.
 ///
-/// Four requests per `(destination, ttl_tag)` slot and 64 in total may be in
-/// flight. Ordinary ping uses `ttl_tag == 0`; traceroute probes use their IPv4
-/// TTL (`1..=30`). A request over either bound is dropped and added to the
-/// bridge's drop counter.
+/// Wraps [`latchet_tun::ProbeSlots`] behind a mutex so async probe tasks can
+/// share slot accounting across the bridge.
 #[derive(Default)]
 struct PingSlots {
-    per_destination: std::sync::Mutex<HashMap<(IpAddr, u8), u8>>,
-    total: AtomicU32,
-    dropped: Arc<AtomicU64>,
+    slots: std::sync::Mutex<latchet_tun::ProbeSlots>,
 }
 
 impl PingSlots {
     fn admit(&self, destination: IpAddr, tag: u8) -> bool {
-        let mut per = self.per_destination.lock().expect("ping slots");
-        let in_flight = per.get(&(destination, tag)).copied().unwrap_or(0);
-        let total = self.total.load(Ordering::Relaxed);
-        if in_flight >= 4 || total >= 64 {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        *per.entry((destination, tag)).or_insert(0) += 1;
-        self.total.fetch_add(1, Ordering::Relaxed);
-        true
+        self.slots
+            .lock()
+            .expect("ping slots")
+            .admit((destination, tag))
     }
 
     fn release(&self, destination: IpAddr, tag: u8) {
-        let mut per = self.per_destination.lock().expect("ping slots");
-        if let Some(count) = per.get_mut(&(destination, tag)) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                per.remove(&(destination, tag));
-            }
-        }
-        let _ = self
-            .total
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            });
+        self.slots
+            .lock()
+            .expect("ping slots")
+            .release((destination, tag));
+    }
+
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.slots.lock().expect("ping slots").dropped()
     }
 }
 
@@ -2461,6 +2694,142 @@ fn relay_hop_source(block: LocalBlock, destination: IpAddr, relay: &str) -> IpAd
         IpAddr::V4(_) => IpAddr::V4(block.relay_hop(relay)),
         IpAddr::V6(_) => IpAddr::V6(relay_representative_ipv6(relay)),
     }
+}
+
+enum RoutedProbeKind {
+    Icmp { id: u16, seq: u16, payload: Vec<u8> },
+    Transport { protocol: u8 },
+}
+
+struct ProbeContext<'a> {
+    network: &'a Arc<dyn PeerNetwork>,
+    pings: &'a Arc<PingSlots>,
+    flows: &'a mut JoinSet<()>,
+    updates: &'a mpsc::Sender<StackUpdate>,
+    block: LocalBlock,
+}
+
+/// Checks whether a probe toward a visible peer expires at a relay hop (or with
+/// TTL 0) before reaching the peer. Returns `true` when the probe was handled
+/// and the caller should skip further dispatch.
+async fn handle_peer_relay_expiration(
+    route: Option<&latchet_tun::PeerRoute>,
+    destination: IpAddr,
+    ttl: u8,
+    packet: &[u8],
+    block: LocalBlock,
+    updates: &mpsc::Sender<StackUpdate>,
+) -> bool {
+    let Some(route) = route else {
+        return false;
+    };
+    match latchet_tun::classify_peer_probe(route, ttl) {
+        latchet_tun::PeerProbeDecision::RelayHop(relay) => {
+            let source = relay_hop_source(block, destination, relay);
+            if let Some(error) = latchet_tun::stack::time_exceeded(packet, source) {
+                let _ = updates.send(StackUpdate::Packet(error)).await;
+            }
+            true
+        }
+        latchet_tun::PeerProbeDecision::ExpiredSilent => true,
+        latchet_tun::PeerProbeDecision::Arrived => false,
+    }
+}
+
+/// Dispatches an IPv4 traceroute probe (ICMP, UDP, or TCP SYN) toward a routed
+/// off-network destination using the shared 3-case probe policy.
+async fn dispatch_routed_traceroute(
+    ctx: &mut ProbeContext<'_>,
+    dest_v4: Ipv4Addr,
+    host: Option<&str>,
+    ttl: u8,
+    packet: Vec<u8>,
+    kind: RoutedProbeKind,
+) {
+    let destination = IpAddr::V4(dest_v4);
+    let Some(routed) = ctx.network.routed_icmp_path(dest_v4, host) else {
+        return;
+    };
+    let remaining_ttl = match latchet_tun::classify_routed_probe(&routed, ttl) {
+        latchet_tun::RoutedProbeDecision::RelayHop(relay) => {
+            let source = relay_hop_source(ctx.block, destination, relay);
+            if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
+                let _ = ctx.updates.send(StackUpdate::Packet(error)).await;
+            }
+            return;
+        }
+        latchet_tun::RoutedProbeDecision::ExpiredSilent => return,
+        latchet_tun::RoutedProbeDecision::ExitRouter { router_ip } => {
+            let Some(ping) = ctx.network.ping_exit(dest_v4, host) else {
+                return;
+            };
+            let Some(reply) = router_ip.and_then(|router_ip| {
+                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+            }) else {
+                return;
+            };
+            if !ctx.pings.admit(destination, ttl) {
+                return;
+            }
+            let updates = ctx.updates.clone();
+            let pings = Arc::clone(ctx.pings);
+            ctx.flows.spawn(async move {
+                let answered = tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+                pings.release(destination, ttl);
+                if answered {
+                    let _ = updates.send(StackUpdate::Packet(reply)).await;
+                }
+            });
+            return;
+        }
+        latchet_tun::RoutedProbeDecision::PastExit { remaining_ttl } => remaining_ttl,
+    };
+
+    let (id, seq, probe_payload, transport_protocol) = match kind {
+        RoutedProbeKind::Icmp { id, seq, payload } => (id, seq, payload, None),
+        RoutedProbeKind::Transport { protocol } => {
+            let Some((id, seq)) = latchet_tun::stack::parse_ipv4_probe_id_seq(&packet) else {
+                return;
+            };
+            (id, seq, Vec::new(), Some(protocol))
+        }
+    };
+    let Some(probe) =
+        ctx.network
+            .probe_routed(dest_v4, host, id, seq, remaining_ttl, probe_payload)
+    else {
+        return;
+    };
+    if !ctx.pings.admit(destination, ttl) {
+        return;
+    }
+    let updates = ctx.updates.clone();
+    let pings = Arc::clone(ctx.pings);
+    ctx.flows.spawn(async move {
+        let outcome = tokio::time::timeout(latchet_tun::ROUTED_PROBE_TIMEOUT, probe)
+            .await
+            .ok()
+            .and_then(|result| result.ok());
+        pings.release(destination, ttl);
+        let reply = match outcome {
+            Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
+                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
+            }
+            Some(latchet_tun::RoutedProbeReply::Reached {
+                payload: reply_payload,
+            }) => match transport_protocol {
+                None => latchet_tun::stack::echo_reply_with_payload(&packet, &reply_payload),
+                Some(17) => latchet_tun::stack::port_unreachable(&packet, destination),
+                Some(_) => latchet_tun::stack::tcp_probe_reset(&packet),
+            },
+            None => None,
+        };
+        if let Some(reply) = reply {
+            let _ = updates.send(StackUpdate::Packet(reply)).await;
+        }
+    });
 }
 
 /// Turns new flows into network streams and associations until shutdown.
@@ -2501,16 +2870,29 @@ async fn supervise_flows(
                     let mapping = mapping.clone();
                     flows.spawn(async move {
                         let peer = remote.ip();
+                        let mapped = mapped_host(&mapping, peer);
+                        let is_exit = mapped.is_none()
+                            && network.is_exit_destination(peer, remote.port(), Proto::Tcp);
+                        let mut exit_watch = is_exit.then(|| network.exit_watch()).flatten();
                         // A host name behind a route is dialled through its
                         // router, exactly as an undeferred flow would be.
                         let dial = async {
-                            match mapped_host(&mapping, peer) {
-                                Some(host) => dial_mapped_tcp(&network, &host, remote.port()).await,
+                            match mapped {
+                                Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
                                 None => network.dial_tcp(peer, remote.port()).await,
                             }
                         };
-                        let dialed =
-                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await;
+                        let dialed = if let Some(ref mut rx) = exit_watch {
+                            tokio::select! {
+                                res = tokio::time::timeout(std::time::Duration::from_secs(10), dial) => res,
+                                _ = rx.changed() => {
+                                    let _ = updates.send(StackUpdate::TcpFailed { app, remote }).await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await
+                        };
                         match dialed {
                             Ok(Ok(stream)) => {
                                 ready
@@ -2545,17 +2927,17 @@ async fn supervise_flows(
                     packet,
                 }) => {
                     let route = network.peer_route(destination);
-                    if let Some(route) = route.as_ref() {
-                        let hops = if route.relay.is_some() { 2 } else { 1 };
-                        if u16::from(ttl) < hops {
-                            if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
+                    if handle_peer_relay_expiration(
+                        route.as_ref(),
+                        destination,
+                        ttl,
+                        &packet,
+                        block,
+                        &updates,
+                    )
+                    .await
+                    {
+                        continue;
                     }
                     if let Some(ping) = network.ping(destination) {
                         if route.is_none() && ttl <= 2 {
@@ -2567,12 +2949,10 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let answered = tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                ping,
-                            )
-                            .await
-                            .is_ok_and(|result| result.is_ok());
+                            let answered =
+                                tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                                    .await
+                                    .is_ok_and(|result| result.is_ok());
                             pings.release(destination, 0);
                             let _ = updates
                                 .send(StackUpdate::IcmpReply {
@@ -2582,99 +2962,29 @@ async fn supervise_flows(
                                 .await;
                         });
                     } else if let IpAddr::V4(dest_v4) = destination {
-                        let Some((id, seq, payload)) = latchet_tun::stack::parse_ipv4_echo(&packet)
+                        let Some((id, seq, payload)) = latchet_tun::stack::echo_request(&packet)
                         else {
                             continue;
                         };
+                        let payload = payload.to_vec();
                         let host = mapped_host(&mapping, destination);
                         if ttl > 0 && ttl <= latchet_tun::MAX_TRACEROUTE_TTL {
-                            let Some(routed) = network.routed_icmp_path(dest_v4, host.as_deref())
-                            else {
-                                continue;
+                            let mut ctx = ProbeContext {
+                                network: &network,
+                                pings: &pings,
+                                flows: &mut flows,
+                                updates: &updates,
+                                block,
                             };
-                            let hops = routed.latchet_hops();
-                            if ttl < hops {
-                                if let Some(relay) = routed.relay.as_ref() {
-                                    let source = relay_hop_source(block, destination, relay.as_str());
-                                    if let Some(error) =
-                                        latchet_tun::stack::time_exceeded(&packet, source)
-                                    {
-                                        let _ = updates.send(StackUpdate::Packet(error)).await;
-                                    }
-                                }
-                                continue;
-                            }
-                            if ttl == hops {
-                                let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
-                                    continue;
-                                };
-                                let Some(reply) = routed.router_ip.and_then(|router_ip| {
-                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
-                                }) else {
-                                    continue;
-                                };
-                                if !pings.admit(destination, ttl) {
-                                    continue;
-                                }
-                                let updates = updates.clone();
-                                let pings = Arc::clone(&pings);
-                                flows.spawn(async move {
-                                    let answered = tokio::time::timeout(
-                                        std::time::Duration::from_secs(1),
-                                        ping,
-                                    )
-                                    .await
-                                    .is_ok_and(|result| result.is_ok());
-                                    pings.release(destination, ttl);
-                                    if answered {
-                                        let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                    }
-                                });
-                                continue;
-                            }
-                            let Some(remaining_ttl) = routed.remaining_ttl(ttl) else {
-                                continue;
-                            };
-                            let Some(probe) = network.probe_routed(
+                            dispatch_routed_traceroute(
+                                &mut ctx,
                                 dest_v4,
                                 host.as_deref(),
-                                id,
-                                seq,
-                                remaining_ttl,
-                                payload,
-                            ) else {
-                                continue;
-                            };
-                            if !pings.admit(destination, ttl) {
-                                continue;
-                            }
-                            let updates = updates.clone();
-                            let pings = Arc::clone(&pings);
-                            flows.spawn(async move {
-                                let outcome = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    probe,
-                                )
-                                .await
-                                .ok()
-                                .and_then(|result| result.ok());
-                                pings.release(destination, ttl);
-                                let reply = match outcome {
-                                    Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
-                                        latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
-                                    }
-                                    Some(latchet_tun::RoutedProbeReply::Reached {
-                                        payload: reply_payload,
-                                    }) => latchet_tun::stack::echo_reply_with_payload(
-                                        &packet,
-                                        &reply_payload,
-                                    ),
-                                    None => None,
-                                };
-                                if let Some(reply) = reply {
-                                    let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                }
-                            });
+                                ttl,
+                                packet,
+                                RoutedProbeKind::Icmp { id, seq, payload },
+                            )
+                            .await;
                             continue;
                         }
                         let Some(ping) =
@@ -2688,13 +2998,11 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let reply_payload = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                ping,
-                            )
-                            .await
-                            .ok()
-                            .and_then(|result| result.ok());
+                            let reply_payload =
+                                tokio::time::timeout(latchet_tun::ROUTED_PROBE_TIMEOUT, ping)
+                                    .await
+                                    .ok()
+                                    .and_then(|result| result.ok());
                             pings.release(destination, 0);
                             if let Some(reply_payload) = reply_payload {
                                 if let Some(reply) = latchet_tun::stack::echo_reply_with_payload(
@@ -2714,17 +3022,19 @@ async fn supervise_flows(
                     packet,
                 }) => {
                     let route = network.peer_route(destination);
-                    if let Some(route) = route.as_ref() {
-                        let hops = if route.relay.is_some() { 2 } else { 1 };
-                        if u16::from(ttl) < hops {
-                            if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
+                    if handle_peer_relay_expiration(
+                        route.as_ref(),
+                        destination,
+                        ttl,
+                        &packet,
+                        block,
+                        &updates,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    if route.is_some() {
                         let Some(ping) = network.ping(destination) else { continue };
                         let reply = if protocol == 17 {
                             latchet_tun::stack::port_unreachable(&packet, destination)
@@ -2738,12 +3048,10 @@ async fn supervise_flows(
                         let updates = updates.clone();
                         let pings = Arc::clone(&pings);
                         flows.spawn(async move {
-                            let answered = tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                ping,
-                            )
-                            .await
-                            .is_ok_and(|result| result.is_ok());
+                            let answered =
+                                tokio::time::timeout(latchet_tun::EXIT_PING_TIMEOUT, ping)
+                                    .await
+                                    .is_ok_and(|result| result.is_ok());
                             pings.release(destination, ttl);
                             if answered {
                                 let _ = updates.send(StackUpdate::Packet(reply)).await;
@@ -2754,98 +3062,22 @@ async fn supervise_flows(
                             continue;
                         }
                         let host = mapped_host(&mapping, destination);
-                        let Some(routed) = network.routed_icmp_path(dest_v4, host.as_deref()) else {
-                            continue;
+                        let mut ctx = ProbeContext {
+                            network: &network,
+                            pings: &pings,
+                            flows: &mut flows,
+                            updates: &updates,
+                            block,
                         };
-                        let hops = routed.latchet_hops();
-                        if ttl < hops {
-                            if let Some(relay) = routed.relay.as_ref() {
-                                let source = relay_hop_source(block, destination, relay.as_str());
-                                if let Some(error) =
-                                    latchet_tun::stack::time_exceeded(&packet, source)
-                                {
-                                    let _ = updates.send(StackUpdate::Packet(error)).await;
-                                }
-                            }
-                            continue;
-                        }
-                        if ttl == hops {
-                            let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
-                                continue;
-                            };
-                            let Some(reply) = routed.router_ip.and_then(|router_ip| {
-                                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
-                            }) else {
-                                continue;
-                            };
-                            if !pings.admit(destination, ttl) {
-                                continue;
-                            }
-                            let updates = updates.clone();
-                            let pings = Arc::clone(&pings);
-                            flows.spawn(async move {
-                                let answered = tokio::time::timeout(
-                                    std::time::Duration::from_secs(1),
-                                    ping,
-                                )
-                                .await
-                                .is_ok_and(|result| result.is_ok());
-                                pings.release(destination, ttl);
-                                if answered {
-                                    let _ = updates.send(StackUpdate::Packet(reply)).await;
-                                }
-                            });
-                            continue;
-                        }
-                        let Some(remaining_ttl) = routed.remaining_ttl(ttl) else {
-                            continue;
-                        };
-                        let Some((id, seq)) =
-                            latchet_tun::stack::parse_ipv4_probe_id_seq(&packet)
-                        else {
-                            continue;
-                        };
-                        let Some(probe) = network.probe_routed(
+                        dispatch_routed_traceroute(
+                            &mut ctx,
                             dest_v4,
                             host.as_deref(),
-                            id,
-                            seq,
-                            remaining_ttl,
-                            Vec::new(),
-                        ) else {
-                            continue;
-                        };
-                        if !pings.admit(destination, ttl) {
-                            continue;
-                        }
-                        let updates = updates.clone();
-                        let pings = Arc::clone(&pings);
-                        flows.spawn(async move {
-                            let outcome = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                probe,
-                            )
-                            .await
-                            .ok()
-                            .and_then(|result| result.ok());
-                            pings.release(destination, ttl);
-                            let reply = match outcome {
-                                Some(latchet_tun::RoutedProbeReply::TimeExceeded { hop }) => {
-                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(hop))
-                                }
-                                Some(latchet_tun::RoutedProbeReply::Reached { .. }) => {
-                                    if protocol == 17 {
-                                        latchet_tun::stack::port_unreachable(&packet, destination)
-                                    } else {
-                                        latchet_tun::stack::tcp_probe_reset(&packet)
-                                    }
-                                }
-                                None => None,
-                            };
-                            if let Some(reply) = reply {
-                                let _ = updates.send(StackUpdate::Packet(reply)).await;
-                            }
-                        });
+                            ttl,
+                            packet,
+                            RoutedProbeKind::Transport { protocol },
+                        )
+                        .await;
                     }
                 }
                 None => break,
@@ -2876,42 +3108,74 @@ fn mapped_host(mapping: &Option<Arc<MappingTable>>, address: IpAddr) -> Option<S
         .and_then(|table| table.lookup_ip(address, latchet_tun::now_ms()))
 }
 
-/// Opens a TCP connection to a mapped host name through its route.
+/// Opens a TCP connection to the name behind a mapped address.
 async fn dial_mapped_tcp(
     network: &Arc<dyn PeerNetwork>,
+    mapping: &Option<Arc<MappingTable>>,
     host: &str,
-    port: u16,
+    remote: SocketAddr,
 ) -> io::Result<Box<dyn PeerStream>> {
+    let port = remote.port();
     // A custom name picks its target now, so a target that went away or a name
     // that moved takes effect for this connection.
-    if let Some(dial) = network.dial_tcp_name(host, port) {
-        return dial.await;
-    }
-    let routes = network.routes();
-    let Some(route) = route_for_hostname(&routes, host, Proto::Tcp, port) else {
-        return Err(io::Error::other(format!(
-            "no route allows a connection to {host} on port {port}"
-        )));
+    let dial = match network.dial_tcp_name(host, port) {
+        Some(dial) => dial,
+        None => {
+            let router = mapped_router(network, host, Proto::Tcp, port)?;
+            network.dial_tcp_host(router, host, port)
+        }
     };
-    network.dial_tcp_host(route.via, host, port).await
+    still_mapped(mapping, remote.ip(), host)?;
+    dial.await
 }
 
-/// Opens a UDP association to a mapped host name through its route.
+/// Opens a UDP association to the name behind a mapped address.
 async fn open_mapped_udp(
     network: &Arc<dyn PeerNetwork>,
+    mapping: &Option<Arc<MappingTable>>,
     host: &str,
-    port: u16,
+    remote: SocketAddr,
 ) -> io::Result<UdpPipes> {
-    if let Some(open) = network.open_udp_name(host, port) {
-        return open.await;
-    }
-    let routes = network.routes();
-    let Some(route) = route_for_hostname(&routes, host, Proto::Udp, port) else {
-        return Err(io::Error::other(format!(
-            "no route allows a connection to {host} on port {port}"
-        )));
+    let port = remote.port();
+    let open = match network.open_udp_name(host, port) {
+        Some(open) => open,
+        None => {
+            let router = mapped_router(network, host, Proto::Udp, port)?;
+            network.open_udp_host(router, host, port)
+        }
     };
-    network.open_udp_host(route.via, host, port).await
+    still_mapped(mapping, remote.ip(), host)?;
+    open.await
+}
+
+/// The router of the route that covers a host name and port.
+fn mapped_router(
+    network: &Arc<dyn PeerNetwork>,
+    host: &str,
+    proto: Proto,
+    port: u16,
+) -> io::Result<NodeId> {
+    route_for_hostname(&network.routes(), host, proto, port)
+        .map(|route| route.via)
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "no route allows a connection to {host} on port {port}"
+            ))
+        })
+}
+
+/// Fails when an address stands for the name no more. Asked once the network
+/// is picked: a name that went to another network loses its address before
+/// that network is picked for it.
+fn still_mapped(
+    mapping: &Option<Arc<MappingTable>>,
+    address: IpAddr,
+    host: &str,
+) -> io::Result<()> {
+    if mapped_host(mapping, address).as_deref() == Some(host) {
+        return Ok(());
+    }
+    Err(io::Error::from(io::ErrorKind::HostUnreachable))
 }
 
 /// Serves one terminated TCP connection by copying it to a network stream.
@@ -2925,6 +3189,16 @@ async fn run_tcp_flow(
     let local = flow.local_addr();
     let peer = remote.ip();
     let port = remote.port();
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Tcp);
+    let mut exit_watch = if is_exit {
+        network.exit_watch().map(|mut rx| {
+            let _ = rx.borrow_and_update();
+            rx
+        })
+    } else {
+        None
+    };
     // The connect handshake already dialled this peer; bridge the stream that
     // established reachability instead of opening a second one.
     let prepared = ready
@@ -2933,10 +3207,26 @@ async fn run_tcp_flow(
         .remove(&(local, remote));
     let stream = match prepared {
         Some(stream) => Ok(stream),
-        None => match mapped_host(&mapping, peer) {
-            Some(host) => dial_mapped_tcp(&network, &host, port).await,
-            None => network.dial_tcp(peer, port).await,
-        },
+        None => {
+            let dial = async {
+                match mapped {
+                    Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
+                    None => network.dial_tcp(peer, port).await,
+                }
+            };
+            if let Some(ref mut watch) = exit_watch {
+                tokio::select! {
+                    biased;
+                    _ = watch.changed() => {
+                        flow.abort();
+                        return;
+                    }
+                    result = dial => result,
+                }
+            } else {
+                dial.await
+            }
+        }
     };
     let mut stream = match stream {
         Ok(stream) => stream,
@@ -2946,7 +3236,19 @@ async fn run_tcp_flow(
             return;
         }
     };
-    if let Err(error) = tokio::io::copy_bidirectional(&mut flow, &mut stream).await {
+    if let Some(mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => {
+                flow.abort();
+            }
+            result = flow.bridge(&mut stream) => {
+                if let Err(error) = result {
+                    debug!(%remote, %error, "a TUN TCP flow ended");
+                }
+            }
+        }
+    } else if let Err(error) = flow.bridge(&mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
     }
 }
@@ -2960,9 +3262,30 @@ async fn run_udp_flow(
     let remote = flow.remote_addr();
     let peer = remote.ip();
     let port = remote.port();
-    let pipes = match mapped_host(&mapping, peer) {
-        Some(host) => open_mapped_udp(&network, &host, port).await,
-        None => network.open_udp(peer, port).await,
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Udp);
+    let mut exit_watch = if is_exit {
+        network.exit_watch().map(|mut rx| {
+            let _ = rx.borrow_and_update();
+            rx
+        })
+    } else {
+        None
+    };
+    let open = async {
+        match mapped {
+            Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
+            None => network.open_udp(peer, port).await,
+        }
+    };
+    let pipes = if let Some(ref mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => return,
+            result = open => result,
+        }
+    } else {
+        open.await
     };
     let mut pipes = match pipes {
         Ok(pipes) => pipes,
@@ -2973,6 +3296,13 @@ async fn run_udp_flow(
     };
     loop {
         tokio::select! {
+            biased;
+            _ = async {
+                match exit_watch.as_mut() {
+                    Some(watch) => { let _ = watch.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
             datagram = flow.recv() => match datagram {
                 Some(payload) => {
                     if pipes.to_network.send(payload).await.is_err() {
@@ -3493,6 +3823,11 @@ mod tests {
         }
     }
 
+    /// The resets of a bridge without a packet loop.
+    fn no_packets() -> Resets {
+        latchet_tun::resets::channel().0
+    }
+
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
@@ -3783,12 +4118,14 @@ mod tests {
             &mut installed,
             vec![plan(2), plan(3)],
             &runner,
+            &no_packets(),
         );
         sync_routes_with(
             RouteTool::Ip,
             &mut installed,
             vec![plan(3), plan(4)],
             &runner,
+            &no_packets(),
         );
         let calls: Vec<String> = runner
             .calls()
@@ -3800,8 +4137,8 @@ mod tests {
             [
                 "replace 10.235.0.2/32",
                 "replace 10.235.0.3/32",
-                "del 10.235.0.2/32",
-                "replace 10.235.0.4/32"
+                "replace 10.235.0.4/32",
+                "del 10.235.0.2/32"
             ]
         );
         let mut left: Vec<String> = installed.iter().map(RoutePlan::cidr).collect();
@@ -3904,12 +4241,14 @@ mod tests {
             &mut installed,
             vec![plan(2), plan(3)],
             &runner,
+            &no_packets(),
         );
         sync_routes_with(
             RouteTool::Bsd,
             &mut installed,
             vec![plan(3), plan(4)],
             &runner,
+            &no_packets(),
         );
         let lines: Vec<String> = runner
             .calls()
@@ -3921,8 +4260,8 @@ mod tests {
             [
                 "route -n add -inet -host 10.235.0.2 -interface utun5",
                 "route -n add -inet -host 10.235.0.3 -interface utun5",
-                "route -n delete -inet -host 10.235.0.2 -interface utun5",
                 "route -n add -inet -host 10.235.0.4 -interface utun5",
+                "route -n delete -inet -host 10.235.0.2 -interface utun5",
             ]
         );
     }
@@ -4398,6 +4737,44 @@ mod tests {
         targets: mpsc::UnboundedSender<(Ipv4Addr, u16)>,
         udp: mpsc::UnboundedSender<UdpSide>,
         fail_dial: AtomicBool,
+        lose: AtomicBool,
+    }
+
+    /// A stream whose connection to the node is lost.
+    struct Lost;
+
+    impl tokio::io::AsyncRead for Lost {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Lost {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
     }
 
     /// The fake network plus the receivers of what the bridge dialled.
@@ -4417,6 +4794,7 @@ mod tests {
             targets,
             udp,
             fail_dial: AtomicBool::new(false),
+            lose: AtomicBool::new(false),
         });
         (network, dial_receiver, target_receiver, udp_receiver)
     }
@@ -4426,7 +4804,11 @@ mod tests {
             let dials = self.dials.clone();
             let targets = self.targets.clone();
             let fail = self.fail_dial.load(Ordering::Relaxed);
+            let lose = self.lose.load(Ordering::Relaxed);
             Box::pin(async move {
+                if lose {
+                    return Ok(Box::new(Lost) as Box<dyn PeerStream>);
+                }
                 if fail {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
@@ -4461,6 +4843,39 @@ mod tests {
             })
         }
     }
+
+    /// The name behind a mapped address goes to another network after the
+    /// flow looked it up: the flow must not follow it there.
+    #[tokio::test]
+    async fn a_flow_does_not_follow_a_mapped_name_to_another_network() {
+        struct Moving(Arc<MappingTable>);
+        impl PeerNetwork for Moving {
+            fn dial_tcp(&self, _: IpAddr, _: u16) -> PeerFuture<Box<dyn PeerStream>> {
+                unreachable!("the address is mapped")
+            }
+            fn open_udp(&self, _: IpAddr, _: u16) -> PeerFuture<UdpPipes> {
+                unreachable!("the address is mapped")
+            }
+            fn dial_tcp_name(&self, _: &str, _: u16) -> Option<PeerFuture<Box<dyn PeerStream>>> {
+                self.0.retain(|_| false);
+                Some(Box::pin(async {
+                    Ok(Box::new(tokio::io::duplex(1).0) as Box<dyn PeerStream>)
+                }))
+            }
+        }
+        let name = "db.corp.example";
+        let mapping = Arc::new(MappingTable::new(
+            LocalBlock::candidates()[0].dynamic(),
+            8,
+            60_000,
+        ));
+        let address = mapping.bind(name, latchet_tun::now_ms()).expect("address");
+        let network: Arc<dyn PeerNetwork> = Arc::new(Moving(Arc::clone(&mapping)));
+        let remote = SocketAddr::from((address, 80));
+        let dialed = dial_mapped_tcp(&network, &Some(mapping), name, remote).await;
+        assert!(dialed.is_err());
+    }
+
     fn v4(address: SocketAddr) -> Ipv4Addr {
         match address.ip() {
             IpAddr::V4(address) => address,
@@ -4601,10 +5016,6 @@ mod tests {
     /// does not have.
     #[tokio::test]
     async fn a_device_that_refuses_ipv6_leaves_the_bridge_without_it() {
-        let net6: Ipv6Addr = "fd88:833a:6602::".parse().expect("prefix");
-        let own6: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128"
-            .parse()
-            .expect("address");
         for refused in [true, false] {
             let dir = temp_dir();
             let hosts_path = dir.join("hosts");
@@ -4613,9 +5024,7 @@ mod tests {
             *runner.failing.lock().expect("runner lock") = refused;
             let mut options = TunOptions::new(test_block());
             options.hosts_path = hosts_path;
-            options.address_v6 = Some(own6);
-            options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
-            give_device_ipv6(runner.as_ref(), "test0", &mut options, None);
+            options.ipv6 = give_device_ipv6(runner.as_ref(), "test0", None);
             *runner.failing.lock().expect("runner lock") = false;
             let (io, _app) = packet_pair();
             let (network, ..) = fake_network();
@@ -4633,20 +5042,44 @@ mod tests {
     #[test]
     fn a_reserved_ipv6_range_routed_by_another_device_leaves_ipv6_off() {
         let runner = FakeRunner::default();
-        let mut options = TunOptions::new(test_block());
-        options.address_v6 = Some("fd88:833a:6602::1".parse().expect("address"));
-        options.overlay_v6 = Some((
-            "fd88:833a:6602::".parse().expect("prefix"),
-            OVERLAY_V6_PREFIX,
-        ));
-        give_device_ipv6(
-            &runner,
-            "latchet1",
-            &mut options,
-            Some(String::from("latchet0")),
-        );
-        assert_eq!((options.address_v6, options.overlay_v6), (None, None));
+        let owner = Some(String::from("latchet0"));
+        assert!(!give_device_ipv6(&runner, "latchet1", owner));
         assert!(runner.calls().is_empty());
+    }
+
+    /// The connections of one network stay when another one comes or goes, so
+    /// only what changed is touched.
+    #[test]
+    fn the_device_carries_one_ipv6_address_for_each_network() {
+        let runner = FakeRunner::default();
+        let [a, b] = ["fd88:833a:6602::1", "fd99:1:2::1"].map(|text| text.parse().expect("ip"));
+        let touched = || {
+            let calls = runner.calls().into_iter();
+            calls
+                .filter(|(_, args)| !args.iter().any(|word| word == "unreachable"))
+                .count()
+        };
+        let mut addresses = OverlayAddresses::default();
+        addresses.sync(&runner, "test0", &[a], &no_packets());
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
+        assert_eq!(touched(), 2);
+        addresses.sync(&runner, "test0", &[b], &no_packets());
+        assert_eq!(touched(), 3);
+        // One the device refused is tried again.
+        *runner.failing.lock().expect("runner lock") = true;
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
+        *runner.failing.lock().expect("runner lock") = false;
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
+        assert_eq!(touched(), 5);
+        // What a program still sends to a node without the device stays here.
+        if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+            let lines: Vec<_> = runner.calls().iter().map(|call| call.1.join(" ")).collect();
+            let held = lines.iter().position(|line| {
+                line.starts_with("-6 route replace unreachable fd88:833a:6602::/48 metric")
+            });
+            let given = lines.iter().position(|line| line.contains(" addr "));
+            assert!(held.expect("route") < given.expect("address"));
+        }
     }
 
     struct TestBridge {
@@ -4701,12 +5134,13 @@ mod tests {
                 "the managed block must be gone"
             );
             assert!(written.contains("127.0.0.1 localhost"));
-            // The rules that keep the route first are checked on their own.
+            // The rules that keep the route first and the address of the device
+            // are checked on their own.
             let calls: Vec<_> = self
                 .runner
                 .calls()
                 .into_iter()
-                .filter(|(_, args)| !args.iter().any(|word| word == "rule"))
+                .filter(|(_, args)| !args.iter().any(|word| word == "rule" || word == "addr"))
                 .collect();
             assert_eq!(calls.len(), 2, "expected the route to be added and removed");
             // The host's own route tool; both forms are checked one by one above.
@@ -4807,6 +5241,48 @@ mod tests {
         test.finish().await;
     }
 
+    /// An end of file would leave the application sending on a connection whose
+    /// network is gone.
+    #[tokio::test]
+    async fn a_lost_connection_to_the_node_resets_the_local_one() {
+        let mut test = test_bridge().await;
+        test.network.lose.store(true, Ordering::Relaxed);
+        let local = SocketAddr::from((LOCAL_APP, 20_000));
+        let remote = SocketAddr::from((REMOTE_IP, 8000));
+        handshake(&mut test.app, local, remote).await;
+        let end = test
+            .app
+            .expect_tcp(|info| matches!(info.control, TcpControl::Rst | TcpControl::Fin))
+            .await;
+        assert_eq!(end.control, TcpControl::Rst);
+        test.finish().await;
+    }
+
+    /// The application must have its reset while the route is still there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_connection_is_reset_before_its_route_goes() {
+        let mut test = test_bridge().await;
+        let target = (Ipv4Addr::new(10, 77, 1, 0), 24);
+        let routes = |targets: &[_]| test.bridge.update_routes(targets, Vec::new());
+        routes(&[target]).expect("routes");
+        let local = SocketAddr::from((LOCAL_APP, 20_000));
+        let remote = SocketAddr::from((Ipv4Addr::new(10, 77, 1, 7), 8000));
+        handshake(&mut test.app, local, remote).await;
+        let started = std::time::Instant::now();
+        routes(&[]).expect("routes");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "it waited in vain"
+        );
+        let mut reset = false;
+        while let Ok(packet) = test.app.from_bridge.try_recv() {
+            reset |= parse_tcp(&packet).is_some_and(|info| info.control == TcpControl::Rst);
+        }
+        assert!(reset);
+        test.bridge.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&test.dir);
+    }
+
     #[tokio::test]
     async fn a_udp_flow_is_forwarded_to_the_peer_network() {
         let mut test = test_bridge().await;
@@ -4883,6 +5359,7 @@ mod tests {
                     return;
                 }
             };
+            bridge.give_address().expect("address");
             eprintln!("TUN bridge probe using interface {}", bridge.device_name());
             // The block route already sends the pinned peer address into the
             // device; the device itself only has a host address.
@@ -5061,7 +5538,7 @@ options edns0
             assert!(slots.admit(destination, 0));
         }
         assert!(!slots.admit(destination, 0));
-        assert_eq!(slots.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(slots.dropped(), 1);
         // Distinct traceroute TTL tags to the same destination share the total cap
         // without being blocked by another tag's per-slot limit.
         assert!(slots.admit(destination, 1));
@@ -5077,7 +5554,7 @@ options edns0
             assert!(slots.admit(address, 0), "address {address} should fit");
         }
         assert!(!slots.admit(IpAddr::V4(Ipv4Addr::new(100, 64, 2, 1)), 0));
-        assert_eq!(slots.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(slots.dropped(), 2);
     }
 
     #[test]
@@ -5194,10 +5671,7 @@ options edns0
         let table = Arc::new(RouteTable::default());
         let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path;
-        options.overlay_v6 = Some((
-            overlay_v6_network([0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a]),
-            OVERLAY_V6_PREFIX,
-        ));
+        options.ipv6 = true;
         let bridge = start_with_io(
             io,
             String::from("test0"),
@@ -5207,6 +5681,7 @@ options edns0
         )
         .await
         .expect("bridge");
+        bridge.give_address().expect("address");
         let installed = table.entries.lock().expect("table lock").len();
         assert!(installed >= 2, "the block route and the IPv6 route");
         bridge
@@ -5215,6 +5690,49 @@ options edns0
             .expect("every route is removed exactly once");
         assert!(table.refused.lock().expect("table lock").is_empty());
         assert!(table.entries.lock().expect("table lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open connection sends as soon as the address of the device exists, so
+    /// the route of the block has to be there for all that time.
+    #[tokio::test]
+    async fn the_device_has_its_address_only_while_the_block_is_routed() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let runner = Arc::new(FakeRunner::default());
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        let bridge = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            runner.clone() as Arc<dyn CommandRunner>,
+        )
+        .await
+        .expect("bridge");
+        bridge
+            .update_routes(&[(Ipv4Addr::new(10, 77, 1, 0), 24)], Vec::new())
+            .expect("routes");
+        bridge.give_address().expect("address");
+        bridge.shutdown().await.expect("shutdown");
+        let calls: Vec<_> = runner
+            .calls()
+            .into_iter()
+            .map(|(_, args)| args.join(" "))
+            .collect();
+        let at = |start: &str| calls.iter().position(|call| call.starts_with(start));
+        if crate::sys::tun::ADDRESS_AFTER_ROUTES {
+            assert!(at("route replace").expect("route") < at("addr replace").expect("address"));
+            let routed = at("route replace 10.77.1.0/24").expect("route");
+            assert!(routed < at("addr replace").expect("address"));
+            assert!(at("addr del").expect("address") < at("route del").expect("route"));
+        } else {
+            assert_eq!(at("addr"), None);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
