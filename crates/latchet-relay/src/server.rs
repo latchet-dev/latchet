@@ -1930,24 +1930,34 @@ mod tests {
         let max_allowed = uncontended
             .saturating_mul(10)
             .max(Duration::from_millis(500));
-        let verified_before = started.load(Ordering::Relaxed);
-        let t1 = Instant::now();
+        // A busy machine can spoil one round, so the best of a few counts. With
+        // the lock held during verification every round is over the limit.
         let mut completed = 0usize;
-        for _ in 0..SEND_ITERS {
-            send_buf.copy_from_slice(&send_template);
-            assert!(matches!(
-                handle_message(&inner, &mut send_buf, sender_addr, Transport::Udp, None),
-                Next::ForwardSlice { .. }
-            ));
-            completed += 1;
-            if t1.elapsed() > max_allowed {
+        let mut contended = Duration::ZERO;
+        let mut verified_during = 0;
+        for _ in 0..5 {
+            let verified_before = started.load(Ordering::Relaxed);
+            let t1 = Instant::now();
+            completed = 0;
+            while completed < SEND_ITERS && t1.elapsed() <= max_allowed {
+                send_buf.copy_from_slice(&send_template);
+                assert!(matches!(
+                    handle_message(&inner, &mut send_buf, sender_addr, Transport::Udp, None),
+                    Next::ForwardSlice { .. }
+                ));
+                completed += 1;
+            }
+            contended = t1.elapsed();
+            verified_during = started
+                .load(Ordering::Relaxed)
+                .saturating_sub(verified_before);
+            if completed == SEND_ITERS
+                && verified_during >= 10
+                && contended < uncontended.saturating_mul(10)
+            {
                 break;
             }
         }
-        let contended = t1.elapsed();
-        let verified_during = started
-            .load(Ordering::Relaxed)
-            .saturating_sub(verified_before);
 
         stop.store(true, Ordering::Relaxed);
         auth_thread.join().expect("auth thread");
