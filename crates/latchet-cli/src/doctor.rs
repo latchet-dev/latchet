@@ -31,6 +31,8 @@ pub const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const RELAY_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 /// Most peer services one doctor run dials.
 pub const MAX_SERVICE_PROBES: usize = 8;
+/// Most dial probes started in one concurrent batch.
+const DIAL_BATCH_SIZE: usize = 4;
 /// Schema identifier carried by files written by `latchet doctor --report`.
 pub const DIAGNOSTIC_REPORT_FORMAT: &str = "latchet-doctor-report/1";
 /// Default output filename when `--report` is passed without a path.
@@ -946,11 +948,34 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     // server is away, so what depends on the map can still be checked.
     let mapped = registered || (inputs.mode == "daemon" && inputs.snapshot.self_node.is_some());
     checks.push(control_check(&inputs.snapshot));
-    if let Some(proxy) = proxy.as_ref() {
-        checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
-    }
-    let (relay, relays) = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
+    let (proxy_result, (relay, relays), (services, connects)) = tokio::join!(
+        async {
+            match proxy.as_ref() {
+                Some(proxy) => {
+                    Some(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await)
+                }
+                None => None,
+            }
+        },
+        relay_check(&inputs.snapshot, mapped, proxy.as_ref()),
+        async {
+            let services = services_check(&inputs.snapshot, mapped, prober).await;
+            let mut connects = Vec::with_capacity(inputs.targets.len());
+            for chunk in inputs.targets.chunks(DIAL_BATCH_SIZE) {
+                connects.extend(
+                    join_batch(chunk.iter().map(|target| {
+                        connect_check(&inputs.snapshot, &inputs.mode, target, prober)
+                    }))
+                    .await,
+                );
+            }
+            (services, connects)
+        },
+    );
     let relay_down = relay.verdict == Verdict::Fail;
+    if let Some(proxy_result) = proxy_result {
+        checks.push(proxy_result);
+    }
     checks.push(relay);
     checks.push(path_check(
         &inputs.snapshot,
@@ -959,10 +984,8 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         proxy.as_ref(),
     ));
     checks.push(policy_check(&inputs.snapshot, mapped));
-    checks.push(services_check(&inputs.snapshot, mapped, prober).await);
-    for target in &inputs.targets {
-        checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
-    }
+    checks.push(services);
+    checks.extend(connects);
     checks.extend(route_checks(&inputs.snapshot, mapped));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
@@ -1720,6 +1743,28 @@ fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
     )
 }
 
+async fn join_batch<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut iter = futs.into_iter();
+    let result = match (iter.next(), iter.next(), iter.next(), iter.next()) {
+        (Some(a), Some(b), Some(c), Some(d)) => {
+            let (a, b, c, d) = tokio::join!(a, b, c, d);
+            vec![a, b, c, d]
+        }
+        (Some(a), Some(b), Some(c), None) => {
+            let (a, b, c) = tokio::join!(a, b, c);
+            vec![a, b, c]
+        }
+        (Some(a), Some(b), None, None) => {
+            let (a, b) = tokio::join!(a, b);
+            vec![a, b]
+        }
+        (Some(a), None, None, None) => vec![a.await],
+        _ => Vec::new(),
+    };
+    debug_assert!(iter.next().is_none());
+    result
+}
+
 async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dyn Prober) -> Check {
     let published = snapshot.expose.len();
     if !registered {
@@ -1729,22 +1774,27 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             String::from("Fix the control plane check above first."),
         );
     }
-    let mut probes = 0usize;
-    // A port the policy keeps this node away from is the default, not a fault:
-    // the map lists every port a peer publishes, whoever may reach it.
-    let mut denied = 0usize;
     // An offline peer cannot answer, and that says nothing about this node.
-    for peer in snapshot
+    let targets: Vec<_> = snapshot
         .peers
         .iter()
         .filter(|peer| peer.online || peer.paused)
-    {
-        for service in &peer.services {
-            if probes >= MAX_SERVICE_PROBES {
-                break;
-            }
-            probes += 1;
-            let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
+        .flat_map(|peer| peer.services.iter().map(move |service| (peer, service)))
+        .take(MAX_SERVICE_PROBES)
+        .collect();
+    let probes = targets.len();
+    // A port the policy keeps this node away from is the default, not a fault:
+    // the map lists every port a peer publishes, whoever may reach it.
+    let mut denied = 0usize;
+    for chunk in targets.chunks(DIAL_BATCH_SIZE) {
+        let outcomes = join_batch(
+            chunk
+                .iter()
+                .map(|&(peer, service)| prober.dial(&peer.name, service.port, &service.proto)),
+        )
+        .await;
+        for (&(peer, service), outcome) in chunk.iter().zip(outcomes) {
+            let probe = match outcome {
                 Ok(probe) => probe,
                 Err(error) if error.code == ErrorCode::PolicyDenied => {
                     denied += 1;
@@ -4752,5 +4802,121 @@ mod tests {
         );
         let rendered = diag.render_json().expect("render json");
         assert!(rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn report_overlaps_probes_and_preserves_check_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        struct OverlapProber {
+            service_barrier: Arc<Barrier>,
+            connect_barrier: Arc<Barrier>,
+            services_done: Arc<AtomicUsize>,
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+        }
+
+        impl Prober for OverlapProber {
+            fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture {
+                let node = node.to_owned();
+                let proto = proto.to_owned();
+                let service_barrier = Arc::clone(&self.service_barrier);
+                let connect_barrier = Arc::clone(&self.connect_barrier);
+                let services_done = Arc::clone(&self.services_done);
+                let active = Arc::clone(&self.active);
+                let max_active = Arc::clone(&self.max_active);
+                Box::pin(async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    if port < 9000 {
+                        tokio::time::timeout(Duration::from_secs(2), service_barrier.wait())
+                            .await
+                            .expect("service dials should overlap in a batch");
+                        services_done.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert_eq!(
+                            services_done.load(Ordering::SeqCst),
+                            4,
+                            "--connect must run after services_check finishes"
+                        );
+                        tokio::time::timeout(Duration::from_secs(2), connect_barrier.wait())
+                            .await
+                            .expect("connect dials should overlap in a batch");
+                        // Finish later targets first to verify output order is preserved.
+                        let delay_ms = u64::from(9004 - port) * 10;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(DialCheckView {
+                        node,
+                        port,
+                        proto,
+                        result: String::from("ok"),
+                        code: None,
+                        elapsed_ms: 1,
+                    })
+                })
+            }
+        }
+
+        let relay = fake_relay().await;
+        let snap = snapshot(
+            registered(),
+            vec![peer(
+                "p1",
+                Some("direct"),
+                &[
+                    (Proto::Tcp, 8001),
+                    (Proto::Tcp, 8002),
+                    (Proto::Tcp, 8003),
+                    (Proto::Tcp, 8004),
+                ],
+            )],
+            vec![relay_view(&relay)],
+        );
+        let targets: Vec<ConnectTarget> = (9001..=9004)
+            .map(|port| ConnectTarget::auto("p1", port))
+            .collect();
+        let prober = OverlapProber {
+            service_barrier: Arc::new(Barrier::new(4)),
+            connect_barrier: Arc::new(Barrier::new(4)),
+            services_done: Arc::new(AtomicUsize::new(0)),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets,
+            },
+            &prober,
+        )
+        .await;
+
+        assert!(result.ok, "{result:?}");
+        assert_eq!(prober.max_active.load(Ordering::SeqCst), DIAL_BATCH_SIZE);
+        let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+        let expected_prefix = [
+            "token",
+            "control",
+            "relay",
+            "path",
+            "policy",
+            "services",
+            "connect:p1:9001",
+            "connect:p1:9002",
+            "connect:p1:9003",
+            "connect:p1:9004",
+        ];
+        assert_eq!(
+            names.get(..expected_prefix.len()),
+            Some(expected_prefix.as_slice()),
+            "unexpected check order: {names:?}"
+        );
     }
 }

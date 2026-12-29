@@ -1561,6 +1561,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- A program that stops a node and goes on running no longer keeps the node's UDP
+  socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
   from older data than it has on disk.
 - A connection through a subnet route no longer stalls for a few seconds right
