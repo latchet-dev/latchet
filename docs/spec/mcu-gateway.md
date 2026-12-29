@@ -141,7 +141,9 @@ the peer half-closes the stream, the gateway sends `close_notify`. The stream is
 over when both directions are closed. A device connection that ends without
 `close_notify` resets the stream, and a stream the peer resets ends the device
 connection without one. The device opens a new session for the next stream; a device that serves inbound streams keeps
-one accept session open.
+one accept session open. A peer can leave a stream it opened idle, and that stream
+holds one of the device's 2 sessions, so a device SHOULD end an inbound stream that
+has carried nothing for a while.
 
 TLS records the gateway sends carry at most 4096 bytes of plaintext, so the
 device's receive buffer can stay small. Devices SHOULD send records of the

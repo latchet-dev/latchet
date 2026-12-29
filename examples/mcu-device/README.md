@@ -45,7 +45,8 @@ build/device --state DIR info
   claim code each time. With `--once` it asks once.
 - `dial` connects standard input and output to a node or service.
 - `accept` waits for connections to a published port and echoes them. With
-  `--once` it serves one.
+  `--once` it serves one. It ends a connection that carries nothing for 5
+  minutes.
 - `info` prints the device's fingerprint and the pinned gateway.
 - `--gateway-key FILE` pins the gateway key before first contact. The file holds
   the gateway's public key as a DER SubjectPublicKeyInfo of 91 bytes.

@@ -33,6 +33,9 @@
 
 #include <psa/crypto.h>
 
+/* A peer can leave its stream idle, and it holds one of the two sessions. */
+#define IDLE_TIMEOUT_MS 300000u
+
 static const char *state_dir;
 
 static int fill_random(void *ctx, unsigned char *buf, size_t len)
@@ -351,19 +354,30 @@ static latchet_mcu_error relay(latchet_mcu_session *session, int sock, int in, i
     size_t up_len = 0, n;
     int echo = in < 0;
     int in_done = 0, finished = 0, down_done = 0;
+    uint32_t active = now_ms(NULL);
     latchet_mcu_error error;
 
     while (!finished || !down_done) {
         struct pollfd fds[2];
         int want_down = !down_done && !(echo && up_len > 0);
         int ready = want_down && latchet_mcu_buffered(session);
+        int wait = -1;
 
         fds[0].fd = sock;
         fds[0].events = (short) ((want_down ? POLLIN : 0) | (up_len > 0 ? POLLOUT : 0));
         fds[1].fd = !echo && !in_done && up_len == 0 ? in : -1;
         fds[1].events = POLLIN;
         fds[0].revents = fds[1].revents = 0;
-        if (poll(fds, 2, ready ? 0 : -1) < 0 && errno != EINTR) {
+        /* Only an accepted stream, which is echoed, is ended for idling. */
+        if (echo) {
+            uint32_t idle = now_ms(NULL) - active;
+
+            if (idle >= IDLE_TIMEOUT_MS) {
+                return LATCHET_MCU_ERR_TIMEOUT;
+            }
+            wait = (int) (IDLE_TIMEOUT_MS - idle);
+        }
+        if (poll(fds, 2, ready ? 0 : wait) < 0 && errno != EINTR) {
             return LATCHET_MCU_ERR_IO;
         }
         /* With nothing left to read or send, no call would report this. */
@@ -375,6 +389,7 @@ static latchet_mcu_error relay(latchet_mcu_session *session, int sock, int in, i
             if (error == LATCHET_MCU_END) {
                 down_done = 1;
             } else if (error == LATCHET_MCU_OK) {
+                active = now_ms(NULL);
                 if (echo) {
                     memcpy(up, down, n);
                     up_len = n;
@@ -397,6 +412,7 @@ static latchet_mcu_error relay(latchet_mcu_session *session, int sock, int in, i
         if (up_len > 0) {
             error = latchet_mcu_write(session, up, up_len, &n, 0);
             if (error == LATCHET_MCU_OK) {
+                active = now_ms(NULL);
                 memmove(up, up + n, up_len - n);
                 up_len -= n;
             } else if (error != LATCHET_MCU_AGAIN) {
