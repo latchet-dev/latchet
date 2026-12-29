@@ -1297,10 +1297,14 @@ connected, it prints the network it joined. If the daemon is waiting for
 `--join-file`, write the join key to that file. To sign in with a browser,
 stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
-When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
-installation already exists on the machine, `latchet up` exits non-zero and
-points to that service instead of starting a second daemon; pass `--state-dir`
-explicitly if you want another daemon.
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
+or per-user service is installed and stopped, bare `latchet up` starts that
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a

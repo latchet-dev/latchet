@@ -19,7 +19,7 @@ need an Administrator PowerShell).
 | `AllowedIPs = 10.0.0.2/32` | `latchet-policy.json` + `sudo latchet expose add` | Access needs both a published port and a policy rule. |
 | `AllowedIPs = 10.20.0.0/24` + gateway `ip_forward`/NAT | `sudo latchet set router on` + policy `routes` | Router forwards in userspace without `ip_forward` or NAT on the gateway (WireGuard clients never needed those; only the gateway did). |
 | `Endpoint`, `ListenPort`, `PersistentKeepalive` | Direct QUIC + relay fallback | Nodes are outbound-only. A self-hosted `latchet-server` needs TCP 7300 and UDP/TCP 7301 open ([server guide](server.md)). |
-| `wg-quick up wg0` / `down wg0` | Installed service / `sudo latchet down` | `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. See [Rollback](#rollback) to restart the service. |
+| `wg-quick up wg0` / `down wg0` | `sudo latchet up` / `sudo latchet down` | Bare `sudo latchet up` starts a stopped installed service (`latchet up` for `--user`); pass `--state-dir` to run a separate foreground daemon. |
 | `wg show` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
 | Static IPs (`Address = 10.x.x.x/24`) | Private DNS names (`<node>.<suffix>`, **Names**) | TUN maps names to a host-local IPv4 block ([Node networking](node-networking.md)). |
 | Kernel `wg0` or userspace WireGuard | TUN, `--user --local-proxy`, `latchet forward`, or [SDKs](../reference/install-sdk.md) | WireGuard also runs without root in userspace; Latchet ships built-in no-root proxy, forward, and SDK modes alongside TUN. |
@@ -130,5 +130,5 @@ network-wide check. To inspect the **policy in force** (not a draft), run
 
 - **Keep `wg0.conf` intact** during cutover; Latchet does not modify it.
 - **Service:** point the client back to the WireGuard IP.
-- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a system install again with `sudo systemctl start latchet` (Linux), `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator PowerShell). For `--user` installs, use `systemctl --user start latchet` (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS); on Windows with `-User` there is no scheduled task, so run the installer again with `-User`.
+- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a stopped system install again with `sudo latchet up` (Linux and macOS) or `latchet up` in an Administrator PowerShell (Windows). For `--user` installs, run `latchet up` (Linux and macOS); on Windows with `-User` there is no scheduled task, so run the installer again with `-User`.
 - **Restore `wg0` if stopped:** `sudo systemctl enable --now wg-quick@wg0`, reopen UDP `ListenPort` if you closed it, and check `sudo wg show` before running `sudo latchet down`.

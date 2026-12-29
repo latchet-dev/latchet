@@ -1,4 +1,4 @@
-<!-- source-sha256: f72ce1c325794944dc1cbb0f5c20d28c30ec0f28fdaecd87b326ff386883908b -->
+<!-- source-sha256: cdfe5a6ee5cf8b455bbb024ff6a5182ac6808b0832ca123a700a4879bc4276e6 -->
 # 从 Tailscale 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 Tailscale，按服务逐个切换。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 Tailscale。
@@ -10,14 +10,14 @@
 | Tailscale | Latchet | 说明 |
 |---|---|---|
 | `tailscale login` | `sudo latchet login` | 打印 `https://app.latchet.dev` 的浏览器登录链接和验证码（Windows 需用管理员 PowerShell）。 |
-| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` 配合[安装器](install.md#用加入密钥无人值守安装) | 加入密钥默认只允许接入一台节点（多台共用需加 `--reusable`）。`latchet up` 在前台运行，机器上已有已安装服务时会拒绝启动，除非显式指定 `--state-dir`。 |
+| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` 配合[安装器](install.md#用加入密钥无人值守安装) | 加入密钥默认只允许接入一台节点（多台共用需加 `--reusable`）。不带参数运行 `latchet up` 会启动已停止的已安装服务；如需运行独立的前台守护进程，请显式指定 `--state-dir`。 |
 | `tailscale status` | `sudo latchet status`、`sudo latchet peers` | `peers` 显示 `NAME`、`ONLINE`、`PATH`、`RTT`、`PORTS`；`ip6`、`tun_addr`、`kx` 等字段仅在 `--json` 中输出。 |
 | `tailscale ping <peer>` | `sudo latchet ping <node>` | 显示 `direct` 或 `relay:<id>` 路径以及往返延迟。 |
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` 是带自动证书的 HTTPS 代理；`latchet expose` 只转发原始 TCP 或 UDP 到本机端口。 |
 | `tailscale funnel <port>` | **Public ingress**、`--gateway` 或[自己的 nginx](../reference/recipe-public-tcp-udp.md) | 托管服务的公网入口仅支持 HTTPS，在 **Public ingress** 配置；自建服务端使用 `--gateway` 和策略中的 `endpoints`。 |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + 策略 `routes` | 路由节点角色和已批准的策略路由缺一不可。 |
 | 出口节点 | 在出口节点运行 `sudo latchet set router on` + 策略 `0.0.0.0/0` 路由，再在客户端运行 `sudo latchet set exit-node on` | 仅承载 IPv4，支持 Linux、macOS 和 Windows。 |
-| `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` 暂停守护进程但保留本地状态；重新启动服务见[回退](#回退)。 |
+| `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` 暂停守护进程但保留本地状态；运行 `sudo latchet up`（或见[回退](#回退)）可重新启动服务。 |
 | MagicDNS | 私有域名（`<node>.<suffix>`、**Names**） | 节点没有共享 IPv4；TUN 会把域名映射到本机专用地址段。见[给私网服务起名字](../reference/recipe-split-domain.md)。 |
 | `tsnet` | [Latchet SDK](../reference/install-sdk.md) | 支持 Rust、Go、Python、Node.js、Kotlin、Swift。 |
 | Tailscale SSH | 无对应功能 | Tailscale SSH 按用户身份直接登录。你可以运行 `sudo latchet expose add 22` 转发 SSH，但认证仍使用常规 SSH 密钥或证书。 |
@@ -79,6 +79,6 @@
 
 - **单个服务：** 把客户端改回 Tailscale，需要时运行 `sudo latchet expose del <port>`。
 - **出口节点：** 运行 `sudo latchet set exit-node off`。
-- **暂停与重启 Latchet：** `sudo latchet down` 会停止守护进程并保留状态。重新启动系统安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl kickstart system/com.latchet.daemon`，Windows 在管理员 PowerShell 中运行 `Start-ScheduledTask -TaskName Latchet`。使用 `--user` 安装时：Linux 运行 `systemctl --user start latchet`，macOS 运行 `launchctl kickstart gui/$(id -u)/com.latchet.agent`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
+- **暂停与重启 Latchet：** `sudo latchet down` 会停止守护进程并保留状态。重新启动已停止的系统安装服务：Linux 和 macOS 运行 `sudo latchet up`，Windows 在管理员 PowerShell 中运行 `latchet up`。使用 `--user` 安装时：Linux 和 macOS 运行 `latchet up`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
 - **经 Tailscale SSH 登录时：** 如果平时经旧网络 SSH 登录，先在策略里允许你的节点访问 `tcp:22`（替换对应的 deny 测试），运行 `sudo latchet expose add 22`，再经 Latchet 登录。确认能登录后，在这个会话里停用旧网络。
 - **下线 Tailscale：** 确认 `sudo latchet doctor` 通过后先运行 `sudo tailscale down`（等一切正常后再考虑 `sudo tailscale logout`）。如需恢复，运行 `sudo tailscale up`。移除 `tailscale0` 后，Latchet 会继续保留已选定的本地地址段。
