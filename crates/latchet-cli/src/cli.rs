@@ -5244,8 +5244,9 @@ where
                                     status_terminal_error(scope, state_dir, &status)
                                 {
                                     if first_terminal.is_none() {
-                                        first_terminal = Some(error);
+                                        first_terminal = Some(error.clone());
                                     }
+                                    last_error = Some(error);
                                 } else {
                                     all_terminal = false;
                                     if let Some(error) = status.control.error {
@@ -5323,6 +5324,9 @@ where
                 )
                 .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
             }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
             if still_connecting {
                 return Err(still_connecting_timeout_error(
                     scope,
@@ -5330,17 +5334,15 @@ where
                     &last_networks,
                 ));
             }
-            return Err(last_error.unwrap_or_else(|| {
-                ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Started the {}, but the node at {} did not become ready in time.",
-                        service_label(scope),
-                        state_dir.display()
-                    ),
-                )
-                .with_hint(sys::service::service_logs_hint(scope))
-            }));
+            return Err(ErrorObject::new(
+                ErrorCode::Timeout,
+                format!(
+                    "Started the {}, but the node at {} did not become ready in time.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)));
         }
         tokio::time::sleep(poll_interval).await;
     }
@@ -9313,6 +9315,88 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_preserves_known_network_error_at_timeout() {
+        use latchet_proto::identity::NetworkId;
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        // A network in Method::Networks with a changed server key must keep its own
+        // error message and hint at timeout instead of saying the server does not answer.
+        let key_error = ErrorObject::from_code(ErrorCode::ServerKeyChanged);
+        let net_id = NetworkId::from_bytes([7; 16]);
+        let key_err_for_poll = key_error.clone();
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-server-key-changed"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            move |_| {
+                let nets = vec![crate::daemon::view::NetworkStateView {
+                    network: crate::daemon::view::NetworkView {
+                        id: net_id.to_string(),
+                        suffix: String::from("corp.latchet"),
+                    },
+                    running: false,
+                    exit: false,
+                    error: Some(key_err_for_poll.clone()),
+                }];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("server key mismatch must fail at timeout");
+        assert_eq!(timed_out.code, ErrorCode::ServerKeyChanged);
+        assert_eq!(timed_out.message, key_error.message);
+        assert_eq!(timed_out.hint, key_error.hint);
+        assert!(!timed_out.message.contains("does not answer"));
+        assert!(!timed_out.hint.contains("connects on its own"));
+
+        // A TLS failure reported on StatusView.control.error while connecting must
+        // likewise be shown with its own message and hint at timeout.
+        let tls_error = ErrorObject::from_code(ErrorCode::TlsInvalid);
+        let tls_err_for_poll = tls_error.clone();
+        let timed_out_tls = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-tls-failure"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            move |_, _| {
+                let view = make_status("", "connecting", Some(tls_err_for_poll.clone()));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("TLS failure must fail at timeout");
+        assert_eq!(timed_out_tls.code, ErrorCode::TlsInvalid);
+        assert_eq!(timed_out_tls.message, tls_error.message);
+        assert_eq!(timed_out_tls.hint, tls_error.hint);
+        assert!(!timed_out_tls.message.contains("does not answer"));
+        assert!(!timed_out_tls.hint.contains("connects on its own"));
     }
 
     #[test]
