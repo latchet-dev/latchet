@@ -49,6 +49,11 @@ const EVENTS_MAX: u32 = 256;
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 /// How long `latchet ping -c N` waits between pings.
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Default ping count when `--until-direct` is set without `-c`/`--count`.
+const PING_UNTIL_DIRECT_DEFAULT_COUNT: u32 = 10;
+/// Extra IPC grace added above a per-ping `--timeout` so the daemon returns a
+/// structured peer timeout before the client socket expires.
+const PING_IPC_GRACE: Duration = Duration::from_secs(2);
 /// How long the doctor waits to start its temporary node.
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
@@ -589,9 +594,15 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
-        /// Number of pings to send.
-        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
-        count: u32,
+        /// Number of pings to send (defaults to 10 with --until-direct, 1 otherwise).
+        #[arg(short = 'c', long, value_name = "N")]
+        count: Option<u32>,
+        /// Stop once a direct path to the peer is established.
+        #[arg(long)]
+        until_direct: bool,
+        /// Maximum time to wait for each ping reply (for example 5s, 500ms, 1m).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
     },
     /// Pipe stdin and stdout to a peer TCP port through the running daemon.
     ///
@@ -2545,8 +2556,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping { node, count } => {
-            ping(&state_dir, node, count, json).await?;
+        Command::Ping {
+            node,
+            count,
+            until_direct,
+            timeout,
+        } => {
+            ping(&state_dir, node, count, until_direct, timeout, json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Nc { host, port } => {
@@ -3860,43 +3876,175 @@ async fn wait_for_daemon_close(ipc_read: &mut crate::sys::socket::ReadHalf) -> s
 
 // --- ping -------------------------------------------------------------------
 
-async fn ping(state_dir: &Path, node: String, count: u32, json: bool) -> Result<(), ErrorObject> {
-    if count == 0 {
+fn resolve_ping_count(count: Option<u32>, until_direct: bool) -> Result<u32, ErrorObject> {
+    let resolved = count.unwrap_or(if until_direct {
+        PING_UNTIL_DIRECT_DEFAULT_COUNT
+    } else {
+        1
+    });
+    if resolved == 0 {
         return Err(
             ErrorObject::new(ErrorCode::InvalidArgument, "Ping count must be at least 1.")
                 .with_hint("Pass a positive count, for example -c 5."),
         );
     }
-    if count == 1 {
-        let view: PingView =
-            protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })).await?;
-        print_ping(json, &view);
-        return Ok(());
+    Ok(resolved)
+}
+
+fn parse_ping_timeout(raw: &str) -> Result<Duration, ErrorObject> {
+    let trimmed = raw.trim();
+    let (digits, multiplier_ms) = if let Some(digits) = trimmed.strip_suffix("ms") {
+        (digits, 1u64)
+    } else if let Some(digits) = trimmed.strip_suffix('s') {
+        (digits, 1_000u64)
+    } else if let Some(digits) = trimmed.strip_suffix('m') {
+        (digits, 60_000u64)
+    } else {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
     }
-    let shutdown = sys::signal::shutdown();
+    let amount = digits.parse::<u64>().ok();
+    let ms = amount
+        .and_then(|value| value.checked_mul(multiplier_ms))
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Ping timeout '{raw}' must be greater than zero."),
+            )
+            .with_hint(
+                "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+            )
+        })?;
+    Ok(Duration::from_millis(ms))
+}
+
+fn build_ping_params(node: &str, timeout: Option<Duration>) -> Value {
+    match timeout {
+        // Omit timeout_ms when --timeout is not set so older daemons with
+        // deny_unknown_fields continue to accept default pings.
+        Some(duration) => json!({ "node": node, "timeout_ms": duration.as_millis() as u64 }),
+        None => json!({ "node": node }),
+    }
+}
+
+async fn send_ping_once(
+    state_dir: &Path,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<PingView, ErrorObject> {
+    match timeout {
+        Some(duration) => {
+            protocol::call_typed_once_with_timeout(
+                state_dir,
+                Method::Ping,
+                params,
+                duration.saturating_add(PING_IPC_GRACE),
+            )
+            .await
+        }
+        None => protocol::call_typed_once(state_dir, Method::Ping, params).await,
+    }
+}
+
+async fn run_ping_probes<F, Fut, S, SFut, W>(
+    count: u32,
+    until_direct: bool,
+    json: bool,
+    mut probe: F,
+    mut sleep_interval: S,
+    shutdown: impl std::future::Future<Output = ()>,
+    out: &mut W,
+) -> Result<(), ErrorObject>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<PingView, ErrorObject>>,
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = ()>,
+    W: std::io::Write,
+{
     tokio::pin!(shutdown);
+    let mut elapsed_samples = Vec::new();
     for index in 0..count {
-        let view: PingView = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            result = protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })) => result?,
+        let view = tokio::select! {
+            _ = &mut shutdown => break,
+            result = probe() => result?,
         };
         if json {
             match serde_json::to_string(&view) {
-                Ok(text) => println!("{text}"),
+                Ok(text) => {
+                    let _ = writeln!(out, "{text}");
+                }
                 Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
             }
         } else {
-            print_ping(false, &view);
+            let _ = writeln!(out, "{}", format_ping_line(&view));
         }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = out.flush();
+        elapsed_samples.push(view.elapsed_ms);
+        if until_direct && view.path.as_deref() == Some("direct") {
+            break;
+        }
         if index + 1 < count {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                _ = tokio::time::sleep(PING_INTERVAL) => {}
+                _ = &mut shutdown => break,
+                _ = sleep_interval() => {}
             }
         }
     }
+    if !json {
+        if let Some(summary) = format_ping_summary(&elapsed_samples) {
+            let _ = writeln!(out, "{summary}");
+            let _ = out.flush();
+        }
+    }
     Ok(())
+}
+
+async fn ping(
+    state_dir: &Path,
+    node: String,
+    count: Option<u32>,
+    until_direct: bool,
+    timeout: Option<String>,
+    json: bool,
+) -> Result<(), ErrorObject> {
+    let count = resolve_ping_count(count, until_direct)?;
+    let timeout = match timeout.as_deref() {
+        Some(raw) => Some(parse_ping_timeout(raw)?),
+        None => None,
+    };
+    let params = build_ping_params(&node, timeout);
+    if count == 1 {
+        let view = send_ping_once(state_dir, params, timeout).await?;
+        print_ping(json, &view);
+        return Ok(());
+    }
+    let mut stdout = std::io::stdout();
+    run_ping_probes(
+        count,
+        until_direct,
+        json,
+        || send_ping_once(state_dir, params.clone(), timeout),
+        || tokio::time::sleep(PING_INTERVAL),
+        sys::signal::shutdown(),
+        &mut stdout,
+    )
+    .await
 }
 
 // --- events -----------------------------------------------------------------
@@ -7046,20 +7194,38 @@ fn print_proxy(json: bool, view: &ProxyView) {
     println!("socks5 proxy  {}", view.socks5_url);
 }
 
-fn print_ping(json: bool, view: &PingView) {
-    if json {
-        print_json(view);
-        return;
-    }
+fn format_ping_line(view: &PingView) -> String {
     let path = view.path.as_deref().unwrap_or("unknown path");
     let took = match view.elapsed_ms {
         0 => String::from("under 1 ms"),
         ms => format!("{ms} ms"),
     };
-    println!(
+    format!(
         "pong from {} ({}) via {path} in {took}",
         view.name, view.node
-    );
+    )
+}
+
+fn format_ping_summary(elapsed_ms: &[u64]) -> Option<String> {
+    if elapsed_ms.len() <= 1 {
+        return None;
+    }
+    let min = *elapsed_ms.iter().min()?;
+    let max = *elapsed_ms.iter().max()?;
+    let sum: u128 = elapsed_ms.iter().map(|&ms| u128::from(ms)).sum();
+    let avg = (sum / elapsed_ms.len() as u128) as u64;
+    Some(format!(
+        "{} replies, rtt min/avg/max = {min}/{avg}/{max} ms",
+        elapsed_ms.len()
+    ))
+}
+
+fn print_ping(json: bool, view: &PingView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    println!("{}", format_ping_line(view));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -9325,9 +9491,17 @@ mod tests {
     fn ping_count_defaults_to_one_and_accepts_short_and_long_flags() {
         let default_cli = Cli::try_parse_from(["latchet", "ping", "db"]).expect("default ping");
         match default_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 1);
+                assert_eq!(count, None);
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 1);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -9335,9 +9509,17 @@ mod tests {
         let short_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "-c", "3"]).expect("ping -c 3");
         match short_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 3);
+                assert_eq!(count, Some(3));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 3);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -9345,11 +9527,236 @@ mod tests {
         let long_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "--count", "5"]).expect("ping --count 5");
         match long_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 5);
+                assert_eq!(count, Some(5));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 5);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        let until_direct_cli = Cli::try_parse_from(["latchet", "ping", "db", "--until-direct"])
+            .expect("ping --until-direct");
+        match until_direct_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, None);
+                assert!(until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 10);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let combined_cli = Cli::try_parse_from([
+            "latchet",
+            "ping",
+            "db",
+            "--until-direct",
+            "-c",
+            "4",
+            "--timeout",
+            "5s",
+        ])
+        .expect("ping --until-direct -c 4 --timeout 5s");
+        match combined_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, Some(4));
+                assert!(until_direct);
+                assert_eq!(timeout.as_deref(), Some("5s"));
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 4);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let zero_err = resolve_ping_count(Some(0), false).expect_err("count 0 must fail");
+        assert_eq!(zero_err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn ping_timeout_parser_accepts_ms_s_m_and_rejects_invalid_or_zero() {
+        assert_eq!(
+            parse_ping_timeout("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_ping_timeout("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_ping_timeout("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(
+            parse_ping_timeout(" 15s ").unwrap(),
+            Duration::from_secs(15)
+        );
+
+        for bad in [
+            "",
+            "0ms",
+            "0s",
+            "0m",
+            "-5s",
+            "+5s",
+            "5",
+            "5h",
+            "1.5s",
+            "abc",
+            "ms",
+            "99999999999999999999m",
+        ] {
+            let err = parse_ping_timeout(bad).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "unexpected error code for {bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ping_params_omits_timeout_ms_when_unset() {
+        assert_eq!(build_ping_params("db", None), json!({ "node": "db" }));
+        assert_eq!(
+            build_ping_params("db", Some(Duration::from_millis(2500))),
+            json!({ "node": "db", "timeout_ms": 2500 })
+        );
+    }
+
+    fn sample_ping_view(path: Option<&str>, elapsed_ms: u64) -> PingView {
+        PingView {
+            node: String::from("0123456789abcdef"),
+            name: String::from("db"),
+            path: path.map(str::to_owned),
+            rtt_ms: Some(elapsed_ms as u32),
+            elapsed_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_stops_immediately_without_sleeping_and_prints_summary() {
+        let mut replies = std::collections::VecDeque::from([
+            sample_ping_view(None, 30),
+            sample_ping_view(Some("relay"), 20),
+            sample_ping_view(Some("direct"), 4),
+            sample_ping_view(Some("direct"), 3),
+        ]);
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                let next = replies.pop_front().expect("reply");
+                async move { Ok(next) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(probes, 3, "should stop as soon as direct path is seen");
+        assert_eq!(
+            sleeps, 2,
+            "should sleep only between non-direct probes and not after direct reply"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("via unknown path in 30 ms"));
+        assert!(lines[1].contains("via relay in 20 ms"));
+        assert!(lines[2].contains("via direct in 4 ms"));
+        assert_eq!(lines[3], "3 replies, rtt min/avg/max = 4/18/30 ms");
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_first_probe_direct_omits_summary_and_sleeps() {
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            10,
+            true,
+            false,
+            || async { Ok(sample_ping_view(Some("direct"), 5)) },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(sleeps, 0);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("via direct in 5 ms"));
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_stops_at_count_when_peer_stays_relayed_and_keeps_json_lines() {
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            3,
+            true,
+            true,
+            || {
+                probes += 1;
+                let elapsed = u64::from(probes) * 10;
+                async move { Ok(sample_ping_view(Some("relay"), elapsed)) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping json loop");
+
+        assert_eq!(probes, 3);
+        assert_eq!(sleeps, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "json mode must emit one PingView per line with no summary"
+        );
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: PingView = serde_json::from_str(line).expect("valid PingView json line");
+            assert_eq!(parsed.name, "db");
+            assert_eq!(parsed.path.as_deref(), Some("relay"));
+            assert_eq!(parsed.elapsed_ms, (idx as u64 + 1) * 10);
         }
     }
 

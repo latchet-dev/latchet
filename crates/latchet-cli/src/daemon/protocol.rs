@@ -422,7 +422,19 @@ impl Client {
 
     /// Sends one request and waits for its answer.
     pub async fn call(&mut self, method: Method, params: Value) -> Result<Value, ErrorObject> {
-        self.call_as(LOCAL_PROTOCOL_VERSION, method, params).await
+        self.call_as(LOCAL_PROTOCOL_VERSION, method, params, CALL_TIMEOUT)
+            .await
+    }
+
+    /// Sends one request and waits up to `timeout` for its answer.
+    pub async fn call_with_timeout(
+        &mut self,
+        method: Method,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, ErrorObject> {
+        self.call_as(LOCAL_PROTOCOL_VERSION, method, params, timeout)
+            .await
     }
 
     async fn call_as(
@@ -430,6 +442,7 @@ impl Client {
         version: u32,
         method: Method,
         params: Value,
+        timeout: std::time::Duration,
     ) -> Result<Value, ErrorObject> {
         let id = self.next_id;
         self.next_id += 1;
@@ -450,7 +463,7 @@ impl Client {
             read_frame(&mut self.stream).await
         };
         let response =
-            match tokio::time::timeout(CALL_TIMEOUT, call).await {
+            match tokio::time::timeout(timeout, call).await {
                 Ok(Ok(body)) => decode_response(version, &body)?,
                 Ok(Err(error)) => return Err(io_error(error)),
                 Err(_) => return Err(ErrorObject::new(
@@ -482,6 +495,17 @@ impl Client {
         params: Value,
     ) -> Result<T, ErrorObject> {
         let value = self.call(method, params).await?;
+        decode_answer(value)
+    }
+
+    /// Calls the daemon with an explicit timeout and decodes the answer.
+    pub async fn call_typed_with_timeout<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: Method,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<T, ErrorObject> {
+        let value = self.call_with_timeout(method, params, timeout).await?;
         decode_answer(value)
     }
 }
@@ -523,7 +547,7 @@ pub async fn call_once(
             }
             // Its own words when it is not of that version either.
             client
-                .call_as(OLDEST_THAT_STOPS, method, params)
+                .call_as(OLDEST_THAT_STOPS, method, params, CALL_TIMEOUT)
                 .await
                 .map_err(|again| match again.code {
                     ErrorCode::VersionUnsupported => error,
@@ -542,6 +566,19 @@ pub async fn call_typed_once<T: serde::de::DeserializeOwned>(
 ) -> Result<T, ErrorObject> {
     let mut client = Client::connect(state_dir).await?;
     client.call_typed(method, params).await
+}
+
+/// One typed call on a fresh connection with an explicit IPC timeout.
+pub async fn call_typed_once_with_timeout<T: serde::de::DeserializeOwned>(
+    state_dir: &Path,
+    method: Method,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<T, ErrorObject> {
+    let mut client = Client::connect(state_dir).await?;
+    client
+        .call_typed_with_timeout(method, params, timeout)
+        .await
 }
 
 /// Connects to the daemon, sends a `dial` request, validates the single JSON
@@ -1165,5 +1202,44 @@ mod tests {
         );
         assert!(!joined.message.contains(reason), "{}", joined.message);
         assert_eq!(joined.hint, crate::sys::state_dir::system_stopped_hint());
+    }
+
+    #[tokio::test]
+    async fn call_typed_once_with_timeout_honors_short_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-ipc-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let mut listener = socket::Listener::bind(&dir).expect("bind test socket");
+        let server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.expect("accept");
+            let _ = read_frame(&mut stream).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let error = call_typed_once_with_timeout::<Value>(
+            &dir,
+            Method::Ping,
+            serde_json::json!({ "node": "db" }),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("stalled server must trigger timeout");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "custom timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

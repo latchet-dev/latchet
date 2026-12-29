@@ -3478,6 +3478,19 @@ impl DaemonState {
     }
 
     async fn ping(&self, params: PingParams) -> Result<Value, ErrorObject> {
+        let timeout = match params.timeout_ms {
+            Some(0) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Ping timeout must be greater than zero.",
+                )
+                .with_hint(
+                    "Pass a positive duration, for example --timeout 5s or --timeout 500ms.",
+                ));
+            }
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => None,
+        };
         let target = Target::from(params.node.clone());
         // A peer that joined moments ago may not be in this node's map yet: the
         // map reaches the daemon through the push path, after the peer's own
@@ -3501,7 +3514,14 @@ impl DaemonState {
             .with_hint("Ping another node. latchet peers lists them."));
         }
         let started = Instant::now();
-        if let Err(error) = self.inner.node.ping(peer).await {
+        let first = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, self.inner.node.ping(peer)).await {
+                Ok(result) => result,
+                Err(_) => Err(ping_timeout_error(&params.node, limit)),
+            },
+            None => self.inner.node.ping(peer).await,
+        };
+        if let Err(error) = first {
             let offline = self
                 .inner
                 .node
@@ -3515,9 +3535,23 @@ impl DaemonState {
         // The first ping may have opened the connection; the second one tells
         // how long a message takes there and back.
         let connected_ms = started.elapsed().as_millis() as u64;
-        let started = Instant::now();
-        let elapsed_ms = match self.inner.node.ping(peer).await {
-            Ok(()) => started.elapsed().as_millis() as u64,
+        let second_started = Instant::now();
+        let second = match timeout {
+            Some(limit) => {
+                let remaining = limit.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    Err(ping_timeout_error(&params.node, limit))
+                } else {
+                    match tokio::time::timeout(remaining, self.inner.node.ping(peer)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(ping_timeout_error(&params.node, limit)),
+                    }
+                }
+            }
+            None => self.inner.node.ping(peer).await,
+        };
+        let elapsed_ms = match second {
+            Ok(()) => second_started.elapsed().as_millis() as u64,
             Err(_) => connected_ms,
         };
         let status = self.inner.node.status();
@@ -4013,10 +4047,26 @@ fn forward_endpoint(
     }
 }
 
+fn ping_timeout_error(node: &str, timeout: Duration) -> ErrorObject {
+    let ms = timeout.as_millis();
+    let label = if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    };
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("{node} did not answer within {label}."),
+    )
+    .with_hint("Increase --timeout or check that the peer is reachable with latchet peers.")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PingParams {
     node: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4784,5 +4834,38 @@ mod tests {
             next_pref,
             Some(latchet_core::state::ExitNodePreference::Auto)
         );
+    }
+
+    #[test]
+    fn ping_params_decodes_with_and_without_timeout_ms() {
+        let legacy: PingParams =
+            serde_json::from_value(json!({ "node": "db" })).expect("legacy ping params");
+        assert_eq!(legacy.node, "db");
+        assert_eq!(legacy.timeout_ms, None);
+
+        let with_timeout: PingParams =
+            serde_json::from_value(json!({ "node": "db", "timeout_ms": 5000 }))
+                .expect("ping params with timeout");
+        assert_eq!(with_timeout.node, "db");
+        assert_eq!(with_timeout.timeout_ms, Some(5000));
+
+        let err = serde_json::from_value::<PingParams>(json!({ "node": "db", "extra": 1 }))
+            .expect_err("unknown fields must still be rejected");
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn ping_timeout_error_routes_through_ping_error() {
+        let timeout = ping_timeout_error("db", Duration::from_secs(5));
+        assert_eq!(timeout.code, ErrorCode::Timeout);
+        assert!(timeout.message.contains("db"));
+        assert!(timeout.message.contains("5s"));
+
+        let online = ping_error("db", false, timeout.clone());
+        assert_eq!(online.code, ErrorCode::Timeout);
+
+        let offline = ping_error("db", true, timeout);
+        assert_eq!(offline.code, ErrorCode::PeerUnreachable);
+        assert!(offline.message.contains("offline"));
     }
 }

@@ -148,10 +148,11 @@ async fn count_flag_repeats_existing_request_in_human_and_json_modes() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+    assert_eq!(lines.len(), 4, "stdout: {stdout}");
     assert!(lines[0].contains("pong from db") && lines[0].contains("via relay:r1 in 20 ms"));
     assert!(lines[1].contains("pong from db") && lines[1].contains("via direct in 5 ms"));
     assert!(lines[2].contains("pong from db") && lines[2].contains("via direct in 4 ms"));
+    assert_eq!(lines[3], "3 replies, rtt min/avg/max = 4/9/20 ms");
 
     let out_json = run_cli(dir.path(), &["ping", "db", "--count", "2", "--json"]).await;
     let _ = shutdown.send(true);
@@ -219,4 +220,80 @@ async fn error_during_multi_ping_uses_standard_stderr_and_exits_nonzero() {
         stderr.contains("code: peer_unreachable"),
         "stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn until_direct_stops_early_and_prints_summary() {
+    let dir = support::TempDir::new("ping-until-direct");
+    let handler = MockPingDaemon::new(vec![
+        ping_view("db", "relay:r1", 20),
+        ping_view("db", "direct", 6),
+        ping_view("db", "direct", 4),
+    ]);
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler.clone()).await;
+
+    let out = run_cli(dir.path(), &["ping", "db", "--until-direct"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(handler.call_count(), 2);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+    assert!(lines[0].contains("via relay:r1 in 20 ms"));
+    assert!(lines[1].contains("via direct in 6 ms"));
+    assert_eq!(lines[2], "2 replies, rtt min/avg/max = 6/13/20 ms");
+}
+
+struct TimeoutEchoDaemon {
+    expected_timeout_ms: u64,
+}
+
+impl Handler for TimeoutEchoDaemon {
+    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+        assert_eq!(method, Method::Ping);
+        let obj = params.as_object().expect("ping params object");
+        assert_eq!(obj.get("node").and_then(Value::as_str), Some("db"));
+        assert_eq!(
+            obj.get("timeout_ms").and_then(Value::as_u64),
+            Some(self.expected_timeout_ms),
+            "unexpected params: {obj:?}"
+        );
+        Box::pin(async move { ping_view("db", "direct", 7) })
+    }
+}
+
+#[tokio::test]
+async fn timeout_flag_propagates_timeout_ms_and_rejects_invalid_values() {
+    let dir = support::TempDir::new("ping-timeout");
+
+    let bad = run_cli(dir.path(), &["ping", "db", "--timeout", "0s"]).await;
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("invalid_argument"), "stderr: {stderr}");
+
+    let handler = Arc::new(TimeoutEchoDaemon {
+        expected_timeout_ms: 500,
+    });
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler).await;
+
+    let out = run_cli(dir.path(), &["ping", "db", "--timeout", "500ms"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pong from db") && stdout.contains("via direct in 7 ms"));
 }
