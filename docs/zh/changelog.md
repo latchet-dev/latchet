@@ -1,4 +1,4 @@
-<!-- source-sha256: 26fc384620abfa9c9e0fc9a7d8ac4baf2b81845ac9949a8935d3136242496683 -->
+<!-- source-sha256: 80ac516320fb4019ffdce2483eddc34eadde4be8eecd8b142c5e2d9fcfd449c5 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `--join -` 从标准输入读取加入密钥，密钥不会出现在命令行里。
