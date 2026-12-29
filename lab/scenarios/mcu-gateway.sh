@@ -15,9 +15,11 @@
 #   - after kill -9 the gateway serves the same devices without a new approval;
 #   - a child removed by the administrator, while the gateway runs or while it
 #     is down, is unpinned and its files are deleted;
-#   - forget drops a device and prints the command that removes its node.
+#   - forget drops a device and prints the command that removes its node;
+#   - with MCU_C_DEVICE set to a Linux build of examples/mcu-device, that client
+#     enrols, dials 1 MiB through the echo and serves an inbound stream.
 #
-# Usage: lab/scenarios/mcu-gateway.sh
+# Usage: [MCU_C_DEVICE=path/to/device] lab/scenarios/mcu-gateway.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
 
@@ -267,6 +269,42 @@ if apply_policy "$rules,{\"src\":[\"node:sensor-a\"],\"dst\":[\"node:sensor-b\"]
         && pass_step device-peer-name || fail_step device-peer-name "no name"
 else
     fail_step policy-b apply
+fi
+
+# The C client from examples/mcu-device, built with mbedTLS.
+c_device() { # COMMAND...
+    lab_compose exec -T node_a2 /tmp/c-device --gateway "$LISTEN" --state /tmp/dev-d "$@"
+}
+c_client() {
+    local listed shown out probe
+    lab_compose cp "$MCU_C_DEVICE" node_a2:/tmp/c-device >/dev/null 2>&1 || { echo copy; return 1; }
+    lab_compose exec -T node_a2 mkdir -p -m 700 /tmp/dev-d
+    mcu claim open --for 5m >/dev/null || { echo "claim open"; return 1; }
+    shown="$(c_device claim --once 2>&1 | tr -d '\r' | sed -n 's/.*code=\([A-Z2-7-]*\).*/\1/p' | head -1)"
+    listed="$(mcu devices | json_field pending.0.code)"
+    [ -n "$shown" ] && [ "$shown" = "$listed" ] || { echo "codes: $shown $listed"; return 1; }
+    mcu approve "$shown" --name sensor-d --tag device --publish tcp:9500 >/dev/null || { echo approve; return 1; }
+    mcu claim close >/dev/null
+    wait_ready sensor-d || { echo ready; return 1; }
+    apply_policy "$rules,{\"src\":[\"node:sensor-d\"],\"dst\":[\"node:api\"],\"ports\":[\"tcp:8000\"]},{\"src\":[\"tag:probe\"],\"dst\":[\"node:sensor-d\"],\"ports\":[\"tcp:9500\"]}" \
+        || { echo policy; return 1; }
+    sleep 5
+    out="$(lab_compose exec -T node_a2 sh -c "head -c 1048576 /dev/urandom > /tmp/d.in
+        /tmp/c-device --gateway $LISTEN --state /tmp/dev-d dial api 8000 < /tmp/d.in > /tmp/d.out 2>/tmp/d.err
+        echo exit=\$?; cmp /tmp/d.in /tmp/d.out && echo same; tail -2 /tmp/d.err")"
+    printf '%s' "$out" | grep -q same && printf '%s' "$out" | grep -q 'exit=0' || { echo "dial: $out"; return 1; }
+    c_device dial api 8001 </dev/null >/dev/null 2>&1
+    [ $? = 21 ] || { echo "denied port"; return 1; }
+    lab_compose exec -T -d node_a2 sh -c "/tmp/c-device --gateway $LISTEN --state /tmp/dev-d accept 9500 --once >/tmp/d.accept 2>&1"
+    sleep 3
+    probe="$(probe_dial sensor-d 9500)"
+    [ "$(printf '%s' "$probe" | json_field match)" = true ] \
+        || { echo "accept: $probe $(lab_compose exec -T node_a2 tail -2 /tmp/d.accept)"; return 1; }
+    mcu forget sensor-d >/dev/null || { echo forget; return 1; }
+}
+if [ -n "${MCU_C_DEVICE:-}" ]; then
+    if why="$(c_client)"; then pass_step c-client; else fail_step c-client "$why"; fi
+    apply_policy "$rules" || fail_step c-client-policy apply
 fi
 
 # Killed and started again, without the join key: nothing needs approval.
