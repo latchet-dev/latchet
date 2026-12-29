@@ -32,9 +32,6 @@ latchet-server --data /var/lib/latchet admin key create --tags gateway \
     --delegable-max-children 32 --delegable-persistent --yes-delegable
 ```
 
-After the first key with `--delegable-persistent`, the server cannot go back to
-0.2.7, except from a [backup](server.md#backup-and-restore) made before.
-
 On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
@@ -42,9 +39,11 @@ the address devices will connect to. The key is needed for the first start only.
 latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 192.0.2.10:7443
 ```
 
-`--listen` is the only port the gateway opens. Anyone who can reach it can try a
-TLS handshake. Only devices you approved get further. A new device gets as far
-as asking, and only while claim mode is open.
+`--listen` is the only port the gateway opens for devices. Anyone who can reach
+it can try a TLS handshake. Only devices you approved get further. A new device
+gets as far as asking, and only while claim mode is open. Like every Latchet
+node, the gateway's node and each device's node also use a UDP port for their
+connections to peers.
 
 Run the commands below on the same host, as the same user.
 
@@ -122,7 +121,6 @@ command above. It does not remove the node.
 latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
 ```
 
-Removing the gateway node removes all of its device nodes. If you no longer trust
-the gateway host, remove the gateway node, not single devices.
+Removing the gateway node removes all of its device nodes.
 
 Every command takes `--json`.
