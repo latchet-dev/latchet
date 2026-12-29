@@ -79,8 +79,3 @@ windows-sys = { version = "0.61", features = [
 # measuring it on a Linux host (see sys::MEMORY_FIRST).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(latchet_memory_first)"] }
-
-[[bench]]
-name = "lock_scale"
-harness = false
-

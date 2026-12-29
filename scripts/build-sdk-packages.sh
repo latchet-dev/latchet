@@ -324,10 +324,9 @@ for rel in all_tracked:
         if rel.endswith(".rs"):
             out.write_text(without_tests(out.read_text(encoding="utf-8")), encoding="utf-8")
         elif rel.endswith("/Cargo.toml"):
-            # Only tests and benches use these; both are omitted from the archive.
+            # Only tests use these, and one of them is a crate that is left out.
             manifest = out.read_text(encoding="utf-8")
             manifest = re.sub(r"(?ms)^\[dev-dependencies\]\n.*?(?=^\[|\Z)", "", manifest)
-            manifest = re.sub(r"(?ms)^\[\[bench\]\]\n.*?(?=^\[|\Z)", "", manifest)
             out.write_text(manifest, encoding="utf-8")
 # The workspace patches crates.io crates with local copies; without them the
 # [patch] path is missing and Cargo refuses to build the archive.
@@ -346,7 +345,7 @@ if want rust; then
     stage_rust="$WORK/rust"
     mkdir -p "$stage_rust/crates"
     python3 - "$ROOT" "$stage_rust" "$COMMIT" <<'PY'
-import importlib.util, re, shutil, subprocess, sys
+import importlib.util, shutil, subprocess, sys
 from pathlib import Path
 root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
@@ -380,11 +379,6 @@ for raw in tracked:
             out = dst / rel
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(root / rel, out)
-            if rel.startswith(sdk_crates) and rel.endswith("/Cargo.toml"):
-                # Benches are omitted from the source archive.
-                manifest = out.read_text(encoding="utf-8")
-                manifest = re.sub(r"(?ms)^\[\[bench\]\]\n.*?(?=^\[|\Z)", "", manifest)
-                out.write_text(manifest, encoding="utf-8")
 exp.select_workspace(dst)
 (dst / ".latchet-commit").write_text(commit + "\n", encoding="utf-8")
 PY

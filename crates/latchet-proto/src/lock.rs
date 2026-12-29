@@ -25,7 +25,7 @@
 //! and names the peer's own key) is the same operation on the server and on
 //! every node, so it lives here in full: one implementation, used by both.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::{CodecError, Reader, Writer};
 use crate::identity::{NodeId, NodeName, Tag};
@@ -770,219 +770,32 @@ pub fn local_allow_out_with<'a, I>(
 where
     I: IntoIterator<Item = (NodeId, NodeIdent<'a>)>,
 {
-    let self_matcher = SelfMatcher::new(self_ident, poisoned);
-    let mut out_builder = AllowBucketBuilder::default();
-    for rule in &policy.rules {
-        if rule.ports.is_empty() || !self_matcher.matches_any(&rule.src) {
+    let mut table = AllowTable::new();
+    for (id, peer) in peers {
+        // Union the ports of every rule whose selectors cover the pair. A
+        // poisoned name only stops node: selectors; a tag rule that reaches
+        // the same peer keeps working, which is the specified behaviour.
+        let mut specs: Vec<PortSpec> = Vec::new();
+        for rule in &policy.rules {
+            let src = rule
+                .src
+                .iter()
+                .any(|selector| matches_selector(selector, self_ident, poisoned));
+            let dst = rule
+                .dst
+                .iter()
+                .any(|selector| matches_selector(selector, &peer, poisoned));
+            if src && dst {
+                specs.extend_from_slice(&rule.ports);
+            }
+        }
+        let list = AllowList::canonicalise(specs);
+        if list.is_empty() {
             continue;
         }
-        out_builder.add_selectors(&rule.dst, &rule.ports, poisoned);
-    }
-    let out_buckets = out_builder.finish();
-    let mut table = AllowTable::new();
-    if out_buckets.is_empty() {
-        return table;
-    }
-    for (id, peer) in peers {
-        let list = out_buckets.evaluate(&peer);
-        if !list.is_empty() {
-            table.insert(id, list);
-        }
+        table.insert(id, list);
     }
     table
-}
-
-/// Computes both outbound (`self` -> peer) and inbound (peer -> `self`) allow
-/// tables in a single scan of the policy rules.
-///
-/// Pre-filtering `policy.rules` once against `self_ident` and bucketing target
-/// selectors by wildcard, tag, and non-poisoned node name avoids the quadratic
-/// `O(P * R)` cross-product when evaluating large locked networks.
-pub fn local_allow_tables_with<'a, I>(
-    policy: &PolicyDocument,
-    self_ident: &NodeIdent<'_>,
-    peers: I,
-    poisoned: &std::collections::BTreeSet<NodeName>,
-) -> (AllowTable, AllowTable)
-where
-    I: IntoIterator<Item = (NodeId, NodeIdent<'a>)>,
-{
-    let self_matcher = SelfMatcher::new(self_ident, poisoned);
-    let mut out_builder = AllowBucketBuilder::default();
-    let mut in_builder = AllowBucketBuilder::default();
-    for rule in &policy.rules {
-        if rule.ports.is_empty() {
-            continue;
-        }
-        if self_matcher.matches_any(&rule.src) {
-            out_builder.add_selectors(&rule.dst, &rule.ports, poisoned);
-        }
-        if self_matcher.matches_any(&rule.dst) {
-            in_builder.add_selectors(&rule.src, &rule.ports, poisoned);
-        }
-    }
-    let out_buckets = out_builder.finish();
-    let in_buckets = in_builder.finish();
-    let mut allow_out = AllowTable::new();
-    let mut allow_in = AllowTable::new();
-    if out_buckets.is_empty() && in_buckets.is_empty() {
-        return (allow_out, allow_in);
-    }
-    for (id, peer) in peers {
-        if !out_buckets.is_empty() {
-            let list = out_buckets.evaluate(&peer);
-            if !list.is_empty() {
-                allow_out.insert(id, list);
-            }
-        }
-        if !in_buckets.is_empty() {
-            let list = in_buckets.evaluate(&peer);
-            if !list.is_empty() {
-                allow_in.insert(id, list);
-            }
-        }
-    }
-    (allow_out, allow_in)
-}
-
-struct SelfMatcher<'a> {
-    name: &'a NodeName,
-    name_poisoned: bool,
-    tags: HashSet<&'a Tag>,
-}
-
-impl<'a> SelfMatcher<'a> {
-    fn new(ident: &NodeIdent<'a>, poisoned: &BTreeSet<NodeName>) -> Self {
-        Self {
-            name: ident.name,
-            name_poisoned: poisoned.contains(ident.name),
-            tags: ident.tags.iter().collect(),
-        }
-    }
-
-    fn matches_any(&self, selectors: &[Selector]) -> bool {
-        selectors.iter().any(|selector| match selector {
-            Selector::Any => true,
-            Selector::Tag(tag) => self.tags.contains(tag),
-            Selector::Node(name) => !self.name_poisoned && self.name == name,
-            Selector::Shared(_) => false,
-        })
-    }
-}
-
-#[derive(Default)]
-struct AllowBucketBuilder<'a> {
-    any: Vec<PortSpec>,
-    by_tag: HashMap<&'a Tag, Vec<PortSpec>>,
-    by_node: HashMap<&'a NodeName, Vec<PortSpec>>,
-}
-
-impl<'a> AllowBucketBuilder<'a> {
-    fn add_selectors(
-        &mut self,
-        selectors: &'a [Selector],
-        ports: &[PortSpec],
-        poisoned: &BTreeSet<NodeName>,
-    ) {
-        // A wildcard covers every peer, so individual tag/node buckets need no
-        // duplicate copy of the same rule's ports.
-        if selectors.iter().any(|s| matches!(s, Selector::Any)) {
-            self.any.extend_from_slice(ports);
-            return;
-        }
-        for selector in selectors {
-            match selector {
-                Selector::Tag(tag) => self.by_tag.entry(tag).or_default().extend_from_slice(ports),
-                // Poisoned names are excluded here so per-peer lookup does not
-                // need to re-check the poisoned set.
-                Selector::Node(name) if !poisoned.contains(name) => self
-                    .by_node
-                    .entry(name)
-                    .or_default()
-                    .extend_from_slice(ports),
-                Selector::Node(_) | Selector::Shared(_) | Selector::Any => {}
-            }
-        }
-    }
-
-    fn finish(self) -> AllowBuckets<'a> {
-        let any = AllowList::canonicalise(self.any);
-        let mut by_tag = HashMap::with_capacity(self.by_tag.len());
-        for (tag, specs) in self.by_tag {
-            let list = AllowList::canonicalise(specs);
-            if !list.is_empty() {
-                by_tag.insert(tag, list);
-            }
-        }
-        let mut by_node = HashMap::with_capacity(self.by_node.len());
-        for (name, specs) in self.by_node {
-            let list = AllowList::canonicalise(specs);
-            if !list.is_empty() {
-                by_node.insert(name, list);
-            }
-        }
-        AllowBuckets {
-            any,
-            by_tag,
-            by_node,
-        }
-    }
-}
-
-struct AllowBuckets<'a> {
-    any: AllowList,
-    by_tag: HashMap<&'a Tag, AllowList>,
-    by_node: HashMap<&'a NodeName, AllowList>,
-}
-
-impl AllowBuckets<'_> {
-    fn is_empty(&self) -> bool {
-        self.any.is_empty() && self.by_tag.is_empty() && self.by_node.is_empty()
-    }
-
-    fn evaluate(&self, peer: &NodeIdent<'_>) -> AllowList {
-        fn push<'b>(
-            first: &mut Option<&'b AllowList>,
-            merged: &mut Vec<PortSpec>,
-            list: &'b AllowList,
-        ) {
-            if merged.is_empty() {
-                if let Some(prev) = first.take() {
-                    merged.reserve(prev.as_slice().len() + list.as_slice().len());
-                    merged.extend_from_slice(prev.as_slice());
-                    merged.extend_from_slice(list.as_slice());
-                } else {
-                    *first = Some(list);
-                }
-            } else {
-                merged.extend_from_slice(list.as_slice());
-            }
-        }
-        let mut first: Option<&AllowList> = None;
-        let mut merged: Vec<PortSpec> = Vec::new();
-        if !self.any.is_empty() {
-            push(&mut first, &mut merged, &self.any);
-        }
-        if !self.by_node.is_empty() {
-            if let Some(list) = self.by_node.get(peer.name) {
-                push(&mut first, &mut merged, list);
-            }
-        }
-        if !self.by_tag.is_empty() {
-            for tag in peer.tags {
-                if let Some(list) = self.by_tag.get(tag) {
-                    push(&mut first, &mut merged, list);
-                }
-            }
-        }
-        if !merged.is_empty() {
-            AllowList::canonicalise(merged)
-        } else if let Some(list) = first {
-            list.clone()
-        } else {
-            AllowList::default()
-        }
-    }
 }
 
 /// Selector matching with poisoned names: a `node:` selector on a poisoned
@@ -1469,113 +1282,5 @@ mod tests {
         let (decoded, signature) = NetworkKeyProof::decode_signed(&bytes).unwrap();
         assert_eq!(decoded, proof);
         assert_eq!(signature, [0x77; SIGNATURE_LEN]);
-    }
-
-    #[test]
-    fn indexed_allow_tables_match_reference_scan() {
-        let policy: PolicyDocument = serde_json::from_str(
-            r#"{
-                "rules": [
-                    {"src": ["tag:api"], "dst": ["*"], "ports": ["tcp:443"]},
-                    {"src": ["node:self-node"], "dst": ["node:db", "node:dup", "tag:cache"], "ports": ["tcp:5432", "udp:53"]},
-                    {"src": ["*"], "dst": ["node:self-node"], "ports": ["icmp"]},
-                    {"src": ["tag:worker", "node:dup"], "dst": ["tag:api"], "ports": ["tcp:8080-8082"]},
-                    {"src": ["node:db"], "dst": ["tag:api", "node:self-node"], "ports": ["tcp:8082-8090"]},
-                    {"src": ["tag:unrelated"], "dst": ["*"], "ports": ["tcp:9999"]},
-                    {"src": ["tag:api"], "dst": ["shared:partner"], "ports": ["tcp:1234"]}
-                ],
-                "tests": [],
-                "endpoints": []
-            }"#,
-        )
-        .unwrap();
-
-        let reference = |src: &NodeIdent<'_>,
-                         peers: &[(NodeId, NodeIdent<'_>)],
-                         poisoned: &BTreeSet<NodeName>| {
-            let mut table = AllowTable::new();
-            for (id, peer) in peers {
-                let mut specs = Vec::new();
-                for rule in &policy.rules {
-                    let s = rule
-                        .src
-                        .iter()
-                        .any(|sel| matches_selector(sel, src, poisoned));
-                    let d = rule
-                        .dst
-                        .iter()
-                        .any(|sel| matches_selector(sel, peer, poisoned));
-                    if s && d {
-                        specs.extend_from_slice(&rule.ports);
-                    }
-                }
-                let list = AllowList::canonicalise(specs);
-                if !list.is_empty() {
-                    table.insert(*id, list);
-                }
-            }
-            table
-        };
-
-        let self_name = NodeName::parse("self-node").unwrap();
-        let self_tags = vec![Tag::parse("api").unwrap()];
-        let self_ident = NodeIdent {
-            name: &self_name,
-            tags: &self_tags,
-        };
-        let db_name = NodeName::parse("db").unwrap();
-        let dup_name = NodeName::parse("dup").unwrap();
-        let cache_name = NodeName::parse("cache").unwrap();
-        let db_tags = vec![Tag::parse("db").unwrap()];
-        let dup_tags = vec![Tag::parse("worker").unwrap()];
-        let cache_tags = vec![Tag::parse("cache").unwrap(), Tag::parse("worker").unwrap()];
-        let peers = vec![
-            (
-                node(0x11),
-                NodeIdent {
-                    name: &db_name,
-                    tags: &db_tags,
-                },
-            ),
-            (
-                node(0x22),
-                NodeIdent {
-                    name: &dup_name,
-                    tags: &dup_tags,
-                },
-            ),
-            (
-                node(0x33),
-                NodeIdent {
-                    name: &cache_name,
-                    tags: &cache_tags,
-                },
-            ),
-        ];
-
-        for poison_self in [false, true] {
-            let mut poisoned = BTreeSet::from([dup_name.clone()]);
-            if poison_self {
-                poisoned.insert(self_name.clone());
-            }
-
-            let expected_out = reference(&self_ident, &peers, &poisoned);
-            let mut expected_in = AllowTable::new();
-            for (id, ident) in &peers {
-                let t = reference(ident, &[(node(0x01), self_ident)], &poisoned);
-                if let Some(list) = t.get(&node(0x01)) {
-                    expected_in.insert(*id, list.clone());
-                }
-            }
-
-            let got_out_only =
-                local_allow_out_with(&policy, &self_ident, peers.iter().copied(), &poisoned);
-            let (got_out, got_in) =
-                local_allow_tables_with(&policy, &self_ident, peers.iter().copied(), &poisoned);
-
-            assert_eq!(got_out_only, expected_out);
-            assert_eq!(got_out, expected_out);
-            assert_eq!(got_in, expected_in);
-        }
     }
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/asn1"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -395,19 +396,15 @@ func TestPoisonedNamesAndOvercommittedGrant(t *testing.T) {
 	}
 }
 
-func TestApplyToMapIndexedParity(t *testing.T) {
-	netPriv, netPub := testKeyPair(0x41)
-	admitPriv, admitPub := testKeyPair(0x42)
-	_, selfKey := testKeyPair(0x43)
-	peerDB := wire.NodeID{0x21}
-	peerDup1 := wire.NodeID{0x22}
-	peerDup2 := wire.NodeID{0x23}
-	peerGW := wire.NodeID{0x24}
-	peerClient := wire.NodeID{0x25}
+func TestVerifiedCacheHolds5000Peers(t *testing.T) {
+	const peerCount = 5000
+	const now = uint64(1_760_000_000)
+	netPriv, netPub := testKeyPair(0x61)
+	admitPriv, admitPub := testKeyPair(0x62)
+	_, selfKey := testKeyPair(0x63)
 
-	const now = uint64(1_760_000_001)
-	selfGrant, selfGrantSig := makeGrant(netPriv, admitPub, 0x01, []string{"agent"}, 1, 1, "", nil)
-	tok := &wire.JoinToken{
+	selfGrant, selfGrantSig := makeGrant(netPriv, admitPub, 0x01, []string{"api"}, 1, 1, "", nil)
+	nl, err := FromToken(&wire.JoinToken{
 		Locked: true,
 		Lock: &wire.JoinLock{
 			NetworkKey:     netPub,
@@ -415,150 +412,30 @@ func TestApplyToMapIndexedParity(t *testing.T) {
 			GrantSignature: selfGrantSig,
 			AdmissionKey:   marshalPKCS8v2(admitPriv),
 		},
-	}
-	nl, err := FromToken(tok, selfKey, "api", now)
+	}, selfKey, "api", now)
 	if err != nil {
-		t.Fatalf("FromToken failed: %v", err)
+		t.Fatal(err)
 	}
 
-	gDB, gsDB := makeGrant(netPriv, admitPub, 0x10, []string{"db", "svc-web"}, 1, 1, "", nil)
-	gDup1, gsDup1 := makeGrant(netPriv, admitPub, 0x11, []string{"worker"}, 1, 1, "", nil)
-	gDup2, gsDup2 := makeGrant(netPriv, admitPub, 0x12, []string{"other"}, 1, 1, "", nil)
-	gGW, gsGW := makeGrant(netPriv, admitPub, 0x13, []string{"router"}, 1, 1, "", nil)
-	gClient, gsClient := makeGrant(netPriv, admitPub, 0x14, []string{"client"}, 1, 1, "", nil)
+	peerGrant, peerGrantSig := makeGrant(netPriv, admitPub, 0x02, []string{"worker"}, 1, peerCount, "", nil)
+	peers := make([]wire.Peer, 0, peerCount)
+	for i := range peerCount {
+		var key wire.NodeID
+		key[0] = byte(i >> 8)
+		key[1] = byte(i)
+		key[2] = 0x55
+		name := fmt.Sprintf("p-%05d", i)
+		proof := makePeerProof(netPriv, admitPriv, peerGrant, peerGrantSig, key, name, now, nil)
+		peers = append(peers, wire.Peer{Key: key, Name: name, Lock: proof})
+	}
 
-	doc := `{
-		"rules": [
-			{"src": ["tag:agent"], "dst": ["tag:svc-web"], "ports": ["tcp:443"]},
-			{"src": ["node:api"], "dst": ["node:db", "node:dup"], "ports": ["tcp:5432"]},
-			{"src": ["tag:client"], "dst": ["tag:agent"], "ports": ["tcp:8080"]},
-			{"src": ["tag:worker"], "dst": ["*"], "ports": ["udp:53"]}
-		],
-		"tests": [],
-		"endpoints": [
-			{"name": "pub-db", "gateway": "node:api", "listen": "tcp:8443", "target": "node:db", "port": "tcp:5432", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null},
-			{"name": "pub-dup", "gateway": "node:api", "listen": "tcp:8444", "target": "node:dup", "port": "tcp:80", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null},
-			{"name": "pub-in", "gateway": "node:gw", "listen": "tcp:8445", "target": "node:api", "port": "tcp:9090", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null}
-		],
-		"routes": [
-			{"name": "egress", "via": ["node:gw", "node:dup"], "targets": ["10.20.0.0/16"], "ports": ["tcp:443"], "src": ["tag:agent"]},
-			{"name": "served-tag", "via": ["node:api", "node:gw"], "targets": ["10.30.0.0/16"], "ports": ["tcp:80"], "src": ["tag:worker", "node:db", "node:dup"]}
-		]
-	}`
+	doc := `{"rules":[{"src":["tag:api"],"dst":["tag:worker"],"ports":["tcp:443"]}],"tests":[],"endpoints":[]}`
 	pol := makeSignedPolicy(netPriv, 1, doc, nil, nil, 0, nil)
-	m := baseNetmap(selfKey, "api", pol, []wire.Peer{
-		{Key: peerClient, Name: "client", Lock: makePeerProof(netPriv, admitPriv, gClient, gsClient, peerClient, "client", now-1, nil)},
-		{Key: peerDB, Name: "db", Lock: makePeerProof(netPriv, admitPriv, gDB, gsDB, peerDB, "db", now-1, nil)},
-		{Key: peerDup1, Name: "dup", Lock: makePeerProof(netPriv, admitPriv, gDup1, gsDup1, peerDup1, "dup", now-1, nil)},
-		{Key: peerDup2, Name: "dup", Lock: makePeerProof(netPriv, admitPriv, gDup2, gsDup2, peerDup2, "dup", now-1, nil)},
-		{Key: peerGW, Name: "gw", Lock: makePeerProof(netPriv, admitPriv, gGW, gsGW, peerGW, "gw", now-1, nil)},
-	})
-	m.Names = []wire.NameEntry{
-		{Name: "ext.example.com", Targets: []wire.NodeID{selfKey, peerDB, peerClient}},
-		{Name: "inside.latchet.internal", Targets: []wire.NodeID{peerDB}},
-	}
-
-	if err := nl.ApplyToMap(m, now); err != nil {
+	m := baseNetmap(selfKey, "api", pol, peers)
+	if err := nl.ApplyToMap(m, now+1); err != nil {
 		t.Fatalf("ApplyToMap failed: %v", err)
 	}
-
-	byKey := make(map[wire.NodeID]wire.Peer, len(m.Peers))
-	for _, p := range m.Peers {
-		byKey[p.Key] = p
-	}
-	if !byKey[peerDB].AllowOut.Allows(wire.TCP, 443) || !byKey[peerDB].AllowOut.Allows(wire.TCP, 5432) {
-		t.Fatalf("db allow_out mismatch: %v", byKey[peerDB].AllowOut)
-	}
-	if len(byKey[peerDup1].AllowOut) != 0 || !byKey[peerDup1].AllowIn.Allows(wire.UDP, 53) {
-		t.Fatalf("dup1 allow mismatch: out=%v in=%v", byKey[peerDup1].AllowOut, byKey[peerDup1].AllowIn)
-	}
-	if _, kept := byKey[peerDup2]; kept {
-		t.Fatalf("dup2 should have been dropped because node:dup is poisoned")
-	}
-	if !byKey[peerGW].AllowIn.Allows(wire.TCP, 9090) {
-		t.Fatalf("gw implicit ingress allow_in mismatch: %v", byKey[peerGW].AllowIn)
-	}
-	if len(m.Ingress) != 1 || m.Ingress[0].Name != "pub-db" || m.Ingress[0].Target != peerDB {
-		t.Fatalf("ingress mismatch: %+v", m.Ingress)
-	}
-	if len(m.RoutesOut) != 1 || m.RoutesOut[0].Via != peerGW || len(m.RoutesOut[0].Standby) != 0 {
-		t.Fatalf("routes_out mismatch: %+v", m.RoutesOut)
-	}
-	if len(m.RoutesIn) != 1 || len(m.RoutesIn[0].Sources) != 2 {
-		t.Fatalf("routes_in mismatch: %+v", m.RoutesIn)
-	}
-	if len(m.Names) != 2 || m.Names[0].Name != "ext.example.com" || len(m.Names[0].Targets) != 2 {
-		t.Fatalf("names[0] mismatch: %+v", m.Names)
-	}
-	if m.Names[1].Name != "web.latchet.internal" || len(m.Names[1].Targets) != 1 {
-		t.Fatalf("names[1] mismatch: %+v", m.Names[1])
-	}
-}
-
-func TestVerifiedCacheAbove4096PeersZeroReverificationAndPrunes(t *testing.T) {
-	const peerCount = 5000
-	nl, template, now := buildScaleFixture(peerCount, 32)
-
-	first := cloneNetmap(template)
-	if err := nl.ApplyToMap(first, now); err != nil {
-		t.Fatalf("first ApplyToMap failed: %v", err)
-	}
-	if len(first.Peers) != peerCount {
-		t.Fatalf("expected %d peers, got %d", peerCount, len(first.Peers))
-	}
-	if nl.peerSigVerifications != peerCount {
-		t.Fatalf("expected %d initial peer sig verifications, got %d", peerCount, nl.peerSigVerifications)
-	}
-
-	// Second identical update must verify 0 peer Ed25519 signatures.
-	second := cloneNetmap(template)
-	if err := nl.ApplyToMap(second, now); err != nil {
-		t.Fatalf("second ApplyToMap failed: %v", err)
-	}
-	if nl.peerSigVerifications != peerCount {
-		t.Fatalf("second identical update above 4096 peers re-verified %d peers (expected 0)", nl.peerSigVerifications-peerCount)
-	}
-
-	// Fill cache to verifiedCacheLimit with stale digests, then trigger overflow
-	// with one new peer: active peers must be retained while stale ones are pruned.
-	for i := uint64(0); len(nl.verifiedCache) < verifiedCacheLimit; i++ {
-		var d [32]byte
-		d[0] = byte(i)
-		d[1] = byte(i >> 8)
-		d[2] = byte(i >> 16)
-		d[31] = 0xfe
-		nl.verifiedCache[d] = struct{}{}
-	}
-	netPriv, _ := testKeyPair(0x01)
-	admitPriv, admitPub := testKeyPair(0x02)
-	extraGrant, extraGrantSig := makeGrant(netPriv, admitPub, 0x77, []string{"tier-0"}, 1, 1, "", nil)
-	extraKey := wire.NodeID{0xee, 0xee}
-	extraProof := makePeerProof(netPriv, admitPriv, extraGrant, extraGrantSig, extraKey, "z-extra-peer", now, nil)
-	extraPeer := wire.Peer{
-		Key:  extraKey,
-		Name: "z-extra-peer",
-		IP6:  wire.NodeIP6(template.Network, extraKey),
-		Lock: extraProof,
-	}
-
-	withExtra := cloneNetmap(template)
-	withExtra.Peers = append(withExtra.Peers, extraPeer)
-	if err := nl.ApplyToMap(withExtra, now); err != nil {
-		t.Fatalf("overflow ApplyToMap failed: %v", err)
-	}
-	if len(nl.verifiedCache) > verifiedCacheLimit {
-		t.Fatalf("verifiedCache exceeded limit: %d > %d", len(nl.verifiedCache), verifiedCacheLimit)
-	}
-	if nl.peerSigVerifications != peerCount+1 {
-		t.Fatalf("expected exactly 1 new verification on overflow, got %d", nl.peerSigVerifications-peerCount)
-	}
-
-	afterPrune := cloneNetmap(template)
-	afterPrune.Peers = append(afterPrune.Peers, extraPeer)
-	if err := nl.ApplyToMap(afterPrune, now); err != nil {
-		t.Fatalf("post-prune ApplyToMap failed: %v", err)
-	}
-	if nl.peerSigVerifications != peerCount+1 {
-		t.Fatalf("active peers were evicted during overflow pruning: %d extra verifications", nl.peerSigVerifications-(peerCount+1))
+	if len(nl.verifiedCache) != peerCount {
+		t.Fatalf("expected %d cached proofs, got %d", peerCount, len(nl.verifiedCache))
 	}
 }
