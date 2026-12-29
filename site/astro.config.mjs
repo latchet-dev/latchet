@@ -1,6 +1,8 @@
 import { defineConfig, passthroughImageService } from 'astro/config';
+import { satteri } from '@astrojs/markdown-satteri';
 import starlight from '@astrojs/starlight';
 import { readFileSync } from 'node:fs';
+import tableScrollPlugin from './src/plugins/rehype-table-scroll.mjs';
 
 // scripts/site-sync.py writes this file from the documentation sources.
 const site = JSON.parse(readFileSync(new URL('./src/generated/site.json', import.meta.url), 'utf8'));
@@ -29,6 +31,11 @@ export default defineConfig({
   // X/index.html into the file X.
   build: { format: 'directory' },
   trailingSlash: 'never',
+  markdown: {
+    processor: satteri({
+      hastPlugins: [tableScrollPlugin({ ui: site.ui })],
+    }),
+  },
   image: { service: passthroughImageService() },
   // Hidden source maps let scripts/check-site-licenses.py trace every shipped script to its
   // package; scripts/site-postbuild.py deletes them.

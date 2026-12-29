@@ -130,7 +130,8 @@ h1, h2, h3, h4 {
 }
 
 /* Links in running text use the accent ink; focus rings use the opaque strong accent for contrast. */
-:focus-visible {
+:focus-visible,
+.sl-markdown-content .table-scroll:focus-visible {
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
@@ -146,13 +147,33 @@ h1, h2, h3, h4 {
   padding: 0.1em 0.35em;
   background: var(--surface-3);
 }
+.sl-markdown-content .table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  scroll-margin-top: calc(var(--sl-nav-height, 4rem) + var(--sl-mobile-toc-height, 0rem) + 1rem);
+}
 .sl-markdown-content table {
   border-collapse: separate;
   border-spacing: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  overflow-x: auto;
   font-size: var(--sl-text-sm);
+}
+.sl-markdown-content .table-scroll > table {
+  display: table;
+  width: 100%;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+}
+/* A flag such as --state-dir, or a two-character heading, stays on one line. */
+.sl-markdown-content th {
+  white-space: nowrap;
+}
+@media (min-width: 50rem) {
+  .sl-markdown-content td:first-child code {
+    white-space: nowrap;
+  }
 }
 .sl-markdown-content :is(th, td) {
   border: 0;
@@ -242,8 +263,12 @@ dialog {
 /* "On this page" is a short list: give it a fixed narrow column and let the
    article take the rest, instead of splitting the spare width between them. */
 @media (min-width: 72rem) {
-  .right-sidebar-container {
+  .right-sidebar-container,
+  .right-sidebar {
     width: 14rem;
+  }
+  .right-sidebar-panel .sl-container {
+    width: auto;
   }
   [data-has-sidebar][data-has-toc] .main-pane {
     --sl-content-margin-inline: auto;

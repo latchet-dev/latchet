@@ -77,6 +77,7 @@ UI = {
         "stale_link": "View the English version",
         "fallback": "This page is not translated yet. The English text is shown.",
         "stop": ".",
+        "table_scroll": "Scrollable table",
     },
     "zh": {
         "home_title": "\u6587\u6863",
@@ -92,6 +93,7 @@ UI = {
         "stale_link": "\u67e5\u770b\u82f1\u6587\u539f\u7248",
         "fallback": "\u6b64\u9875\u6682\u65e0\u4e2d\u6587\u7248\uff0c\u4ee5\u4e0b\u4e3a\u82f1\u6587\u539f\u6587\u3002",
         "stop": "\u3002",
+        "table_scroll": "\u53ef\u6eda\u52a8\u8868\u683c",
     },
 }
 SECTION_LABELS = {
