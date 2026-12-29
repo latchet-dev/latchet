@@ -17,7 +17,7 @@ use latchet_proto::policy::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::view::ServiceView;
+use crate::daemon::view::{NetworkView, ServiceView};
 
 /// Most entries the draft difference lists before it stops.
 const MAX_DIFF_ENTRIES: usize = 256;
@@ -49,6 +49,9 @@ pub struct ExplainView {
     pub via: Option<String>,
     /// Version of the network map the answer used.
     pub map_version: u64,
+    /// Network the answer was evaluated against, when the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
 }
 
 /// One self test of a draft.
@@ -121,6 +124,9 @@ pub struct DraftCheckView {
     pub endpoints: Vec<String>,
     /// What the answer does and does not cover.
     pub notes: Vec<String>,
+    /// Network the draft was evaluated against, when the device is in several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
 }
 
 /// Explains one access from this node's point of view.
@@ -299,6 +305,7 @@ pub fn explain(
                         route: route_name,
                         via: via_name,
                         map_version: map.version,
+                        network: None,
                     };
                     return Ok(serde_json::to_value(view).expect("explain view encodes"));
                 }
@@ -332,6 +339,7 @@ pub fn explain(
         route: None,
         via: None,
         map_version: map.version,
+        network: None,
     })
     .expect("explain view encodes"))
 }
@@ -543,6 +551,7 @@ pub fn draft_check(
                 notes: vec![String::from(
                     "The document did not parse or validate, so no reachability difference was computed.",
                 )],
+                network: None,
             })
             .expect("draft view encodes"));
         }
@@ -608,6 +617,7 @@ fn draft_check_offline_at(
                     ),
                     default_endpoint_port_range_note(),
                 ],
+                network: None,
             });
         }
     };
@@ -710,6 +720,7 @@ fn draft_check_offline_at(
         routes,
         endpoints,
         notes,
+        network: None,
     })
 }
 
@@ -892,6 +903,7 @@ fn evaluate_draft(document: &PolicyDocument, map: &Netmap) -> DraftCheckView {
         routes,
         endpoints,
         notes,
+        network: None,
     }
 }
 

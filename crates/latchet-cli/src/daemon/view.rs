@@ -1237,7 +1237,7 @@ pub struct AccessRequestItemView {
 }
 
 /// The answer of `latchet request --list`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccessRequestsView {
     /// This node's access requests, newest first.
     pub requests: Vec<AccessRequestItemView>,
