@@ -72,6 +72,7 @@ const forwarded = await node.forward(15432, 'db', 5432)
 
 // An HTTP CONNECT / SOCKS5 proxy for clients that only know about proxies.
 const proxyUrl = await node.proxy()
+const socksUrl = await node.socks5Proxy()
 ```
 
 ## UDP
@@ -143,7 +144,8 @@ never log it or commit it. A child cannot mint further tokens.
 - `node.dial(target, port)` — open an encrypted `Duplex` stream to a peer.
 - `node.expose(overlayPort, local)` and `node.forward(localPort, target,
   targetPort)` — bridge local services.
-- `node.proxy()` — loopback proxy URL.
+- `node.proxy()` and `node.socks5Proxy()` — shared loopback HTTP CONNECT and
+  SOCKS5 proxy URLs.
 - `node.whois(host, port)` — who is behind a local address of an exposed
   connection.
 - `node.bindUdp(port)` and `node.dialUdp(target, port)` — UDP datagrams, with

@@ -112,6 +112,9 @@ the whole block, a `/16`, is routed through the device. Peers that join or leave
 add or remove no route. The block is the only IPv4 range Latchet routes into the
 device by itself. IPv6 uses the network's own derived `/48`.
 
+TUN mode only carries traffic of the machine it runs on; install Latchet on every
+other machine that needs the network.
+
 Routes for approved route targets are separate system routes. On Linux and Windows
 every route Latchet adds has metric 1024, so a route the host already has for
 exactly the same destination keeps priority; macOS routes have no metric, so
@@ -380,6 +383,9 @@ containers whose resolver asks only the first answer (musl). At most 64 such
 queries are in flight, each upstream gets 1.5 seconds, and only sources in private
 address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
+
+The host has to masquerade what the containers send, as Docker, Podman and
+Kubernetes do by default. Without it, the TUN device drops their traffic.
 
 To run Latchet TUN itself inside Docker instead of installing the CLI on the
 host, see [TUN mode in Docker](operator/install.md#tun-mode-in-docker) for both host-wide

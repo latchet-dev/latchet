@@ -30,6 +30,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, run again through `sudo`
   when a system install needs it.
+- SDKs: Node.js adds `node.socks5Proxy()`, sharing one cached loopback proxy
+  listener with `node.proxy()` until `shutdown()`.
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).
@@ -113,6 +115,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   commands other than `latchet down` report that its version differs.
 - On macOS, while an exit node is on, nodes behind another interface or another
   VPN are reached through a relay instead of directly.
+- With the TUN device, a node only carries traffic of the machine it runs on. If
+  another machine sent its traffic through it, install Latchet there too.
+  Containers that the host masquerades, the default of Docker, keep working.
 - `latchet doctor --report` no longer prints the report as well as writing the
   file. Use `latchet doctor --report -` to print it.
 - The `packet-extension` build takes a network map of up to 1 MiB, about 2,000

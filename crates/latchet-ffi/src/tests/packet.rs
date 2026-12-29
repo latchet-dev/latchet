@@ -2390,3 +2390,509 @@ fn a_network_that_sends_maps_all_the_time_does_not_stop_other_names() {
     drop(device);
     on.end(packet, &nodes, vec![first, second]);
 }
+
+fn tcp_v4_flags(packet: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, u8, u32)> {
+    if packet.len() < 40 || (packet[0] >> 4) != 4 || packet[9] != 6 {
+        return None;
+    }
+    let ihl = ((packet[0] & 0x0f) as usize) * 4;
+    if packet.len() < ihl + 20 {
+        return None;
+    }
+    let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+    let seq = u32::from_be_bytes([
+        packet[ihl + 4],
+        packet[ihl + 5],
+        packet[ihl + 6],
+        packet[ihl + 7],
+    ]);
+    let flags = packet[ihl + 13];
+    Some((src, src_port, dst, dst_port, flags, seq))
+}
+
+fn ipv6_tcp_syn(src: Ipv6Addr, src_port: u16, dst: Ipv6Addr, dst_port: u16, seq: u32) -> Vec<u8> {
+    let mut tcp = [0u8; 20];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x02; // SYN
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+
+    let mut sum = 0u32;
+    for chunk in src.octets().chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    for chunk in dst.octets().chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    sum += (tcp.len() as u32) + 6u32;
+    for chunk in tcp.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    tcp[16..18].copy_from_slice(&checksum.to_be_bytes());
+
+    let mut pkt = Vec::with_capacity(40 + tcp.len());
+    pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+    pkt.push(6); // TCP
+    pkt.push(64); // hop limit
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    pkt.extend_from_slice(&tcp);
+    pkt
+}
+
+fn tcp_v6_flags(packet: &[u8]) -> Option<(Ipv6Addr, u16, Ipv6Addr, u16, u8)> {
+    if packet.len() < 60 || (packet[0] >> 4) != 6 || packet[6] != 6 {
+        return None;
+    }
+    let src = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?);
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?);
+    let src_port = u16::from_be_bytes([packet[40], packet[41]]);
+    let dst_port = u16::from_be_bytes([packet[42], packet[43]]);
+    let flags = packet[53];
+    Some((src, src_port, dst, dst_port, flags))
+}
+
+struct CapturedPackets {
+    packets: Mutex<Vec<Vec<u8>>>,
+    /// When set, the write callback attempts to invoke the reset functions on
+    /// this handle and records the returned status codes.
+    reenter_handle: Mutex<Option<LatchetPacket>>,
+    reenter_results: Mutex<Vec<i32>>,
+}
+
+unsafe extern "C" fn capture_write(context: *mut c_void, packet: *const u8, len: usize) -> i32 {
+    // SAFETY: tests keep `CapturedPackets` alive until after `latchet_packet_detach`.
+    let captured = unsafe { &*(context as *const CapturedPackets) };
+    // SAFETY: the stack passes a valid packet slice of `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(packet, len) }.to_vec();
+    captured.packets.lock().unwrap().push(bytes);
+    let reenter = captured.reenter_handle.lock().unwrap().take();
+    if let Some(handle) = reenter {
+        let route = std::ffi::CString::new("10.0.0.0/8").unwrap();
+        let ptrs = [route.as_ptr()];
+        // SAFETY: `ptrs` points to one valid C string and `out_error` may be null.
+        let r1 = unsafe {
+            latchet_packet_reset_routes(handle, ptrs.as_ptr(), ptrs.len(), std::ptr::null_mut())
+        };
+        // SAFETY: `out_error` may be null.
+        let r2 = unsafe { latchet_packet_reset_all(handle, std::ptr::null_mut()) };
+        let mut results = captured.reenter_results.lock().unwrap();
+        results.push(r1);
+        results.push(r2);
+    }
+    0
+}
+
+fn spawn_stack_for_reset_tests(
+    defer_tcp: bool,
+    captured: &Arc<CapturedPackets>,
+) -> (
+    LatchetPacket,
+    LocalBlock,
+    mpsc::Receiver<Event>,
+    mpsc::Sender<StackUpdate>,
+) {
+    let block = LocalBlock::candidates()[0];
+    let mut stack = Stack::new(stack_config(block)).expect("stack");
+    stack.set_defer_tcp(defer_tcp);
+    let resets = stack.resets();
+    let (inbound_tx, inbound_rx) = mpsc::channel(PACKET_QUEUE);
+    let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
+    let (updates_tx, updates_rx) = mpsc::channel(16);
+    let state = Arc::new(PacketState::reserved(inbound_tx, Vec::new()));
+    let _ = state.resets.set(resets);
+    let write = WriteHandle::new(capture_write, Arc::as_ptr(captured) as *mut c_void);
+    let io = PacketIo {
+        inbound: inbound_rx,
+        write,
+    };
+    let rt = runtime().expect("ffi runtime");
+    let started = state.start(|| {
+        vec![rt.spawn(async move {
+            let _ = run_controlled(stack, io, events_tx, updates_rx).await;
+        })]
+    });
+    assert!(started);
+    let id = registry().insert(Entry::Packet(state));
+    (LatchetPacket::from_raw(id), block, events_rx, updates_tx)
+}
+
+fn wait_for_syn_ack(
+    captured: &CapturedPackets,
+    remote: Ipv4Addr,
+    remote_port: u16,
+    app_port: u16,
+) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        {
+            let packets = captured.packets.lock().unwrap();
+            for pkt in packets.iter() {
+                if let Some((src, sport, _, dport, flags, seq)) = tcp_v4_flags(pkt) {
+                    if src == remote
+                        && sport == remote_port
+                        && dport == app_port
+                        && (flags & 0x12) == 0x12
+                    {
+                        return seq;
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for SYN-ACK from {remote}:{remote_port}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn has_v4_rst(
+    captured: &CapturedPackets,
+    remote: Ipv4Addr,
+    remote_port: u16,
+    app_port: u16,
+) -> bool {
+    captured.packets.lock().unwrap().iter().any(|pkt| {
+        matches!(
+            tcp_v4_flags(pkt),
+            Some((src, sport, _, dport, flags, _))
+                if src == remote && sport == remote_port && dport == app_port && (flags & 0x04) != 0
+        )
+    })
+}
+
+fn has_v6_rst(
+    captured: &CapturedPackets,
+    remote: Ipv6Addr,
+    remote_port: u16,
+    app_port: u16,
+) -> bool {
+    captured.packets.lock().unwrap().iter().any(|pkt| {
+        matches!(
+            tcp_v6_flags(pkt),
+            Some((src, sport, _, dport, flags))
+                if src == remote && sport == remote_port && dport == app_port && (flags & 0x04) != 0
+        )
+    })
+}
+
+fn reset_routes_ffi(handle: LatchetPacket, cidrs: &[&str]) -> i32 {
+    let cstrings: Vec<std::ffi::CString> = cidrs
+        .iter()
+        .map(|s| std::ffi::CString::new(*s).expect("cstr"))
+        .collect();
+    let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+    // SAFETY: `ptrs` points to `ptrs.len()` valid NUL-terminated C strings.
+    unsafe { latchet_packet_reset_routes(handle, ptrs.as_ptr(), ptrs.len(), std::ptr::null_mut()) }
+}
+
+#[test]
+fn reset_routes_resets_matching_active_pending_and_deferred_flows_and_keeps_others_open() {
+    let captured = Arc::new(CapturedPackets {
+        packets: Mutex::new(Vec::new()),
+        reenter_handle: Mutex::new(None),
+        reenter_results: Mutex::new(Vec::new()),
+    });
+    let (handle, block, mut events_rx, updates_tx) = spawn_stack_for_reset_tests(true, &captured);
+    let app = block.self_addr();
+    let withdrawn_active = Ipv4Addr::new(10, 20, 1, 10);
+    let withdrawn_pending = Ipv4Addr::new(10, 20, 2, 20);
+    let withdrawn_deferred = Ipv4Addr::new(10, 20, 3, 30);
+    let kept_active = Ipv4Addr::new(10, 30, 1, 10);
+    let withdrawn_v6: Ipv6Addr = "fd12:3456:789a::5".parse().unwrap();
+
+    let feed = |pkt: &[u8]| {
+        // SAFETY: `pkt` is readable for `pkt.len()` bytes.
+        let status =
+            unsafe { latchet_packet_input(handle, pkt.as_ptr(), pkt.len(), std::ptr::null_mut()) };
+        assert_eq!(status, crate::error::STATUS_OK);
+    };
+
+    // 1. Send SYNs for all flows; with defer_tcp=true they start in deferred_syn.
+    feed(&tcp_packet_with_payload(
+        (app, 51001),
+        (withdrawn_active, 443),
+        1000,
+        0,
+        0x02,
+        &[],
+    ));
+    feed(&tcp_packet_with_payload(
+        (app, 51002),
+        (withdrawn_pending, 443),
+        2000,
+        0,
+        0x02,
+        &[],
+    ));
+    feed(&tcp_packet_with_payload(
+        (app, 51003),
+        (withdrawn_deferred, 443),
+        3000,
+        0,
+        0x02,
+        &[],
+    ));
+    feed(&tcp_packet_with_payload(
+        (app, 51004),
+        (kept_active, 443),
+        4000,
+        0,
+        0x02,
+        &[],
+    ));
+    feed(&ipv6_tcp_syn(
+        LOCAL_DEVICE_IPV6,
+        51005,
+        withdrawn_v6,
+        443,
+        5000,
+    ));
+
+    // Wait until all 5 TcpConnect events have been emitted by the stack.
+    let rt = runtime().expect("ffi runtime");
+    rt.block_on(async {
+        let mut seen = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while seen < 5 {
+            let ev = tokio::time::timeout_at(deadline, events_rx.recv())
+                .await
+                .expect("timed out waiting for TcpConnect events")
+                .expect("events channel open");
+            if matches!(ev, Event::TcpConnect { .. }) {
+                seen += 1;
+            }
+        }
+    });
+
+    // Admit active, pending, and kept flows so they transition out of deferred_syn.
+    // Leave withdrawn_deferred and withdrawn_v6 in deferred_syn!
+    for (port, remote) in [
+        (51001, withdrawn_active),
+        (51002, withdrawn_pending),
+        (51004, kept_active),
+    ] {
+        updates_tx
+            .blocking_send(StackUpdate::TcpReady {
+                app: std::net::SocketAddr::new(IpAddr::V4(app), port),
+                remote: std::net::SocketAddr::new(IpAddr::V4(remote), 443),
+            })
+            .expect("send TcpReady");
+    }
+
+    // Complete 3-way handshake for withdrawn_active and kept_active; leave withdrawn_pending in SYN-RECEIVED.
+    let seq_wa = wait_for_syn_ack(&captured, withdrawn_active, 443, 51001);
+    let _seq_wp = wait_for_syn_ack(&captured, withdrawn_pending, 443, 51002);
+    let seq_ka = wait_for_syn_ack(&captured, kept_active, 443, 51004);
+
+    feed(&tcp_packet_with_payload(
+        (app, 51001),
+        (withdrawn_active, 443),
+        1001,
+        seq_wa.wrapping_add(1),
+        0x10,
+        &[],
+    ));
+    feed(&tcp_packet_with_payload(
+        (app, 51004),
+        (kept_active, 443),
+        4001,
+        seq_ka.wrapping_add(1),
+        0x10,
+        &[],
+    ));
+
+    // Wait for both established Event::Tcp flows so they are in `stack.connections`.
+    let _flows: Vec<TcpFlow> = rt.block_on(async {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while out.len() < 2 {
+            let ev = tokio::time::timeout_at(deadline, events_rx.recv())
+                .await
+                .expect("timed out waiting for Tcp flows")
+                .expect("events channel open");
+            if let Event::Tcp(flow) = ev {
+                out.push(flow);
+            }
+        }
+        out
+    });
+
+    // Clear captured packets before invoking synchronous route reset.
+    captured.packets.lock().unwrap().clear();
+
+    // Reset 10.20.0.0/16 and fd12:3456:789a::/48 synchronously.
+    assert_eq!(
+        reset_routes_ffi(handle, &["10.20.0.0/16", "fd12:3456:789a::/48"]),
+        crate::error::STATUS_OK
+    );
+
+    // Because reset_routes is synchronous, RSTs must ALREADY be written on return.
+    assert!(
+        has_v4_rst(&captured, withdrawn_active, 443, 51001),
+        "expected TCP RST for active flow on withdrawn route"
+    );
+    assert!(
+        has_v4_rst(&captured, withdrawn_pending, 443, 51002),
+        "expected TCP RST for pending handshake flow on withdrawn route"
+    );
+    assert!(
+        has_v4_rst(&captured, withdrawn_deferred, 443, 51003),
+        "expected TCP RST for deferred-SYN flow on withdrawn route"
+    );
+    assert!(
+        has_v6_rst(&captured, withdrawn_v6, 443, 51005),
+        "expected TCP RST for IPv6 deferred-SYN flow on withdrawn route"
+    );
+    assert!(
+        !has_v4_rst(&captured, kept_active, 443, 51004),
+        "unaffected route must not receive TCP RST"
+    );
+
+    // Now invoke reset_all and verify the remaining kept flow receives a TCP RST immediately.
+    captured.packets.lock().unwrap().clear();
+    // SAFETY: `out_error` may be null.
+    assert_eq!(
+        unsafe { latchet_packet_reset_all(handle, std::ptr::null_mut()) },
+        crate::error::STATUS_OK
+    );
+    assert!(
+        has_v4_rst(&captured, kept_active, 443, 51004),
+        "expected TCP RST for remaining flow on reset_all"
+    );
+
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
+
+#[test]
+fn reset_entrypoints_reject_calls_from_write_callback_and_invalid_arguments() {
+    let captured = Arc::new(CapturedPackets {
+        packets: Mutex::new(Vec::new()),
+        reenter_handle: Mutex::new(None),
+        reenter_results: Mutex::new(Vec::new()),
+    });
+    let (handle, block, _events_rx, _updates_tx) = spawn_stack_for_reset_tests(false, &captured);
+    let app = block.self_addr();
+    let remote = Ipv4Addr::new(10, 40, 0, 1);
+
+    // Arm re-entrant call from inside the write callback and trigger a SYN-ACK write.
+    *captured.reenter_handle.lock().unwrap() = Some(handle);
+    let syn = tcp_packet_with_payload((app, 52001), (remote, 80), 100, 0, 0x02, &[]);
+    // SAFETY: `syn` is readable for `syn.len()` bytes.
+    assert_eq!(
+        unsafe { latchet_packet_input(handle, syn.as_ptr(), syn.len(), std::ptr::null_mut()) },
+        crate::error::STATUS_OK
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while captured.reenter_results.lock().unwrap().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "write callback did not run or deadlocked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        *captured.reenter_results.lock().unwrap(),
+        vec![
+            crate::error::STATUS_INVALID_ARGUMENT,
+            crate::error::STATUS_INVALID_ARGUMENT
+        ],
+        "reset functions called from inside write callback must return invalid argument without blocking"
+    );
+
+    // count == 0 with null routes pointer succeeds on a live handle.
+    // SAFETY: null `routes` is allowed when `count == 0`.
+    assert_eq!(
+        unsafe { latchet_packet_reset_routes(handle, std::ptr::null(), 0, std::ptr::null_mut()) },
+        crate::error::STATUS_OK
+    );
+
+    // count > 0 with null routes pointer fails with invalid argument.
+    // SAFETY: testing null pointer validation.
+    assert_eq!(
+        unsafe { latchet_packet_reset_routes(handle, std::ptr::null(), 1, std::ptr::null_mut()) },
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+
+    // Malformed CIDRs are rejected with invalid argument.
+    assert_eq!(
+        reset_routes_ffi(handle, &["not-a-cidr"]),
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        reset_routes_ffi(handle, &["10.0.0.0/33"]),
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        reset_routes_ffi(handle, &["fd00::/129"]),
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+
+    // Unknown/detached handles are rejected.
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+    assert_eq!(
+        reset_routes_ffi(handle, &["10.0.0.0/8"]),
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+    // SAFETY: `out_error` may be null.
+    assert_eq!(
+        unsafe { latchet_packet_reset_all(handle, std::ptr::null_mut()) },
+        crate::error::STATUS_INVALID_ARGUMENT
+    );
+}
+
+#[test]
+fn reset_on_opened_interface_flushes_rst_through_start_interface() {
+    let captured = Arc::new(CapturedPackets {
+        packets: Mutex::new(Vec::new()),
+        reenter_handle: Mutex::new(None),
+        reenter_results: Mutex::new(Vec::new()),
+    });
+    let mut handle = LatchetPacket::from_raw(0);
+    // SAFETY: null state_dir is allowed, `capture_write` and `captured` stay
+    // valid until after `latchet_packet_detach`, and `handle` is writable.
+    let status = unsafe {
+        latchet_packet_open(
+            std::ptr::null(),
+            Some(capture_write),
+            Arc::as_ptr(&captured) as *mut c_void,
+            &mut handle,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, crate::error::STATUS_OK);
+
+    let state = packet_of(handle).expect("opened handle");
+    let app = state.addresses().expect("addresses").block.self_addr();
+    let remote = Ipv4Addr::new(10, 55, 0, 1);
+    let syn = tcp_packet_with_payload((app, 53001), (remote, 443), 700, 0, 0x02, &[]);
+    // SAFETY: `syn` is readable for `syn.len()` bytes.
+    assert_eq!(
+        unsafe { latchet_packet_input(handle, syn.as_ptr(), syn.len(), std::ptr::null_mut()) },
+        crate::error::STATUS_OK
+    );
+    let _seq = wait_for_syn_ack(&captured, remote, 443, 53001);
+    captured.packets.lock().unwrap().clear();
+
+    assert_eq!(
+        reset_routes_ffi(handle, &["10.55.0.0/16"]),
+        crate::error::STATUS_OK
+    );
+    assert!(
+        has_v4_rst(&captured, remote, 443, 53001),
+        "expected TCP RST via latchet_packet_open wired stack.resets()"
+    );
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}

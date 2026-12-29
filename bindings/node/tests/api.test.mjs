@@ -644,3 +644,100 @@ test('up() validates router option and Node exposes setRouter/isRouter', async (
     (error) => error instanceof LatchetError && error.code === 'cancelled',
   )
 })
+
+test('socks5Proxy() shares one cached NativeProxy with proxy() until shutdown()', async () => {
+  const token = 'secret-shared-proxy-token-987654'
+  const httpUrl = `http://latchet:${token}@127.0.0.1:41234`
+  const socks5Url = `socks5h://latchet:${token}@127.0.0.1:41234`
+  let proxyStarts = 0
+  let proxyCloses = 0
+
+  const node = new Node({
+    proxy: async () => {
+      proxyStarts += 1
+      return {
+        httpUrl,
+        socks5Url,
+        port: 41234,
+        close: () => {
+          proxyCloses += 1
+        },
+      }
+    },
+    shutdown: async () => {},
+  })
+
+  // Concurrent callers deduplicate onto one NativeProxy start.
+  const [gotHttp, gotSocks5] = await Promise.all([
+    node.proxy(),
+    node.socks5Proxy(),
+  ])
+  assert.equal(gotHttp, httpUrl)
+  assert.equal(gotSocks5, socks5Url)
+  assert.equal(new URL(gotHttp).port, new URL(gotSocks5).port)
+  assert.equal(proxyStarts, 1)
+
+  // Subsequent calls reuse the cached NativeProxy.
+  assert.equal(await node.proxy(), httpUrl)
+  assert.equal(await node.socks5Proxy(), socks5Url)
+  assert.equal(proxyStarts, 1)
+
+  await node.shutdown()
+  assert.equal(proxyCloses, 1)
+  await assert.rejects(
+    node.proxy(),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+  await assert.rejects(
+    node.socks5Proxy(),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+})
+
+test('proxy() and socks5Proxy() retry after a failed start and close on shutdown race', async () => {
+  let attempts = 0
+  let closes = 0
+  let resolveSecond = null
+
+  const node = new Node({
+    proxy: () => {
+      attempts += 1
+      if (attempts === 1) {
+        return Promise.reject(
+          new Error('internal\u001ftransient start failure\u001fRetry.'),
+        )
+      }
+      return new Promise((resolve) => {
+        resolveSecond = () =>
+          resolve({
+            httpUrl: 'http://latchet:tok@127.0.0.1:41235',
+            socks5Url: 'socks5h://latchet:tok@127.0.0.1:41235',
+            port: 41235,
+            close: () => {
+              closes += 1
+            },
+          })
+      })
+    },
+    shutdown: async () => {},
+  })
+
+  await assert.rejects(
+    node.socks5Proxy(),
+    (error) => error instanceof LatchetError && error.code === 'internal',
+  )
+  assert.equal(attempts, 1)
+
+  // Second call retries; shutting down before it resolves closes the late proxy.
+  const pending = node.socks5Proxy()
+  assert.equal(attempts, 2)
+  const shuttingDown = node.shutdown()
+  resolveSecond()
+
+  await assert.rejects(
+    pending,
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+  await shuttingDown
+  assert.equal(closes, 1)
+})

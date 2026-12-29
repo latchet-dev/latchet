@@ -127,15 +127,15 @@ use latchet_tun::networks::{ExitUse, Member, Networks, View};
 use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
 use latchet_tun::{
-    lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Responder, Stack,
-    StackUpdate, TcpFlow, UdpFlow, LOCAL_DEVICE_IPV6,
+    lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Resets, Responder,
+    Stack, StackUpdate, TcpFlow, UdpFlow, LOCAL_DEVICE_IPV6,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::convert::{optional_string_in, require_out, write_out, write_string_out};
+use crate::convert::{optional_string_in, require_out, string_in, write_out, write_string_out};
 use crate::error::FfiError;
 use crate::handle::{registry, Entry};
 use crate::{call, node_of, runtime, LatchetNode};
@@ -181,6 +181,9 @@ const ATTACH_TIMEOUT_MS: u64 = 30_000;
 
 /// Prefix length of the network's ULA overlay IPv6 subnet.
 const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// Maximum number of CIDR prefixes accepted in one `latchet_packet_reset_routes` call.
+const MAX_RESET_ROUTES: usize = 4096;
 
 /// Derives the `/48` overlay IPv6 network address from a node's `0xfd...`
 /// overlay address.
@@ -252,6 +255,8 @@ pub(crate) struct PacketState {
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
     device: OnceLock<Arc<Device>>,
+    /// Reset handle for the running packet stack, wired when the packet loop starts.
+    resets: OnceLock<Resets>,
     /// Optional node key of the user-chosen exit router for default-route
     /// (`0.0.0.0/0`) traffic. `None` means automatic router selection.
     pinned_exit: watch::Sender<Option<ProtoNodeId>>,
@@ -294,6 +299,7 @@ impl PacketState {
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
             device: OnceLock::new(),
+            resets: OnceLock::new(),
             pinned_exit,
         }
     }
@@ -348,6 +354,13 @@ impl PacketState {
             return Err(unknown_packet());
         }
         self.device.get().ok_or_else(unknown_packet)
+    }
+
+    fn resets(&self) -> Result<&Resets, FfiError> {
+        if !self.accepts_input() {
+            return Err(unknown_packet());
+        }
+        self.resets.get().ok_or_else(unknown_packet)
     }
 
     /// The block and seed the interface runs on, once it has them.
@@ -1334,6 +1347,7 @@ fn start_interface(
     state.set_addresses(addresses);
 
     stack.set_defer_routed_icmp(true);
+    let _ = state.resets.set(stack.resets());
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(PING_LIMIT);
     let io = PacketIo {
@@ -1458,6 +1472,170 @@ pub unsafe extern "C" fn latchet_packet_detach(
         let taken = registry().take_packet(handle.raw());
         drop(taken);
         outcome
+    })
+}
+
+/// One parsed IPv4 or IPv6 CIDR prefix for synchronous route resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CidrPrefix {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl CidrPrefix {
+    fn parse(text: &str) -> Result<Self, FfiError> {
+        let Some((addr_text, prefix_text)) = text.split_once('/') else {
+            return Err(FfiError::argument(
+                format!("Invalid CIDR route {text:?}: missing '/' prefix length."),
+                "Pass each withdrawn route as an IPv4 or IPv6 CIDR prefix such as 10.0.0.0/8 or fd00::/48.",
+            ));
+        };
+        let ip: IpAddr = addr_text.parse().map_err(|_| {
+            FfiError::argument(
+                format!("Invalid IP address in CIDR route {text:?}."),
+                "Pass each withdrawn route as an IPv4 or IPv6 CIDR prefix.",
+            )
+        })?;
+        let prefix: u8 = prefix_text.parse().map_err(|_| {
+            FfiError::argument(
+                format!("Invalid prefix length in CIDR route {text:?}."),
+                "Pass an integer prefix length (0..=32 for IPv4, 0..=128 for IPv6).",
+            )
+        })?;
+        match ip {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix,
+                })
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix,
+                })
+            }
+            _ => Err(FfiError::argument(
+                format!("Prefix length {prefix} is out of range in CIDR route {text:?}."),
+                "Pass a prefix length in 0..=32 for IPv4 or 0..=128 for IPv6.",
+            )),
+        }
+    }
+
+    fn contains(self, address: IpAddr) -> bool {
+        match (self, address) {
+            (Self::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                prefix == 0 || (u32::from(v4) & (u32::MAX << (32 - prefix))) == network
+            }
+            (Self::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                prefix == 0 || (u128::from(v6) & (u128::MAX << (128 - prefix))) == network
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resets active, pending, and deferred-SYN TCP connections matching any of
+/// the given CIDR prefixes and waits until the TCP RST packets have been
+/// written through the write callback (or the bounded reset timeout expires).
+///
+/// Call this before withdrawing routes from the host's virtual interface so
+/// local applications receive resets while the previous tunnel interface is
+/// still active.
+///
+/// The write callback must not call this function: it would wait for itself.
+/// Such a call is refused with an error without blocking.
+///
+/// # Safety
+///
+/// When `count` is non-zero, `routes` must point to `count` readable,
+/// NUL-terminated UTF-8 CIDR strings (each at most `64 KiB`). `out_error` must
+/// be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reset_routes(
+    handle: LatchetPacket,
+    routes: *const *const c_char,
+    count: usize,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::argument(
+                "latchet_packet_reset_routes was called from the write callback.",
+                "Call latchet_packet_reset_routes from one of your own threads; the callback only has to return.",
+            ));
+        }
+        let state = packet_of(handle)?;
+        let resets = state.resets()?.clone();
+        if count > MAX_RESET_ROUTES {
+            return Err(FfiError::argument(
+                format!("Too many routes ({count}); at most {MAX_RESET_ROUTES} are allowed."),
+                "Pass only the withdrawn CIDR prefixes.",
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if routes.is_null() {
+            return Err(FfiError::argument(
+                "routes must not be null when count is non-zero.",
+                "Pass an array of CIDR strings or set count to zero.",
+            ));
+        }
+        let mut prefixes = Vec::with_capacity(count);
+        for index in 0..count {
+            // SAFETY: the caller guarantees `routes` points to `count` readable
+            // C string pointers.
+            let entry = unsafe { *routes.add(index) };
+            // SAFETY: the caller guarantees each entry is a readable,
+            // NUL-terminated UTF-8 string within the cap.
+            let text = unsafe { string_in(entry, "routes entry") }?;
+            prefixes.push(CidrPrefix::parse(&text)?);
+        }
+        resets.reset(move |address| prefixes.iter().any(|prefix| prefix.contains(address)));
+        Ok(())
+    })
+}
+
+/// Resets all active, pending, and deferred-SYN TCP connections on the
+/// interface and waits until the TCP RST packets have been written through the
+/// write callback (or the bounded reset timeout expires).
+///
+/// Call this before closing the host's virtual interface on disconnect so local
+/// applications receive resets while the tunnel interface is still active.
+///
+/// The write callback must not call this function: it would wait for itself.
+/// Such a call is refused with an error without blocking.
+///
+/// # Safety
+///
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reset_all(
+    handle: LatchetPacket,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::argument(
+                "latchet_packet_reset_all was called from the write callback.",
+                "Call latchet_packet_reset_all from one of your own threads; the callback only has to return.",
+            ));
+        }
+        let state = packet_of(handle)?;
+        let resets = state.resets()?.clone();
+        resets.reset(|_| true);
+        Ok(())
     })
 }
 
