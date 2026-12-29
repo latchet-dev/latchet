@@ -48,6 +48,7 @@ use crate::probe::{
     classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
     EXIT_PING_TIMEOUT, ROUTED_PROBE_TIMEOUT,
 };
+use crate::source::HostSources;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -507,6 +508,7 @@ enum Message {
 pub struct RewriteTerminator {
     config: RewriteConfig,
     host: Arc<dyn RewriteHost>,
+    sources: Option<HostSources>,
     runtime: tokio::runtime::Handle,
     out: Vec<Vec<u8>>,
     messages: mpsc::Receiver<Message>,
@@ -550,6 +552,7 @@ impl RewriteTerminator {
         Ok(Self {
             config,
             host,
+            sources: None,
             runtime,
             out: Vec::new(),
             messages,
@@ -567,6 +570,22 @@ impl RewriteTerminator {
             dropped: 0,
             next_expiry_ms: None,
         })
+    }
+
+    /// Takes new flows, queries and echo requests only from these addresses.
+    /// Without it the caller answers for where its packets come from.
+    pub fn set_sources(&mut self, sources: HostSources) {
+        self.sources = Some(sources);
+    }
+
+    /// Whether a packet that belongs to no flow is dropped for its source.
+    fn refuses(&mut self, source: IpAddr) -> bool {
+        let sources = self.sources.as_ref();
+        let refused = sources.is_some_and(|sources| !sources.has(source));
+        if refused {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        refused
     }
 
     /// The configured packet size limit.
@@ -654,6 +673,9 @@ impl RewriteTerminator {
             if let Some(route) = self.host.peer_route(IpAddr::V4(header.destination)) {
                 let hops = if route.relay.is_some() { 2 } else { 1 };
                 if u16::from(header.ttl) <= hops {
+                    if self.refuses(header.source.into()) {
+                        return;
+                    }
                     self.ingest_probe(&header, payload, route);
                     return;
                 }
@@ -667,6 +689,9 @@ impl RewriteTerminator {
                 };
                 if is_probe {
                     if let Some(routed) = self.host.routed_icmp_path(header.destination) {
+                        if self.refuses(header.source.into()) {
+                            return;
+                        }
                         self.ingest_routed_probe(&header, payload, routed);
                         return;
                     }
@@ -723,6 +748,9 @@ impl RewriteTerminator {
             if let Some(route) = self.host.peer_route(IpAddr::V6(header.destination)) {
                 let hops = if route.relay.is_some() { 2 } else { 1 };
                 if u16::from(header.hop_limit) <= hops {
+                    if self.refuses(header.source.into()) {
+                        return;
+                    }
                     self.ingest_probe_v6(&header, packet, payload, route);
                     return;
                 }
@@ -937,6 +965,9 @@ impl RewriteTerminator {
             return;
         };
         let Some(nic_addr) = header.nic_address(&self.config) else {
+            if self.refuses(header.source()) {
+                return;
+            }
             if let Some(reset) = header.tcp_reset(&tcp, 0) {
                 self.queue(reset);
             }
@@ -994,6 +1025,9 @@ impl RewriteTerminator {
                 }
                 return;
             }
+            if self.refuses(src.ip()) {
+                return;
+            }
             self.open_tcp_flow(&header, &tcp, key, payload, nic_addr, now_ms);
             return;
         }
@@ -1010,6 +1044,9 @@ impl RewriteTerminator {
             return;
         }
 
+        if self.refuses(src.ip()) {
+            return;
+        }
         // No flow for a packet in the middle of a connection: answer with a
         // reset so the application does not wait for a timeout.
         if let Some(reset) = header.tcp_reset(&tcp, tcp.payload(payload).len()) {
@@ -1273,16 +1310,19 @@ impl RewriteTerminator {
         let dst = SocketAddr::from((header.destination(), udp.destination_port));
         let key = (src, dst);
         let datagram = udp.datagram(payload).to_vec();
-        if let Some(reply) = self.host.serve_udp(dst, &datagram) {
-            if let Some(packet) = build_udp_packet(dst, src, &reply) {
-                self.queue(packet);
-            }
-            return;
-        }
         if let Some(flow) = self.udp.get_mut(&key) {
             flow.last_active_ms = now_ms;
             if flow.to_network.try_send(datagram).is_err() {
                 self.dropped = self.dropped.saturating_add(1);
+            }
+            return;
+        }
+        if self.refuses(src.ip()) {
+            return;
+        }
+        if let Some(reply) = self.host.serve_udp(dst, &datagram) {
+            if let Some(packet) = build_udp_packet(dst, src, &reply) {
+                self.queue(packet);
             }
             return;
         }
@@ -1391,6 +1431,9 @@ impl RewriteTerminator {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
+        if self.refuses(header.source.into()) {
+            return;
+        }
         let destination = IpAddr::V4(header.destination);
         let slot = (destination, 0u8);
         if let Some(ping) = self.host.ping(destination) {
@@ -1660,6 +1703,9 @@ impl RewriteTerminator {
         let Some(echo) = Icmpv6Echo::parse(payload) else {
             return;
         };
+        if self.refuses(header.source.into()) {
+            return;
+        }
         let destination = IpAddr::V6(header.destination);
         let Some(ping) = self.host.ping(destination) else {
             return;

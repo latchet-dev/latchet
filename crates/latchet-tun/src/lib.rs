@@ -21,6 +21,7 @@
 //!
 //! This layer only sees packets the local kernel routes into the overlay, so
 //! everything it terminates is an outbound connection of a local application.
+//! A kernel that also forwards for other machines needs [HostSources] for that.
 //! Traffic arriving from peers is handled by the daemon and written back into
 //! the kernel side of the tunnel, never into this stack.
 #![forbid(unsafe_code)]
@@ -39,6 +40,7 @@ pub mod pinned;
 mod probe;
 pub mod resets;
 pub mod rewrite;
+mod source;
 pub mod stack;
 
 pub use block::{choose, Blocked, HostAddress, HostFacts, HostRoute, LocalBlock};
@@ -63,6 +65,7 @@ pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,
 };
+pub use source::HostSources;
 pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 
 use std::net::{Ipv4Addr, Ipv6Addr};

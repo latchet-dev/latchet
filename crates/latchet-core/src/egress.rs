@@ -635,6 +635,14 @@ pub fn is_local(ip: Ipv4Addr) -> bool {
         .any(|interface| is_attached(interface, IpAddr::V4(ip)))
 }
 
+/// The addresses of every interface of this host. It can block for a second
+/// or more, see `read_host` of the paths.
+#[cfg(feature = "daemon")]
+pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
+    let all = if_addrs::get_if_addrs()?;
+    Ok(all.iter().map(if_addrs::Interface::ip).collect())
+}
+
 /// Opens a TCP connection to the outbound proxy that leads to a control
 /// server.
 ///

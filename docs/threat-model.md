@@ -321,7 +321,9 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
 - **TUN mode.** The TUN device delivers decrypted IP packets to the host
   network stack. Any local process that can read the interface, and anyone with
   root on that host, sees the traffic. TUN mode is a convenience for tools that
-  cannot import a library; it is not a way to protect a host from itself.
+  cannot import a library; it is not a way to protect a host from itself. The
+  device only carries traffic of the machine it runs on: what the host forwards
+  for another machine is dropped, unless the host masquerades it as its own.
 - **Local addresses.** The IPv4 addresses TUN mode gives to peer names exist only
   on this machine. No other node, the server or a relay sees them, and they carry
   no authority: a program that copies one to another machine reaches nothing or a
