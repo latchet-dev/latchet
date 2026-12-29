@@ -815,28 +815,6 @@ impl ControlHandle {
         let _ = self.commands.try_send(Command::Shutdown);
     }
 
-    #[cfg(test)]
-    pub(crate) fn fake_for_logout() -> Self {
-        let (commands, mut rx) = mpsc::channel(4);
-        let (paused, _paused_rx) = watch::channel(false);
-        tokio::spawn(async move {
-            while let Some(command) = rx.recv().await {
-                match command {
-                    Command::Logout { reply } => {
-                        let _ = reply.send(Ok(()));
-                        break;
-                    }
-                    Command::Shutdown => break,
-                    Command::Request { reply, .. } => {
-                        let _ =
-                            reply.send(Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)));
-                    }
-                }
-            }
-        });
-        Self { commands, paused }
-    }
-
     /// Pauses or resumes the control connection without logging out.
     pub fn set_paused(&self, paused: bool) {
         self.paused.send_if_modified(|current| {
@@ -2792,4 +2770,4 @@ pub fn hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

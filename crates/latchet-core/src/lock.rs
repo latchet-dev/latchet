@@ -1516,22 +1516,16 @@ pub(crate) mod tests {
         (lock, map, key)
     }
 
-    pub(crate) fn locked_policy_update_fixture(
-        dir: &Path,
-    ) -> (NetworkLock, Netmap, Netmap, NodeId) {
+    pub(crate) fn locked_policy_update_fixture() -> (
+        latchet_proto::identity::LockMaterial,
+        Netmap,
+        Netmap,
+        NodeId,
+    ) {
         let (admission, admission_key) = key_pair();
         let (network, _) = key_pair();
-        let token = locked_token_with(&admission, &network, admission_key, 1, None, None);
-        let lock = NetworkLock::from_token(
-            &token,
-            NodeId::from_bytes([0x11; 32]),
-            test_name(),
-            1_760_000_000,
-        )
-        .unwrap()
-        .unwrap()
-        .with_state_dir(dir)
-        .unwrap();
+        let token = locked_token_with(&admission, &network, admission_key, 1, Some("api"), None);
+        let lock_material = token.lock().expect("locked token").clone();
         let key = NodeId::from_bytes([0x22; 32]);
         let proof = peer_lock(&network, &admission, key, "db", &["db"], 9);
         let make_map = |version: u64, port: u16| {
@@ -1551,7 +1545,7 @@ pub(crate) mod tests {
             map.version = version;
             map
         };
-        (lock, make_map(1, 80), make_map(2, 443), key)
+        (lock_material, make_map(1, 80), make_map(2, 443), key)
     }
     use latchet_proto::identity::{ControlEndpoint, JoinSecret};
     use latchet_proto::lock::{verify_chain, Grant, GRANT_ID_LEN};
