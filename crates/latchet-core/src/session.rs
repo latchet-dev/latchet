@@ -1491,11 +1491,6 @@ impl SessionAdmission {
         s.paused || s.verified.is_none()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_paused(&self) -> bool {
-        read(&self.0).is_none()
-    }
-
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
         let mut state = write(&self.0);
         state.paused = false;
