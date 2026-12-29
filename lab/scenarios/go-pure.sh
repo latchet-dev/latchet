@@ -243,10 +243,6 @@ if ! lab_network_init || ! lab_server_start ||
     exit 1
 fi
 mapfile -t lock_args < <(lab_lock_args)
-if [ "${#lock_args[@]}" -gt 0 ]; then
-    lab_result "$SCENARIO" true "skipped: this build refuses a locked network"
-    exit 0
-fi
 trap cleanup EXIT
 
 if lab_compose exec -T node_a python3 - "$MEMBER" <<'PY'

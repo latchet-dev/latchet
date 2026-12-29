@@ -49,6 +49,11 @@ const EVENTS_MAX: u32 = 256;
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 /// How long `latchet ping -c N` waits between pings.
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Default ping count when `--until-direct` is set without `-c`/`--count`.
+const PING_UNTIL_DIRECT_DEFAULT_COUNT: u32 = 10;
+/// Extra IPC grace added above a per-ping `--timeout` so the daemon returns a
+/// structured peer timeout before the client socket expires.
+const PING_IPC_GRACE: Duration = Duration::from_secs(2);
 /// How long the doctor waits to start its temporary node.
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
@@ -514,6 +519,8 @@ pub enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
@@ -589,9 +596,15 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
-        /// Number of pings to send.
-        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
-        count: u32,
+        /// Number of pings to send (defaults to 10 with --until-direct, 1 otherwise).
+        #[arg(short = 'c', long, value_name = "N")]
+        count: Option<u32>,
+        /// Stop once a direct path to the peer is established.
+        #[arg(long)]
+        until_direct: bool,
+        /// Maximum time to wait for each ping reply (for example 5s, 500ms, 1m).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
     },
     /// Pipe stdin and stdout to a peer TCP port through the running daemon.
     ///
@@ -626,6 +639,8 @@ pub enum Command {
         /// Show status for one request ID.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Log out of the network, delete the saved identity and stop the daemon.
     ///
@@ -687,6 +702,8 @@ pub enum Command {
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Show recent local events.
     Events {
@@ -696,6 +713,8 @@ pub enum Command {
         /// How many events to show.
         #[arg(long, value_name = "N")]
         count: Option<u32>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Check this node and the network it joins.
     Doctor {
@@ -1347,6 +1366,7 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
+            ..
         } => true,
         Command::Doctor { report, .. } => {
             report.is_none() || report.as_deref() == Some(Path::new("-"))
@@ -2545,8 +2565,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping { node, count } => {
-            ping(&state_dir, node, count, json).await?;
+        Command::Ping {
+            node,
+            count,
+            until_direct,
+            timeout,
+        } => {
+            ping(&state_dir, node, count, until_direct, timeout, json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Nc { host, port } => {
@@ -2559,6 +2584,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             udp,
             list,
             id,
+            network,
         } => {
             let mode = parse_request_args(
                 target.as_deref(),
@@ -2577,60 +2603,36 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     let view: AccessRequestSubmitView = protocol::call_typed_once(
                         &state_dir,
                         Method::RequestAccess,
-                        json!({
-                            "target": target,
-                            "proto": proto,
-                            "port": port,
-                            "reason": reason,
-                        }),
+                        network_report::for_network(
+                            json!({
+                                "target": target,
+                                "proto": proto,
+                                "port": port,
+                                "reason": reason,
+                            }),
+                            network.network.as_deref(),
+                        ),
                     )
                     .await?;
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let networks = network_report::list(&state_dir).await?;
-                    let view = if networks.len() < 2 {
-                        list_access_requests(&state_dir, None).await?
-                    } else {
-                        // A network that is not connected has nothing to add.
-                        let mut all = AccessRequestsView {
-                            requests: Vec::new(),
-                        };
-                        let (mut answered, mut failed) = (false, None);
-                        for network in networks.iter().filter(|network| network.running) {
-                            let id = &network.network.id;
-                            match list_access_requests(&state_dir, Some(id)).await {
-                                Ok(view) => {
-                                    answered = true;
-                                    all.requests.extend(view.requests);
-                                }
-                                // One network does not hide those of the others.
-                                Err(error) => {
-                                    eprintln!("{}: {}", network.network.suffix, error.message);
-                                    failed = Some(error);
-                                }
-                            }
-                        }
-                        if let Some(error) = failed.filter(|_| !answered) {
-                            return Err(error);
-                        }
-                        all
-                    };
+                    let asked: Asked<AccessRequestsView> = network_report::ask(
+                        &state_dir,
+                        Method::ListAccessRequests,
+                        network.network.as_deref(),
+                    )
+                    .await?;
                     if let Some(wanted_id) = id {
-                        let item = view
-                            .requests
-                            .into_iter()
-                            .find(|item| item.id == wanted_id)
-                            .ok_or_else(|| {
-                                ErrorObject::new(
-                                    ErrorCode::NotFound,
-                                    format!("No access request with id {wanted_id} was found for this node."),
-                                )
-                                .with_hint("Run `latchet request --list` to see this node's access requests.")
-                            })?;
-                        print_access_request_item(json, &item);
+                        let (item, found_network) = find_access_request(asked, &wanted_id)?;
+                        print_access_request_item(json, &item, found_network.as_ref());
                     } else {
-                        print_access_requests(json, &view);
+                        network_report::print(
+                            asked,
+                            json,
+                            |view| json!(view),
+                            print_access_requests,
+                        );
                     }
                 }
             }
@@ -2783,23 +2785,19 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Admin {
             command: AdminCommand::Stats,
+            network,
         } => {
-            let stats: NodeStats =
-                protocol::call_typed_once(&state_dir, Method::Stats, json!({})).await?;
-            if json {
-                print_json(&stats);
-            } else {
-                println!("UDP datagrams dropped");
-                println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
-                println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
-                println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
-                println!("  Send failed: {}", stats.udp_send_dropped);
-                println!("  Delivery failed: {}", stats.udp_receive_dropped);
-            }
+            let stats: Asked<NodeStats> =
+                network_report::ask(&state_dir, Method::Stats, network.network.as_deref()).await?;
+            network_report::print(stats, json, |stats| json!(stats), print_stats);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Events { follow, count } => {
-            events(&state_dir, follow, count, json).await?;
+        Command::Events {
+            follow,
+            count,
+            network,
+        } => {
+            events(&state_dir, follow, count, network.network.as_deref(), json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { connect, report } => {
@@ -2818,12 +2816,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
-        Command::Policy { action } => match action {
+        Command::Policy { action, network } => match action {
             PolicyCommand::Explain { src, dst, port } => {
                 let view: crate::policy::ExplainView = protocol::call_typed_once(
                     &state_dir,
                     Method::PolicyExplain,
-                    json!({ "src": src, "dst": dst, "port": port }),
+                    network_report::for_network(
+                        json!({ "src": src, "dst": dst, "port": port }),
+                        network.network.as_deref(),
+                    ),
                 )
                 .await?;
                 print_policy_explain(json, &view);
@@ -2835,6 +2836,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 nodes,
             } => {
                 let view: crate::policy::DraftCheckView = if offline {
+                    if network.network.is_some() {
+                        return Err(ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            "Cannot combine --network with --offline.",
+                        )
+                        .with_hint(
+                            "Omit --network for offline validation, or omit --offline to check against a running network.",
+                        ));
+                    }
                     let bytes = read_policy_draft_bytes(file.as_deref())?;
                     let fixture_nodes = match nodes.as_deref() {
                         Some(path) => Some(read_offline_nodes_input(path)?),
@@ -2846,7 +2856,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::PolicyDraftCheck,
-                        json!({ "policy": policy }),
+                        network_report::for_network(
+                            json!({ "policy": policy }),
+                            network.network.as_deref(),
+                        ),
                     )
                     .await?
                 };
@@ -3106,6 +3119,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 if report.verified_ok {
                     Ok(ExitCode::SUCCESS)
                 } else {
+                    if !json {
+                        if let Some(error) = report.verification_error() {
+                            print_error(false, &error);
+                        }
+                    }
                     Ok(ExitCode::FAILURE)
                 }
             }
@@ -3677,28 +3695,6 @@ async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
     .with_hint("Run latchet logout --all to leave every one."))
 }
 
-/// The control server takes one listing a second from a node, so a command
-/// run right after another waits that long and asks once more.
-async fn list_access_requests(
-    state_dir: &Path,
-    network: Option<&str>,
-) -> Result<AccessRequestsView, ErrorObject> {
-    let ask = || {
-        protocol::call_typed_once::<AccessRequestsView>(
-            state_dir,
-            Method::ListAccessRequests,
-            network_report::for_network(json!({}), network),
-        )
-    };
-    match ask().await {
-        Err(error) if error.code == ErrorCode::RateLimited => {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            ask().await
-        }
-        answer => answer,
-    }
-}
-
 // --- nc ---------------------------------------------------------------------
 
 async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject> {
@@ -3860,43 +3856,204 @@ async fn wait_for_daemon_close(ipc_read: &mut crate::sys::socket::ReadHalf) -> s
 
 // --- ping -------------------------------------------------------------------
 
-async fn ping(state_dir: &Path, node: String, count: u32, json: bool) -> Result<(), ErrorObject> {
-    if count == 0 {
+fn resolve_ping_count(count: Option<u32>, until_direct: bool) -> Result<u32, ErrorObject> {
+    let resolved = count.unwrap_or(if until_direct {
+        PING_UNTIL_DIRECT_DEFAULT_COUNT
+    } else {
+        1
+    });
+    if resolved == 0 {
         return Err(
             ErrorObject::new(ErrorCode::InvalidArgument, "Ping count must be at least 1.")
                 .with_hint("Pass a positive count, for example -c 5."),
         );
     }
-    if count == 1 {
-        let view: PingView =
-            protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })).await?;
-        print_ping(json, &view);
-        return Ok(());
+    Ok(resolved)
+}
+
+fn parse_ping_timeout(raw: &str) -> Result<Duration, ErrorObject> {
+    let trimmed = raw.trim();
+    let (digits, multiplier_ms) = if let Some(digits) = trimmed.strip_suffix("ms") {
+        (digits, 1u64)
+    } else if let Some(digits) = trimmed.strip_suffix('s') {
+        (digits, 1_000u64)
+    } else if let Some(digits) = trimmed.strip_suffix('m') {
+        (digits, 60_000u64)
+    } else {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
     }
-    let shutdown = sys::signal::shutdown();
+    let amount = digits.parse::<u64>().ok();
+    let ms = amount
+        .and_then(|value| value.checked_mul(multiplier_ms))
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Ping timeout '{raw}' must be greater than zero."),
+            )
+            .with_hint(
+                "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+            )
+        })?;
+    Ok(Duration::from_millis(ms))
+}
+
+fn build_ping_params(node: &str, timeout: Option<Duration>) -> Value {
+    match timeout {
+        // Omit timeout_ms when --timeout is not set so older daemons with
+        // deny_unknown_fields continue to accept default pings.
+        Some(duration) => json!({ "node": node, "timeout_ms": duration.as_millis() as u64 }),
+        None => json!({ "node": node }),
+    }
+}
+
+async fn send_ping_once(
+    state_dir: &Path,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<PingView, ErrorObject> {
+    match timeout {
+        Some(duration) => {
+            protocol::call_typed_once_with_timeout(
+                state_dir,
+                Method::Ping,
+                params,
+                duration.saturating_add(PING_IPC_GRACE),
+            )
+            .await
+        }
+        None => protocol::call_typed_once(state_dir, Method::Ping, params).await,
+    }
+}
+
+fn ping_not_direct_error(node: &str, count: u32) -> ErrorObject {
+    let plural = if count == 1 { "ping" } else { "pings" };
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("No direct path to {node} after {count} {plural}."),
+    )
+    .with_hint(
+        "Traffic is still relayed. Increase -c / --count to keep trying, or run `latchet doctor` to check why a direct path did not form.",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ping_probes<F, Fut, S, SFut, W>(
+    node: &str,
+    count: u32,
+    until_direct: bool,
+    json: bool,
+    mut probe: F,
+    mut sleep_interval: S,
+    shutdown: impl std::future::Future<Output = ()>,
+    out: &mut W,
+) -> Result<(), ErrorObject>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<PingView, ErrorObject>>,
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = ()>,
+    W: std::io::Write,
+{
     tokio::pin!(shutdown);
+    let mut elapsed_samples = Vec::new();
+    let mut reached_direct = false;
+    let mut cancelled = false;
     for index in 0..count {
-        let view: PingView = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            result = protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })) => result?,
+        let view = tokio::select! {
+            _ = &mut shutdown => {
+                cancelled = true;
+                break;
+            }
+            result = probe() => result?,
         };
         if json {
             match serde_json::to_string(&view) {
-                Ok(text) => println!("{text}"),
+                Ok(text) => {
+                    let _ = writeln!(out, "{text}");
+                }
                 Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
             }
         } else {
-            print_ping(false, &view);
+            let _ = writeln!(out, "{}", format_ping_line(&view));
         }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = out.flush();
+        elapsed_samples.push(view.elapsed_ms);
+        if until_direct && view.path.as_deref() == Some("direct") {
+            reached_direct = true;
+            break;
+        }
         if index + 1 < count {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                _ = tokio::time::sleep(PING_INTERVAL) => {}
+                _ = &mut shutdown => {
+                    cancelled = true;
+                    break;
+                }
+                _ = sleep_interval() => {}
             }
         }
     }
+    if !json {
+        if let Some(summary) = format_ping_summary(&elapsed_samples) {
+            let _ = writeln!(out, "{summary}");
+            let _ = out.flush();
+        }
+    }
+    if until_direct && !reached_direct && !cancelled {
+        return Err(ping_not_direct_error(node, count));
+    }
     Ok(())
+}
+
+async fn ping(
+    state_dir: &Path,
+    node: String,
+    count: Option<u32>,
+    until_direct: bool,
+    timeout: Option<String>,
+    json: bool,
+) -> Result<(), ErrorObject> {
+    let count = resolve_ping_count(count, until_direct)?;
+    let timeout = match timeout.as_deref() {
+        Some(raw) => Some(parse_ping_timeout(raw)?),
+        None => None,
+    };
+    let params = build_ping_params(&node, timeout);
+    if count == 1 {
+        let view = send_ping_once(state_dir, params, timeout).await?;
+        print_ping(json, &view);
+        if until_direct && view.path.as_deref() != Some("direct") {
+            return Err(ping_not_direct_error(&node, 1));
+        }
+        return Ok(());
+    }
+    let mut stdout = std::io::stdout();
+    run_ping_probes(
+        &node,
+        count,
+        until_direct,
+        json,
+        || send_ping_once(state_dir, params.clone(), timeout),
+        || tokio::time::sleep(PING_INTERVAL),
+        sys::signal::shutdown(),
+        &mut stdout,
+    )
+    .await
 }
 
 // --- events -----------------------------------------------------------------
@@ -3905,38 +4062,74 @@ async fn events(
     state_dir: &Path,
     follow: bool,
     count: Option<u32>,
+    network: Option<&str>,
     json: bool,
 ) -> Result<(), ErrorObject> {
     let count = count.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
+    let mut labels = std::collections::HashMap::new();
     if !follow {
-        let view: EventsView =
-            protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
-        print_events(json, &view);
+        let view: EventsView = protocol::call_typed_once(
+            state_dir,
+            Method::Events,
+            network_report::for_network(json!({ "limit": count }), network),
+        )
+        .await?;
+        if !json {
+            refresh_network_labels(state_dir, &view.events, &mut labels).await;
+        }
+        print_events(json, &view, &labels);
         return Ok(());
     }
     let mut last = 0u64;
     let mut first = true;
     loop {
+        let params = if first {
+            json!({ "limit": count })
+        } else {
+            json!({ "after": last, "limit": EVENTS_MAX })
+        };
         let view: EventsView = protocol::call_typed_once(
             state_dir,
             Method::Events,
-            if first {
-                json!({ "limit": count })
-            } else {
-                json!({ "after": last, "limit": EVENTS_MAX })
-            },
+            network_report::for_network(params, network),
         )
         .await?;
         last = view.last_seq;
         // A follow that finds nothing new must not repeat an empty notice; in
         // JSON mode it prints nothing at all until an event arrives.
         if !view.events.is_empty() || (first && !json) {
-            print_events(json, &view);
+            if !json {
+                refresh_network_labels(state_dir, &view.events, &mut labels).await;
+            }
+            print_events(json, &view, &labels);
         }
         first = false;
         tokio::select! {
             _ = sys::signal::shutdown() => return Ok(()),
             _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+        }
+    }
+}
+
+/// Populates network id -> suffix labels when multi-network events contain an
+/// id not yet seen.
+async fn refresh_network_labels(
+    state_dir: &Path,
+    events: &[EventView],
+    labels: &mut std::collections::HashMap<String, String>,
+) {
+    let missing = events.iter().any(|event| {
+        event
+            .network
+            .as_deref()
+            .is_some_and(|id| !labels.contains_key(id))
+    });
+    if !missing {
+        return;
+    }
+    if let Ok(networks) = network_report::list(state_dir).await {
+        for entry in networks {
+            labels.insert(entry.network.id, entry.network.suffix);
         }
     }
 }
@@ -6338,188 +6531,226 @@ fn format_cross_org_inspect(
     has_verify_key: bool,
     style: Style,
 ) -> String {
+    match object {
+        crate::cross_org::InspectedObject::Authorization(info) => {
+            format_cross_org_authorization_inspect(info, style)
+        }
+        crate::cross_org::InspectedObject::Revocation(info) => {
+            format_cross_org_revocation_inspect(info, has_verify_key, style)
+        }
+    }
+}
+
+fn format_cross_org_authorization_inspect(
+    info: &crate::cross_org::InspectedAuthorization,
+    style: Style,
+) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    match object {
-        crate::cross_org::InspectedObject::Authorization(info) => {
-            let auth = &info.authorization;
-            let id = crate::cross_org::hex_encode(&auth.id);
-            let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
-            let not_before_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
-            let not_after_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
-            let subjects: Vec<String> = auth
-                .subjects
-                .iter()
-                .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
-                .collect();
-            let state_text = match info.state {
-                crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.as_str()),
-                crate::cross_org::AuthorizationState::PartiallySigned => {
-                    style.warn(info.state.as_str())
-                }
-                crate::cross_org::AuthorizationState::BareBody
-                | crate::cross_org::AuthorizationState::UnsignedSlots => {
-                    style.dim(info.state.as_str())
-                }
-            };
-            let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
-                crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Invalid
-                | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Present => style.warn(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.as_str()),
-            };
-            let _ = writeln!(
-                out,
-                "{} authorization ({state_text})",
-                style.bold("object:")
-            );
-            let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
-            let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("customer network:"),
-                auth.customer_network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("vendor network:"),
-                auth.vendor_network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {connector_key}",
-                style.bold("connector vendor key:")
-            );
-            let _ = writeln!(
-                out,
-                "{} {not_before_utc} ({})",
-                style.bold("not before:"),
-                auth.not_before
-            );
-            let _ = writeln!(
-                out,
-                "{} {not_after_utc} ({})",
-                style.bold("not after:"),
-                auth.not_after
-            );
-            let _ = writeln!(
-                out,
-                "{} max_streams={}, max_new_streams_per_sec={}",
-                style.bold("limits:"),
-                auth.max_streams,
-                auth.max_new_streams_per_sec
-            );
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("subjects ({}):", subjects.len()))
-            );
-            for subject in &subjects {
-                let _ = writeln!(out, "  - {subject}");
-            }
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("services ({}):", auth.services.len()))
-            );
-            for svc in &auth.services {
-                match &svc.target {
-                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
-                        let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
-                    }
-                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
-                        let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
-                    }
-                }
-            }
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("customer signature:"),
-                format_sig(info.customer_status)
-            );
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("vendor signature:"),
-                format_sig(info.vendor_status)
-            );
+    let auth = &info.authorization;
+    let id = crate::cross_org::hex_encode(&auth.id);
+    let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+    let not_before_utc =
+        latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
+    let not_after_utc = latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
+    let subjects: Vec<String> = auth
+        .subjects
+        .iter()
+        .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+        .collect();
+    let state_text = match info.state {
+        crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.human_label()),
+        crate::cross_org::AuthorizationState::PartiallySigned => {
+            style.warn(info.state.human_label())
         }
-        crate::cross_org::InspectedObject::Revocation(info) => {
-            let rev = &info.revocation;
-            let issued_at_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
-            let _ = writeln!(out, "{} revocation", style.bold("object:"));
-            let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("network id:"),
-                rev.network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {issued_at_utc} ({})",
-                style.bold("issued at:"),
-                rev.issued_at
-            );
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("entries ({}):", rev.entries.len()))
-            );
-            for entry in &rev.entries {
-                match entry {
-                    latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
-                        let _ = writeln!(
-                            out,
-                            "  - kind 1 authorization {}",
-                            crate::cross_org::hex_encode(id)
-                        );
-                    }
-                    latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
-                        let _ = writeln!(
-                            out,
-                            "  - kind 2 vendor_subject {}",
-                            crate::cross_org::hex_encode(node.as_bytes())
-                        );
-                    }
-                }
+        crate::cross_org::AuthorizationState::BareBody
+        | crate::cross_org::AuthorizationState::UnsignedSlots => {
+            style.dim(info.state.human_label())
+        }
+    };
+    let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
+        crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Invalid
+        | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Present => style.warn(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.human_label()),
+    };
+    let _ = writeln!(
+        out,
+        "{} authorization ({state_text})",
+        style.bold("object:")
+    );
+    let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
+    let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer network:"),
+        auth.customer_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor network:"),
+        auth.vendor_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {connector_key}",
+        style.bold("connector vendor key:")
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_before_utc} ({})",
+        style.bold("not before:"),
+        auth.not_before
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_after_utc} ({})",
+        style.bold("not after:"),
+        auth.not_after
+    );
+    let _ = writeln!(
+        out,
+        "{} {} concurrent streams, {} new streams/sec",
+        style.bold("limits:"),
+        auth.max_streams,
+        auth.max_new_streams_per_sec
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("subjects ({}):", subjects.len()))
+    );
+    for subject in &subjects {
+        let _ = writeln!(out, "  - {subject}");
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("services ({}):", auth.services.len()))
+    );
+    for svc in &auth.services {
+        match &svc.target {
+            latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
             }
-            if let Some(role) = info.verified_by {
+            latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer signature:"),
+        format_sig(info.customer_status)
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor signature:"),
+        format_sig(info.vendor_status)
+    );
+    out
+}
+
+fn format_cross_org_revocation_inspect(
+    info: &crate::cross_org::InspectedRevocation,
+    has_verify_key: bool,
+    style: Style,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let rev = &info.revocation;
+    let issued_at_utc = latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
+    let _ = writeln!(out, "{} revocation", style.bold("object:"));
+    let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("network id:"),
+        rev.network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {issued_at_utc} ({})",
+        style.bold("issued at:"),
+        rev.issued_at
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("entries ({}):", rev.entries.len()))
+    );
+    for entry in &rev.entries {
+        match entry {
+            latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
                 let _ = writeln!(
                     out,
-                    "{} {} (verified by {})",
-                    style.bold("signature:"),
-                    style.ok("valid"),
-                    role.as_str()
+                    "  - authorization {}",
+                    crate::cross_org::hex_encode(id)
                 );
-            } else if !info.signature_present {
-                let _ = writeln!(out, "{} {}", style.bold("signature:"), style.dim("empty"));
-            } else if has_verify_key {
+            }
+            latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
                 let _ = writeln!(
                     out,
-                    "{} {} (customer={}, vendor={})",
-                    style.bold("signature:"),
-                    style.error("invalid"),
-                    info.customer_check.as_str(),
-                    info.vendor_check.as_str()
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{} {} (unverified)",
-                    style.bold("signature:"),
-                    style.warn("present")
+                    "  - vendor subject {}",
+                    crate::cross_org::hex_encode(node.as_bytes())
                 );
             }
         }
+    }
+    if let Some(role) = info.verified_by {
+        let _ = writeln!(
+            out,
+            "{} {} (verified by {})",
+            style.bold("signature:"),
+            style.ok("valid"),
+            role.as_str()
+        );
+    } else if !info.signature_present {
+        if has_verify_key {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.error("missing")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.dim("not signed")
+            );
+        }
+    } else if has_verify_key {
+        let summary = if info.customer_check == crate::cross_org::RevocationKeyCheck::RoleNotAllowed
+            && info.vendor_check == crate::cross_org::RevocationKeyCheck::Unchecked
+        {
+            "role not allowed"
+        } else {
+            "invalid"
+        };
+        let _ = writeln!(
+            out,
+            "{} {} (customer: {}, vendor: {})",
+            style.bold("signature:"),
+            style.error(summary),
+            info.customer_check.human_label(),
+            info.vendor_check.human_label()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            style.bold("signature:"),
+            style.warn("present (not verified)")
+        );
     }
     out
 }
@@ -6884,6 +7115,9 @@ fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let verdict = match view.allowed {
         Some(true) => "allowed",
         Some(false) => "denied",
@@ -6928,6 +7162,9 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
     let widening = match view.widening {
         Some(true) => "yes",
@@ -7046,20 +7283,38 @@ fn print_proxy(json: bool, view: &ProxyView) {
     println!("socks5 proxy  {}", view.socks5_url);
 }
 
-fn print_ping(json: bool, view: &PingView) {
-    if json {
-        print_json(view);
-        return;
-    }
+fn format_ping_line(view: &PingView) -> String {
     let path = view.path.as_deref().unwrap_or("unknown path");
     let took = match view.elapsed_ms {
         0 => String::from("under 1 ms"),
         ms => format!("{ms} ms"),
     };
-    println!(
+    format!(
         "pong from {} ({}) via {path} in {took}",
         view.name, view.node
-    );
+    )
+}
+
+fn format_ping_summary(elapsed_ms: &[u64]) -> Option<String> {
+    if elapsed_ms.len() <= 1 {
+        return None;
+    }
+    let min = *elapsed_ms.iter().min()?;
+    let max = *elapsed_ms.iter().max()?;
+    let sum: u128 = elapsed_ms.iter().map(|&ms| u128::from(ms)).sum();
+    let avg = (sum / elapsed_ms.len() as u128) as u64;
+    Some(format!(
+        "{} replies, rtt min/avg/max = {min}/{avg}/{max} ms",
+        elapsed_ms.len()
+    ))
+}
+
+fn print_ping(json: bool, view: &PingView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    println!("{}", format_ping_line(view));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7170,36 +7425,112 @@ fn print_access_request_submit(json: bool, view: &AccessRequestSubmitView) {
     }
 }
 
-fn print_access_request_item(json: bool, item: &AccessRequestItemView) {
-    if json {
-        print_json(item);
-        return;
-    }
-    print!(
-        "{}  {:<8} {}:{} ({})  {}",
-        item.id, item.status, item.target, item.port, item.proto, item.reason
-    );
-    if let Some(note) = &item.note {
-        print!("  [note: {note}]");
-    }
-    println!();
+fn print_stats(stats: &NodeStats) {
+    println!("UDP datagrams dropped");
+    println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
+    println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
+    println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
+    println!("  Send failed: {}", stats.udp_send_dropped);
+    println!("  Delivery failed: {}", stats.udp_receive_dropped);
 }
 
-fn print_access_requests(json: bool, view: &AccessRequestsView) {
+fn find_access_request(
+    asked: Asked<AccessRequestsView>,
+    wanted_id: &str,
+) -> Result<
+    (
+        AccessRequestItemView,
+        Option<crate::daemon::view::NetworkView>,
+    ),
+    ErrorObject,
+> {
+    let not_found = || {
+        ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("No access request with id {wanted_id} was found for this node."),
+        )
+        .with_hint("Run `latchet request --list` to see this node's access requests.")
+    };
+    match asked {
+        Asked::One(view) => view
+            .requests
+            .into_iter()
+            .find(|item| item.id == wanted_id)
+            .map(|item| (item, None))
+            .ok_or_else(not_found),
+        Asked::Several(answers) => {
+            let (mut answered, mut failed) = (false, None);
+            for one in answers {
+                match one.answer {
+                    Ok(view) => {
+                        answered = true;
+                        if let Some(item) =
+                            view.requests.into_iter().find(|item| item.id == wanted_id)
+                        {
+                            return Ok((item, Some(one.network)));
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {}", one.network.suffix, error.message);
+                        failed = Some(error);
+                    }
+                }
+            }
+            if let Some(error) = failed.filter(|_| !answered) {
+                return Err(error);
+            }
+            Err(not_found())
+        }
+    }
+}
+
+fn format_access_request_item(
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) -> String {
+    let mut line = String::new();
+    if let Some(network) = network {
+        line.push_str(&format!("network {}\n", network.suffix));
+    }
+    line.push_str(&format!(
+        "{}  {:<8} {}:{} ({})  {}",
+        item.id, item.status, item.target, item.port, item.proto, item.reason
+    ));
+    if let Some(note) = &item.note {
+        line.push_str(&format!("  [note: {note}]"));
+    }
+    line
+}
+
+fn print_access_request_item(
+    json: bool,
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) {
     if json {
-        print_json(view);
+        if let Some(network) = network {
+            let mut value = json!(item);
+            value["network"] = json!(network);
+            print_json(&value);
+        } else {
+            print_json(item);
+        }
         return;
     }
+    println!("{}", format_access_request_item(item, network));
+}
+
+fn print_access_requests(view: &AccessRequestsView) {
     if view.requests.is_empty() {
         println!("no access requests");
         return;
     }
     for item in &view.requests {
-        print_access_request_item(false, item);
+        print_access_request_item(false, item, None);
     }
 }
 
-fn print_events(json: bool, view: &EventsView) {
+fn print_events(json: bool, view: &EventsView, labels: &std::collections::HashMap<String, String>) {
     if json {
         print_json(view);
         return;
@@ -7215,46 +7546,79 @@ fn print_events(json: bool, view: &EventsView) {
         .unwrap_or(0);
     for event in events {
         let age = now.saturating_sub(event.ts);
-        let port = event
-            .port
-            .map_or_else(|| "?".to_owned(), |port| port.to_string());
-        let node = event
-            .node
-            .as_deref()
-            .map_or_else(|| "unknown".to_owned(), short_key);
-        match event.kind.as_str() {
-            "tun" | "network" => println!(
-                "{:<6} {}",
-                age_text(age),
-                event.message.as_deref().unwrap_or(&event.result)
-            ),
-            "ingress" => println!(
-                "{:<6} {:<13} {}:{}  from {} via ingress {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.source.as_deref().unwrap_or("unknown source"),
-                event.ingress.as_deref().unwrap_or("unknown")
-            ),
-            "udp_drop" => println!(
-                "{:<6} {}:{}  dropped ({}, peer {})",
-                age_text(age),
-                event.proto,
-                port,
-                event.result,
-                event.name.as_deref().unwrap_or(&node)
-            ),
-            "access_request" => println!(
-                "{:<6} access request {:<8} {}:{} on {}  {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.name.as_deref().unwrap_or("unknown"),
-                event.message.as_deref().unwrap_or("")
-            ),
-            _ => println!("{}", connection_line(event, age, &port, &node)),
+        println!("{}", event_line(event, age, labels));
+    }
+}
+
+fn event_network_label<'a>(
+    event: &'a EventView,
+    labels: &'a std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    event
+        .network
+        .as_deref()
+        .map(|id| labels.get(id).map(String::as_str).unwrap_or(id))
+}
+
+fn event_line(
+    event: &EventView,
+    age: u64,
+    labels: &std::collections::HashMap<String, String>,
+) -> String {
+    let port = event
+        .port
+        .map_or_else(|| "?".to_owned(), |port| port.to_string());
+    let node = event
+        .node
+        .as_deref()
+        .map_or_else(|| "unknown".to_owned(), short_key);
+    let network = event_network_label(event, labels);
+    let prefix = match network {
+        Some(label) => format!("[{label}] "),
+        None => String::new(),
+    };
+    match event.kind.as_str() {
+        "tun" | "network" => format!(
+            "{prefix}{:<6} {}",
+            age_text(age),
+            event.message.as_deref().unwrap_or(&event.result)
+        ),
+        "ingress" => format!(
+            "{prefix}{:<6} {:<13} {}:{}  from {} via ingress {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.source.as_deref().unwrap_or("unknown source"),
+            event.ingress.as_deref().unwrap_or("unknown")
+        ),
+        "udp_drop" => format!(
+            "{prefix}{:<6} {}:{}  dropped ({}, peer {})",
+            age_text(age),
+            event.proto,
+            port,
+            event.result,
+            event.name.as_deref().unwrap_or(&node)
+        ),
+        "access_request" => format!(
+            "{prefix}{:<6} access request {:<8} {}:{} on {}  {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.name.as_deref().unwrap_or("unknown"),
+            event.message.as_deref().unwrap_or("")
+        ),
+        _ => {
+            if let Some(id) = event.network.as_deref() {
+                if let Some(suffix) = labels.get(id) {
+                    return format!(
+                        "[{suffix}] {}",
+                        connection_line_unlabeled(event, age, &port, &node)
+                    );
+                }
+            }
+            connection_line(event, age, &port, &node)
         }
     }
 }
@@ -7262,6 +7626,14 @@ fn print_events(json: bool, view: &EventsView) {
 /// One connection event: `to` the peer this node dialled, `from` the peer that
 /// dialled this node.
 fn connection_line(event: &EventView, age: u64, port: &str, node: &str) -> String {
+    let body = connection_line_unlabeled(event, age, port, node);
+    match event.network.as_deref() {
+        Some(label) => format!("[{label}] {body}"),
+        None => body,
+    }
+}
+
+fn connection_line_unlabeled(event: &EventView, age: u64, port: &str, node: &str) -> String {
     let word = if event.direction.as_deref() == Some("outbound") {
         "to"
     } else {
@@ -8643,6 +9015,7 @@ mod tests {
         match explain.command {
             Command::Policy {
                 action: PolicyCommand::Explain { src, dst, port },
+                ..
             } => {
                 assert_eq!(src, "api");
                 assert_eq!(dst, "db");
@@ -8668,6 +9041,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
                 assert!(!offline);
@@ -8686,6 +9060,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
                 assert!(!offline);
@@ -8704,6 +9079,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert!(file.is_none());
                 assert!(!offline);
@@ -8732,6 +9108,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
                 assert!(offline);
@@ -8800,6 +9177,7 @@ mod tests {
             route: None,
             via: None,
             map_version: 7,
+            network: None,
         };
         let rendered = format_policy_explain(&explain);
         assert!(rendered.contains("verdict: allowed (out)"), "{rendered}");
@@ -8854,6 +9232,7 @@ mod tests {
             )],
             endpoints: Vec::new(),
             notes: vec![String::from("advisory local netmap scope")],
+            network: None,
         };
         let rendered = format_policy_draft_check(&draft);
         assert!(rendered.contains("valid: no"), "{rendered}");
@@ -8897,6 +9276,7 @@ mod tests {
             routes: Vec::new(),
             endpoints: Vec::new(),
             notes: Vec::new(),
+            network: None,
         };
         let rendered_unknown = format_policy_draft_check(&unknown_widening);
         assert!(
@@ -8905,6 +9285,279 @@ mod tests {
         );
         let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
         assert_eq!(encoded_unknown["widening"], json!(null));
+    }
+
+    #[test]
+    fn diagnostic_commands_accept_network_arg() {
+        let explain = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "explain",
+            "self",
+            "db",
+            "tcp:5432",
+            "--network",
+            "staging",
+        ])
+        .expect("policy explain --network");
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+                network,
+            } => {
+                assert_eq!(src, "self");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "--network",
+            "staging",
+            "draft-check",
+            "draft.json",
+        ])
+        .expect("policy --network draft-check");
+        match draft.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file, .. },
+                network,
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("draft.json")));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stats = Cli::try_parse_from(["latchet", "admin", "stats", "--network", "staging"])
+            .expect("admin stats --network");
+        match stats.command {
+            Command::Admin {
+                command: AdminCommand::Stats,
+                network,
+            } => assert_eq!(network.network.as_deref(), Some("staging")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let events = Cli::try_parse_from([
+            "latchet",
+            "events",
+            "--network",
+            "staging",
+            "--count",
+            "20",
+            "--follow",
+        ])
+        .expect("events --network");
+        match events.command {
+            Command::Events {
+                follow,
+                count,
+                network,
+            } => {
+                assert!(follow);
+                assert_eq!(count, Some(20));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let submit = Cli::try_parse_from([
+            "latchet",
+            "request",
+            "db:5432",
+            "--network",
+            "staging",
+            "--reason",
+            "migration",
+        ])
+        .expect("request submit --network");
+        match submit.command {
+            Command::Request {
+                target,
+                reason,
+                network,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("db:5432"));
+                assert_eq!(reason.as_deref(), Some("migration"));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["latchet", "request", "--list", "--network", "staging"])
+            .expect("request --list --network");
+        match list.command {
+            Command::Request { list, network, .. } => {
+                assert!(list);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_views_render_network_label_only_when_present() {
+        let mut explain = crate::policy::ExplainView {
+            src: String::from("self"),
+            dst: String::from("db"),
+            port: String::from("tcp:5432"),
+            allowed: Some(true),
+            direction: Some(String::from("out")),
+            published: Some(true),
+            reason: String::from("allowed"),
+            route: None,
+            via: None,
+            map_version: 3,
+            network: None,
+        };
+        let single_text = format_policy_explain(&explain);
+        assert!(!single_text.contains("network:"), "{single_text}");
+        let single_json = serde_json::to_value(&explain).expect("single explain json");
+        assert!(single_json.get("network").is_none());
+
+        explain.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let multi_text = format_policy_explain(&explain);
+        assert!(multi_text.starts_with("network: staging\n"), "{multi_text}");
+        let multi_json = serde_json::to_value(&explain).expect("multi explain json");
+        assert_eq!(multi_json["network"]["suffix"], json!("staging"));
+
+        let mut draft = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: Some(false),
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+            network: None,
+        };
+        assert!(!format_policy_draft_check(&draft).contains("network:"));
+        assert!(serde_json::to_value(&draft)
+            .expect("single draft json")
+            .get("network")
+            .is_none());
+
+        draft.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let draft_text = format_policy_draft_check(&draft);
+        assert!(draft_text.starts_with("network: staging\n"), "{draft_text}");
+        assert_eq!(
+            serde_json::to_value(&draft).expect("multi draft json")["network"]["suffix"],
+            json!("staging")
+        );
+    }
+
+    #[test]
+    fn event_lines_prefix_network_suffix_in_multi_network_mode() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(String::from("net-2"), String::from("staging"));
+
+        let mut conn: EventView = serde_json::from_value(json!({
+            "seq": 1, "ts": 0, "kind": "connection", "name": "db",
+            "node": "abcdef1234567890", "proto": "tcp", "port": 5432,
+            "result": "allowed", "direction": "outbound",
+        }))
+        .expect("conn event");
+        let single_line = event_line(&conn, 0, &labels);
+        assert!(!single_line.starts_with('['), "{single_line}");
+
+        conn.network = Some(String::from("net-2"));
+        let multi_line = event_line(&conn, 0, &labels);
+        assert!(multi_line.starts_with("[staging] "), "{multi_line}");
+        assert!(multi_line.contains("tcp:5432  to db"), "{multi_line}");
+
+        let direct_conn = connection_line(&conn, 0, "5432", "abcdef1234");
+        assert!(direct_conn.starts_with("[net-2] "), "{direct_conn}");
+
+        let udp_drop: EventView = serde_json::from_value(json!({
+            "seq": 2, "ts": 0, "kind": "udp_drop", "name": "db",
+            "proto": "udp", "port": 53, "result": "timeout", "network": "net-2",
+        }))
+        .expect("udp_drop event");
+        let udp_line = event_line(&udp_drop, 0, &labels);
+        assert!(udp_line.starts_with("[staging] "), "{udp_line}");
+        assert!(udp_line.contains("udp:53  dropped"), "{udp_line}");
+
+        let access_req: EventView = serde_json::from_value(json!({
+            "seq": 3, "ts": 0, "kind": "access_request", "name": "db",
+            "proto": "tcp", "port": 5432, "result": "denied",
+            "message": "not now", "network": "net-2",
+        }))
+        .expect("access_request event");
+        let req_line = event_line(&access_req, 0, &labels);
+        assert!(req_line.starts_with("[staging] "), "{req_line}");
+        assert!(req_line.contains("access request denied"), "{req_line}");
+    }
+
+    #[test]
+    fn find_access_request_labels_network_on_multi_network_lookup() {
+        let item = AccessRequestItemView {
+            id: String::from("ar_2"),
+            target: String::from("db"),
+            proto: String::from("tcp"),
+            port: 5432,
+            reason: String::from("migration"),
+            status: String::from("pending"),
+            note: None,
+            created_at: 100,
+            expires_at: 200,
+            decided_at: None,
+        };
+
+        let (found_one, net_one) = find_access_request(
+            Asked::One(AccessRequestsView {
+                requests: vec![item.clone()],
+            }),
+            "ar_2",
+        )
+        .expect("single-network lookup");
+        assert_eq!(found_one.id, "ar_2");
+        assert!(net_one.is_none());
+        let single_text = format_access_request_item(&found_one, net_one.as_ref());
+        assert!(!single_text.contains("network "), "{single_text}");
+
+        let beta = crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("beta-owl"),
+        };
+        let asked = Asked::Several(vec![
+            network_report::Answer {
+                network: crate::daemon::view::NetworkView {
+                    id: String::from("net-1"),
+                    suffix: String::from("alpha-fox"),
+                },
+                answer: Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            },
+            network_report::Answer {
+                network: beta.clone(),
+                answer: Ok(AccessRequestsView {
+                    requests: vec![item],
+                }),
+            },
+        ]);
+        let (found_multi, net_multi) =
+            find_access_request(asked, "ar_2").expect("multi-network lookup");
+        assert_eq!(found_multi.id, "ar_2");
+        assert_eq!(net_multi, Some(beta));
+        let multi_text = format_access_request_item(&found_multi, net_multi.as_ref());
+        assert!(multi_text.starts_with("network beta-owl\n"), "{multi_text}");
     }
 
     fn render_cli_help(argv: &[&str]) -> String {
@@ -9325,9 +9978,17 @@ mod tests {
     fn ping_count_defaults_to_one_and_accepts_short_and_long_flags() {
         let default_cli = Cli::try_parse_from(["latchet", "ping", "db"]).expect("default ping");
         match default_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 1);
+                assert_eq!(count, None);
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 1);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -9335,9 +9996,17 @@ mod tests {
         let short_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "-c", "3"]).expect("ping -c 3");
         match short_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 3);
+                assert_eq!(count, Some(3));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 3);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -9345,12 +10014,279 @@ mod tests {
         let long_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "--count", "5"]).expect("ping --count 5");
         match long_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 5);
+                assert_eq!(count, Some(5));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 5);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let until_direct_cli = Cli::try_parse_from(["latchet", "ping", "db", "--until-direct"])
+            .expect("ping --until-direct");
+        match until_direct_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, None);
+                assert!(until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 10);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let combined_cli = Cli::try_parse_from([
+            "latchet",
+            "ping",
+            "db",
+            "--until-direct",
+            "-c",
+            "4",
+            "--timeout",
+            "5s",
+        ])
+        .expect("ping --until-direct -c 4 --timeout 5s");
+        match combined_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, Some(4));
+                assert!(until_direct);
+                assert_eq!(timeout.as_deref(), Some("5s"));
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 4);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let zero_err = resolve_ping_count(Some(0), false).expect_err("count 0 must fail");
+        assert_eq!(zero_err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn ping_timeout_parser_accepts_ms_s_m_and_rejects_invalid_or_zero() {
+        assert_eq!(
+            parse_ping_timeout("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_ping_timeout("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_ping_timeout("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(
+            parse_ping_timeout(" 15s ").unwrap(),
+            Duration::from_secs(15)
+        );
+
+        for bad in [
+            "",
+            "0ms",
+            "0s",
+            "0m",
+            "-5s",
+            "+5s",
+            "5",
+            "5h",
+            "1.5s",
+            "abc",
+            "ms",
+            "99999999999999999999m",
+        ] {
+            let err = parse_ping_timeout(bad).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "unexpected error code for {bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ping_params_omits_timeout_ms_when_unset() {
+        assert_eq!(build_ping_params("db", None), json!({ "node": "db" }));
+        assert_eq!(
+            build_ping_params("db", Some(Duration::from_millis(2500))),
+            json!({ "node": "db", "timeout_ms": 2500 })
+        );
+    }
+
+    fn sample_ping_view(path: Option<&str>, elapsed_ms: u64) -> PingView {
+        PingView {
+            node: String::from("0123456789abcdef"),
+            name: String::from("db"),
+            path: path.map(str::to_owned),
+            rtt_ms: Some(elapsed_ms as u32),
+            elapsed_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_stops_immediately_without_sleeping_and_prints_summary() {
+        let mut replies = std::collections::VecDeque::from([
+            sample_ping_view(None, 30),
+            sample_ping_view(Some("relay"), 20),
+            sample_ping_view(Some("direct"), 4),
+            sample_ping_view(Some("direct"), 3),
+        ]);
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                let next = replies.pop_front().expect("reply");
+                async move { Ok(next) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(probes, 3, "should stop as soon as direct path is seen");
+        assert_eq!(
+            sleeps, 2,
+            "should sleep only between non-direct probes and not after direct reply"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("via unknown path in 30 ms"));
+        assert!(lines[1].contains("via relay in 20 ms"));
+        assert!(lines[2].contains("via direct in 4 ms"));
+        assert_eq!(lines[3], "3 replies, rtt min/avg/max = 4/18/30 ms");
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_first_probe_direct_omits_summary_and_sleeps() {
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || async { Ok(sample_ping_view(Some("direct"), 5)) },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(sleeps, 0);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("via direct in 5 ms"));
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_returns_error_when_peer_stays_relayed_and_keeps_json_lines() {
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        let err = run_ping_probes(
+            "db",
+            3,
+            true,
+            true,
+            || {
+                probes += 1;
+                let elapsed = u64::from(probes) * 10;
+                async move { Ok(sample_ping_view(Some("relay"), elapsed)) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect_err("exhausted --until-direct must return an error");
+
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.message.contains("db"));
+        assert!(err.message.contains("3 pings"));
+        assert!(!err.hint.is_empty());
+        assert_eq!(probes, 3);
+        assert_eq!(sleeps, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "json mode must emit one PingView per line with no summary"
+        );
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: PingView = serde_json::from_str(line).expect("valid PingView json line");
+            assert_eq!(parsed.name, "db");
+            assert_eq!(parsed.path.as_deref(), Some("relay"));
+            assert_eq!(parsed.elapsed_ms, (idx as u64 + 1) * 10);
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_ctrl_c_returns_ok_even_without_direct_reply() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut probes = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                async { Ok(sample_ping_view(Some("relay"), 15)) }
+            },
+            || {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                std::future::pending::<()>()
+            },
+            async {
+                let _ = rx.await;
+            },
+            &mut out,
+        )
+        .await
+        .expect("Ctrl-C during --until-direct must still exit 0");
+
+        assert_eq!(probes, 1);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("via relay in 15 ms"));
     }
 
     #[test]
@@ -9965,11 +10901,183 @@ mod tests {
         let styled = format_cross_org_inspect(&object, true, Style::styled());
         assert!(!plain.contains("\x1b["), "{plain}");
         assert!(
-            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully_signed\x1b[0m)")
+            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully signed\x1b[0m)"),
+            "{styled}"
         );
+        assert!(plain.contains("limits: 64 concurrent streams, 50 new streams/sec"));
+        assert!(!plain.contains("fully_signed"));
+        assert!(!plain.contains("max_streams"));
+        assert!(!plain.contains("max_new_streams_per_sec"));
         assert!(styled.contains("\x1b[1mcustomer signature:\x1b[0m \x1b[32mvalid\x1b[0m"));
         assert!(styled.contains("\x1b[1mvendor signature:\x1b[0m \x1b[1;31minvalid\x1b[0m"));
         assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn cross_org_inspect_formats_all_authorization_and_revocation_states() {
+        let auth = latchet_proto::cross_org::CrossOrgAuthorization {
+            version: 2,
+            id: [0x11; 16],
+            customer_network_id: latchet_proto::identity::NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: latchet_proto::identity::NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: latchet_proto::identity::NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 32,
+            max_new_streams_per_sec: 10,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+
+        for (state, customer_status, vendor_status, expected_state, expected_cust, expected_vend) in [
+            (
+                crate::cross_org::AuthorizationState::BareBody,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Missing,
+                "unsigned body",
+                "not signed",
+                "missing",
+            ),
+            (
+                crate::cross_org::AuthorizationState::UnsignedSlots,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "unsigned (empty slots)",
+                "not signed",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::PartiallySigned,
+                crate::cross_org::SignatureSlotStatus::Present,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "partially signed",
+                "present (not verified)",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::FullySigned,
+                crate::cross_org::SignatureSlotStatus::Valid,
+                crate::cross_org::SignatureSlotStatus::Invalid,
+                "fully signed",
+                "valid",
+                "invalid",
+            ),
+        ] {
+            let info = crate::cross_org::InspectedAuthorization {
+                authorization: auth.clone(),
+                state,
+                customer_present: matches!(
+                    customer_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                vendor_present: matches!(
+                    vendor_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                customer_status,
+                vendor_status,
+            };
+            let plain = format_cross_org_authorization_inspect(&info, Style::plain());
+            assert!(
+                plain.contains(&format!("object: authorization ({expected_state})")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("customer signature: {expected_cust}")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("vendor signature: {expected_vend}")),
+                "{plain}"
+            );
+            assert!(plain.contains("limits: 32 concurrent streams, 10 new streams/sec"));
+            for forbidden in [
+                "bare_body",
+                "unsigned_slots",
+                "partially_signed",
+                "fully_signed",
+                "max_streams",
+                "max_new_streams_per_sec",
+            ] {
+                assert!(
+                    !plain.contains(forbidden),
+                    "unexpected {forbidden} in {plain}"
+                );
+            }
+        }
+
+        let rev = latchet_proto::cross_org::CrossOrgRevocation {
+            list_version: 3,
+            network_id: latchet_proto::identity::NetworkId::from_bytes([0xAA; 16]),
+            issued_at: 1_700_000_000,
+            entries: vec![
+                latchet_proto::cross_org::RevocationEntry::Authorization([0x11; 16]),
+                latchet_proto::cross_org::RevocationEntry::VendorSubject(
+                    latchet_proto::identity::NodeId::from_bytes([0x55; 32]),
+                ),
+            ],
+        };
+
+        let rev_role_not_allowed = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::RoleNotAllowed,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain =
+            format_cross_org_revocation_inspect(&rev_role_not_allowed, true, Style::plain());
+        assert!(plain.contains("  - authorization 11111111111111111111111111111111"));
+        assert!(plain.contains(&format!("  - vendor subject {}", "55".repeat(32))));
+        assert!(
+            plain.contains(
+                "signature: role not allowed (customer: role not allowed, vendor: not checked)"
+            ),
+            "{plain}"
+        );
+        for forbidden in ["kind 1", "kind 2", "vendor_subject", "role_not_allowed"] {
+            assert!(
+                !plain.contains(forbidden),
+                "unexpected {forbidden} in {plain}"
+            );
+        }
+
+        let rev_missing = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: false,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Missing,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_missing = format_cross_org_revocation_inspect(&rev_missing, true, Style::plain());
+        assert!(
+            plain_missing.contains("signature: missing"),
+            "{plain_missing}"
+        );
+        let plain_unsigned =
+            format_cross_org_revocation_inspect(&rev_missing, false, Style::plain());
+        assert!(
+            plain_unsigned.contains("signature: not signed"),
+            "{plain_unsigned}"
+        );
+
+        let rev_unverified = crate::cross_org::InspectedRevocation {
+            revocation: rev,
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_unverified =
+            format_cross_org_revocation_inspect(&rev_unverified, false, Style::plain());
+        assert!(
+            plain_unverified.contains("signature: present (not verified)"),
+            "{plain_unverified}"
+        );
     }
 
     #[test]

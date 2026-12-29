@@ -13,9 +13,9 @@ use latchet_ffi::{
     latchet_dial_udp, latchet_dial_udp_via, latchet_dial_via, latchet_events_close,
     latchet_events_free, latchet_events_next, latchet_events_subscribe, latchet_expose,
     latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_child_key,
-    latchet_mint_join_token, latchet_node_free, latchet_revoke_child_key, latchet_routes_json,
-    latchet_service_free, latchet_set_power_mode, latchet_shutdown, latchet_status_json,
-    latchet_stream_free, latchet_stream_wait_closed, latchet_string_free,
+    latchet_mint_join_token, latchet_node_free, latchet_ping, latchet_revoke_child_key,
+    latchet_routes_json, latchet_service_free, latchet_set_power_mode, latchet_shutdown,
+    latchet_status_json, latchet_stream_free, latchet_stream_wait_closed, latchet_string_free,
     latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from, latchet_udp_send,
     latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version, latchet_whois,
     LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetService,
@@ -1068,5 +1068,52 @@ fn events_routes_and_dial_udp_via_reject_invalid_handles_and_arguments() {
         assert!(error.is_null());
         latchet_events_free(LatchetEventStream::from_raw(0));
         latchet_events_free(LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0));
+    }
+}
+
+#[test]
+fn ping_rejects_invalid_arguments_and_unknown_handles() {
+    let target = c("db");
+    let empty = c("");
+    let blank = c("   ");
+    let mut error: *mut c_char = std::ptr::null_mut();
+
+    // SAFETY: every pointer points to a live local variable or null where tested.
+    unsafe {
+        assert_eq!(
+            latchet_ping(unknown_node(), target.as_ptr(), 100, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+        assert_eq!(
+            latchet_ping(LatchetNode::from_raw(0), target.as_ptr(), 100, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+        assert_eq!(
+            latchet_ping(unknown_node(), std::ptr::null(), 100, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+        assert_eq!(
+            latchet_ping(unknown_node(), empty.as_ptr(), 100, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+        assert_eq!(
+            latchet_ping(unknown_node(), blank.as_ptr(), 100, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+
+        assert_eq!(
+            latchet_ping(unknown_node(), target.as_ptr(), -1, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
     }
 }

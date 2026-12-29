@@ -50,6 +50,24 @@ enum class PowerMode {
     SILENT,
 }
 
+/** A port a peer published to the network. */
+data class PeerService(
+    /** Transport protocol (`tcp` or `udp`). */
+    val proto: String,
+    /** Published port number, 1..65535. */
+    val port: Int,
+    /** Whether the peer's local health probe currently reaches the service, when reported. */
+    val available: Boolean? = null,
+) {
+    internal companion object {
+        fun fromObject(obj: Map<String, Any?>) = PeerService(
+            proto = obj["proto"].asText(),
+            port = obj["port"].asLong().toInt(),
+            available = obj["available"] as? Boolean,
+        )
+    }
+}
+
 /** One visible peer with the path and round trip time to it. */
 data class PeerStatus(
     val peer: Peer,
@@ -59,6 +77,13 @@ data class PeerStatus(
     val rttMs: Long?,
     /** Whether the peer intentionally paused its connections in silent power mode. */
     val paused: Boolean = false,
+    /**
+     * Ports the peer published to the network, in netmap order.
+     *
+     * The list can include ports the policy does not let this node reach, and
+     * leaves out the ports opened with `latchet expose add all`.
+     */
+    val services: List<PeerService> = emptyList(),
 )
 
 /** UDP drop counters since the node started. */
@@ -110,6 +135,9 @@ data class Status(
                         path = peer["path"] as? String,
                         rttMs = (peer["rtt_ms"] as? Number)?.toLong(),
                         paused = peer["paused"] == true,
+                        services = peer["services"].asList().map { service ->
+                            PeerService.fromObject(service.asObject())
+                        },
                     )
                 },
                 stats = NodeStats(

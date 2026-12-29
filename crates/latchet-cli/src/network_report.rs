@@ -39,6 +39,23 @@ pub(crate) fn for_network(mut params: Value, named: Option<&str>) -> Value {
     params
 }
 
+async fn call_network<T: DeserializeOwned>(
+    state_dir: &Path,
+    method: Method,
+    named: Option<&str>,
+) -> Result<T, ErrorObject> {
+    let ask = || protocol::call_typed_once::<T>(state_dir, method, for_network(json!({}), named));
+    match ask().await {
+        Err(error)
+            if method == Method::ListAccessRequests && error.code == ErrorCode::RateLimited =>
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            ask().await
+        }
+        answer => answer,
+    }
+}
+
 /// Asks the named network, or every one.
 ///
 /// Each network is asked on its own: together the answers could be larger
@@ -53,16 +70,12 @@ pub(crate) async fn ask<T: DeserializeOwned>(
         None => list(state_dir).await?,
     };
     if networks.len() < 2 {
-        let params = for_network(json!({}), named);
-        return Ok(Asked::One(
-            protocol::call_typed_once(state_dir, method, params).await?,
-        ));
+        return Ok(Asked::One(call_network(state_dir, method, named).await?));
     }
     let mut answers = Vec::with_capacity(networks.len());
     for network in networks {
-        let params = for_network(json!({}), Some(&network.network.id));
         answers.push(Answer {
-            answer: protocol::call_typed_once(state_dir, method, params).await,
+            answer: call_network(state_dir, method, Some(&network.network.id)).await,
             network: network.network,
         });
     }

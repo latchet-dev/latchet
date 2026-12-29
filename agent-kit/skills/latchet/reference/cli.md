@@ -163,10 +163,17 @@ latchet logout --all                                # leave every network and st
 ```
 
 `--network` takes the network's suffix, or its ID when two networks have the
-same suffix. `status`, `peers`, `services`
-and `routes` show every network without it. Adding or removing with `expose`
-and `forward`, and `set exit-node`, use the network that was joined first,
-unless a forward names its target in full. The same goes for ports, forwards and
+same suffix. `status`, `peers`, `services`, `routes`, `admin stats`, and
+`request --list` show one section per network without it (`--json` keeps the
+first network's fields at the top level and includes every network under
+`networks`). `events` prefixes each line with `[<suffix>]` on a multi-network
+host and accepts `--network` to filter by one network before `--count` is
+applied. `policy explain` and `policy draft-check` accept `--network` and print
+`network: <suffix>` on a multi-network host; without `--network`, `policy
+explain` infers the network from a qualified `src` or `dst` name. Adding or
+removing with `expose` and `forward`, submitting with `request`, and `set
+exit-node` use the network that was joined first unless `--network` or a full
+target name picks another. The same goes for ports, forwards and
 the router role from a config file, the environment or the flags of `up`: once
 the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. A program that already sends UDP to
 a subnet of a network goes on sending when you leave it, and then in clear over
@@ -751,11 +758,21 @@ status of requests this node already sent:
 
 ```sh
 latchet request db:5432 --reason "Read-only migration check" --json
+latchet request db:5432 --network beta-owl --reason "Read-only migration check" --json
 latchet request api.internal:443 --reason "Call billing API" --json
 latchet request syslog:514 --udp --reason "Ship audit logs" --json
 latchet request --list --json
+latchet request --list --network beta-owl --json
 latchet request --id <request-id> --json
 ```
+
+Pass `--network <network>` (by suffix or ID) when the device is in several
+networks to target a specific network when submitting or listing requests.
+Without `--network` on a multi-network host, `latchet request --list` prints
+one `network <suffix>` section per network (and in `--json` puts the first
+network's `requests` at the top level with every network under `networks`), and
+`latchet request --id <request-id>` labels the matching network in text and JSON
+output.
 
 A request never changes the active policy on its own. When an administrator
 approves a request, the server creates a policy proposal that still goes through
@@ -789,8 +806,11 @@ optional `decided_at`.
 ```sh
 latchet ping api --json
 latchet ping api -c 5
+latchet ping api --until-direct
+latchet ping api --timeout 2s
 latchet events --json
 latchet events --count 50 --json
+latchet events --network beta-owl --count 20
 latchet events --follow
 latchet doctor --json
 latchet doctor --json --connect api:8000
@@ -800,13 +820,23 @@ latchet doctor --report -
 ```
 
 `ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
-times, one second apart. With `--json`, the default single ping prints one JSON
-object and `-c N` prints one JSON object per line. `-c N` stops at the first
-request that fails. `ping` of a node that is offline fails with
-`peer_unreachable`, and `ping` of this node itself fails with `invalid_argument`.
+times, one second apart. Pass `--until-direct` to stop as soon as a reply
+arrives over a `direct` path; `--until-direct` defaults to 10 pings when `-c` is
+omitted and exits 1 with `timeout` if none of the pings is direct (Ctrl-C exits
+0). Pass `--timeout <DURATION>` (`ms`, `s`, or `m` suffix, such as `500ms`,
+`5s`, or `1m`) to bound each ping. In human output, when more than one ping
+runs, `ping` prints a trailing summary line
+(`N replies, rtt min/avg/max = min/avg/max ms`). With `--json`, the default
+single ping prints one JSON object and multi-ping runs print one JSON object per
+line with no summary line. Multi-ping runs stop at the first request that fails.
+`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
+this node itself fails with `invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
-and `inbound` when the peer did.
+and `inbound` when the peer did. On a multi-network host, text output prefixes
+each event line with `[<suffix>]`, and `--network <network>` filters events on
+the daemon before applying `--count` while keeping `--follow` synchronized with
+the event stream.
 
 `latchet ping db --json`:
 
@@ -835,8 +865,10 @@ and `inbound` when the peer did.
 }
 ```
 
-Additional commands: `latchet admin stats --json` reads local daemon UDP drop
-counters; `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
+Additional commands: `latchet admin stats [--network <network>] --json` reads
+local daemon UDP drop counters (on a multi-network host without `--network`, it
+prints one `network <suffix>` section per network, and `--json` includes every
+network under `networks`); `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
 manage offline cross-organization authorization keys, bodies, signatures, and
 revocation lists. `keygen` never replaces an existing
 file (see
@@ -885,12 +917,20 @@ Inspect policy decisions and validate drafts locally against the running daemon'
 
 ```sh
 latchet policy explain <src> <dst> tcp:<port>          # human summary of verdict, publication, and reason
+latchet policy explain self db tcp:5432 --network beta-owl
 latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
 latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
+latchet policy draft-check latchet-policy.json --network beta-owl
 cat latchet-policy.json | latchet policy draft-check - --json
 latchet policy draft-check --offline latchet-policy.json --json                   # validate syntax and schema without a daemon
 latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json # also run self tests against fixture nodes
 ```
+
+On a multi-network host, pass `--network <network>` to select which network's
+map to evaluate; both `policy explain` and `policy draft-check` print
+`network: <suffix>` in text output and include a `network` object in `--json`.
+Without `--network`, `policy explain` infers the network from a qualified `src`
+or `dst` name (such as `db.beta-owl`) before falling back to the first network.
 
 Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
