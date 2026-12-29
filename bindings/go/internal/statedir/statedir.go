@@ -27,6 +27,7 @@ const (
 	stateVersion   = 1
 	maxStateBytes  = 64 * 1024
 	maxNextKey     = 512
+	maxLockBytes   = 1 << 20
 	privateFile    = 0o600
 	privateDir     = 0o700
 	othersMayRead  = 0o077
@@ -57,6 +58,66 @@ type State struct {
 type StateNetwork struct {
 	ID     string `json:"id"`
 	Suffix string `json:"suffix"`
+}
+
+// LockState is the persisted network lock state, using the exact JSON schema of
+// Rust's LockStateFile so a directory works across CGo and pure-Go builds.
+type LockState struct {
+	Required      bool
+	PolicyVersion uint64
+	PolicySHA256  string
+	RevokedGrants []wire.GrantID
+	RevokedNodes  []wire.NodeID
+	RevokedBefore uint64
+	NetworkKey    wire.NodeID
+	Grant         string
+	Member        string
+}
+
+type strictGrantID wire.GrantID
+
+func (g *strictGrantID) UnmarshalJSON(data []byte) error {
+	var raw []*int
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw) != wire.GrantIDLen {
+		return fmt.Errorf("grant id length %d != %d", len(raw), wire.GrantIDLen)
+	}
+	for i, v := range raw {
+		if v == nil {
+			return fmt.Errorf("grant id byte %d is null", i)
+		}
+		if *v < 0 || *v > 255 {
+			return fmt.Errorf("grant id byte out of range: %d", *v)
+		}
+		g[i] = byte(*v)
+	}
+	return nil
+}
+
+type lockStateInput struct {
+	Required      *bool            `json:"required"`
+	PolicyVersion *uint64          `json:"policy_version"`
+	PolicySHA256  *string          `json:"policy_sha256"`
+	RevokedGrants *[]strictGrantID `json:"revoked_grants"`
+	RevokedNodes  *[]string        `json:"revoked_nodes"`
+	RevokedBefore *uint64          `json:"revoked_before"`
+	NetworkKey    *string          `json:"network_key"`
+	Grant         *string          `json:"grant"`
+	Member        *string          `json:"member"`
+}
+
+type lockStateRecord struct {
+	Required      bool           `json:"required"`
+	PolicyVersion uint64         `json:"policy_version"`
+	PolicySHA256  string         `json:"policy_sha256"`
+	RevokedGrants []wire.GrantID `json:"revoked_grants"`
+	RevokedNodes  []string       `json:"revoked_nodes"`
+	RevokedBefore uint64         `json:"revoked_before"`
+	NetworkKey    string         `json:"network_key,omitempty"`
+	Grant         string         `json:"grant,omitempty"`
+	Member        string         `json:"member,omitempty"`
 }
 
 // NextKey is an announced server key that is not in use yet.
@@ -116,9 +177,6 @@ func (d *Dir) Load() (*State, error) {
 	if d.path == "" {
 		return nil, nil
 	}
-	if _, err := os.Lstat(filepath.Join(d.path, lockStateFile)); err == nil {
-		return nil, LockUnsupported()
-	}
 	data, err := d.read(stateFile, "state", maxStateBytes)
 	if data == nil || err != nil {
 		return nil, err
@@ -149,9 +207,6 @@ func (d *Dir) Load() (*State, error) {
 	if err := json.Unmarshal(data, state); err != nil {
 		return nil, corrupt(err)
 	}
-	if state.LockRequired {
-		return nil, LockUnsupported()
-	}
 	if _, err := wire.ParseNodeID(state.NodeID); err != nil {
 		return nil, corrupt("node_id is not a node key")
 	}
@@ -167,12 +222,129 @@ func (d *Dir) Load() (*State, error) {
 	return state, nil
 }
 
-// LockUnsupported is the refusal to join a network whose members are admitted
-// by a network lock. This implementation cannot check the lock's proofs, so
-// joining would silently drop that protection.
-func LockUnsupported() error {
-	return wire.Errorf(wire.CodeUnsupported, "This network uses a network lock, which the pure-Go build does not support.").
-		WithHint("Build with CGO_ENABLED=1 to use the native library, which checks the lock.")
+func corruptLockState() error {
+	return wire.Errorf(wire.CodeStateCorrupt, "The saved lock state does not describe this node.").
+		WithHint("Remove the state directory and join the network again with a join key.")
+}
+
+func validSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// HasLock reports whether the state directory already pins a network lock.
+func (d *Dir) HasLock() (bool, error) {
+	saved, err := d.LoadLock()
+	if err != nil {
+		return false, err
+	}
+	return saved != nil, nil
+}
+
+// LoadLock reads and validates lock.json, returning nil when the file does not exist.
+func (d *Dir) LoadLock() (*LockState, error) {
+	if d.path == "" {
+		return nil, nil
+	}
+	data, err := d.read(lockStateFile, "lock state", maxLockBytes)
+	if data == nil || err != nil {
+		return nil, err
+	}
+	var rec lockStateInput
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, corruptLockState()
+	}
+	if rec.Required == nil || !*rec.Required ||
+		rec.PolicyVersion == nil || *rec.PolicyVersion == 0 ||
+		rec.PolicySHA256 == nil ||
+		rec.RevokedGrants == nil ||
+		rec.RevokedNodes == nil ||
+		rec.RevokedBefore == nil ||
+		rec.NetworkKey == nil || *rec.NetworkKey == "" ||
+		rec.Grant == nil || *rec.Grant == "" ||
+		rec.Member == nil || *rec.Member == "" {
+		return nil, corruptLockState()
+	}
+	if *rec.PolicySHA256 != "" && !validSHA256Hex(*rec.PolicySHA256) {
+		return nil, corruptLockState()
+	}
+	rawGrants := *rec.RevokedGrants
+	rawNodes := *rec.RevokedNodes
+	if len(rawGrants) > wire.MaxRevokedGrants || len(rawNodes) > wire.MaxRevokedNodes {
+		return nil, corruptLockState()
+	}
+	networkKey, err := wire.ParseNodeID(*rec.NetworkKey)
+	if err != nil {
+		return nil, corruptLockState()
+	}
+	grants := make([]wire.GrantID, len(rawGrants))
+	for i, g := range rawGrants {
+		grants[i] = wire.GrantID(g)
+		if i > 0 && grants[i-1].Compare(grants[i]) >= 0 {
+			return nil, corruptLockState()
+		}
+	}
+	nodes := make([]wire.NodeID, len(rawNodes))
+	for i, text := range rawNodes {
+		id, err := wire.ParseNodeID(text)
+		if err != nil {
+			return nil, corruptLockState()
+		}
+		if i > 0 && nodes[i-1].Compare(id) >= 0 {
+			return nil, corruptLockState()
+		}
+		nodes[i] = id
+	}
+	return &LockState{
+		Required:      *rec.Required,
+		PolicyVersion: *rec.PolicyVersion,
+		PolicySHA256:  *rec.PolicySHA256,
+		RevokedGrants: grants,
+		RevokedNodes:  nodes,
+		RevokedBefore: *rec.RevokedBefore,
+		NetworkKey:    networkKey,
+		Grant:         *rec.Grant,
+		Member:        *rec.Member,
+	}, nil
+}
+
+// SaveLock atomically persists lock.json with private file permissions.
+func (d *Dir) SaveLock(state *LockState) error {
+	if d.path == "" {
+		return nil
+	}
+	grants := state.RevokedGrants
+	if grants == nil {
+		grants = []wire.GrantID{}
+	}
+	nodes := make([]string, len(state.RevokedNodes))
+	for i, id := range state.RevokedNodes {
+		nodes[i] = id.String()
+	}
+	rec := lockStateRecord{
+		Required:      true,
+		PolicyVersion: state.PolicyVersion,
+		PolicySHA256:  state.PolicySHA256,
+		RevokedGrants: grants,
+		RevokedNodes:  nodes,
+		RevokedBefore: state.RevokedBefore,
+		NetworkKey:    state.NetworkKey.String(),
+		Grant:         state.Grant,
+		Member:        state.Member,
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return wire.Errorf(wire.CodeInternal, "The network lock state could not be encoded.")
+	}
+	return d.write(lockStateFile, data)
 }
 
 // Endpoints returns the saved control addresses, the last used one first.

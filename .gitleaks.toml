@@ -49,11 +49,14 @@ regexTarget = "secret"
 regexes = ['^0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d$']
 
 [[rules.allowlists]]
-description = "The Go lock test constructs a synthetic join token secret."
+description = "The Go lock test constructs synthetic join token secrets."
 condition = "AND"
 paths = ['^bindings/go/internal/engine/lock_test\.go$']
 regexTarget = "secret"
-regexes = ['^1234567890abcdef$']
+regexes = [
+  '^1234567890abcdef$',
+  '^fedcba0987654321$',
+]
 
 [[rules.allowlists]]
 description = "The shared Rust/Go lock test vectors hold fixed-seed test keys."
