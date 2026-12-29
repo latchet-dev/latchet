@@ -145,7 +145,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Reach a target through a router | `dial_via` | `dial_via` | `dialVia` | `DialVia` | `dialVia` | `dialVia` | `latchet_dial_via` |
 | Publish a local service | `expose` | `expose` | `expose` | `Expose` | `expose` | `expose` | `latchet_expose` |
 | Forward a local port | `forward` | `forward` | `forward` | `Forward` | `forward` | `forward` | `latchet_forward` |
-| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
+| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy`, `socks5Proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
 | Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
 | Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
 | UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | `DialUDPVia` | `dialUdpVia` | `dialUdpVia` | `latchet_dial_udp_via` |

@@ -1514,6 +1514,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, run again through `sudo`
   when a system install needs it.
+- SDKs: Node.js adds `node.socks5Proxy()`, sharing one cached loopback proxy
+  listener with `node.proxy()` until `shutdown()`.
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).

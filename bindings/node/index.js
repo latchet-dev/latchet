@@ -461,7 +461,8 @@ class Node {
   #native
   #servers
   #services
-  #proxies
+  #proxy
+  #proxyPromise
   #eventStreams
   #udpListeners
   #udpSockets
@@ -472,7 +473,8 @@ class Node {
     this.#native = nativeNode
     this.#servers = new Set()
     this.#services = new Set()
-    this.#proxies = new Set()
+    this.#proxy = null
+    this.#proxyPromise = null
     this.#eventStreams = new Set()
     this.#udpListeners = new Set()
     this.#udpSockets = new Set()
@@ -785,17 +787,76 @@ class Node {
     return settle(this.#native.revokeChildKey(keyId))
   }
 
+  async #ensureProxy() {
+    this.#assertOpen('start the proxy')
+    if (this.#proxy !== null) {
+      return this.#proxy
+    }
+    if (this.#proxyPromise === null) {
+      const pending = settle(this.#native.proxy()).then(
+        (proxy) => {
+          if (this.#closed) {
+            try {
+              proxy.close()
+            } catch {
+              // Ignore close errors during shutdown race.
+            }
+            throw new LatchetError(
+              'cancelled',
+              'Cannot start the proxy: the node is already shut down.',
+              'Call up() to start a new node.',
+            )
+          }
+          this.#proxy = proxy
+          return proxy
+        },
+        (error) => {
+          if (this.#proxyPromise === pending) {
+            this.#proxyPromise = null
+          }
+          throw error
+        },
+      )
+      this.#proxyPromise = pending
+    }
+    return this.#proxyPromise
+  }
+
   /**
-   * Starts a loopback proxy for network services and returns its URL.
+   * Starts a loopback proxy for network services and returns its HTTP CONNECT URL.
    *
-   * The proxy speaks HTTP CONNECT and SOCKS5 on 127.0.0.1 and requires the
-   * random token carried by the URL. The proxy runs until shutdown().
+   * The proxy speaks HTTP CONNECT and SOCKS5 on 127.0.0.1, requires the random
+   * token carried by the URL, and is reused across calls until shutdown().
    */
   async proxy() {
-    this.#assertOpen('start the proxy')
-    const proxy = await settle(this.#native.proxy())
-    this.#proxies.add(proxy)
-    return proxy.httpUrl
+    const proxy = await this.#ensureProxy()
+    const url = proxy.httpUrl
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new LatchetError(
+        'cancelled',
+        'Cannot read the proxy URL: the node is already shut down.',
+        'Call up() to start a new node.',
+      )
+    }
+    return url
+  }
+
+  /**
+   * Starts a loopback proxy for network services and returns its SOCKS5 URL.
+   *
+   * Shares the same loopback listener and token as proxy() until shutdown().
+   */
+  async socks5Proxy() {
+    const proxy = await this.#ensureProxy()
+    const url = proxy.socks5Url
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new LatchetError(
+        'cancelled',
+        'Cannot read the SOCKS5 proxy URL: the node is already shut down.',
+        'Call up() to start a new node.',
+      )
+    }
+    return url
   }
 
   /**
@@ -873,14 +934,25 @@ class Node {
       for (const service of [...this.#services]) {
         service.close()
       }
-      for (const proxy of this.#proxies) {
+      if (this.#proxy !== null) {
         try {
-          proxy.close()
+          this.#proxy.close()
         } catch {
           // The proxy is already gone; shutdown must still finish.
         }
+        this.#proxy = null
+      } else if (this.#proxyPromise !== null) {
+        await this.#proxyPromise
+          .then((proxy) => {
+            try {
+              proxy.close()
+            } catch {
+              // Ignore close errors during shutdown.
+            }
+          })
+          .catch(() => {})
       }
-      this.#proxies.clear()
+      this.#proxyPromise = null
       for (const socket of [...this.#udpSockets]) {
         await socket.close().catch(() => {})
       }
