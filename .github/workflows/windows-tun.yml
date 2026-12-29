@@ -22,6 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -35,7 +36,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   device:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Wintun device (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -76,6 +82,8 @@ jobs:
         run: cargo test --locked -p latchet-core --features daemon --lib a_socket_of_either_family_is_bound_to_an_interface_and_unbound
 
   server-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -100,7 +108,8 @@ jobs:
 
   nodes:
     name: TUN node reaches a node by its bare name
-    needs: server-linux
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -401,7 +410,8 @@ jobs:
 
   exit-node:
     name: Exit node on Windows (socket binding, network change, pktmon)
-    needs: server-linux
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

@@ -1549,6 +1549,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   was inside the subnet it routes.
 - A device that its network removed and that joins another network no longer
   brings its saved ports, forwards, router role and exit node setting along.
+- With the TUN device, TCP connections to a private network behind a router node
+  end before the route to it is removed, also when the other side has already
+  closed or the router node has just left.
 
 ### Before you upgrade
 

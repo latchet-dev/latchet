@@ -1491,7 +1491,8 @@ mod tests {
     #[tokio::test]
     async fn a_control_server_is_reached_while_its_name_cannot_be_looked_up() {
         let (address, server) = spawn_listener_v4().await;
-        let host = "control.latchet-test.invalid";
+        // Too long for a label, so no name server is asked: some answer every name.
+        let host = &format!("{}.invalid", "a".repeat(64));
         assert!(connect_control(host, address.port()).await.is_err());
         remember_control(host, &[Ipv4Addr::LOCALHOST]);
         assert!(connect_control(host, address.port()).await.is_ok());

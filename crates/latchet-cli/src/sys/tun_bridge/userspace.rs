@@ -205,7 +205,15 @@ pub async fn start(
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
-    let exit = ExitNode::new(exit, bridge.device_name(), ip6, &SystemRunner);
+    let exit = ExitNode::new(
+        exit,
+        bridge.device_name(),
+        ip6,
+        &SystemRunner,
+        &networks,
+        block,
+        bridge.resets().clone(),
+    );
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let mut attached = Attached {
@@ -320,6 +328,7 @@ impl Attached {
         for listener in std::mem::take(&mut self.listeners) {
             let _ = listener.await;
         }
+        self.bridge.resets().reset(|_| true);
         self.exit.stop(&SystemRunner);
         if let Err(error) = self.bridge.shutdown().await {
             warn!(error = %error.message, "TUN mode cleanup failed");

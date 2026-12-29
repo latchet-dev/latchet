@@ -67,6 +67,7 @@ use crate::sys::host_net::{
 };
 use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
 use latchet_tun::networks::{Networks, View};
+use latchet_tun::{LocalBlock, Resets};
 
 /// The routing table that holds the default route into the TUN device.
 pub const EXIT_TABLE: u32 = super::EXIT_MARK;
@@ -177,6 +178,8 @@ impl ExitClock {
 pub struct ExitNode {
     switch: Arc<ExitSwitch>,
     rules: ExitRules,
+    /// Ends the connections through the exit node before its routing goes.
+    end_connections: Box<dyn Fn() + Send>,
 }
 
 impl ExitNode {
@@ -187,11 +190,26 @@ impl ExitNode {
         device: &str,
         ipv6: bool,
         runner: &dyn CommandRunner,
+        networks: &Arc<Networks>,
+        block: LocalBlock,
+        resets: Resets,
     ) -> Self {
         let mark = latchet_core::egress::bypass_mark().unwrap_or(super::EXIT_MARK);
+        let networks = Arc::clone(networks);
         Self {
             switch,
             rules: ExitRules::new(device, mark, ipv6, runner),
+            end_connections: Box::new(move || {
+                let view = networks.view();
+                // IPv6 only goes to nodes, never through an exit node.
+                resets.reset(move |address| match address {
+                    IpAddr::V4(address) => {
+                        !block.contains(address)
+                            && view.ownership().network_of_ipv4(address).is_none()
+                    }
+                    IpAddr::V6(_) => false,
+                });
+            }),
         }
     }
 
@@ -213,6 +231,7 @@ impl ExitNode {
                 |_| Ok(()),
                 runner,
             ),
+            end_connections: Box::new(|| {}),
         }
     }
 
@@ -281,6 +300,8 @@ impl ExitNode {
         }
         if active {
             latchet_core::egress::set_exit_in_use(true);
+        } else if self.rules.installed() {
+            (self.end_connections)();
         }
         self.rules.set(active, runner);
         latchet_core::egress::set_exit_in_use(self.rules.installed());
@@ -1712,7 +1733,7 @@ mod tests {
         /// Optional stderr returned when an `ip -6 ... show` lookup is missing.
         v6_show_stderr: Option<&'static str>,
         /// The half routes of macOS and the interface each goes into.
-        halves: Mutex<BTreeMap<String, String>>,
+        halves: Arc<Mutex<BTreeMap<String, String>>>,
         /// Windows `netsh interface ipv4 show route` table.
         netsh_routes: Mutex<String>,
         /// Windows `netsh interface ipv6 show route` table.
@@ -2760,6 +2781,7 @@ mod tests {
         ExitNode {
             switch: Arc::new(ExitSwitch::new(wanted)),
             rules: with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
+            end_connections: Box::new(|| {}),
         }
     }
 
@@ -2772,6 +2794,11 @@ mod tests {
             ..Recorder::default()
         };
         let mut exit = mac_exit("switch", false, &recorder);
+        let (ended, ends) = std::sync::mpsc::channel();
+        let halves = Arc::clone(&recorder.halves);
+        exit.end_connections = Box::new(move || {
+            let _ = ended.send(halves.lock().expect("lock").len());
+        });
         let switch = Arc::clone(&exit.switch);
         let map = exit_map();
         exit.apply(&View::of(&map), |_| true, &recorder);
@@ -2795,6 +2822,8 @@ mod tests {
         exit.check(&View::of(&map), |_| true, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
+        // Twice it lost its routing, which was still whole when the connections ended.
+        assert_eq!(ends.try_iter().collect::<Vec<_>>(), [2, 2]);
     }
 
     /// A Linux daemon that could not mark its sockets installs no rule: its
@@ -2805,6 +2834,7 @@ mod tests {
         let mut exit = ExitNode {
             switch: Arc::new(ExitSwitch::new(true)),
             rules: linux(&recorder, 0x4c54),
+            end_connections: Box::new(|| {}),
         };
         take(&recorder);
         exit.apply(&View::of(&exit_map()), |_| true, &recorder);
@@ -3187,6 +3217,7 @@ Idx     Met         MTU          State                Name
                 record_bind,
                 &recorder,
             ),
+            end_connections: Box::new(|| {}),
         };
         let view = View::of(&exit_map());
         exit.apply(&view, |_| true, &recorder);
