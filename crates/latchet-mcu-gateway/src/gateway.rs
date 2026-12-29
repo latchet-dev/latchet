@@ -1,0 +1,1023 @@
+//! The running gateway: the device listener, the child nodes and the changes a
+//! person makes on this host.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use latchet::{ConnectionState, ErrorCode, Node, NodeEvent, PeerInfo, Target};
+use latchet_proto::identity::NodeName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use crate::cert::{self, subject_public_key, LinkIdentity};
+use crate::claims::{Claimed, Claims};
+use crate::code;
+use crate::guard::{HandshakeSlot, Handshakes, Sessions};
+use crate::limits::*;
+use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
+use crate::request::{parse, Parsed, Request};
+use crate::store::{device_id, Record, Status, Store};
+use crate::sys;
+use crate::tls::{server_config, Admission, ALPN};
+
+/// The file in the state directory that holds the device link key.
+pub const LINK_KEY_FILE: &str = "link.key";
+/// The gateway node's own state.
+const PARENT_DIR: &str = "parent";
+const MAX_KEY_FILE: usize = 512;
+const MAX_TAGS: usize = 16;
+/// Time to hand a closing TLS session its last bytes.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a published port that could not be published is tried again.
+const PUBLISH_RETRY: Duration = Duration::from_secs(5);
+
+// Stream status bytes of the peer session protocol.
+const STATUS_OK: u8 = 0x00;
+const STATUS_POLICY_DENIED: u8 = 0x01;
+const STATUS_NOT_PUBLISHED: u8 = 0x02;
+const STATUS_UNREACHABLE: u8 = 0x03;
+const STATUS_UNSUPPORTED: u8 = 0x04;
+// Answers to a claim, which are not stream status bytes.
+const CLAIM_APPROVED: u8 = 0x00;
+const CLAIM_PENDING: u8 = 0x01;
+const CLAIM_FULL: u8 = 0x03;
+
+/// The device link key of this state directory, created on first use.
+pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkIdentity>> {
+    let path = state_dir.join(LINK_KEY_FILE);
+    let pkcs8 = match sys::read_bounded(&path, MAX_KEY_FILE)? {
+        Some(bytes) => {
+            sys::check_private(&path)?;
+            zeroize::Zeroizing::new(bytes)
+        }
+        None if create => {
+            let pkcs8 = cert::generate_key().map_err(io::Error::other)?;
+            sys::write_private(&path, &pkcs8)?;
+            pkcs8
+        }
+        None => return Ok(None),
+    };
+    LinkIdentity::from_pkcs8(&pkcs8)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+/// A stream from a peer and its name, for the accept session that takes it.
+type Inbound = (latchet::TcpStream, String);
+
+/// One approved device.
+struct Device {
+    id: String,
+    spki: Vec<u8>,
+    record: Mutex<Record>,
+    node: Mutex<Option<Node>>,
+    sessions: Sessions,
+    waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
+    cancel: watch::Sender<bool>,
+    claimed_at: Mutex<Option<Instant>>,
+    runner: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Device {
+    fn new(spki: Vec<u8>, record: Record) -> Arc<Self> {
+        Arc::new(Self {
+            id: device_id(&spki),
+            spki,
+            record: Mutex::new(record),
+            node: Mutex::new(None),
+            sessions: Sessions::default(),
+            waiters: Mutex::default(),
+            cancel: watch::Sender::new(false),
+            claimed_at: Mutex::new(None),
+            runner: Mutex::new(None),
+        })
+    }
+
+    fn name(&self) -> String {
+        lock(&self.record).name.clone()
+    }
+
+    fn fingerprint(&self) -> String {
+        code::fingerprint(&self.spki)
+    }
+
+    async fn cancelled(&self) {
+        let mut cancel = self.cancel.subscribe();
+        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+    }
+
+    /// Hands a peer's stream to a waiting accept session, or closes it: the
+    /// gateway buffers nothing.
+    fn deliver(&self, port: u16, mut inbound: Inbound) {
+        let mut waiters = lock(&self.waiters);
+        let Some(queue) = waiters.get_mut(&port) else {
+            return;
+        };
+        while let Some(waiter) = queue.pop_front() {
+            match waiter.send(inbound) {
+                Ok(()) => return,
+                Err(back) => inbound = back,
+            }
+        }
+    }
+
+    fn wait_on(&self, port: u16) -> oneshot::Receiver<Inbound> {
+        let (sender, receiver) = oneshot::channel();
+        let mut waiters = lock(&self.waiters);
+        let queue = waiters.entry(port).or_default();
+        queue.retain(|waiter| !waiter.is_closed());
+        queue.push_back(sender);
+        receiver
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    devices: HashMap<Vec<u8>, Arc<Device>>,
+    claims: Claims,
+    /// Devices whose directory is being deleted.
+    removing: HashSet<String>,
+}
+
+struct Shared(Mutex<Registry>);
+
+impl Admission for Shared {
+    fn admits(&self, spki: &[u8]) -> bool {
+        let registry = lock(&self.0);
+        registry.devices.contains_key(spki) || registry.claims.remaining(Instant::now()).is_some()
+    }
+}
+
+/// One gateway over one state directory.
+pub struct Gateway {
+    state_dir: PathBuf,
+    store: Store,
+    shared: Arc<Shared>,
+    spki: Vec<u8>,
+    acceptor: TlsAcceptor,
+    handshakes: Handshakes,
+    starts: Semaphore,
+    parent: Mutex<Option<Node>>,
+    abandoned_keys: Mutex<Vec<String>>,
+    _state_lock: sys::StateLock,
+}
+
+impl Gateway {
+    /// Takes the state directory, loads the link key and the approved devices
+    /// and finishes what an earlier process left half done. No node starts and
+    /// nothing listens yet.
+    pub fn open(state_dir: &Path) -> io::Result<Arc<Self>> {
+        sys::create_private_dir(state_dir)?;
+        let state_lock = sys::lock_state(state_dir)?;
+        let identity = link_identity(state_dir, true)?.ok_or_else(|| io::Error::other("no key"))?;
+        let store = Store::open(state_dir)?;
+        let found = store.recover()?;
+        for id in &found.unreadable {
+            warn!(device = %id, code = "state_corrupt", "a device record could not be read");
+        }
+        let mut registry = Registry::default();
+        for record in found.devices {
+            let spki = hex::decode(&record.key).map_err(io::Error::other)?;
+            registry
+                .devices
+                .insert(spki.clone(), Device::new(spki, record));
+        }
+        let shared = Arc::new(Shared(Mutex::new(registry)));
+        let config = server_config(&identity, shared.clone()).map_err(io::Error::other)?;
+        Ok(Arc::new(Self {
+            state_dir: state_dir.to_owned(),
+            store,
+            shared,
+            spki: identity.spki,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            handshakes: Handshakes::default(),
+            starts: Semaphore::new(CONCURRENT_STARTS),
+            parent: Mutex::new(None),
+            abandoned_keys: Mutex::new(found.abandoned_keys),
+            _state_lock: state_lock,
+        }))
+    }
+
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        lock(&self.shared.0)
+    }
+
+    // ------------------------------------------------------------ nodes
+
+    /// Starts the gateway's own node. The first start joins with the join key
+    /// in the environment and fails if it cannot; later starts keep trying in
+    /// the background, so devices do not wait for the control plane.
+    pub async fn start_parent(
+        self: &Arc<Self>,
+        name: Option<String>,
+    ) -> Result<(), latchet::Error> {
+        let directory = self.state_dir.join(PARENT_DIR);
+        let builder = move || {
+            let mut builder = Node::builder().state_dir(&directory);
+            if let Some(name) = &name {
+                builder = builder.name(name);
+            }
+            builder.join_from_env()
+        };
+        if self
+            .state_dir
+            .join(PARENT_DIR)
+            .join(latchet_proto::naming::STATE_FILE)
+            .is_file()
+        {
+            let gateway = self.clone();
+            tokio::spawn(async move {
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    match builder().build().await {
+                        Ok(node) => break gateway.parent_up(node).await,
+                        Err(error) => {
+                            warn!(code = error.code.as_str(), "the gateway node did not start");
+                            if removed(error.code) {
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_START_BACKOFF);
+                }
+            });
+        } else {
+            let node = builder().build().await?;
+            self.parent_up(node).await;
+        }
+        Ok(())
+    }
+
+    async fn parent_up(self: &Arc<Self>, node: Node) {
+        info!(
+            name = node.name().as_deref().unwrap_or(""),
+            "gateway node ready"
+        );
+        let mut events = node.events();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let NodeEvent::Control(ConnectionState::Failed(error)) = event {
+                    warn!(
+                        code = error.code.as_str(),
+                        "the gateway node left the network"
+                    );
+                }
+            }
+        });
+        *lock(&self.parent) = Some(node.clone());
+        let abandoned = std::mem::take(&mut *lock(&self.abandoned_keys));
+        for key_id in abandoned {
+            revoke(&node, &key_id).await;
+        }
+    }
+
+    /// Starts the child node of every approved device, a few at a time.
+    pub fn start_children(self: &Arc<Self>) {
+        let devices: Vec<_> = self.registry().devices.values().cloned().collect();
+        for device in devices {
+            self.run_child(device, None);
+        }
+    }
+
+    fn run_child(self: &Arc<Self>, device: Arc<Device>, node: Option<Node>) {
+        let gateway = self.clone();
+        let owner = device.clone();
+        let runner = tokio::spawn(async move { gateway.child(owner, node).await });
+        *lock(&device.runner) = Some(runner);
+    }
+
+    /// Keeps one child node running until its device goes away.
+    async fn child(self: Arc<Self>, device: Arc<Device>, mut node: Option<Node>) {
+        let mut backoff = Duration::from_secs(1);
+        let node = loop {
+            if let Some(node) = node.take() {
+                break node;
+            }
+            let built = {
+                let _permit = tokio::select! {
+                    permit = self.starts.acquire() => permit,
+                    () = device.cancelled() => return,
+                };
+                if *device.cancel.borrow() {
+                    return;
+                }
+                Node::builder()
+                    .state_dir(self.store.node_dir(&device.id))
+                    .name(&device.name())
+                    .build()
+                    .await
+            };
+            match built {
+                Ok(built) => node = Some(built),
+                Err(error) => {
+                    warn!(device = %device.name(), code = error.code.as_str(), "a child node did not start");
+                    if removed(error.code) {
+                        return self.child_removed(&device).await;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff) => {}
+                        () = device.cancelled() => return,
+                    }
+                    backoff = (backoff * 2).min(MAX_START_BACKOFF);
+                }
+            }
+        };
+        let mut events = node.events();
+        *lock(&device.node) = Some(node.clone());
+        info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
+        let mut unpublished = lock(&device.record).ports.clone();
+        let mut left = match node.status().state {
+            ConnectionState::Failed(error) => removed(error.code),
+            _ => false,
+        };
+        while !left && !*device.cancel.borrow() {
+            let mut failed = Vec::new();
+            for port in unpublished.drain(..) {
+                match node.listen(port).await {
+                    Ok(mut listener) => {
+                        let device = device.clone();
+                        tokio::spawn(async move {
+                            while let Ok((stream, peer)) = listener.accept().await {
+                                let PeerInfo { name, .. } = peer;
+                                device.deliver(port, (stream, name));
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        warn!(device = %device.name(), port, code = error.code.as_str(), "a port was not published");
+                        failed.push(port);
+                    }
+                }
+            }
+            unpublished = failed;
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(NodeEvent::Control(ConnectionState::Failed(error))) => {
+                        warn!(device = %device.name(), code = error.code.as_str(), "a child node left the network");
+                        left = removed(error.code);
+                    }
+                    Some(NodeEvent::Lagged { .. }) => {
+                        if let ConnectionState::Failed(error) = node.status().state {
+                            left = removed(error.code);
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                () = tokio::time::sleep(PUBLISH_RETRY), if !unpublished.is_empty() => {}
+                () = device.cancelled() => break,
+            }
+        }
+        if left {
+            self.child_removed(&device).await;
+        } else {
+            device.cancelled().await;
+            lock(&device.node).take();
+            let _ = node.shutdown().await;
+        }
+    }
+
+    /// Unpins a device so that no new session of it can start, and ends the
+    /// ones it has. Only one caller gets the device.
+    fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
+        let mut registry = self.registry();
+        let device = registry.devices.remove(spki)?;
+        registry.removing.insert(device.id.clone());
+        device.cancel.send_replace(true);
+        Some(device)
+    }
+
+    fn delete(&self, device: &Device) -> io::Result<()> {
+        let result = self.store.remove(&device.id);
+        self.registry().removing.remove(&device.id);
+        result
+    }
+
+    /// The administrator removed the child, so its keys are worth nothing.
+    async fn child_removed(&self, device: &Arc<Device>) {
+        let taken = self.take(&device.spki);
+        let node = lock(&device.node).take();
+        if let Some(node) = node {
+            let _ = node.shutdown().await;
+        }
+        if taken.is_none() {
+            return;
+        }
+        match self.delete(device) {
+            Ok(()) => info!(
+                device = %device.name(),
+                fingerprint = %device.fingerprint(),
+                "device removed by the administrator"
+            ),
+            Err(_) => {
+                warn!(device = %device.name(), code = "io_error", "device files were not deleted")
+            }
+        }
+    }
+
+    /// Stops every node, so peers learn that the gateway is gone.
+    pub async fn shutdown(&self) {
+        let devices: Vec<_> = self.registry().devices.values().cloned().collect();
+        let mut runners = Vec::new();
+        for device in &devices {
+            device.cancel.send_replace(true);
+            runners.extend(lock(&device.runner).take());
+        }
+        let parent = lock(&self.parent).take();
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            for runner in runners {
+                let _ = runner.await;
+            }
+            if let Some(parent) = parent {
+                let _ = parent.shutdown().await;
+            }
+        })
+        .await;
+    }
+
+    // ------------------------------------------------------------ changes
+
+    pub(crate) fn claim_open(&self, duration: Duration) -> Answer {
+        let opened = self.registry().claims.open(Instant::now(), duration);
+        info!(seconds = opened.as_secs(), "claim mode opened");
+        Answer::ClaimMode(ClaimMode {
+            open: true,
+            seconds_left: opened.as_secs(),
+        })
+    }
+
+    pub(crate) fn claim_close(&self) -> Answer {
+        self.registry().claims.close();
+        info!("claim mode closed");
+        Answer::ClaimMode(ClaimMode {
+            open: false,
+            seconds_left: 0,
+        })
+    }
+
+    pub(crate) fn devices(&self) -> Answer {
+        let now = Instant::now();
+        let mut registry = self.registry();
+        let remaining = registry.claims.remaining(now);
+        let pending = registry
+            .claims
+            .pending(now)
+            .iter()
+            .map(|entry| PendingDevice {
+                code: code::claim_code(&entry.spki, &self.spki),
+                fingerprint: code::fingerprint(&entry.spki),
+                address: entry.address.to_string(),
+                first_seen: entry.first_seen,
+                last_seen: entry.last_seen,
+            })
+            .collect();
+        let mut approved: Vec<_> = registry
+            .devices
+            .values()
+            .map(|device| {
+                let record = lock(&device.record);
+                let state = match (record.status, lock(&device.node).is_some()) {
+                    (Status::Joining, _) => "joining",
+                    (Status::Active, false) => "starting",
+                    (Status::Active, true) => "ready",
+                };
+                ApprovedDevice {
+                    name: record.name.clone(),
+                    fingerprint: device.fingerprint(),
+                    code: code::claim_code(&device.spki, &self.spki),
+                    tags: record.tags.clone(),
+                    publish: record.ports.clone(),
+                    state: state.to_owned(),
+                }
+            })
+            .collect();
+        approved.sort_by(|a, b| a.name.cmp(&b.name));
+        Answer::Devices(Devices {
+            claim_mode: ClaimMode {
+                open: remaining.is_some(),
+                seconds_left: remaining.map_or(0, |left| left.as_secs()),
+            },
+            approved,
+            pending,
+        })
+    }
+
+    /// Records the approval of a pending claim; the join follows.
+    fn admit(
+        &self,
+        typed: &str,
+        name: &str,
+        tags: &[String],
+        ports: &[u16],
+    ) -> Result<Arc<Device>, Failure> {
+        let typed = code::normalize(typed).ok_or_else(|| {
+            Failure::invalid(
+                "That is not a claim code.",
+                "Copy the code that `devices` shows.",
+            )
+        })?;
+        NodeName::parse(name).map_err(|_| {
+            Failure::invalid(
+                "That is not a valid node name.",
+                "Use lowercase letters, digits and hyphens.",
+            )
+        })?;
+        if tags.is_empty() || tags.len() > MAX_TAGS {
+            return Err(Failure::invalid(
+                "A device needs 1 to 16 tags.",
+                "Pass --tag with tags the gateway's join key may delegate.",
+            ));
+        }
+        let distinct: HashSet<_> = ports.iter().collect();
+        if ports.len() > MAX_PUBLISHED_PORTS || distinct.len() != ports.len() || ports.contains(&0)
+        {
+            return Err(Failure::invalid(
+                "A device publishes at most 4 different ports.",
+                "Pass --publish tcp:PORT once for each.",
+            ));
+        }
+        let now = Instant::now();
+        let mut registry = self.registry();
+        let mut matches = registry
+            .claims
+            .pending(now)
+            .iter()
+            .filter(|entry| code::claim_code(&entry.spki, &self.spki) == typed)
+            .map(|entry| entry.spki.clone())
+            .collect::<Vec<_>>();
+        if matches.len() > 1 {
+            return Err(Failure::new(
+                "ambiguous",
+                "Two pending devices show that code.",
+                "Restart one of them with a new key and approve again.",
+            ));
+        }
+        let spki = matches.pop().ok_or_else(|| {
+            Failure::new(
+                "not_found",
+                "No pending device shows that code.",
+                "Run `devices`; a claim expires 10 minutes after the last request.",
+            )
+        })?;
+        if registry
+            .devices
+            .values()
+            .any(|device| device.name() == name)
+        {
+            return Err(Failure::new(
+                "name_taken",
+                "Another device of this gateway has that name.",
+                "Choose another name, or forget that device first.",
+            ));
+        }
+        if registry.devices.len() >= MAX_DEVICES {
+            return Err(Failure::new(
+                "limit_reached",
+                "This gateway already serves as many devices as it can.",
+                "Forget a device first.",
+            ));
+        }
+        if registry.removing.contains(&device_id(&spki)) {
+            return Err(Failure::new(
+                "busy",
+                "That device is still being removed.",
+                "Try again in a moment.",
+            ));
+        }
+        let record = Record {
+            key: hex::encode(&spki),
+            name: name.to_owned(),
+            tags: tags.to_vec(),
+            ports: ports.to_vec(),
+            status: Status::Joining,
+            key_id: None,
+        };
+        let device = Device::new(spki.clone(), record.clone());
+        self.store.save(&device.id, &record).map_err(Failure::io)?;
+        registry.claims.remove(&spki);
+        registry.devices.insert(spki, device.clone());
+        Ok(device)
+    }
+
+    /// Takes back an approval whose child never joined.
+    fn undo(&self, device: &Device) {
+        let taken = self.take(&device.spki);
+        let result = if self.store.node_dir(&device.id).exists() {
+            // The server may know this identity although the join failed
+            // here; keeping it means a second child is never made.
+            let result = self.store.unapprove(&device.id);
+            self.registry().removing.remove(&device.id);
+            result
+        } else {
+            self.delete(device)
+        };
+        if result.is_err() && taken.is_some() {
+            warn!(device = %device.name(), code = "io_error", "an approval was not undone on disk");
+        }
+    }
+
+    pub(crate) async fn approve(
+        self: &Arc<Self>,
+        typed: &str,
+        name: &str,
+        tags: &[String],
+        ports: &[u16],
+    ) -> Result<Answer, Failure> {
+        let parent = lock(&self.parent).clone().ok_or_else(|| {
+            Failure::new(
+                "gateway_not_ready",
+                "The gateway's own node is not connected yet.",
+                "Check the gateway log and try again.",
+            )
+        })?;
+        let device = self.admit(typed, name, tags, ports)?;
+        let node = match self.join(&parent, &device).await {
+            Ok(node) => node,
+            Err(failure) => {
+                warn!(device = %name, code = %failure.code, "a device was not approved");
+                return Err(failure);
+            }
+        };
+        let record = {
+            let mut record = lock(&device.record).clone();
+            record.status = Status::Active;
+            record.key_id = None;
+            if let Some(assigned) = node.as_ref().and_then(Node::name) {
+                record.name = assigned;
+            }
+            record
+        };
+        if self.store.save(&device.id, &record).is_err() {
+            // The next start finishes it from the child's state.
+            warn!(device = %record.name, code = "io_error", "the device record was not updated");
+        }
+        info!(device = %record.name, fingerprint = %device.fingerprint(), "device approved");
+        // Until the record says active, `forget` waits, so it cannot run
+        // between the join and the task that owns the node.
+        self.run_child(device.clone(), node);
+        *lock(&device.record) = record.clone();
+        Ok(Answer::Approved(ApprovedDevice {
+            name: record.name,
+            fingerprint: device.fingerprint(),
+            code: code::claim_code(&device.spki, &self.spki),
+            tags: record.tags,
+            publish: record.ports,
+            state: "ready".to_owned(),
+        }))
+    }
+
+    /// Gives an admitted device its child node. `None` means the child is a
+    /// member already and its node starts in the background.
+    async fn join(
+        self: &Arc<Self>,
+        parent: &Node,
+        device: &Arc<Device>,
+    ) -> Result<Option<Node>, Failure> {
+        if self.store.joined(&device.id) {
+            return Ok(None);
+        }
+        let (name, tags) = {
+            let record = lock(&device.record);
+            (record.name.clone(), record.tags.clone())
+        };
+        let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let key = match parent
+            .runtime_unstable()
+            .mint_persistent_child_key(&tags, CHILD_ADMISSION)
+            .await
+        {
+            Ok(key) => key,
+            Err(error) => {
+                self.undo(device);
+                return Err(Failure::new(
+                    error.code.as_str(),
+                    &error.message,
+                    &error.hint,
+                ));
+            }
+        };
+        let record = {
+            let mut record = lock(&device.record);
+            record.key_id.clone_from(&key.key_id);
+            record.clone()
+        };
+        if let Err(error) = self.store.save(&device.id, &record) {
+            if let Some(key_id) = &key.key_id {
+                revoke(parent, key_id).await;
+            }
+            self.undo(device);
+            return Err(Failure::io(error));
+        }
+        let built = Node::builder()
+            .state_dir(self.store.node_dir(&device.id))
+            .name(&name)
+            .join_token(key.token)
+            .build()
+            .await;
+        match built {
+            Ok(node) => Ok(Some(node)),
+            // Admitted, and only the first network map is missing.
+            Err(error) if self.store.joined(&device.id) && !removed(error.code) => Ok(None),
+            Err(error) => {
+                if let Some(key_id) = &key.key_id {
+                    revoke(parent, key_id).await;
+                }
+                if removed(error.code) {
+                    // An identity the administrator removed is never reused.
+                    let _ = self.store.remove(&device.id);
+                }
+                self.undo(device);
+                Err(Failure::new(
+                    error.code.as_str(),
+                    &error.message,
+                    &error.hint,
+                ))
+            }
+        }
+    }
+
+    pub(crate) async fn forget(&self, name: &str) -> Result<Answer, Failure> {
+        let found = self
+            .registry()
+            .devices
+            .values()
+            .find(|device| device.name() == name)
+            .map(|device| (device.spki.clone(), lock(&device.record).status));
+        let (spki, status) = found.ok_or_else(|| {
+            Failure::new(
+                "not_found",
+                "This gateway has no device of that name.",
+                "Run `devices` to see the names.",
+            )
+        })?;
+        let busy = || {
+            Failure::new(
+                "busy",
+                "That device is being approved or removed.",
+                "Try again in a moment.",
+            )
+        };
+        if status == Status::Joining {
+            return Err(busy());
+        }
+        let device = self.take(&spki).ok_or_else(busy)?;
+        let runner = lock(&device.runner).take();
+        if let Some(runner) = runner {
+            let _ = runner.await;
+        }
+        self.delete(&device).map_err(Failure::io)?;
+        info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
+        Ok(Answer::Forgotten {
+            forgotten: name.to_owned(),
+            remove_node_command: format!("latchet-server admin node remove {name}"),
+        })
+    }
+
+    // ------------------------------------------------------------ device link
+
+    /// Serves devices on `listener` until the task is dropped.
+    pub async fn serve_devices(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let (stream, address) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(_) => {
+                    // Out of file descriptors, for one; do not spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Some(slot) = self.handshakes.enter(address.ip()) else {
+                debug!(address = %address, "too many handshakes");
+                continue;
+            };
+            tokio::spawn(self.clone().session(stream, address, slot));
+        }
+    }
+
+    async fn session(self: Arc<Self>, stream: TcpStream, address: SocketAddr, slot: HandshakeSlot) {
+        if sys::keepalive(&stream).is_err() {
+            return;
+        }
+        let Ok(socket) = sys::watch_socket(&stream) else {
+            return;
+        };
+        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await;
+        let Ok(Ok(mut tls)) = accepted else {
+            debug!(address = %address, code = "handshake_failed", "a handshake failed");
+            return;
+        };
+        if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
+            return close(tls).await;
+        }
+        let spki = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .and_then(|certificate| subject_public_key(certificate).ok())
+            .map(<[u8]>::to_vec);
+        let Some(spki) = spki else {
+            return close(tls).await;
+        };
+        let device = self.registry().devices.get(&spki).cloned();
+        let Some(device) = device else {
+            // The slot stays held: a key nobody approved gets one claim, and
+            // counts as a handshake until it has sent it.
+            if let Some(Request::Claim) = read_request(&mut tls).await {
+                self.claim(&mut tls, &spki, address.ip()).await;
+            }
+            drop(slot);
+            return close(tls).await;
+        };
+        drop(slot);
+        let Some(_session) = device.sessions.enter() else {
+            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
+            return close(tls).await;
+        };
+        tokio::select! {
+            biased;
+            () = device.cancelled() => {}
+            () = self.serve(&device, tls, socket, address) => {}
+        }
+    }
+
+    async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {
+        let claimed = self.registry().claims.claim(Instant::now(), spki, address);
+        let answer = match claimed {
+            Claimed::Pending => CLAIM_PENDING,
+            Claimed::Full => CLAIM_FULL,
+            Claimed::Silent => return,
+        };
+        debug!(fingerprint = %code::fingerprint(spki), address = %address, answer, "claim");
+        let _ = tls.write_all(&[answer]).await;
+    }
+
+    async fn serve(
+        &self,
+        device: &Arc<Device>,
+        mut tls: TlsStream<TcpStream>,
+        socket: socket2::Socket,
+        address: SocketAddr,
+    ) {
+        let Some(request) = read_request(&mut tls).await else {
+            return close(tls).await;
+        };
+        match request {
+            Request::Claim => {
+                let answer = {
+                    let mut claimed_at = lock(&device.claimed_at);
+                    let now = Instant::now();
+                    if claimed_at.is_some_and(|at| now.duration_since(at) < CLAIM_INTERVAL) {
+                        None
+                    } else {
+                        *claimed_at = Some(now);
+                        Some(match lock(&device.record).status {
+                            Status::Active => CLAIM_APPROVED,
+                            Status::Joining => CLAIM_PENDING,
+                        })
+                    }
+                };
+                if let Some(answer) = answer {
+                    let _ = tls.write_all(&[answer]).await;
+                }
+                close(tls).await;
+            }
+            Request::Dial { port, target } => {
+                let node = lock(&device.node).clone();
+                let dialled = match node {
+                    // The node refuses what its own allow list does not admit
+                    // before anything is sent.
+                    Some(node) => match tokio::time::timeout(
+                        DIAL_TIMEOUT,
+                        node.dial(Target::from(target), port),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(error)) => {
+                            debug!(device = %device.name(), address = %address, code = error.code.as_str(), "a dial failed");
+                            Err(dial_status(error.code))
+                        }
+                        Err(_) => Err(STATUS_UNREACHABLE),
+                    },
+                    None => Err(STATUS_UNREACHABLE),
+                };
+                match dialled {
+                    Ok(stream) => {
+                        if tls.write_all(&[STATUS_OK]).await.is_ok() {
+                            relay(tls, stream, &socket).await;
+                        }
+                    }
+                    Err(status) => {
+                        let _ = tls.write_all(&[status]).await;
+                        close(tls).await;
+                    }
+                }
+            }
+            Request::Accept { port } => {
+                if !lock(&device.record).ports.contains(&port) {
+                    let _ = tls.write_all(&[STATUS_NOT_PUBLISHED]).await;
+                    return close(tls).await;
+                }
+                let waiting = device.wait_on(port);
+                let mut unexpected = [0u8; 1];
+                let inbound = tokio::select! {
+                    inbound = waiting => inbound.ok(),
+                    // A waiting device has nothing to say; data or the end of
+                    // its stream ends the wait.
+                    _ = tls.read(&mut unexpected) => None,
+                };
+                let Some((stream, peer)) = inbound else {
+                    return close(tls).await;
+                };
+                let Ok(length) = u8::try_from(peer.len()) else {
+                    return close(tls).await;
+                };
+                let mut header = vec![STATUS_OK, length];
+                header.extend_from_slice(peer.as_bytes());
+                if tls.write_all(&header).await.is_ok() && tls.flush().await.is_ok() {
+                    relay(tls, stream, &socket).await;
+                }
+            }
+        }
+    }
+}
+
+fn removed(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+}
+
+async fn revoke(parent: &Node, key_id: &str) {
+    if let Err(error) = parent.revoke_child_key(key_id).await {
+        warn!(
+            code = error.code.as_str(),
+            "an unused child key was not revoked"
+        );
+    }
+}
+
+fn dial_status(code: ErrorCode) -> u8 {
+    match code {
+        ErrorCode::PolicyDenied => STATUS_POLICY_DENIED,
+        ErrorCode::PortNotPublished => STATUS_NOT_PUBLISHED,
+        ErrorCode::Unsupported => STATUS_UNSUPPORTED,
+        _ => STATUS_UNREACHABLE,
+    }
+}
+
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Request> {
+    let read = async {
+        let mut buffer = [0u8; MAX_REQUEST_LEN];
+        let mut have = 0;
+        loop {
+            match parse(&buffer[..have]).ok()? {
+                Parsed::Done(request) => return Some(request),
+                Parsed::Need(total) => {
+                    stream.read_exact(buffer.get_mut(have..total)?).await.ok()?;
+                    have = total;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, read).await.ok()?
+}
+
+async fn close(mut stream: impl AsyncWrite + Unpin) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await;
+}
+
+/// Carries bytes both ways until both directions end or the device socket
+/// fails. A socket whose sending side the device closed is no longer read, so
+/// its failure, a keepalive probe included, is asked for.
+async fn relay(
+    mut device: TlsStream<TcpStream>,
+    mut peer: latchet::TcpStream,
+    socket: &socket2::Socket,
+) {
+    let copy = tokio::io::copy_bidirectional(&mut device, &mut peer);
+    tokio::pin!(copy);
+    loop {
+        tokio::select! {
+            _ = &mut copy => break,
+            () = tokio::time::sleep(SOCKET_CHECK_INTERVAL) => {
+                if !matches!(socket.take_error(), Ok(None)) {
+                    break;
+                }
+            }
+        }
+    }
+}

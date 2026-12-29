@@ -1,0 +1,33 @@
+[package]
+name = "latchet-mcu-gateway"
+description = "Latchet gateway that stands in for microcontrollers on its local network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+latchet = { version = "0.2.7", path = "../latchet", default-features = false }
+latchet-core = { version = "0.2.7", path = "../latchet-core" }
+latchet-proto = { version = "0.2.7", path = "../latchet-proto" }
+clap = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

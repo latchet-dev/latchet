@@ -1,0 +1,559 @@
+//! The device link against a real rustls client, without a control plane:
+//! everything up to the point where a child node takes over.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
+use latchet_mcu_gateway::code::claim_code;
+use latchet_mcu_gateway::gateway::{link_identity, Gateway};
+use latchet_mcu_gateway::limits::{MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
+use latchet_mcu_gateway::local::{self, Answer, Command, Devices};
+use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
+use latchet_mcu_gateway::sys;
+use latchet_mcu_gateway::tls::{server_config, Admission, ALPN};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::Resumption;
+use rustls::crypto::ring as provider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, SignatureScheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+/// The device's side of the pin: the gateway's exact key, a real signature.
+#[derive(Debug)]
+struct Pin(Vec<u8>);
+
+impl ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if subject_public_key(end_entity) != Ok(self.0.as_slice()) {
+            return Err(rustls::Error::General("another gateway".into()));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+fn identity() -> LinkIdentity {
+    LinkIdentity::from_pkcs8(&generate_key().unwrap()).unwrap()
+}
+
+fn config(gateway: &[u8], client: Option<(Vec<u8>, Vec<u8>)>, alpn: Option<&[u8]>) -> ClientConfig {
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pin(gateway.to_vec())));
+    let mut config = match client {
+        Some((certificate, pkcs8)) => builder
+            .with_client_auth_cert(
+                vec![CertificateDer::from(certificate)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = alpn.map(<[u8]>::to_vec).into_iter().collect();
+    config
+}
+
+struct Fixture {
+    dir: PathBuf,
+    address: SocketAddr,
+    spki: Vec<u8>,
+    devices: Vec<LinkIdentity>,
+}
+
+fn temporary(name: &str) -> PathBuf {
+    // Short, so the socket path stays within the platform's limit.
+    let dir = std::env::temp_dir().join(format!("mcu-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// Writes an approved device as a finished approval leaves it.
+fn approve_on_disk(dir: &Path, spki: &[u8], name: &str, ports: &[u16]) {
+    let store = Store::open(dir).unwrap();
+    let id = device_id(spki);
+    let record = Record {
+        key: hex::encode(spki),
+        name: name.to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: ports.to_vec(),
+        status: Status::Active,
+        key_id: None,
+    };
+    store.save(&id, &record).unwrap();
+    sys::create_private_dir(&store.node_dir(&id)).unwrap();
+    std::fs::write(store.node_dir(&id).join("state.json"), "{}").unwrap();
+}
+
+/// A gateway that serves devices and local commands; no node is started.
+async fn gateway(name: &str, approved: usize) -> Fixture {
+    let dir = temporary(name);
+    sys::create_private_dir(&dir).unwrap();
+    let devices: Vec<_> = (0..approved).map(|_| identity()).collect();
+    for (index, device) in devices.iter().enumerate() {
+        approve_on_disk(&dir, &device.spki, &format!("sensor-{index}"), &[80]);
+    }
+    let gateway = Gateway::open(&dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket = sys::bind_local(&local::socket_path(&dir)).unwrap();
+    tokio::spawn(local::serve(gateway.clone(), socket));
+    tokio::spawn(gateway.serve_devices(listener));
+    let spki = link_identity(&dir, false).unwrap().unwrap().spki;
+    Fixture {
+        dir,
+        address,
+        spki,
+        devices,
+    }
+}
+
+async fn connect(
+    address: SocketAddr,
+    config: ClientConfig,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(address).await?;
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("gateway").unwrap(), tcp)
+        .await
+}
+
+impl Fixture {
+    fn config(&self, device: &LinkIdentity) -> ClientConfig {
+        config(
+            &self.spki,
+            Some((device.certificate.clone(), device.pkcs8.to_vec())),
+            Some(ALPN),
+        )
+    }
+
+    async fn session(&self, device: &LinkIdentity) -> std::io::Result<TlsStream<TcpStream>> {
+        connect(self.address, self.config(device)).await
+    }
+
+    async fn devices(&self) -> Devices {
+        match local::call(&self.dir, &Command::Devices).await {
+            Ok(Answer::Devices(devices)) => devices,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn open_claims(&self) {
+        local::call(&self.dir, &Command::ClaimOpen { seconds: 600 })
+            .await
+            .unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Everything the gateway sends until it ends the session. A TLS 1.3 client
+/// finishes its handshake before the server has judged the client, so a refused
+/// handshake shows up here.
+async fn answer(
+    session: std::io::Result<TlsStream<TcpStream>>,
+    request: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut session = session?;
+    session.write_all(request).await?;
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), session.read_to_end(&mut answer))
+        .await
+        .expect("the gateway ends the session")?;
+    Ok(answer)
+}
+
+const CLAIM: &[u8] = &[1, 3];
+const ACCEPT_80: &[u8] = &[1, 2, 0, 80];
+const ACCEPT_81: &[u8] = &[1, 2, 0, 81];
+const DIAL_DB: &[u8] = &[1, 1, 0, 80, 2, b'd', b'b'];
+
+#[tokio::test]
+async fn an_approved_device_gets_the_protocol_answers() {
+    let fixture = gateway("answers", 1).await;
+    let device = &fixture.devices[0];
+    let session = fixture.session(device).await.unwrap();
+    let (_, tls) = session.get_ref();
+    assert_eq!(tls.alpn_protocol(), Some(ALPN));
+    assert_eq!(
+        format!("{:?}", tls.negotiated_cipher_suite().unwrap().suite()),
+        "TLS13_AES_128_GCM_SHA256"
+    );
+    assert_eq!(
+        format!("{:?}", tls.negotiated_key_exchange_group().unwrap().name()),
+        "X25519"
+    );
+    assert_eq!(answer(Ok(session), CLAIM).await.unwrap(), [0x00]);
+    // A second claim inside the interval gets no answer.
+    let again = answer(fixture.session(device).await, CLAIM).await.unwrap();
+    assert_eq!(again, [0u8; 0]);
+    // No child node is running, so a dial finds nothing to reach.
+    let dial = answer(fixture.session(device).await, DIAL_DB)
+        .await
+        .unwrap();
+    assert_eq!(dial, [0x03]);
+    let unpublished = answer(fixture.session(device).await, ACCEPT_81)
+        .await
+        .unwrap();
+    assert_eq!(unpublished, [0x02]);
+    let version = answer(fixture.session(device).await, &[2, 3])
+        .await
+        .unwrap();
+    assert_eq!(version, [0u8; 0]);
+}
+
+#[tokio::test]
+async fn wrong_alpn_missing_certificate_and_wrong_key_type_are_refused() {
+    let fixture = gateway("refused", 1).await;
+    fixture.open_claims().await;
+    let device = &fixture.devices[0];
+    let client = Some((device.certificate.clone(), device.pkcs8.to_vec()));
+    for alpn in [None, Some(&b"h2"[..])] {
+        let session = connect(fixture.address, config(&fixture.spki, client.clone(), alpn)).await;
+        let got = answer(session, CLAIM).await.unwrap_or_default();
+        assert_eq!(got, [0u8; 0], "{alpn:?}");
+    }
+    let anonymous = connect(fixture.address, config(&fixture.spki, None, Some(ALPN))).await;
+    assert!(answer(anonymous, CLAIM).await.is_err());
+
+    // A valid certificate of the wrong kind of key, claim mode open.
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let certificate = ed25519_certificate(pkcs8.as_ref());
+    let wrong = config(
+        &fixture.spki,
+        Some((certificate, pkcs8.as_ref().to_vec())),
+        Some(ALPN),
+    );
+    assert!(answer(connect(fixture.address, wrong).await, CLAIM)
+        .await
+        .is_err());
+    assert!(fixture.devices().await.pending.is_empty());
+}
+
+/// Presents one key's certificate and signs with another's private key.
+#[derive(Debug)]
+struct Mismatched(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for Mismatched {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_without_its_private_key_is_refused() {
+    let fixture = gateway("stolen", 1).await;
+    fixture.open_claims().await;
+    let thief = identity();
+    let key = provider::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        thief.pkcs8.to_vec(),
+    )))
+    .unwrap();
+    let mut stolen = fixture.config(&fixture.devices[0]);
+    stolen.client_auth_cert_resolver =
+        Arc::new(Mismatched(Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(fixture.devices[0].certificate.clone())],
+            key,
+        ))));
+    let got = answer(connect(fixture.address, stolen).await, CLAIM).await;
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// A self-signed Ed25519 certificate, in the shape the node builds its own.
+fn ed25519_certificate(pkcs8: &[u8]) -> Vec<u8> {
+    let identity = latchet_core::tls::Identity::from_pkcs8(pkcs8).unwrap();
+    identity.certificate().to_vec()
+}
+
+#[tokio::test]
+async fn tls_1_2_is_refused() {
+    let fixture = gateway("tls12", 0).await;
+    // A TLS 1.2 ClientHello: no supported_versions extension.
+    let mut hello = vec![3, 3];
+    hello.extend([7; 32]);
+    hello.push(0);
+    hello.extend([0, 2, 0xc0, 0x2b]); // ECDHE-ECDSA-AES128-GCM-SHA256
+    hello.extend([1, 0]);
+    let extensions: &[u8] = &[
+        0, 10, 0, 4, 0, 2, 0, 29, // x25519
+        0, 13, 0, 4, 0, 2, 4, 3, // ecdsa_secp256r1_sha256
+    ];
+    hello.extend((extensions.len() as u16).to_be_bytes());
+    hello.extend(extensions);
+    let mut record = vec![22, 3, 1];
+    record.extend((hello.len() as u16 + 4).to_be_bytes());
+    record.extend([1, 0]);
+    record.extend((hello.len() as u16).to_be_bytes());
+    record.extend(hello);
+
+    let mut tcp = TcpStream::connect(fixture.address).await.unwrap();
+    tcp.write_all(&record).await.unwrap();
+    let mut reply = Vec::new();
+    tcp.read_to_end(&mut reply).await.unwrap();
+    // A fatal protocol_version alert and nothing else.
+    assert_eq!(reply, [21, 3, 3, 0, 2, 2, 70]);
+}
+
+#[tokio::test]
+async fn a_session_is_never_resumed() {
+    let fixture = gateway("resume", 1).await;
+    let mut config = fixture.config(&fixture.devices[0]);
+    config.resumption = Resumption::in_memory_sessions(8);
+    config.enable_early_data = true;
+    let config = Arc::new(config);
+    for _ in 0..2 {
+        let tcp = TcpStream::connect(fixture.address).await.unwrap();
+        let mut session = TlsConnector::from(config.clone())
+            .connect(ServerName::try_from("gateway").unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.get_ref().1.handshake_kind(),
+            Some(HandshakeKind::Full)
+        );
+        session.write_all(ACCEPT_81).await.unwrap();
+        let mut reply = Vec::new();
+        session.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, [0x02]);
+        assert_eq!(session.get_ref().1.tls13_tickets_received(), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_key_needs_claim_mode_and_gets_only_a_claim() {
+    let fixture = gateway("unknown", 0).await;
+    let stranger = identity();
+    assert!(answer(fixture.session(&stranger).await, CLAIM)
+        .await
+        .is_err());
+    assert!(fixture.devices().await.pending.is_empty());
+
+    fixture.open_claims().await;
+    for request in [DIAL_DB, ACCEPT_80] {
+        let got = answer(fixture.session(&stranger).await, request)
+            .await
+            .unwrap();
+        assert_eq!(got, [0u8; 0]);
+    }
+    let got = answer(fixture.session(&stranger).await, CLAIM)
+        .await
+        .unwrap();
+    assert_eq!(got, [0x01]);
+    let listed = fixture.devices().await;
+    assert_eq!(listed.pending.len(), 1);
+    assert_eq!(
+        listed.pending[0].code,
+        claim_code(&stranger.spki, &fixture.spki)
+    );
+
+    // Closed between the handshake and the request: checked again.
+    let session = fixture.session(&identity()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    local::call(&fixture.dir, &Command::ClaimClose)
+        .await
+        .unwrap();
+    assert_eq!(answer(Ok(session), CLAIM).await.unwrap(), [0u8; 0]);
+    assert_eq!(fixture.devices().await.pending.len(), 1);
+}
+
+#[tokio::test]
+async fn a_third_session_is_closed_and_a_slot_comes_back() {
+    let fixture = gateway("third", 1).await;
+    let device = &fixture.devices[0];
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut session = fixture.session(device).await.unwrap();
+        session.write_all(ACCEPT_80).await.unwrap();
+        held.push(session);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let third = answer(fixture.session(device).await, ACCEPT_81).await;
+    assert_eq!(third.unwrap_or_default(), [0u8; 0]);
+    held.pop().unwrap().shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = answer(fixture.session(device).await, ACCEPT_81)
+        .await
+        .unwrap();
+    assert_eq!(next, [0x02]);
+}
+
+#[tokio::test]
+async fn a_slow_request_is_cut_off() {
+    let fixture = gateway("slow", 1).await;
+    let mut session = fixture.session(&fixture.devices[0]).await.unwrap();
+    let started = Instant::now();
+    session.write_all(&[1, 1, 0, 80]).await.unwrap();
+    let mut reply = Vec::new();
+    session.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.is_empty());
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(13)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn one_address_holds_a_limited_number_of_handshakes() {
+    let fixture = gateway("flood", 1).await;
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+        stalled.push(TcpStream::connect(fixture.address).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fixture.session(&fixture.devices[0]).await.is_err());
+    // The stalled ones are dropped at the handshake timeout.
+    let started = Instant::now();
+    let mut byte = [0; 1];
+    assert_eq!(stalled[0].read(&mut byte).await.unwrap_or(0), 0);
+    assert!(started.elapsed() < Duration::from_secs(13));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = answer(fixture.session(&fixture.devices[0]).await, ACCEPT_81).await;
+    assert_eq!(got.unwrap(), [0x02]);
+}
+
+struct Everyone;
+
+impl Admission for Everyone {
+    fn admits(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn the_gateway_sends_small_records() {
+    let (gateway, device) = (identity(), identity());
+    let server = server_config(&gateway, Arc::new(Everyone)).unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+    let client = config(
+        &gateway.spki,
+        Some((device.certificate.clone(), device.pkcs8.to_vec())),
+        Some(ALPN),
+    );
+    let mut client =
+        rustls::ClientConnection::new(Arc::new(client), ServerName::try_from("gateway").unwrap())
+            .unwrap();
+    let mut sent = Vec::new();
+    for _ in 0..4 {
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        let mut input = wire.as_slice();
+        while !input.is_empty() {
+            server.read_tls(&mut input).unwrap();
+            server.process_new_packets().unwrap();
+        }
+        let mut wire = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut wire).unwrap();
+        }
+        sent.extend_from_slice(&wire);
+        let mut input = wire.as_slice();
+        while !input.is_empty() {
+            client.read_tls(&mut input).unwrap();
+            client.process_new_packets().unwrap();
+        }
+    }
+    assert!(!server.is_handshaking());
+    std::io::Write::write_all(&mut server.writer(), &[7; 10_000]).unwrap();
+    while server.wants_write() {
+        server.write_tls(&mut sent).unwrap();
+    }
+    let mut records = Vec::new();
+    let mut rest = sent.as_slice();
+    while rest.len() >= 5 {
+        let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        records.push(length);
+        rest = &rest[5 + length..];
+    }
+    // Content type byte and tag come on top of the plaintext.
+    let full = MAX_RECORD_PLAINTEXT + 1 + 16;
+    assert_eq!(records.iter().max(), Some(&full), "{records:?}");
+}
+
+#[tokio::test]
+async fn forgetting_a_device_ends_its_sessions_and_deletes_its_files() {
+    let fixture = gateway("forget", 1).await;
+    let device = &fixture.devices[0];
+    let mut waiting = fixture.session(device).await.unwrap();
+    waiting.write_all(ACCEPT_80).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let forgotten = local::call(
+        &fixture.dir,
+        &Command::Forget {
+            name: "sensor-0".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(forgotten).unwrap(),
+        serde_json::json!({
+            "forgotten": "sensor-0",
+            "remove_node_command": "latchet-server admin node remove sensor-0",
+        })
+    );
+    let mut reply = Vec::new();
+    let _ = waiting.read_to_end(&mut reply).await;
+    assert!(reply.is_empty());
+    assert!(!fixture
+        .dir
+        .join("devices")
+        .join(device_id(&device.spki))
+        .exists());
+    assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+}

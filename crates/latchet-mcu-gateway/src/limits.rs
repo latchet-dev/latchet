@@ -1,0 +1,58 @@
+//! Every limit of the device link, the local socket and child start-up.
+
+use std::time::Duration;
+
+/// Devices one gateway serves; the delegation may allow fewer.
+pub const MAX_DEVICES: usize = 256;
+/// Claims that wait for a person.
+pub const MAX_PENDING_CLAIMS: usize = 16;
+/// How long a pending claim lives after the last claim request.
+pub const PENDING_LIFETIME: Duration = Duration::from_secs(600);
+/// Longest time claim mode stays open.
+pub const MAX_CLAIM_MODE: Duration = Duration::from_secs(600);
+/// Shortest time between two claim requests of one device.
+pub const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Sessions one device holds at a time.
+pub const SESSIONS_PER_DEVICE: usize = 2;
+/// TLS handshakes in progress on the whole gateway.
+pub const MAX_HANDSHAKES: usize = 32;
+/// TLS handshakes in progress from one source address.
+pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
+/// Time a TLS handshake may take.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time the request may take after the handshake.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest request.
+pub const MAX_REQUEST_LEN: usize = 258;
+/// Largest certificate of either side.
+pub const MAX_CERTIFICATE_LEN: usize = 1024;
+/// Plaintext bytes in one TLS record the gateway sends.
+pub const MAX_RECORD_PLAINTEXT: usize = 4096;
+/// Ports one device publishes.
+pub const MAX_PUBLISHED_PORTS: usize = 4;
+/// Idle time before the first TCP keepalive probe.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// Time between TCP keepalive probes.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Unanswered probes before the connection is dropped.
+pub const KEEPALIVE_PROBES: u32 = 3;
+/// How often a relaying session looks for a failed socket it is not reading.
+pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Time the child node's dial may take.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Child nodes that start at the same time.
+pub const CONCURRENT_STARTS: usize = 8;
+/// Longest wait between two attempts to start a node.
+pub const MAX_START_BACKOFF: Duration = Duration::from_secs(60);
+/// Admission window of a child join key, which is used at once.
+pub const CHILD_ADMISSION: Duration = Duration::from_secs(60);
+/// Largest request on the local socket.
+pub const MAX_LOCAL_REQUEST: usize = 4096;
+/// Largest answer on the local socket.
+pub const MAX_LOCAL_ANSWER: usize = 1024 * 1024;
+/// Local commands served at the same time.
+pub const MAX_LOCAL_CONNECTIONS: usize = 8;
+/// Time a local command has to send its request.
+pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest device record file.
+pub const MAX_RECORD_FILE: usize = 4096;
