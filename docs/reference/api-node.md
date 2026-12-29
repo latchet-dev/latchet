@@ -89,7 +89,11 @@ logged.
 const forwarded = await node.forward(15432, 'db', 5432)  // 127.0.0.1:15432
 forwarded.local
 
-const proxyUrl = await node.proxy()     // HTTP CONNECT URL with a token
+const proxyUrl = await node.proxy()        // HTTP CONNECT URL with a token
+const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback port
+const agent = await node.httpAgent()       // scoped node:http / node:https Agent
+const httpsAgent = await node.httpAgent({ protocol: 'https:' })
+const response = await node.fetch('http://llm.latchet.internal:8080/v1/models')
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 node.peers()                            // PeerInfo[]
@@ -99,6 +103,13 @@ for await (const event of node.events()) { /* 'connection', 'path_changed', ... 
 // and gets { type: 'lagged', missed } in their place: read node.status() then.
 await node.shutdown()
 ```
+
+`proxy()`, `socks5Proxy()`, `httpAgent()`, and `fetch()` share one loopback
+proxy listener per node until `shutdown()`. `httpAgent()` and `fetch()` ignore
+host `HTTP_PROXY`/`HTTPS_PROXY` environment variables, leave global `fetch` and
+global agents untouched, map proxy refusals to `LatchetError`, and destroy
+pooled sockets on `node.shutdown()`. Pass `node.fetch.bind(node)` to libraries
+such as `@ai-sdk/openai` or MCP clients that accept a custom `fetch`.
 
 The event stream is a discriminated union; `event.type` is one of
 `netmap_applied`, `netmap_rejected`, `control`, `path_changed`, `connection`,

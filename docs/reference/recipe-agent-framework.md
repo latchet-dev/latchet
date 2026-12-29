@@ -65,16 +65,46 @@ llm = ChatOpenAI(base_url="http://llm.latchet.internal:8080/v1",
 Set `HTTPS_PROXY` only on a child process you launch for this purpose; the URL
 holds a token.
 
-## Node.js: the Vercel AI SDK and fetch
+## Node.js: the Vercel AI SDK, fetch and HTTP clients
 
-`@ai-sdk/openai` and plain `fetch` take a base URL. With `forward` the
-framework needs no proxy support at all:
+`@ai-sdk/openai`, MCP clients, and plain `fetch` can pass `node.fetch.bind(node)`
+directly so in-network calls stay scoped to the node while global `fetch` keeps
+reaching public APIs:
 
 ```js
 import { up } from 'latchet'
 import { createOpenAI } from '@ai-sdk/openai'
 
 const node = await up({ name: 'agent', stateDir: './latchet-state' })
+
+const openai = createOpenAI({
+  baseURL: 'http://llm.latchet.internal:8080/v1',
+  apiKey: 'in-network',
+  fetch: node.fetch.bind(node),
+})
+
+// Or call an in-network or routed endpoint directly:
+const res = await node.fetch('http://llm.latchet.internal:8080/v1/models')
+```
+
+`node.fetch()` tunnels through the node's shared loopback proxy, ignores host
+`HTTP_PROXY`/`HTTPS_PROXY` variables, strips `Authorization` and `Cookie`
+headers on cross-origin redirects, and leaves global `fetch` untouched.
+
+For `node:http`, `node:https`, Axios, or SOCKS5-aware libraries, use
+`node.httpAgent()` or `node.socks5Proxy()` (both share the same loopback
+listener as `node.proxy()`, and `node.shutdown()` destroys pooled agent sockets):
+
+```js
+const httpAgent = await node.httpAgent()
+const httpsAgent = await node.httpAgent({ protocol: 'https:' })
+const socksUrl = await node.socks5Proxy()
+```
+
+For a client that accepts only a base URL and no custom `fetch` or agent, use
+`node.forward()`:
+
+```js
 // 127.0.0.1:18080 reaches llm:8080 inside the network; keep `forwarded` while it is used.
 const forwarded = await node.forward(18080, 'llm', 8080)
 
@@ -83,26 +113,6 @@ const openai = createOpenAI({
   apiKey: 'in-network',
 })
 ```
-
-A client that needs a proxy instead uses the HTTP CONNECT URL with an undici
-dispatcher. `node.proxy()` returns that URL (the Node.js SDK does not print the
-SOCKS5 form), and the dispatcher sends both `http://` and `https://` requests
-through it; the base URL stays the in-network name:
-
-```js
-import { ProxyAgent, setGlobalDispatcher } from 'undici'
-
-const proxyUrl = await node.proxy()
-// proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
-setGlobalDispatcher(new ProxyAgent({ uri: proxyUrl, proxyTunnel: true }))
-const openai = createOpenAI({
-  baseURL: 'http://llm.latchet.internal:8080/v1',
-  apiKey: 'in-network',
-})
-```
-
-Installing the dispatcher globally affects every request of the process, so
-prefer `forward()` in a process that also talks to services outside the network.
 
 ## Rust
 

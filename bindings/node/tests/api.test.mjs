@@ -9,8 +9,12 @@ import {
   readFileSync,
   rmSync,
 } from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import util from 'node:util'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
@@ -643,4 +647,695 @@ test('up() validates router option and Node exposes setRouter/isRouter', async (
     () => node.setRouter(true),
     (error) => error instanceof LatchetError && error.code === 'cancelled',
   )
+})
+
+function startHttpServer(handler) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(handler)
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      resolve({
+        server,
+        port: addr.port,
+        close: () =>
+          new Promise((done) => {
+            server.closeAllConnections?.()
+            server.close(() => done())
+          }),
+      })
+    })
+  })
+}
+
+// Minimal local HTTP CONNECT proxy that mirrors latchet-core's token auth and
+// refusal responses, routing virtual hostnames to local test servers.
+function startConnectProxy({ token, routes = {}, refusals = {} }) {
+  const expectedAuth = `Basic ${Buffer.from(`latchet:${token}`).toString('base64')}`
+  const seenConnects = []
+  const openSockets = new Set()
+
+  const server = net.createServer((clientSocket) => {
+    openSockets.add(clientSocket)
+    clientSocket.once('close', () => openSockets.delete(clientSocket))
+
+    let buffer = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk])
+      const end = buffer.indexOf('\r\n\r\n')
+      if (end < 0) {
+        return
+      }
+      clientSocket.off('data', onData)
+      const head = buffer.subarray(0, end).toString('latin1')
+      const leftover = buffer.subarray(end + 4)
+      const lines = head.split('\r\n')
+      const firstLine = lines[0] || ''
+      const match = /^CONNECT\s+([^\s]+)\s+HTTP\/1\.[01]$/.exec(firstLine)
+      if (!match) {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n')
+        return
+      }
+      const target = match[1]
+      const authLine = lines.find((line) =>
+        line.toLowerCase().startsWith('proxy-authorization:'),
+      )
+      const authValue = authLine ? authLine.slice(authLine.indexOf(':') + 1).trim() : ''
+      if (authValue !== expectedAuth) {
+        clientSocket.end(
+          'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="latchet"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+        )
+        return
+      }
+      seenConnects.push(target)
+
+      if (refusals[target]) {
+        const { status, reason, message, hint } = refusals[target]
+        const body = `Latchet could not open ${target}.\n${message}\n${hint}\n`
+        clientSocket.end(
+          `HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        )
+        return
+      }
+
+      const mappedPort = routes[target]
+      if (!mappedPort) {
+        const body = `Latchet could not open ${target}.\n${target} is not a node in this network.\nCheck the name against node.status().\n`
+        clientSocket.end(
+          `HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        )
+        return
+      }
+
+      const upstream = net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (leftover.length > 0) {
+          upstream.write(leftover)
+        }
+        clientSocket.pipe(upstream)
+        upstream.pipe(clientSocket)
+      })
+      openSockets.add(upstream)
+      upstream.once('close', () => openSockets.delete(upstream))
+      upstream.once('error', () => clientSocket.destroy())
+      clientSocket.once('error', () => upstream.destroy())
+    }
+    clientSocket.on('data', onData)
+  })
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      resolve({
+        port,
+        httpUrl: `http://latchet:${token}@127.0.0.1:${port}`,
+        socks5Url: `socks5h://latchet:${token}@127.0.0.1:${port}`,
+        seenConnects,
+        close: () =>
+          new Promise((done) => {
+            for (const s of openSockets) {
+              s.destroy()
+            }
+            server.close(() => done())
+          }),
+      })
+    })
+  })
+}
+
+function makeFakeProxyNode(proxy) {
+  let proxyStarts = 0
+  let proxyCloses = 0
+  const node = new Node({
+    proxy: async () => {
+      proxyStarts += 1
+      return {
+        httpUrl: proxy.httpUrl,
+        socks5Url: proxy.socks5Url,
+        port: proxy.port,
+        close: () => {
+          proxyCloses += 1
+        },
+      }
+    },
+    shutdown: async () => {},
+  })
+  return {
+    node,
+    get proxyStarts() {
+      return proxyStarts
+    },
+    get proxyCloses() {
+      return proxyCloses
+    },
+  }
+}
+
+test('socks5Proxy() shares one cached NativeProxy with proxy(), httpAgent(), and fetch()', async () => {
+  const token = 'secret-shared-proxy-token-987654'
+  const upstream = await startHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url }))
+  })
+  const proxy = await startConnectProxy({
+    token,
+    routes: { 'llm.latchet.internal:8080': upstream.port },
+  })
+  const harness = makeFakeProxyNode(proxy)
+  try {
+    // Concurrent calls should only start one NativeProxy.
+    const [httpUrl, socks5Url, agent] = await Promise.all([
+      harness.node.proxy(),
+      harness.node.socks5Proxy(),
+      harness.node.httpAgent(),
+    ])
+    assert.equal(httpUrl, proxy.httpUrl)
+    assert.equal(socks5Url, proxy.socks5Url)
+    assert.equal(new URL(httpUrl).port, new URL(socks5Url).port)
+    assert.equal(harness.proxyStarts, 1)
+    assert.ok(agent instanceof http.Agent)
+
+    const response = await harness.node.fetch(
+      'http://llm.latchet.internal:8080/v1/models',
+    )
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: true, path: '/v1/models' })
+    assert.equal(harness.proxyStarts, 1)
+
+    await harness.node.shutdown()
+    assert.equal(harness.proxyCloses, 1)
+    await assert.rejects(
+      harness.node.socks5Proxy(),
+      (error) => error instanceof LatchetError && error.code === 'cancelled',
+    )
+    await assert.rejects(
+      harness.node.httpAgent(),
+      (error) => error instanceof LatchetError && error.code === 'cancelled',
+    )
+    await assert.rejects(
+      harness.node.fetch('http://llm.latchet.internal:8080/v1/models'),
+      (error) => error instanceof LatchetError && error.code === 'cancelled',
+    )
+  } finally {
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+test('node.fetch() supports string, URL, Request, Headers, streaming bodies, and bound fetch without mutating globals', async () => {
+  const token = 'secret-fetch-token-12345'
+  const upstream = await startHttpServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) {
+      chunks.push(chunk)
+    }
+    const body = Buffer.concat(chunks).toString('utf8')
+    if (req.url === '/stream-out') {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.write('chunk-1:')
+      setTimeout(() => {
+        res.end('chunk-2')
+      }, 10)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        method: req.method,
+        url: req.url,
+        custom: req.headers['x-custom'],
+        contentType: req.headers['content-type'],
+        body,
+      }),
+    )
+  })
+  const directServer = await startHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('direct-public-ok')
+  })
+  const proxy = await startConnectProxy({
+    token,
+    routes: { 'llm.latchet.internal:8080': upstream.port },
+  })
+  const { node } = makeFakeProxyNode(proxy)
+  const originalGlobalFetch = globalThis.fetch
+  const originalHttpGlobalAgent = http.globalAgent
+  const originalHttpsGlobalAgent = https.globalAgent
+
+  try {
+    // Bound fetch (e.g. createOpenAI({ fetch: node.fetch.bind(node) }))
+    const boundFetch = node.fetch.bind(node)
+    const r1 = await boundFetch('http://llm.latchet.internal:8080/v1/chat', {
+      method: 'POST',
+      headers: new Headers({ 'x-custom': 'alpha', 'content-type': 'application/json' }),
+      body: JSON.stringify({ prompt: 'hi' }),
+    })
+    assert.equal(r1.status, 200)
+    assert.equal(r1.url, 'http://llm.latchet.internal:8080/v1/chat')
+    assert.equal(r1.redirected, false)
+    assert.deepEqual(await r1.json(), {
+      method: 'POST',
+      url: '/v1/chat',
+      custom: 'alpha',
+      contentType: 'application/json',
+      body: '{"prompt":"hi"}',
+    })
+
+    // URL input + ReadableStream request body
+    const streamBody = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('hello '))
+        controller.enqueue(new TextEncoder().encode('stream'))
+        controller.close()
+      },
+    })
+    const r2 = await node.fetch(
+      new URL('http://llm.latchet.internal:8080/v1/upload'),
+      {
+        method: 'POST',
+        headers: { 'x-custom': 'beta' },
+        body: streamBody,
+      },
+    )
+    assert.deepEqual(await r2.json(), {
+      method: 'POST',
+      url: '/v1/upload',
+      custom: 'beta',
+      body: 'hello stream',
+    })
+
+    // Request input + streaming response body
+    const reqObj = new Request('http://llm.latchet.internal:8080/stream-out', {
+      headers: { 'x-custom': 'gamma' },
+    })
+    const r3 = await node.fetch(reqObj)
+    assert.equal(await r3.text(), 'chunk-1:chunk-2')
+
+    // Global fetch and global agents are untouched and still reach direct servers.
+    assert.equal(globalThis.fetch, originalGlobalFetch)
+    assert.equal(http.globalAgent, originalHttpGlobalAgent)
+    assert.equal(https.globalAgent, originalHttpsGlobalAgent)
+    const directRes = await globalThis.fetch(`http://127.0.0.1:${directServer.port}/`)
+    assert.equal(await directRes.text(), 'direct-public-ok')
+  } finally {
+    await node.shutdown()
+    await proxy.close()
+    await upstream.close()
+    await directServer.close()
+  }
+})
+
+test('node.fetch() handles redirect modes, strips Authorization/Cookie cross-origin, and refuses non-HTTP schemes', async () => {
+  const token = 'secret-redirect-token-54321'
+  const originA = await startHttpServer((req, res) => {
+    if (req.url === '/to-same') {
+      res.writeHead(302, { location: '/landed' })
+      res.end()
+      return
+    }
+    if (req.url === '/to-other') {
+      res.writeHead(302, { location: 'http://other.latchet.internal:8080/landed' })
+      res.end()
+      return
+    }
+    if (req.url === '/to-file') {
+      res.writeHead(302, { location: 'file:///etc/passwd' })
+      res.end()
+      return
+    }
+    if (req.url === '/post-303') {
+      res.writeHead(303, { location: '/landed' })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        origin: 'a',
+        method: req.method,
+        authorization: req.headers.authorization ?? null,
+        cookie: req.headers.cookie ?? null,
+      }),
+    )
+  })
+  const originB = await startHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        origin: 'b',
+        method: req.method,
+        authorization: req.headers.authorization ?? null,
+        cookie: req.headers.cookie ?? null,
+      }),
+    )
+  })
+  const proxy = await startConnectProxy({
+    token,
+    routes: {
+      'app.latchet.internal:8080': originA.port,
+      'other.latchet.internal:8080': originB.port,
+    },
+  })
+  const { node } = makeFakeProxyNode(proxy)
+
+  try {
+    // Non-HTTP schemes are refused before touching the proxy.
+    for (const badUrl of ['file:///etc/passwd', 'ftp://example.com/a', 'data:text/plain,hi']) {
+      await assert.rejects(
+        node.fetch(badUrl),
+        (error) => error instanceof LatchetError && error.code === 'invalid_argument',
+      )
+    }
+
+    // Same-origin redirect preserves Authorization and Cookie.
+    const sameRes = await node.fetch('http://app.latchet.internal:8080/to-same', {
+      headers: { authorization: 'Bearer tok', cookie: 'sid=1' },
+    })
+    assert.equal(sameRes.redirected, true)
+    assert.equal(sameRes.url, 'http://app.latchet.internal:8080/landed')
+    assert.deepEqual(await sameRes.json(), {
+      origin: 'a',
+      method: 'GET',
+      authorization: 'Bearer tok',
+      cookie: 'sid=1',
+    })
+
+    // Cross-origin redirect strips Authorization and Cookie.
+    const crossRes = await node.fetch('http://app.latchet.internal:8080/to-other', {
+      headers: { authorization: 'Bearer tok', cookie: 'sid=1' },
+    })
+    assert.equal(crossRes.redirected, true)
+    assert.equal(crossRes.url, 'http://other.latchet.internal:8080/landed')
+    assert.deepEqual(await crossRes.json(), {
+      origin: 'b',
+      method: 'GET',
+      authorization: null,
+      cookie: null,
+    })
+
+    // 303 switches POST to GET.
+    const post303 = await node.fetch('http://app.latchet.internal:8080/post-303', {
+      method: 'POST',
+      body: 'payload',
+    })
+    assert.equal((await post303.json()).method, 'GET')
+
+    // redirect: 'manual' returns 302 untouched.
+    const manualRes = await node.fetch('http://app.latchet.internal:8080/to-other', {
+      redirect: 'manual',
+    })
+    assert.equal(manualRes.status, 302)
+    assert.equal(
+      manualRes.headers.get('location'),
+      'http://other.latchet.internal:8080/landed',
+    )
+
+    // redirect: 'error' rejects.
+    await assert.rejects(
+      node.fetch('http://app.latchet.internal:8080/to-other', { redirect: 'error' }),
+      (error) => error instanceof TypeError,
+    )
+
+    // Redirect to non-HTTP scheme is refused.
+    await assert.rejects(
+      node.fetch('http://app.latchet.internal:8080/to-file'),
+      (error) => error instanceof LatchetError && error.code === 'invalid_argument',
+    )
+  } finally {
+    await node.shutdown()
+    await proxy.close()
+    await originA.close()
+    await originB.close()
+  }
+})
+
+test('node.fetch() honours AbortSignal before and during a request', async () => {
+  const token = 'secret-abort-token'
+  const slowServer = await startHttpServer((req, res) => {
+    const timer = setTimeout(() => {
+      res.writeHead(200)
+      res.end('too-late')
+    }, 5000)
+    timer.unref()
+  })
+  const proxy = await startConnectProxy({
+    token,
+    routes: { 'slow.latchet.internal:8080': slowServer.port },
+  })
+  const { node } = makeFakeProxyNode(proxy)
+
+  try {
+    const preAborted = new AbortController()
+    preAborted.abort(new Error('already-aborted'))
+    await assert.rejects(
+      node.fetch('http://slow.latchet.internal:8080/', { signal: preAborted.signal }),
+      (error) => error.message === 'already-aborted',
+    )
+
+    const inFlight = new AbortController()
+    setTimeout(() => inFlight.abort(new Error('cancelled-in-flight')), 30)
+    await assert.rejects(
+      node.fetch('http://slow.latchet.internal:8080/', { signal: inFlight.signal }),
+      (error) => error.message === 'cancelled-in-flight',
+    )
+  } finally {
+    await node.shutdown()
+    await proxy.close()
+    await slowServer.close()
+  }
+})
+
+test('node.httpAgent() and node.fetch() ignore host HTTP_PROXY and HTTPS_PROXY, map proxy refusals, redact tokens, and destroy sockets on shutdown', async () => {
+  const token = 'super-secret-proxy-token-never-log'
+  const upstream = await startHttpServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('via-latchet-proxy')
+  })
+  const proxy = await startConnectProxy({
+    token,
+    routes: { 'api.latchet.internal:8080': upstream.port },
+    refusals: {
+      'denied.latchet.internal:8080': {
+        status: 403,
+        reason: 'Forbidden',
+        message: 'The policy does not allow this access.',
+        hint: 'Ask an administrator to allow this access in the policy.',
+      },
+      'missing.latchet.internal:8080': {
+        status: 404,
+        reason: 'Not Found',
+        message: 'missing.latchet.internal is not a node in this network.',
+        hint: 'Check the name against node.status().',
+      },
+      'closedport.latchet.internal:8080': {
+        status: 502,
+        reason: 'Port Not Published',
+        message: 'The destination does not publish that port.',
+        hint: 'Publish that port on the destination node and retry.',
+      },
+      'offline.latchet.internal:8080': {
+        status: 502,
+        reason: 'Peer Unreachable',
+        message: 'The peer could not be reached.',
+        hint: 'Check that the peer is online and a relay is reachable, then retry.',
+      },
+      'slowpeer.latchet.internal:8080': {
+        status: 504,
+        reason: 'Gateway Timeout',
+        message: 'The operation timed out.',
+        hint: 'Check connectivity and retry with a suitable deadline.',
+      },
+    },
+  })
+  const { node } = makeFakeProxyNode(proxy)
+
+  const savedHttpProxy = process.env.HTTP_PROXY
+  const savedHttpsProxy = process.env.HTTPS_PROXY
+  process.env.HTTP_PROXY = 'http://127.0.0.1:1'
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:1'
+
+  try {
+    const agent = await node.httpAgent()
+    // Token must never appear in util.inspect() or enumerable properties.
+    assert.ok(!util.inspect(agent).includes(token))
+    assert.ok(!JSON.stringify(Object.keys(agent)).includes(token))
+
+    // Works with node:http.request even when host HTTP_PROXY points to a dead port.
+    const body = await new Promise((resolve, reject) => {
+      const req = http.request(
+        'http://api.latchet.internal:8080/ping',
+        { agent },
+        (res) => {
+          const chunks = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+        },
+      )
+      req.once('error', reject)
+      req.end()
+    })
+    assert.equal(body, 'via-latchet-proxy')
+
+    const pooledSockets = Object.values(agent.freeSockets).flat()
+    assert.ok(pooledSockets.length >= 1, 'expected pooled keep-alive socket on agent')
+    const closedAll = Promise.all(
+      pooledSockets.map(
+        (socket) =>
+          socket.closed
+            ? Promise.resolve()
+            : new Promise((resolve) => socket.once('close', resolve)),
+      ),
+    )
+
+    // node.fetch() also ignores host HTTP_PROXY.
+    const fetchRes = await node.fetch('http://api.latchet.internal:8080/ping')
+    assert.equal(await fetchRes.text(), 'via-latchet-proxy')
+
+    // Verify refusal status codes map to structured LatchetError without leaking token.
+    const expectedRefusals = [
+      ['http://denied.latchet.internal:8080/', 'policy_denied'],
+      ['http://missing.latchet.internal:8080/', 'not_found'],
+      ['http://closedport.latchet.internal:8080/', 'port_not_published'],
+      ['http://offline.latchet.internal:8080/', 'peer_unreachable'],
+      ['http://slowpeer.latchet.internal:8080/', 'timeout'],
+    ]
+    for (const [url, expectedCode] of expectedRefusals) {
+      const error = await rejected(node.fetch(url))
+      assert.ok(error instanceof LatchetError, `expected LatchetError for ${url}`)
+      assert.equal(error.code, expectedCode)
+      assert.ok(error.hint.length > 0)
+      assert.ok(!error.message.includes(token))
+      assert.ok(!error.hint.includes(token))
+      assert.ok(!(error.stack || '').includes(token))
+    }
+
+    await node.shutdown()
+    for (const socket of pooledSockets) {
+      assert.equal(socket.destroyed, true, 'shutdown() must destroy pooled sockets')
+    }
+    await closedAll
+    const freeAfter = Object.values(agent.freeSockets).reduce(
+      (sum, list) => sum + list.length,
+      0,
+    )
+    assert.equal(freeAfter, 0, 'shutdown() must clear pooled sockets')
+  } finally {
+    if (savedHttpProxy === undefined) {
+      delete process.env.HTTP_PROXY
+    } else {
+      process.env.HTTP_PROXY = savedHttpProxy
+    }
+    if (savedHttpsProxy === undefined) {
+      delete process.env.HTTPS_PROXY
+    } else {
+      process.env.HTTPS_PROXY = savedHttpsProxy
+    }
+    await node.shutdown()
+    await proxy.close()
+    await upstream.close()
+  }
+})
+
+test('node.httpAgent({ protocol: "https:" }) tunnels TLS over HTTP CONNECT for node:https.request', async () => {
+  // Generate a self-signed certificate using openssl so we test a real TLS handshake over CONNECT.
+  const dir = mkdtempSync(join(tmpdir(), 'latchet-node-tls-'))
+  const keyPath = join(dir, 'key.pem')
+  const certPath = join(dir, 'cert.pem')
+  const openssl = spawnSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=tls.latchet.internal',
+      '-addext',
+      'subjectAltName=DNS:tls.latchet.internal',
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(openssl.status, 0, `openssl failed: ${openssl.stderr}`)
+  const key = readFileSync(keyPath)
+  const cert = readFileSync(certPath)
+
+  const tlsServer = await new Promise((resolve, reject) => {
+    const server = https.createServer({ key, cert }, (req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end(`tls-ok:${req.url}`)
+    })
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        port: server.address().port,
+        close: () =>
+          new Promise((done) => {
+            server.closeAllConnections?.()
+            server.close(() => done())
+          }),
+      })
+    })
+  })
+
+  const token = 'secret-tls-token-777'
+  const proxy = await startConnectProxy({
+    token,
+    routes: {
+      'tls.latchet.internal:443': tlsServer.port,
+      'tls.latchet.internal:8443': tlsServer.port,
+    },
+  })
+  const { node } = makeFakeProxyNode(proxy)
+
+  try {
+    const httpsAgent = await node.httpAgent({ protocol: 'https:', ca: cert })
+    assert.ok(httpsAgent instanceof https.Agent)
+    assert.ok(!util.inspect(httpsAgent).includes(token))
+
+    const reply443 = await new Promise((resolve, reject) => {
+      const req = https.request(
+        'https://tls.latchet.internal/hello',
+        { agent: httpsAgent },
+        (res) => {
+          const chunks = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+        },
+      )
+      req.once('error', reject)
+      req.end()
+    })
+    assert.equal(reply443, 'tls-ok:/hello')
+    assert.ok(proxy.seenConnects.includes('tls.latchet.internal:443'))
+
+    // Default agent (no protocol option) also handles https.request with explicit port.
+    const defaultAgent = await node.httpAgent({ ca: cert })
+    const reply8443 = await new Promise((resolve, reject) => {
+      const req = https.request(
+        'https://tls.latchet.internal:8443/explicit',
+        { agent: defaultAgent },
+        (res) => {
+          const chunks = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+        },
+      )
+      req.once('error', reject)
+      req.end()
+    })
+    assert.equal(reply8443, 'tls-ok:/explicit')
+  } finally {
+    await node.shutdown()
+    await proxy.close()
+    await tlsServer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

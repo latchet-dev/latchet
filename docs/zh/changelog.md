@@ -1,4 +1,4 @@
-<!-- source-sha256: d226435324aabcd93fc1a0708f6081ecb07278f8bcb444d19a72f05074577cf6 -->
+<!-- source-sha256: 2be1b032243983fbf84dec7fa232bcd0f4469fe3283192a79ebd6dce197a9843 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -17,6 +17,7 @@
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
+- SDK：Node.js 新增 `node.socks5Proxy()`、`node.httpAgent()` 和节点作用域的 `node.fetch()`，共用同一个回环代理，不改动全局 `fetch`，也不增加运行时依赖。
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：Python 和 Node.js 程序现在可以作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
