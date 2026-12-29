@@ -54,6 +54,8 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
+| Check that a member answers | `ping` | not available | not available | not available | `ping` | not available | `latchet_ping` |
+| Ports a member published | `PeerStatus::services` | not available | not available | not available | `PeerStatus.services` | not available | in `latchet_status_json` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`

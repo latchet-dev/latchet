@@ -215,8 +215,6 @@ The FreeBSD build is compiled in CI, but no test runs on FreeBSD.
 
 A build without cgo has these differences:
 
-- It refuses a [locked network](<DOCS_URL>/spec/lock.md): `Up` fails with `unsupported`,
-  for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
 - It cannot be [shared into another network](<DOCS_URL>/spec/sharing.md). It can
   reach a node that another network shares with its own.

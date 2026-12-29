@@ -146,6 +146,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `cargo test -p latchet-tun` | run the device-independent TUN packet stack tests |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
+| `make site-browser` | build `target/site/` if missing, serve it locally and run `site/tests/browser-checks.mjs` (`PLAYWRIGHT_CORE`, `AXE_CORE`, `BROWSER_CHANNEL` and `SITE_BROWSER_PORT` override the browser tools and port) |
 | `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/xwin.sh` and `lab/lib/summarize.py` |
 | `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
 | `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |

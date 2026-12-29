@@ -153,6 +153,31 @@ jobs:
           INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill
           python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
 
+  site-browser:
+    name: Docs site browser checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install Playwright and axe-core
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/site-browser-tools"
+          mkdir -p "$TOOLS"
+          npm --prefix "$TOOLS" install --no-save playwright-core@1.65.1 axe-core@4.14.1
+          npx --prefix "$TOOLS" playwright-core install --with-deps chromium
+          echo "PLAYWRIGHT_CORE=$TOOLS/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
+          echo "AXE_CORE=$TOOLS/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
+      - name: Run docs site browser checks
+        run: make site-browser
+
   kotlin-jvm:
     needs: scope
     if: needs.scope.outputs.full == 'true'
@@ -166,6 +191,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            bindings/kotlin/build.gradle.kts
+            bindings/kotlin/settings.gradle.kts
+            bindings/kotlin/jvm/build.gradle.kts
+            bindings/kotlin/gradle.properties
       - name: Install Gradle 8.10.2
         run: |
           set -euo pipefail

@@ -75,6 +75,12 @@ site:
 	python3 scripts/test-site.py
 	python3 scripts/check-site-urls.py $(if $(CLOUD_DOCS),--cloud)
 
+# Browser checks against the built site (Playwright + axe-core). Not part of
+# `make check` because it needs Chromium; CI runs it in the site-browser job.
+.PHONY: site-browser
+site-browser:
+	bash scripts/test-site-browser.sh
+
 # Lints the generated site too, so it runs after the site is built.
 .PHONY: lint-public
 lint-public:

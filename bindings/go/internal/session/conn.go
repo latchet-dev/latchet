@@ -102,6 +102,11 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 		_ = qc.CloseWithError(wire.ClosePeerUnknown, "")
 		return wire.NewError(wire.CodePeerUnreachable)
 	}
+	if err := s.admitPeer(peer); err != nil {
+		s.mu.Unlock()
+		_ = qc.CloseWithError(wire.ClosePeerUnknown, "")
+		return err
+	}
 	existing := s.conns[peer]
 	if existing != nil && !existing.closed.Load() {
 		var keep bool
