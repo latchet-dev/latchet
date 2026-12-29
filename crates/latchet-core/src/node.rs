@@ -5154,14 +5154,16 @@ mod tests {
         (node, map_v2, peer_key)
     }
 
-    // The control connection reports its own state changes on the same channel.
+    // The first map is visible, and the node started, a moment before its event
+    // is sent, so that event can still arrive here. The control connection
+    // reports its own state changes on the same channel.
     async fn next_netmap_event(
         events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
     ) -> NodeEvent {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match events.recv().await.unwrap() {
-                    NodeEvent::Control(_) => {}
+                    NodeEvent::Control(_) | NodeEvent::NetmapApplied { version: 1 } => {}
                     event => return event,
                 }
             }
