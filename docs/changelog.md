@@ -81,6 +81,7 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - With the TUN device, TCP connections to a private network behind a router node
   end before the route to it is removed, also when the other side has already
   closed or the router node has just left.
+- `latchet peers | head -1` and similar pipes no longer end with a panic message.
 
 ### Before you upgrade
 
