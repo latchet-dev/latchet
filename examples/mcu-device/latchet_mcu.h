@@ -19,7 +19,7 @@
 
 #define LATCHET_MCU_KEY_LEN 32    /* the private key, a P-256 scalar */
 #define LATCHET_MCU_SPKI_LEN 91   /* a P-256 SubjectPublicKeyInfo in DER */
-#define LATCHET_MCU_CODE_SIZE 10  /* "ABCD-EFGH" and the NUL */
+#define LATCHET_MCU_CODE_SIZE 20  /* "ABCD-EFGH-JKLM-NPQR" and the NUL */
 #define LATCHET_MCU_NAME_SIZE 256 /* a node name and the NUL */
 #define LATCHET_MCU_TARGET_MAX 253
 #define LATCHET_MCU_RECORD_MAX 4096  /* plaintext in one record sent */

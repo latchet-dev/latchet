@@ -27,8 +27,8 @@ MEASURE = None
 
 
 def code(*spkis):
-    text = base64.b32encode(hashlib.sha256(b"".join(spkis)).digest()[:5]).decode()
-    return text[:4] + "-" + text[4:]
+    text = base64.b32encode(hashlib.sha256(b"".join(spkis)).digest()[:10]).decode()
+    return "-".join(text[i : i + 4] for i in range(0, 16, 4))
 
 
 class Identity:

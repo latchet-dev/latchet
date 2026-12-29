@@ -47,26 +47,29 @@ static int spki_valid(const uint8_t *spki)
     return memcmp(spki, spki_prefix, sizeof(spki_prefix)) == 0;
 }
 
-/* The first 40 bits of the digest in RFC 4648 base32, as "ABCD-EFGH". */
+/* The first 80 bits of the digest in RFC 4648 base32, as "ABCD-EFGH-JKLM-NPQR". */
 static latchet_mcu_error short_hash(const uint8_t *data, size_t len, char *out)
 {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     uint8_t digest[32];
-    uint64_t bits = 0;
+    uint32_t bits = 0;
+    unsigned have = 0;
     size_t at = 0;
     int i;
 
     if (mbedtls_sha256(data, len, digest, 0) != 0) {
         return LATCHET_MCU_ERR_CRYPTO;
     }
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 10; i++) {
         bits = bits << 8 | digest[i];
-    }
-    for (i = 0; i < 8; i++) {
-        if (i == 4) {
-            out[at++] = '-';
+        have += 8;
+        while (have >= 5) {
+            have -= 5;
+            if (at % 5 == 4) {
+                out[at++] = '-';
+            }
+            out[at++] = alphabet[(bits >> have) & 31];
         }
-        out[at++] = alphabet[(bits >> (35 - 5 * i)) & 31];
     }
     out[at] = '\0';
     return LATCHET_MCU_OK;
