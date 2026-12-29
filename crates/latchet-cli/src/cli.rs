@@ -3961,7 +3961,20 @@ async fn send_ping_once(
     }
 }
 
+fn ping_not_direct_error(node: &str, count: u32) -> ErrorObject {
+    let plural = if count == 1 { "ping" } else { "pings" };
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("No direct path to {node} after {count} {plural}."),
+    )
+    .with_hint(
+        "Traffic is still relayed. Increase -c / --count to keep trying, or run `latchet doctor` to check why a direct path did not form.",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_ping_probes<F, Fut, S, SFut, W>(
+    node: &str,
     count: u32,
     until_direct: bool,
     json: bool,
@@ -3979,9 +3992,14 @@ where
 {
     tokio::pin!(shutdown);
     let mut elapsed_samples = Vec::new();
+    let mut reached_direct = false;
+    let mut cancelled = false;
     for index in 0..count {
         let view = tokio::select! {
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => {
+                cancelled = true;
+                break;
+            }
             result = probe() => result?,
         };
         if json {
@@ -3997,11 +4015,15 @@ where
         let _ = out.flush();
         elapsed_samples.push(view.elapsed_ms);
         if until_direct && view.path.as_deref() == Some("direct") {
+            reached_direct = true;
             break;
         }
         if index + 1 < count {
             tokio::select! {
-                _ = &mut shutdown => break,
+                _ = &mut shutdown => {
+                    cancelled = true;
+                    break;
+                }
                 _ = sleep_interval() => {}
             }
         }
@@ -4011,6 +4033,9 @@ where
             let _ = writeln!(out, "{summary}");
             let _ = out.flush();
         }
+    }
+    if until_direct && !reached_direct && !cancelled {
+        return Err(ping_not_direct_error(node, count));
     }
     Ok(())
 }
@@ -4032,10 +4057,14 @@ async fn ping(
     if count == 1 {
         let view = send_ping_once(state_dir, params, timeout).await?;
         print_ping(json, &view);
+        if until_direct && view.path.as_deref() != Some("direct") {
+            return Err(ping_not_direct_error(&node, 1));
+        }
         return Ok(());
     }
     let mut stdout = std::io::stdout();
     run_ping_probes(
+        &node,
         count,
         until_direct,
         json,
@@ -9659,6 +9688,7 @@ mod tests {
         let mut out = Vec::new();
 
         run_ping_probes(
+            "db",
             10,
             true,
             false,
@@ -9697,6 +9727,7 @@ mod tests {
         let mut out = Vec::new();
 
         run_ping_probes(
+            "db",
             10,
             true,
             false,
@@ -9719,12 +9750,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ping_until_direct_stops_at_count_when_peer_stays_relayed_and_keeps_json_lines() {
+    async fn ping_until_direct_returns_error_when_peer_stays_relayed_and_keeps_json_lines() {
         let mut probes = 0u32;
         let mut sleeps = 0u32;
         let mut out = Vec::new();
 
-        run_ping_probes(
+        let err = run_ping_probes(
+            "db",
             3,
             true,
             true,
@@ -9741,8 +9773,12 @@ mod tests {
             &mut out,
         )
         .await
-        .expect("ping json loop");
+        .expect_err("exhausted --until-direct must return an error");
 
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.message.contains("db"));
+        assert!(err.message.contains("3 pings"));
+        assert!(!err.hint.is_empty());
         assert_eq!(probes, 3);
         assert_eq!(sleeps, 2);
         let text = String::from_utf8(out).expect("utf8");
@@ -9758,6 +9794,41 @@ mod tests {
             assert_eq!(parsed.path.as_deref(), Some("relay"));
             assert_eq!(parsed.elapsed_ms, (idx as u64 + 1) * 10);
         }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_ctrl_c_returns_ok_even_without_direct_reply() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut probes = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                async { Ok(sample_ping_view(Some("relay"), 15)) }
+            },
+            || {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                std::future::pending::<()>()
+            },
+            async {
+                let _ = rx.await;
+            },
+            &mut out,
+        )
+        .await
+        .expect("Ctrl-C during --until-direct must still exit 0");
+
+        assert_eq!(probes, 1);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("via relay in 15 ms"));
     }
 
     #[test]

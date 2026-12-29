@@ -252,6 +252,51 @@ async fn until_direct_stops_early_and_prints_summary() {
     assert_eq!(lines[2], "2 replies, rtt min/avg/max = 6/13/20 ms");
 }
 
+#[tokio::test]
+async fn until_direct_exits_nonzero_with_hint_when_pings_run_out() {
+    let dir = support::TempDir::new("ping-until-direct-exhausted");
+    let handler = MockPingDaemon::new(vec![
+        ping_view("db", "relay:r1", 20),
+        ping_view("db", "relay:r1", 18),
+    ]);
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler.clone()).await;
+
+    let out = run_cli(dir.path(), &["ping", "db", "--until-direct", "-c", "2"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(handler.call_count(), 2);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+    assert!(lines[0].contains("via relay:r1 in 20 ms"));
+    assert!(lines[1].contains("via relay:r1 in 18 ms"));
+    assert_eq!(lines[2], "2 replies, rtt min/avg/max = 18/19/20 ms");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("No direct path to db after 2 pings."),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr: {stderr}");
+    assert!(stderr.contains("code: timeout"), "stderr: {stderr}");
+
+    let out_single = run_cli(dir.path(), &["ping", "db", "--until-direct", "-c", "1"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
+    assert_eq!(out_single.status.code(), Some(1));
+    let single_stderr = String::from_utf8_lossy(&out_single.stderr);
+    assert!(
+        single_stderr.contains("No direct path to db after 1 ping."),
+        "stderr: {single_stderr}"
+    );
+    assert!(single_stderr.contains("hint:"), "stderr: {single_stderr}");
+    assert!(
+        single_stderr.contains("code: timeout"),
+        "stderr: {single_stderr}"
+    );
+}
+
 struct TimeoutEchoDaemon {
     expected_timeout_ms: u64,
 }

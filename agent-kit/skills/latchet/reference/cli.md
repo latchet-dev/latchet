@@ -789,6 +789,8 @@ optional `decided_at`.
 ```sh
 latchet ping api --json
 latchet ping api -c 5
+latchet ping api --until-direct
+latchet ping api --timeout 2s
 latchet events --json
 latchet events --count 50 --json
 latchet events --follow
@@ -800,10 +802,17 @@ latchet doctor --report -
 ```
 
 `ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
-times, one second apart. With `--json`, the default single ping prints one JSON
-object and `-c N` prints one JSON object per line. `-c N` stops at the first
-request that fails. `ping` of a node that is offline fails with
-`peer_unreachable`, and `ping` of this node itself fails with `invalid_argument`.
+times, one second apart. Pass `--until-direct` to stop as soon as a reply
+arrives over a `direct` path; `--until-direct` defaults to 10 pings when `-c` is
+omitted and exits 1 with `timeout` if none of the pings is direct (Ctrl-C exits
+0). Pass `--timeout <DURATION>` (`ms`, `s`, or `m` suffix, such as `500ms`,
+`5s`, or `1m`) to bound each ping. In human output, when more than one ping
+runs, `ping` prints a trailing summary line
+(`N replies, rtt min/avg/max = min/avg/max ms`). With `--json`, the default
+single ping prints one JSON object and multi-ping runs print one JSON object per
+line with no summary line. Multi-ping runs stop at the first request that fails.
+`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
+this node itself fails with `invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
 and `inbound` when the peer did.
