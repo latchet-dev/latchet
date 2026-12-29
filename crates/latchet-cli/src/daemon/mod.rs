@@ -25,6 +25,7 @@ pub mod view;
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +36,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use latchet_core::lan::{Interfaces, IpNet, NotAttached, Sources};
 use latchet_core::node::{ConnectionState, Node, NodeConfig, NodeEvent, Target};
 use latchet_core::services::{ExposeOptions, LocalTarget};
 use latchet_core::state::StateLocation;
@@ -51,7 +53,7 @@ pub(crate) use crate::daemon::host::{forget_offline, log_out_offline};
 use crate::daemon::host::{has_ended, Ended, Host};
 use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
-    Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
+    Exposed, Forwarded, Listener, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
 };
 use crate::daemon::server::{decode, BoxedStream, Handler, HandlerFuture, StreamHandlerFuture};
 use crate::daemon::view::{
@@ -388,7 +390,8 @@ async fn run_session(
         }
         None => (None, DeclarativeConfig::default()),
     };
-    let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
+    let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?
+        .with_usual_bind(options.forward_bind)?;
     let declared = settings::startup_declarations(options, &initial_desired);
     let state_dir = options.state_dir.clone();
     if protocol::Client::connect(&state_dir).await.is_ok() {
@@ -1318,9 +1321,9 @@ fn forward_key_of(view: &ForwardView) -> Option<ForwardKey> {
     }
     let port = view.local.rsplit_once(':')?.1.parse().ok()?;
     Some(if view.udp {
-        ForwardKey::Udp(port)
+        ForwardKey::Udp(view.address, port)
     } else {
-        ForwardKey::Tcp(port)
+        ForwardKey::Tcp(view.address, port)
     })
 }
 
@@ -1330,6 +1333,11 @@ fn forward_hint_target(view: &ForwardView) -> String {
         return format!("--unix {}", view.local);
     }
     let port = view.local.rsplit_once(':').map_or("", |(_, port)| port);
+    let port = if view.address.is_some() {
+        view.local.as_str()
+    } else {
+        port
+    };
     if view.udp {
         format!("{port} --udp")
     } else {
@@ -1337,10 +1345,11 @@ fn forward_hint_target(view: &ForwardView) -> String {
     }
 }
 
-/// Tries the saved forwards that are not up yet once a second.
+/// Once a second, tries the saved forwards that are not up and follows the
+/// machine's addresses for the forwards other machines reach.
 ///
 /// A forward needs its peer in the network map, which may arrive after the
-/// daemon starts; the task ends when none is waiting any more.
+/// daemon starts, and its address, which DHCP or another Wi-Fi can take away.
 fn spawn_saved_forwards(
     state: DaemonState,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1349,6 +1358,8 @@ fn spawn_saved_forwards(
         drop(state.inner.restoring.lock().await);
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Whether any forward names an address; without one nothing is read.
+        let mut lan = false;
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -1357,9 +1368,18 @@ fn spawn_saved_forwards(
                     }
                 }
                 _ = interval.tick() => {
+                    let here = lan.then(|| state.addresses());
                     let waiting: Vec<ForwardView> = {
-                        let publications = state.inner.publications.lock().expect("publications");
+                        let mut publications = state.inner.publications.lock().expect("publications");
+                        if let Some(here) = &here {
+                            let here = here.as_ref().ok();
+                            publications.follow_addresses(
+                                here.map(|here| |address| here.subnets(address)),
+                            );
+                        }
                         let running = publications.forward_views();
+                        lan = publications.has_lan_forwards()
+                            || publications.saved().forward.iter().any(|v| v.address.is_some());
                         publications
                             .saved()
                             .forward
@@ -1369,12 +1389,15 @@ fn spawn_saved_forwards(
                                     v.local == view.local && v.udp == view.udp && v.unix == view.unix
                                 })
                             })
+                            // One whose address is still away waits for it.
+                            .filter(|view| {
+                                !here.as_ref().is_some_and(|here| {
+                                    here.as_ref().is_ok_and(|here| here.away(view.address))
+                                })
+                            })
                             .cloned()
                             .collect()
                     };
-                    if waiting.is_empty() {
-                        return;
-                    }
                     for view in &waiting {
                         let _ = state.restore_forward(view).await;
                     }
@@ -1382,6 +1405,38 @@ fn spawn_saved_forwards(
             }
         }
     })
+}
+
+/// The addresses of the machine as read once, and this node's tunnel.
+struct Addresses {
+    interfaces: Interfaces,
+    tun: Option<String>,
+    ip6: Option<std::net::Ipv6Addr>,
+}
+
+impl Addresses {
+    /// The subnets of an address that other machines reach.
+    fn subnets(&self, address: IpAddr) -> Result<Vec<IpNet>, ErrorObject> {
+        self.interfaces
+            .subnets_of(address, self.tun.as_deref(), self.ip6)
+            .map_err(|why| match why {
+                NotAttached::NotHere => ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("This machine does not have the address {address} now."),
+                )
+                .with_hint("Name an address this machine has on the local network."),
+                NotAttached::Tunnel => ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{address} is this node's address inside the network, not on the local network."),
+                )
+                .with_hint("Members of the network use latchet expose. For machines without Latchet, name the local network address."),
+            })
+    }
+
+    /// True for an address that other machines reach and no interface has.
+    fn away(&self, address: Option<IpAddr>) -> bool {
+        address.is_some_and(|address| !address.is_loopback() && !self.interfaces.has(address))
+    }
 }
 
 fn spawn_config_reconciler(
@@ -1415,6 +1470,7 @@ fn spawn_config_reconciler(
                                         .map_err(|e| ErrorObject::new(ErrorCode::InvalidArgument, format!("{}: {e}", path.display())))
                                         .and_then(|text| config::parse_config_text(&path.display().to_string(), text))
                                         .and_then(|file_cfg| DeclarativeConfig::merge(&static_config, &file_cfg))
+                                        .and_then(|next| next.with_usual_bind(state.inner.machine.forward_bind))
                                     {
                                         Ok(next) => {
                                             last_hash = Some(hash);
@@ -2200,7 +2256,11 @@ impl DaemonState {
                 networks,
                 peer_relay_host: slot.expect("daemon peer-relay host installed"),
                 state_dir,
-                publications: Mutex::new(Publications::default()),
+                publications: Mutex::new({
+                    let mut publications = Publications::default();
+                    publications.unsaved = !machine.persist;
+                    publications
+                }),
                 restoring: Arc::default(),
                 egress_proxy,
                 machine,
@@ -2359,6 +2419,7 @@ impl DaemonState {
             }
         }
 
+        let here = std::cell::OnceCell::new();
         for spec in &desired.forwards {
             let already = {
                 let publications = self.inner.publications.lock().expect("publications");
@@ -2367,11 +2428,25 @@ impl DaemonState {
             if already {
                 continue;
             }
+            // One that waits for its address is not tried until it is back.
+            let waiting = self.declared_down(spec).filter(|view| {
+                let publications = self.inner.publications.lock().expect("publications");
+                publications.is_down(&view.local, view.udp)
+            });
+            if let Some(view) = waiting {
+                let here = here.get_or_init(|| self.addresses());
+                if here.as_ref().is_ok_and(|here| here.away(view.address)) {
+                    continue;
+                }
+            }
             if let Err(error) = self.apply_declarative_forward(spec).await {
-                tracing::warn!(
-                    error = %error.message,
-                    "declarative forward pending until target is reachable"
-                );
+                let news = self.declared_down(spec).is_none_or(|view| {
+                    let mut publications = self.inner.publications.lock().expect("publications");
+                    publications.note_down(view, Some(spec.clone()), &error.message)
+                });
+                if news {
+                    tracing::warn!(error = %error.message, "a declared forward is not up yet");
+                }
             }
         }
 
@@ -2421,33 +2496,6 @@ impl DaemonState {
         spec: &DeclarativeForward,
     ) -> Result<(), ErrorObject> {
         let forward = match (&spec.key, &spec.target) {
-            (ForwardKey::Tcp(local_port), ForwardTarget::Peer { node, port }) => {
-                let listen =
-                    std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp(listen.to_string(), Target::from(node.clone()), *port)
-                    .await?;
-                let local = handle.local_addr();
-                Forwarded::tcp(handle, local, node.clone(), *port).with_declarative(spec.clone())
-            }
-            (ForwardKey::Udp(local_port), ForwardTarget::Peer { node, port }) => {
-                let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
-                let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let listener = UdpForwardSocket::bind(local).await?;
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: node.clone(),
-                    port: *port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: true,
-                };
-                Forwarded::udp(listener, self.inner.node.clone(), peer, &view)
-                    .with_declarative(spec.clone())
-            }
             (ForwardKey::Unix(path), ForwardTarget::Peer { node, port }) => {
                 let handle = self
                     .inner
@@ -2455,24 +2503,22 @@ impl DaemonState {
                     .forward_unix(path.clone(), Target::from(node.clone()), *port)
                     .await?;
                 Forwarded::unix(handle, path.display().to_string(), node.clone(), *port)
-                    .with_declarative(spec.clone())
             }
-            (ForwardKey::Tcp(local_port), ForwardTarget::Via { router, host, port }) => {
-                let listen =
-                    std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp_via(
-                        listen.to_string(),
-                        Target::from(router.clone()),
-                        host,
-                        *port,
-                    )
-                    .await?;
-                let local = handle.local_addr();
-                Forwarded::via(handle, local, router.clone(), host.clone(), *port)
-                    .with_declarative(spec.clone())
+            (ForwardKey::Tcp(address, local_port), target) => {
+                let listener = self.listener(*address, *local_port, &spec.from)?;
+                match target {
+                    ForwardTarget::Peer { node, port } => {
+                        self.tcp_forward(listener, node, *port).await?
+                    }
+                    ForwardTarget::Via { router, host, port } => {
+                        self.via_forward(listener, router, host, *port).await?
+                    }
+                }
+            }
+            (ForwardKey::Udp(address, local_port), ForwardTarget::Peer { node, port }) => {
+                let listener = self.listener(*address, *local_port, &spec.from)?;
+                let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
+                self.udp_forward(listener, peer, node, *port).await?
             }
             _ => {
                 return Err(ErrorObject::new(
@@ -2482,7 +2528,130 @@ impl DaemonState {
             }
         };
         let mut publications = self.inner.publications.lock().expect("publications");
-        publications.add_declarative_forward(forward)
+        publications.add_forward(forward.with_declarative(spec.clone()))
+    }
+
+    /// How a declared forward with an address shows while it waits.
+    fn declared_down(&self, spec: &DeclarativeForward) -> Option<ForwardView> {
+        let (address, port, udp) = match spec.key {
+            ForwardKey::Tcp(address, port) => (address?, port, false),
+            ForwardKey::Udp(address, port) => (address?, port, true),
+            ForwardKey::Unix(_) => return None,
+        };
+        let (node, remote, via, target) = match &spec.target {
+            ForwardTarget::Peer { node, port } => (node, *port, None, None),
+            ForwardTarget::Via { router, host, port } => {
+                (router, *port, Some(router.clone()), Some(host.clone()))
+            }
+        };
+        Some(ForwardView {
+            via,
+            target,
+            address: Some(address),
+            from: spec.from.iter().map(IpNet::to_string).collect(),
+            ..loopback_forward(address, port, node, remote, udp)
+        })
+    }
+
+    /// What a forward with an address needs to know about this machine.
+    fn addresses(&self) -> std::io::Result<Addresses> {
+        Ok(Addresses {
+            interfaces: Interfaces::read()?,
+            tun: self.inner.machine.access.tun_device(),
+            ip6: self.inner.node.netmap().map(|map| map.self_node.ip6),
+        })
+    }
+
+    /// The address a command names; none for the usual one.
+    fn named(&self, address: Option<IpAddr>) -> Option<IpAddr> {
+        config::named_address(address, self.inner.machine.forward_bind)
+    }
+
+    /// Where a forward listens: the named address, or the usual one.
+    fn listener(
+        &self,
+        address: Option<IpAddr>,
+        port: u16,
+        from: &[IpNet],
+    ) -> Result<Listener, ErrorObject> {
+        let local = SocketAddr::new(address.unwrap_or(self.inner.machine.forward_bind), port);
+        // A request that did not pass the command line gets the same rules.
+        let address_checked = address.map(config::listen_address).transpose()?;
+        let sources = match address_checked.filter(|address| !address.is_loopback()) {
+            Some(address) => {
+                let here = self.addresses().map_err(|error| {
+                    ErrorObject::new(
+                        ErrorCode::IoError,
+                        format!("The addresses of this machine could not be read: {error}."),
+                    )
+                    .with_hint("Try again.")
+                })?;
+                let allowed = config::allowed_sources(address, here.subnets(address)?, from)?;
+                Some(Sources::new(local, allowed))
+            }
+            None => None,
+        };
+        Ok(Listener {
+            local,
+            address,
+            from: from.to_vec(),
+            sources,
+        })
+    }
+
+    async fn tcp_forward(
+        &self,
+        listener: Listener,
+        node: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let target = Target::from(node.to_owned());
+        let handle = self
+            .inner
+            .node
+            .forward_tcp_from(listener.local, target, port, listener.sources.clone())
+            .await?;
+        let local = handle.local_addr();
+        Ok(Forwarded::tcp(handle, local, node.to_owned(), port).with_listener(listener))
+    }
+
+    async fn via_forward(
+        &self,
+        listener: Listener,
+        router: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let target = Target::from(router.to_owned());
+        let handle = self
+            .inner
+            .node
+            .forward_tcp_via_from(listener.local, target, host, port, listener.sources.clone())
+            .await?;
+        let local = handle.local_addr();
+        Ok(
+            Forwarded::via(handle, local, router.to_owned(), host.to_owned(), port)
+                .with_listener(listener),
+        )
+    }
+
+    async fn udp_forward(
+        &self,
+        listener: Listener,
+        peer: latchet_proto::identity::NodeId,
+        node: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let socket = UdpForwardSocket::bind(listener.local).await?;
+        Ok(Forwarded::udp(
+            socket,
+            self.inner.node.clone(),
+            peer,
+            &listener,
+            node.to_owned(),
+            port,
+        )
+        .with_listener(listener))
     }
 }
 
@@ -2552,9 +2721,10 @@ impl DaemonState {
                 self.unexpose(params)
             }
             Method::Forward => {
-                let params: ForwardParams = decode(params)?;
+                let mut params: ForwardParams = decode(params)?;
+                params.address = self.named(params.address);
                 let same = requested_forward(&params, self.inner.machine.forward_bind)
-                    .filter(|view| self.has_forward(view));
+                    .and_then(|view| self.same_forward(&view));
                 if let Some(view) = same {
                     return already_there(&view);
                 }
@@ -2564,6 +2734,7 @@ impl DaemonState {
             }
             Method::ForwardPorts => {
                 let mut params: ForwardPortsParams = decode(params)?;
+                params.address = self.named(params.address);
                 check_port_list(
                     &params
                         .ports
@@ -2575,9 +2746,18 @@ impl DaemonState {
                 let mut answer = Vec::new();
                 let mut missing = Vec::new();
                 for pair in std::mem::take(&mut params.ports) {
-                    let view =
-                        loopback_forward(bind, pair.local, &params.node, pair.remote, params.udp);
-                    if self.has_forward(&view) {
+                    let view = asked_forward(
+                        loopback_forward(
+                            params.address.unwrap_or(bind),
+                            pair.local,
+                            &params.node,
+                            pair.remote,
+                            params.udp,
+                        ),
+                        params.address,
+                        &params.from,
+                    );
+                    if let Some(view) = self.same_forward(&view) {
                         answer.push(already_there(&view)?);
                     } else {
                         missing.push(pair);
@@ -2594,19 +2774,21 @@ impl DaemonState {
                 value(answer)
             }
             Method::ForwardVia => {
-                let params: ForwardViaParams = decode(params)?;
+                let mut params: ForwardViaParams = decode(params)?;
+                params.address = self.named(params.address);
                 let same = ForwardView {
                     via: Some(params.node.clone()),
                     target: Some(params.host.clone()),
                     ..loopback_forward(
-                        self.inner.machine.forward_bind,
+                        params.address.unwrap_or(self.inner.machine.forward_bind),
                         params.local_port,
                         &params.node,
                         params.port,
                         false,
                     )
                 };
-                if self.has_forward(&same) {
+                let same = asked_forward(same, params.address, &params.from);
+                if let Some(same) = self.same_forward(&same) {
                     return already_there(&same);
                 }
                 let view = self.forward_via(params).await?;
@@ -2675,9 +2857,9 @@ impl DaemonState {
         publications.has_same_expose(view)
     }
 
-    fn has_forward(&self, view: &ForwardView) -> bool {
+    fn same_forward(&self, view: &ForwardView) -> Option<ForwardView> {
         let publications = self.inner.publications.lock().expect("publications");
-        publications.has_same_forward(view)
+        publications.same_forward(view)
     }
 
     /// Saves ports a command published, so the next start restores them.
@@ -2706,16 +2888,27 @@ impl DaemonState {
 
     /// Saves forwards a command started, like [`DaemonState::remember_exposes`].
     fn remember_forwards(&self, views: &[ForwardView]) -> Result<(), ErrorObject> {
-        if !self.inner.machine.persist {
-            return Ok(());
-        }
         let mut publications = self.inner.publications.lock().expect("publications");
         let mut next = publications.saved().clone();
         for view in views {
             next.remove_forward(&view.local, view.udp, view.unix);
         }
-        next.forward.extend(views.iter().cloned());
-        if let Err(error) = next.store(&self.inner.state_dir) {
+        // A node without saved state still remembers a forward with an address,
+        // so that it starts again when the address comes back.
+        let persist = self.inner.machine.persist;
+        let kept = views
+            .iter()
+            .filter(|view| persist || view.address.is_some());
+        next.forward.extend(kept.map(|view| ForwardView {
+            // What holds now, not what was asked for.
+            sources: Vec::new(),
+            ..view.clone()
+        }));
+        let stored = match persist {
+            true => next.store(&self.inner.state_dir),
+            false => Ok(()),
+        };
+        if let Err(error) = stored {
             for view in views {
                 let _ = publications.remove_forward(&view.local, view.udp, view.unix);
             }
@@ -2807,14 +3000,7 @@ impl DaemonState {
             (Some(path), true) if !params.udp => (vec![path.clone()], false, true),
             (None, false) => {
                 check_port_list(&params.ports)?;
-                let locals = params
-                    .ports
-                    .iter()
-                    .map(|port| {
-                        std::net::SocketAddr::new(self.inner.machine.forward_bind, *port)
-                            .to_string()
-                    })
-                    .collect();
+                let locals = params.locals(self.inner.machine.forward_bind);
                 (locals, params.udp, false)
             }
             _ => {
@@ -2840,6 +3026,8 @@ impl DaemonState {
             .collect();
         for local in &locals {
             let _ = publications.remove_forward(local, udp, unix);
+            // A saved entry that does not run has only its reason to drop.
+            publications.clear_down(local, udp);
         }
         let mut next = publications.saved().clone();
         for local in &locals {
@@ -3001,14 +3189,16 @@ impl DaemonState {
                     )
                 })
         };
-        if let Some(host) = &view.target {
+        let started = if let Some(host) = &view.target {
             let params = ForwardViaParams {
                 local_port: local_port()?,
                 node: view.node.clone(),
                 host: host.clone(),
                 port: view.port,
+                address: view.address,
+                from: view.from.clone(),
             };
-            self.forward_via(params).await?;
+            self.forward_via(params).await.map(drop)
         } else {
             let params = ForwardParams {
                 local_port: if view.unix { None } else { Some(local_port()?) },
@@ -3016,9 +3206,23 @@ impl DaemonState {
                 port: view.port,
                 unix: view.unix.then(|| view.local.clone()),
                 udp: view.udp,
+                address: view.address,
+                from: view.from.clone(),
             };
-            self.forward(params).await?;
+            self.forward(params).await.map(drop)
+        };
+        if let Err(error) = &started {
+            if view.address.is_some() {
+                let mut publications = self.inner.publications.lock().expect("publications");
+                if publications
+                    .saved()
+                    .has_forward(&view.local, view.udp, view.unix)
+                {
+                    publications.note_down(view.clone(), None, &error.message);
+                }
+            }
         }
+        started?;
         // Taken back while the port was opened: it does not stay open.
         let mut publications = self.inner.publications.lock().expect("publications");
         if !publications
@@ -3090,11 +3294,15 @@ impl DaemonState {
             let del_arg = if unix {
                 format!("--unix {local}")
             } else {
-                let port = local.rsplit_once(':').map_or(local, |(_, p)| p);
+                let bind = self.inner.machine.forward_bind;
+                let port = match local.parse::<SocketAddr>() {
+                    Ok(at) if at.ip() == bind => at.port().to_string(),
+                    _ => local.to_owned(),
+                };
                 if udp {
                     format!("{port} --udp")
                 } else {
-                    port.to_owned()
+                    port
                 }
             };
             return Err(ErrorObject::new(
@@ -3263,8 +3471,11 @@ impl DaemonState {
             .collect();
         let node = params.node.as_str();
         let udp = params.udp;
+        let from = config::lan_sources(params.address, &params.from)?;
+        let (address, from) = (params.address, &from);
         let staged = stage_all(&locals, |local| {
-            self.stage_forward(local, remote_of[&local], node, peer, udp)
+            let listener = self.listener(address, local, from);
+            self.stage_forward(listener, remote_of[&local], node, peer, udp)
         })
         .await?;
         let views: Vec<ForwardView> = staged.iter().map(Forwarded::view).collect();
@@ -3277,99 +3488,49 @@ impl DaemonState {
 
     async fn stage_forward(
         &self,
-        local_port: u16,
+        listener: Result<Listener, ErrorObject>,
         remote_port: u16,
         node: &str,
         peer: latchet_proto::identity::NodeId,
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
-        let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-        self.check_forward_not_duplicate(&local.to_string(), udp, false)?;
+        let listener = listener?;
+        self.check_forward_not_duplicate(&listener.local.to_string(), udp, false)?;
         if udp {
-            let listener = UdpForwardSocket::bind(local).await?;
-            let view = ForwardView {
-                local: local.to_string(),
-                node: node.to_owned(),
-                port: remote_port,
-                via: None,
-                target: None,
-                unix: false,
-                udp: true,
-            };
-            Ok(Forwarded::udp(
-                listener,
-                self.inner.node.clone(),
-                peer,
-                &view,
-            ))
+            self.udp_forward(listener, peer, node, remote_port).await
         } else {
-            let handle = self
-                .inner
-                .node
-                .forward_tcp(
-                    local.to_string(),
-                    Target::from(node.to_owned()),
-                    remote_port,
-                )
-                .await?;
-            let local = handle.local_addr();
-            Ok(Forwarded::tcp(handle, local, node.to_owned(), remote_port))
+            self.tcp_forward(listener, node, remote_port).await
         }
     }
 
     async fn forward(&self, params: ForwardParams) -> Result<ForwardView, ErrorObject> {
         let endpoint = forward_endpoint(params.local_port, params.unix, params.udp)?;
+        let from = config::lan_sources(params.address, &params.from)?;
         let peer = self
             .inner
             .node
             .resolve(&Target::from(params.node.clone()))?;
-        match endpoint {
-            ForwardEndpoint::Tcp(local_port) => {
-                let listen = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-                self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp(
-                        listen.to_string(),
-                        Target::from(params.node.clone()),
-                        params.port,
-                    )
-                    .await?;
-                let local = handle.local_addr();
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: params.node.clone(),
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: false,
-                };
-                {
-                    let mut publications = self.inner.publications.lock().expect("publications");
-                    publications.add_forward(handle, local, params.node, params.port)?;
-                }
-                Ok(view)
+        let forward = match endpoint {
+            ForwardEndpoint::Tcp(port) => {
+                let listener = self.listener(params.address, port, &from)?;
+                self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
+                self.tcp_forward(listener, &params.node, params.port)
+                    .await?
             }
-            ForwardEndpoint::Udp(local_port) => {
-                let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-                self.check_forward_not_duplicate(&local.to_string(), true, false)?;
-                let listener = UdpForwardSocket::bind(local).await?;
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: params.node,
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: true,
-                };
-                let mut publications = self.inner.publications.lock().expect("publications");
-                publications.add_udp_forward(listener, self.inner.node.clone(), peer, &view)?;
-                Ok(view)
+            ForwardEndpoint::Udp(port) => {
+                let listener = self.listener(params.address, port, &from)?;
+                self.check_forward_not_duplicate(&listener.local.to_string(), true, false)?;
+                self.udp_forward(listener, peer, &params.node, params.port)
+                    .await?
             }
             ForwardEndpoint::Unix(path) => {
+                if params.address.is_some() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        "A Unix socket forward has no address.",
+                    )
+                    .with_hint("Leave out the address, or use a port instead of --unix."));
+                }
                 let local = path.display().to_string();
                 self.check_forward_not_duplicate(&local, false, true)?;
                 let handle = self
@@ -3377,51 +3538,26 @@ impl DaemonState {
                     .node
                     .forward_unix(path.clone(), Target::from(params.node.clone()), params.port)
                     .await?;
-                let view = ForwardView {
-                    local: local.clone(),
-                    node: params.node.clone(),
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: true,
-                    udp: false,
-                };
-                {
-                    let mut publications = self.inner.publications.lock().expect("publications");
-                    publications.add_unix_forward(handle, local, params.node, params.port)?;
-                }
-                Ok(view)
+                Forwarded::unix(handle, local, params.node, params.port)
             }
-        }
+        };
+        self.keep_forward(forward)
     }
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
-        let listen = std::net::SocketAddr::new(self.inner.machine.forward_bind, params.local_port);
-        self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
-        let handle = self
-            .inner
-            .node
-            .forward_tcp_via(
-                listen.to_string(),
-                Target::from(params.node.clone()),
-                &params.host,
-                params.port,
-            )
+        let from = config::lan_sources(params.address, &params.from)?;
+        let listener = self.listener(params.address, params.local_port, &from)?;
+        self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
+        let forward = self
+            .via_forward(listener, &params.node, &params.host, params.port)
             .await?;
-        let local = handle.local_addr();
-        let view = ForwardView {
-            local: local.to_string(),
-            node: params.node.clone(),
-            port: params.port,
-            via: Some(params.node.clone()),
-            target: Some(params.host.clone()),
-            unix: false,
-            udp: false,
-        };
-        {
-            let mut publications = self.inner.publications.lock().expect("publications");
-            publications.add_forward_via(handle, local, params.node, params.host, params.port)?;
-        }
+        self.keep_forward(forward)
+    }
+
+    fn keep_forward(&self, forward: Forwarded) -> Result<ForwardView, ErrorObject> {
+        let view = forward.view();
+        let mut publications = self.inner.publications.lock().expect("publications");
+        publications.add_forward(forward)?;
         Ok(view)
     }
 
@@ -3830,13 +3966,25 @@ struct UnexposeParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnforwardParams {
-    /// Local loopback ports to stop forwarding.
+    /// Local ports to stop forwarding.
     #[serde(default)]
     ports: Vec<u16>,
+    /// The address the forwards listen on, when it is not the usual one.
+    address: Option<IpAddr>,
     /// Local Unix socket path to stop forwarding.
     unix: Option<String>,
     #[serde(default)]
     udp: bool,
+}
+
+impl UnforwardParams {
+    fn locals(&self, bind: IpAddr) -> Vec<String> {
+        let address = self.address.unwrap_or(bind);
+        self.ports
+            .iter()
+            .map(|port| SocketAddr::new(address, *port).to_string())
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3867,6 +4015,9 @@ struct ForwardPortsParams {
     ports: Vec<PortPair>,
     #[serde(default)]
     udp: bool,
+    address: Option<IpAddr>,
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 /// The answer to an add that repeats what is already in place.
@@ -3936,17 +4087,38 @@ fn loopback_forward(
         target: None,
         unix: false,
         udp,
+        address: None,
+        from: Vec::new(),
+        sources: Vec::new(),
+        not_running: None,
+    }
+}
+
+/// The view a running forward would have for this address and these ranges.
+fn asked_forward(view: ForwardView, address: Option<IpAddr>, from: &[String]) -> ForwardView {
+    let from = from.iter().map(|text| match text.parse::<IpNet>() {
+        Ok(net) => net.to_string(),
+        Err(_) => text.clone(),
+    });
+    ForwardView {
+        address,
+        from: from.collect(),
+        ..view
     }
 }
 
 fn requested_forward(params: &ForwardParams, bind: std::net::IpAddr) -> Option<ForwardView> {
     match (params.local_port, &params.unix) {
-        (Some(local), None) => Some(loopback_forward(
-            bind,
-            local,
-            &params.node,
-            params.port,
-            params.udp,
+        (Some(local), None) => Some(asked_forward(
+            loopback_forward(
+                params.address.unwrap_or(bind),
+                local,
+                &params.node,
+                params.port,
+                params.udp,
+            ),
+            params.address,
+            &params.from,
         )),
         (None, Some(path)) if !params.udp => Some(ForwardView {
             local: path.clone(),
@@ -3956,6 +4128,10 @@ fn requested_forward(params: &ForwardParams, bind: std::net::IpAddr) -> Option<F
             target: None,
             unix: true,
             udp: false,
+            address: None,
+            from: Vec::new(),
+            sources: Vec::new(),
+            not_running: None,
         }),
         _ => None,
     }
@@ -4003,6 +4179,11 @@ struct ForwardParams {
     unix: Option<String>,
     #[serde(default)]
     udp: bool,
+    /// Address to listen on; the usual one when absent.
+    address: Option<IpAddr>,
+    /// Ranges that may connect to an address other machines reach.
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4014,6 +4195,9 @@ struct ForwardViaParams {
     /// External target: an IPv4 address or a host name.
     host: String,
     port: u16,
+    address: Option<IpAddr>,
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 /// The local endpoint one forward request asks for.

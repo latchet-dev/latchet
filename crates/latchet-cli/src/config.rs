@@ -11,9 +11,10 @@
 //! - JSON (when the first non-whitespace byte is `{`), rejecting unknown fields.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use latchet_core::lan::{is_private, IpNet};
 use latchet_core::services::{parse_target as parse_local_target, LocalTarget};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::policy::Proto;
@@ -22,6 +23,8 @@ use serde::Deserialize;
 use crate::cli::parse_port_list;
 use crate::daemon::publications::{MAX_EXPOSE, MAX_FORWARD};
 
+/// Most `--from` ranges one forward takes.
+pub(crate) const MAX_FROM: usize = 16;
 /// Largest declarative config file accepted by the daemon.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
@@ -60,10 +63,10 @@ impl DeclarativeExpose {
 /// Unique local listener identity of one declared forward.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ForwardKey {
-    /// Loopback TCP port (`127.0.0.1:PORT`).
-    Tcp(u16),
-    /// Loopback UDP port (`127.0.0.1:PORT`).
-    Udp(u16),
+    /// TCP port, on the address when one is named and on loopback otherwise.
+    Tcp(Option<IpAddr>, u16),
+    /// UDP port, with the address as in [ForwardKey::Tcp].
+    Udp(Option<IpAddr>, u16),
     /// Local Unix stream socket path.
     Unix(PathBuf),
 }
@@ -96,6 +99,8 @@ pub struct DeclarativeForward {
     pub key: ForwardKey,
     /// Destination in or via the network.
     pub target: ForwardTarget,
+    /// Ranges that `--from` allows; empty means the default.
+    pub from: Vec<IpNet>,
 }
 
 /// Complete desired declarative state for one daemon.
@@ -171,6 +176,18 @@ impl DeclarativeConfig {
         combined.forwards.extend(file_cfg.forwards.iter().cloned());
         combined.validate_limits("declarative configuration")?;
         Ok(combined)
+    }
+
+    /// Reads an address that only names where forwards listen anyway as no
+    /// address, and refuses what that shows to be declared twice.
+    pub fn with_usual_bind(mut self, bind: IpAddr) -> Result<Self, ErrorObject> {
+        for forward in &mut self.forwards {
+            if let ForwardKey::Tcp(address, _) | ForwardKey::Udp(address, _) = &mut forward.key {
+                *address = named_address(*address, bind);
+            }
+        }
+        self.validate_limits("declarative configuration")?;
+        Ok(self)
     }
 
     fn validate_limits(&self, source: &str) -> Result<(), ErrorObject> {
@@ -674,12 +691,25 @@ fn parse_forward_tokens(
     let mut unix: Option<PathBuf> = None;
     let mut via: Option<String> = None;
     let mut udp = false;
+    let mut from: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i].as_str();
         if token == "--udp" {
             udp = true;
+        } else if let Some(val) = token.strip_prefix("--from=") {
+            from.push(val.to_owned());
+        } else if token == "--from" {
+            i += 1;
+            let val = tokens.get(i).ok_or_else(|| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{location}: `--from` requires a range of addresses."),
+                )
+                .with_hint("Write `forward 10.0.1.10:5432 db:5432 --from 10.0.1.20/32`.")
+            })?;
+            from.push(val.clone());
         } else if let Some(val) = token.strip_prefix("--unix=") {
             unix = Some(PathBuf::from(val));
         } else if token == "--unix" {
@@ -709,7 +739,7 @@ fn parse_forward_tokens(
                 ErrorCode::InvalidArgument,
                 format!("{location}: unknown forward option `{token}`."),
             )
-            .with_hint("Valid options are `--unix`, `--via`, and `--udp`."));
+            .with_hint("Valid options are `--from`, `--unix`, `--via`, and `--udp`."));
         } else {
             positionals.push(token.to_owned());
         }
@@ -717,6 +747,9 @@ fn parse_forward_tokens(
     }
 
     if let Some(path) = unix {
+        if !from.is_empty() {
+            return Err(prefix_error(location, from_needs_address()));
+        }
         if udp {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -758,6 +791,7 @@ fn parse_forward_tokens(
         return Ok(vec![DeclarativeForward {
             key: ForwardKey::Unix(abs),
             target: ForwardTarget::Peer { node, port },
+            from: Vec::new(),
         }]);
     }
 
@@ -771,7 +805,9 @@ fn parse_forward_tokens(
         ));
     }
 
-    let first = &positionals[0];
+    let (address, first) =
+        split_local(&positionals[0]).map_err(|error| prefix_error(location, error))?;
+    let from = lan_sources(address, &from).map_err(|error| prefix_error(location, error))?;
     let second = &positionals[1];
     let is_list = first.contains(',') || first.contains('-');
     if is_list {
@@ -813,14 +849,15 @@ fn parse_forward_tokens(
             .zip(remotes)
             .map(|(local, remote)| DeclarativeForward {
                 key: if udp {
-                    ForwardKey::Udp(local)
+                    ForwardKey::Udp(address, local)
                 } else {
-                    ForwardKey::Tcp(local)
+                    ForwardKey::Tcp(address, local)
                 },
                 target: ForwardTarget::Peer {
                     node: node.to_owned(),
                     port: remote,
                 },
+                from: from.clone(),
             })
             .collect());
     }
@@ -842,17 +879,19 @@ fn parse_forward_tokens(
             ));
         }
         return Ok(vec![DeclarativeForward {
-            key: ForwardKey::Tcp(local_port),
+            key: ForwardKey::Tcp(address, local_port),
             target: ForwardTarget::Via { router, host, port },
+            from,
         }]);
     }
     Ok(vec![DeclarativeForward {
         key: if udp {
-            ForwardKey::Udp(local_port)
+            ForwardKey::Udp(address, local_port)
         } else {
-            ForwardKey::Tcp(local_port)
+            ForwardKey::Tcp(address, local_port)
         },
         target: ForwardTarget::Peer { node: host, port },
+        from,
     }])
 }
 
@@ -893,15 +932,152 @@ fn parse_host_port(location: &str, text: &str) -> Result<(String, u16), ErrorObj
     Ok((host.to_owned(), port))
 }
 
+/// Splits `[ADDRESS:]PORTS`, where an IPv6 address is in brackets.
+pub(crate) fn split_local(text: &str) -> Result<(Option<IpAddr>, &str), ErrorObject> {
+    let Some((address, ports)) = text.rsplit_once(':') else {
+        return Ok((None, text));
+    };
+    let bracketed = address
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'));
+    let address = match bracketed {
+        Some(inner) => inner.parse().ok().filter(IpAddr::is_ipv6),
+        None => address.parse().ok().filter(IpAddr::is_ipv4),
+    }
+    .ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("\"{text}\" does not start with an address of this machine."),
+        )
+        .with_hint("Write PORT, 10.0.1.10:PORT or [fd00::5]:PORT.")
+    })?;
+    Ok((Some(listen_address(address)?), ports))
+}
+
+/// The same rules as for `--forward-bind`: one concrete address.
+pub(crate) fn listen_address(address: IpAddr) -> Result<IpAddr, ErrorObject> {
+    let refused = |why: String| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("A forward cannot listen on {address}: {why}."),
+        )
+        .with_hint("Name one address of this machine, such as 10.0.1.10.")
+    };
+    crate::cli::parse_forward_bind(&address.to_string()).map_err(refused)?;
+    // Such an address only works with the name of an interface beside it.
+    if matches!(address, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80) {
+        return Err(
+            refused(String::from("it is a link-local address")).with_hint(
+                "Use another address of this machine, such as its private IPv6 or IPv4 address.",
+            ),
+        );
+    }
+    // An IPv4 address written as IPv6 would slip past the rules above.
+    if address.to_canonical() != address {
+        return Err(refused(String::from("write the IPv4 address itself")));
+    }
+    Ok(address)
+}
+
+/// The address a command names, unless it is the loopback address that
+/// forwards listen on without one: both spellings are the same forward.
+pub(crate) fn named_address(address: Option<IpAddr>, bind: IpAddr) -> Option<IpAddr> {
+    address.filter(|address| !(address.is_loopback() && *address == bind))
+}
+
+/// Who may connect to `address`: the `--from` ranges, or else its subnets.
+pub(crate) fn allowed_sources(
+    address: IpAddr,
+    subnets: Vec<IpNet>,
+    from: &[IpNet],
+) -> Result<Vec<IpNet>, ErrorObject> {
+    if !from.is_empty() {
+        return Ok(from.to_vec());
+    }
+    if subnets.iter().all(IpNet::is_single) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The subnet of {address} is that one address, so say who may connect to it with --from."),
+        )
+        .with_hint(
+            "No other machine is in a /32 or /128 subnet; add --from with the range that should reach it.",
+        ));
+    }
+    Ok(subnets)
+}
+
+/// The error for `--from` on a listener only this machine reaches.
+fn from_needs_address() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "--from is for a forward that other machines reach, and this one listens only on this machine.",
+    )
+    .with_hint("Put an address of the local network before the port, as in 10.0.1.10:5432, or drop --from.")
+}
+
+/// Checks the address and `--from` of a forward and reads the ranges.
+pub(crate) fn lan_sources(
+    address: Option<IpAddr>,
+    from: &[String],
+) -> Result<Vec<IpNet>, ErrorObject> {
+    let Some(address) = address.filter(|address| !address.is_loopback()) else {
+        return if from.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(from_needs_address())
+        };
+    };
+    if from.len() > MAX_FROM {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("A forward takes at most {MAX_FROM} --from ranges."),
+        )
+        .with_hint("Use wider ranges."));
+    }
+    if from.is_empty() && !is_private(address) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{address} is not a private address, so say who may connect to it with --from."
+            ),
+        )
+        .with_hint(
+            "Add --from with the range that should reach it, such as --from 203.0.113.7/32.",
+        ));
+    }
+    from.iter()
+        .map(|text| {
+            let net: IpNet = text.parse().map_err(|why| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("--from {text} is not a range of addresses: {why}."),
+                )
+                .with_hint("Write it as 10.0.1.0/24, or 10.0.1.20/32 for one machine.")
+            })?;
+            if net.is_ipv4() != address.is_ipv4() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("--from {text} can never connect to {address}: one is IPv4 and the other IPv6."),
+                )
+                .with_hint("Give a range of the same kind as the address the forward listens on."));
+            }
+            Ok(net)
+        })
+        .collect()
+}
+
 fn prefix_error(location: &str, mut error: ErrorObject) -> ErrorObject {
     error.message = format!("{location}: {}", error.message);
     error
 }
 
 fn format_forward_key(key: &ForwardKey) -> String {
+    let on = |address: &Option<IpAddr>, port| {
+        SocketAddr::new(address.unwrap_or(IpAddr::from([127, 0, 0, 1])), port)
+    };
     match key {
-        ForwardKey::Tcp(port) => format!("tcp:127.0.0.1:{port}"),
-        ForwardKey::Udp(port) => format!("udp:127.0.0.1:{port}"),
+        ForwardKey::Tcp(address, port) => format!("tcp:{}", on(address, *port)),
+        ForwardKey::Udp(address, port) => format!("udp:{}", on(address, *port)),
         ForwardKey::Unix(path) => format!("unix:{}", path.display()),
     }
 }
@@ -962,6 +1138,10 @@ struct JsonExpose {
 struct JsonForward {
     #[serde(default)]
     local: Option<u16>,
+    #[serde(default)]
+    address: Option<IpAddr>,
+    #[serde(default)]
+    from: Vec<String>,
     #[serde(default)]
     unix: Option<PathBuf>,
     #[serde(default)]
@@ -1037,6 +1217,12 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
             ));
         }
         if let Some(path) = item.unix {
+            if item.address.is_some() || !item.from.is_empty() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{loc}: `unix` cannot be combined with `address` or `from`."),
+                ));
+            }
             if item.local.is_some() || item.udp || item.via.is_some() || item.host.is_some() {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
@@ -1069,6 +1255,7 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
                     node,
                     port: item.port,
                 },
+                from: Vec::new(),
             });
             continue;
         }
@@ -1078,6 +1265,12 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
                 format!("{loc}: `local` port (1..=65535) is required."),
             )
         })?;
+        let address = item
+            .address
+            .map(listen_address)
+            .transpose()
+            .map_err(|error| prefix_error(&loc, error))?;
+        let from = lan_sources(address, &item.from).map_err(|error| prefix_error(&loc, error))?;
         if let Some(router) = item.via {
             if item.udp {
                 return Err(ErrorObject::new(
@@ -1098,12 +1291,13 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
                 )
             })?;
             config.forwards.push(DeclarativeForward {
-                key: ForwardKey::Tcp(local_port),
+                key: ForwardKey::Tcp(address, local_port),
                 target: ForwardTarget::Via {
                     router,
                     host,
                     port: item.port,
                 },
+                from,
             });
         } else {
             let node = item.node.filter(|n| !n.is_empty()).ok_or_else(|| {
@@ -1114,14 +1308,15 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
             })?;
             config.forwards.push(DeclarativeForward {
                 key: if item.udp {
-                    ForwardKey::Udp(local_port)
+                    ForwardKey::Udp(address, local_port)
                 } else {
-                    ForwardKey::Tcp(local_port)
+                    ForwardKey::Tcp(address, local_port)
                 },
                 target: ForwardTarget::Peer {
                     node,
                     port: item.port,
                 },
+                from,
             });
         }
     }
@@ -1163,7 +1358,7 @@ router on
         assert_eq!(cfg.exposes[4].overlay_port, 9002);
 
         assert_eq!(cfg.forwards.len(), 5);
-        assert_eq!(cfg.forwards[0].key, ForwardKey::Tcp(15432));
+        assert_eq!(cfg.forwards[0].key, ForwardKey::Tcp(None, 15432));
         assert_eq!(
             cfg.forwards[0].target,
             ForwardTarget::Peer {
@@ -1171,7 +1366,7 @@ router on
                 port: 5432,
             }
         );
-        assert_eq!(cfg.forwards[1].key, ForwardKey::Udp(15353));
+        assert_eq!(cfg.forwards[1].key, ForwardKey::Udp(None, 15353));
         assert_eq!(
             cfg.forwards[2].target,
             ForwardTarget::Via {
@@ -1180,8 +1375,8 @@ router on
                 port: 80,
             }
         );
-        assert_eq!(cfg.forwards[3].key, ForwardKey::Tcp(20001));
-        assert_eq!(cfg.forwards[4].key, ForwardKey::Tcp(20002));
+        assert_eq!(cfg.forwards[3].key, ForwardKey::Tcp(None, 20001));
+        assert_eq!(cfg.forwards[4].key, ForwardKey::Tcp(None, 20002));
     }
 
     #[test]
@@ -1316,5 +1511,114 @@ router on
         assert!(parse_config_text("node.json", r#"{"local_proxy": "0.0.0.0:1"}"#).is_err());
         // a declared proxy alone leaves nothing to reconcile
         assert!(line.is_empty());
+    }
+
+    #[test]
+    fn a_forward_takes_an_address_and_the_ranges_that_may_use_it() {
+        let cfg = parse_config_text(
+            "node.conf",
+            "forward 10.0.1.10:15432 db:5432\n\
+             forward [fd00::5]:53 dns:53 --udp --from fd00::/64\n\
+             forward 10.0.1.10:8000,8001 app --from=10.1.0.0/16 --from 10.2.0.0/16\n\
+             forward 15432 db:5432\n\
+             forward 10.0.1.11:15432 db:5432\n",
+        )
+        .expect("forwards with addresses");
+        let lan: IpAddr = "10.0.1.10".parse().unwrap();
+        assert_eq!(cfg.forwards[0].key, ForwardKey::Tcp(Some(lan), 15432));
+        assert!(cfg.forwards[0].from.is_empty());
+        let v6: IpAddr = "fd00::5".parse().unwrap();
+        assert_eq!(cfg.forwards[1].key, ForwardKey::Udp(Some(v6), 53));
+        assert_eq!(
+            cfg.forwards[1].from,
+            vec!["fd00::/64".parse::<IpNet>().unwrap()]
+        );
+        assert_eq!(cfg.forwards[3].from.len(), 2);
+        assert_eq!(cfg.forwards[4].key, ForwardKey::Tcp(None, 15432));
+
+        let json = r#"{"forward": [{"address": "10.0.1.10", "local": 1, "node": "db",
+            "port": 2, "from": ["10.0.1.20/32"]}]}"#;
+        let cfg = parse_config_text("node.json", json).expect("json with an address");
+        assert_eq!(cfg.forwards[0].key, ForwardKey::Tcp(Some(lan), 1));
+        assert_eq!(cfg.forwards[0].from.len(), 1);
+    }
+
+    #[test]
+    fn a_forward_address_that_cannot_work_is_refused_with_a_hint() {
+        for line in [
+            "forward 0.0.0.0:1 db:2",
+            "forward [::]:1 db:2",
+            "forward 224.0.0.1:1 db:2",
+            "forward 255.255.255.255:1 db:2",
+            "forward [::ffff:0.0.0.0]:1 db:2",
+            "forward host:1 db:2",
+            "forward fd00::5:1 db:2",
+            "forward 8.8.8.8:1 db:2",
+            "forward 1 db:2 --from 10.0.0.0/8",
+            "forward 127.0.0.1:1 db:2 --from 10.0.0.0/8",
+            "forward 10.0.0.1:1 db:2 --from 10.0.0.1/8",
+            "forward --unix /tmp/a.sock db:2 --from 10.0.0.0/8",
+        ] {
+            let error = parse_config_text("node.conf", line).expect_err(line);
+            assert!(!error.hint.is_empty(), "{line}");
+        }
+        let many = " --from 10.0.0.0/8".repeat(MAX_FROM + 1);
+        assert!(parse_config_text("n", &format!("forward 10.0.0.1:1 db:2{many}")).is_err());
+        assert!(lan_sources(
+            Some("8.8.8.8".parse().unwrap()),
+            &[String::from("203.0.113.0/24")]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_forward_needs_from_when_its_subnet_is_one_address() {
+        let net = |text: &str| text.parse::<IpNet>().unwrap();
+        for (address, alone) in [("10.0.1.10", "10.0.1.10/32"), ("fd00::5", "fd00::5/128")] {
+            let address = address.parse().unwrap();
+            let error = allowed_sources(address, vec![net(alone)], &[]).expect_err(alone);
+            assert!(error.hint.contains("/32"), "{}", error.hint);
+            let from = [net("10.0.0.0/8")];
+            assert_eq!(
+                allowed_sources(address, vec![net(alone)], &from).unwrap(),
+                from
+            );
+        }
+        let address = "10.0.1.10".parse().unwrap();
+        assert!(allowed_sources(address, vec![net("10.0.1.0/24")], &[]).is_ok());
+    }
+
+    #[test]
+    fn a_range_of_the_other_family_is_refused() {
+        for (address, from) in [("10.0.1.10", "fd00::/64"), ("fd00::5", "10.0.0.0/8")] {
+            let address = Some(address.parse().unwrap());
+            assert!(lan_sources(address, &[from.to_owned()]).is_err(), "{from}");
+        }
+    }
+
+    #[test]
+    fn a_link_local_address_takes_no_forward() {
+        let error = parse_config_text("node.conf", "forward [fe80::1]:1 db:2 --from fe80::/10")
+            .expect_err("link-local");
+        assert!(error.hint.contains("another address"), "{}", error.hint);
+    }
+
+    #[test]
+    fn the_usual_address_named_or_not_is_one_forward() {
+        let usual: IpAddr = "127.0.0.1".parse().unwrap();
+        let both = "forward 15432 db:1\nforward 127.0.0.1:15432 db:2\n";
+        let parsed = parse_config_text("node.conf", both).expect("parse");
+        let error = parsed.clone().with_usual_bind(usual).expect_err("twice");
+        assert!(
+            error.message.contains("more than once"),
+            "{}",
+            error.message
+        );
+        // With another usual address the two are two listeners.
+        let pod = "10.42.0.15".parse().unwrap();
+        assert_eq!(parsed.clone().with_usual_bind(pod).unwrap(), parsed);
+        assert_eq!(named_address(Some(usual), usual), None);
+        assert_eq!(named_address(Some(usual), pod), Some(usual));
+        assert_eq!(named_address(Some(pod), pod), Some(pod));
     }
 }

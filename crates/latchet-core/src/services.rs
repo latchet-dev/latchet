@@ -309,8 +309,28 @@ impl Services {
         target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
-        self.start_forward_tcp(listen, ForwardTarget::Direct(target.into()), port)
-            .await
+        self.start_forward_tcp(
+            listen,
+            ForwardTarget::Direct(target.into()),
+            port,
+            #[cfg(feature = "daemon")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`forward_tcp`](Self::forward_tcp); with `sources`, for a listener
+    /// that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_from(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: impl Into<Target>,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
+        let target = ForwardTarget::Direct(target.into());
+        self.start_forward_tcp(listen, target, port, sources).await
     }
 
     /// Listens on a local address and forwards every connection through a router
@@ -325,9 +345,10 @@ impl Services {
         router: NodeId,
         target: ViaTarget,
         port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
     ) -> Result<ForwardHandle, ErrorObject> {
-        self.start_forward_tcp(listen, ForwardTarget::Via { router, target }, port)
-            .await
+        let target = ForwardTarget::Via { router, target };
+        self.start_forward_tcp(listen, target, port, sources).await
     }
 
     async fn start_forward_tcp(
@@ -335,6 +356,7 @@ impl Services {
         listen: SocketAddr,
         target: ForwardTarget,
         port: u16,
+        #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
     ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
             return Err(ErrorObject::new(
@@ -348,7 +370,15 @@ impl Services {
         let own = (named, OwnPort::claim(Proto::Tcp, local));
         self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let accepting = forward_loop(self.host.clone(), listener, target, port, shutdown_rx);
+        let accepting = forward_loop(
+            self.host.clone(),
+            listener,
+            target,
+            port,
+            #[cfg(feature = "daemon")]
+            sources,
+            shutdown_rx,
+        );
         let task = tokio::spawn(async move {
             let _own = own;
             accepting.await;
@@ -1145,6 +1175,7 @@ async fn forward_loop(
     listener: tokio::net::TcpListener,
     target: ForwardTarget,
     port: u16,
+    #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
@@ -1152,9 +1183,20 @@ async fn forward_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
+                let (local, addr) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => { accept_failed(error).await; continue }
+                };
+                #[cfg(not(feature = "daemon"))]
+                let _ = addr;
+                #[cfg(feature = "daemon")]
+                let place = match &sources {
+                    // Refused before anything is sent into the network.
+                    Some(sources) => match sources.admit(addr.ip()) {
+                        Some(place) => Some(place),
+                        None => continue,
+                    },
+                    None => None,
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     target.log_limit_reached();
@@ -1166,11 +1208,23 @@ async fn forward_loop(
                 // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut local = local;
-                    let Some(mut remote) = target.dial(host.as_ref(), port).await else {
-                        return;
+                    let carry = async move {
+                        let mut local = local;
+                        let Some(mut remote) = target.dial(host.as_ref(), port).await else {
+                            return;
+                        };
+                        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                    // Both ends close once the source loses the right.
+                    #[cfg(feature = "daemon")]
+                    if let Some(place) = place {
+                        tokio::select! {
+                            () = place.revoked() => {}
+                            () = carry => {}
+                        }
+                        return;
+                    }
+                    carry.await;
                 });
             }
         }

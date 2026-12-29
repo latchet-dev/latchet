@@ -192,6 +192,25 @@ so ordinary applications reach them by address. With `--tun --dns`, routed host
 name targets also resolve through the local resolver; without `--dns`, reach
 host name targets through `--local-proxy` or `latchet proxy`.
 
+## Let a machine behind the router reach one service
+
+Routes lead from the network to the machines behind a router, not the other way.
+For a machine there that needs one service of the network, open a forward on the
+router to its local address:
+
+```sh
+latchet forward add 10.0.1.10:5432 db:5432   # run on the router
+```
+
+The machine connects to `10.0.1.10:5432` and uses the router's access, so the
+policy must let the router reach `db`.
+
+A member of the network with a route to `10.0.1.10` through another router
+counts as a machine of that local network: it can use the forward although the
+policy gives it no access to `db`. Name the machines with `--from`, or keep the
+address out of the route. See
+[Forwards for other machines](cli.md#forwards-for-other-machines-on-the-local-network).
+
 ## Verify
 
 ```sh

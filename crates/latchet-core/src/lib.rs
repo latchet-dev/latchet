@@ -29,6 +29,9 @@ pub mod egress;
 mod foreign;
 #[doc(hidden)]
 pub mod gateway;
+/// Forwards that listen on an address of the local network.
+#[cfg(feature = "daemon")]
+pub mod lan;
 #[cfg(feature = "daemon")]
 #[doc(hidden)]
 pub mod local_proxy;

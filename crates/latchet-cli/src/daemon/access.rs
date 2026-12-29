@@ -62,6 +62,11 @@ impl Access {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The name of the TUN device, while the bridge runs; reads no file.
+    pub fn tun_device(&self) -> Option<String> {
+        self.now().tun.as_ref().map(|tun| tun.device.clone())
+    }
+
     /// The TUN view with the conflict checks as they are now, while the bridge
     /// runs.
     pub fn tun_view(&self) -> Option<TunView> {
