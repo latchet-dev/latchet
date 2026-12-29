@@ -6,10 +6,11 @@
 //! network policy and the published-port check still apply to it.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use latchet_core::lan::{IpNet, Sources};
 use latchet_core::node::Node;
 use latchet_core::own_ports::OwnPort;
 
@@ -35,6 +36,8 @@ pub const MAX_EXPOSE: usize = 64;
 pub const MAX_FORWARD: usize = 64;
 /// Most local application endpoints one UDP port forwards to at once.
 pub const MAX_UDP_ASSOCIATIONS: usize = 128;
+/// Most of them one address of the local network holds.
+const UDP_PER_SOURCE: usize = MAX_UDP_ASSOCIATIONS / 4;
 /// How long one UDP forwarding association is kept without traffic.
 pub const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Datagrams queued for one association before new ones are dropped.
@@ -53,6 +56,7 @@ pub struct Exposed {
 ///
 /// One handle field is set for the transport the application listens on.
 pub struct Forwarded {
+    listener: Option<Listener>,
     local: String,
     node: String,
     port: u16,
@@ -65,8 +69,32 @@ pub struct Forwarded {
     udp: Option<JoinHandle<()>>,
 }
 
+/// Where a TCP or UDP forward listens, and who may use it.
+#[derive(Clone)]
+pub struct Listener {
+    /// The address to bind.
+    pub local: SocketAddr,
+    /// The address the command named, when it named one.
+    pub address: Option<IpAddr>,
+    /// The ranges given with `--from`.
+    pub from: Vec<IpNet>,
+    /// Set when other machines reach the listener.
+    pub sources: Option<Arc<Sources>>,
+}
+
+/// A forward with an address that is not running, and why.
+struct Down {
+    view: ForwardView,
+    declarative: Option<DeclarativeForward>,
+}
+
 impl Drop for Forwarded {
     fn drop(&mut self) {
+        // Removed or given up: what other machines have open through it ends.
+        let listener = self.listener.as_ref();
+        if let Some(sources) = listener.and_then(|l| l.sources.as_ref()) {
+            sources.set(Vec::new());
+        }
         if let Some(task) = &self.udp {
             task.abort();
         }
@@ -180,6 +208,7 @@ impl Forwarded {
     /// A loopback TCP forward that is not yet in the table.
     pub fn tcp(handle: ForwardHandle, local: SocketAddr, node: String, port: u16) -> Self {
         Self {
+            listener: None,
             local: local.to_string(),
             node,
             port,
@@ -193,13 +222,21 @@ impl Forwarded {
         }
     }
 
-    /// A loopback UDP forward that is not yet in the table. Dropping it stops
-    /// the task and closes the socket.
-    pub fn udp(listener: UdpForwardSocket, node: Node, peer: NodeId, view: &ForwardView) -> Self {
+    /// A UDP forward that is not yet in the table. Dropping it stops the task
+    /// and closes the socket.
+    pub fn udp(
+        socket: UdpForwardSocket,
+        node: Node,
+        peer: NodeId,
+        listener: &Listener,
+        name: String,
+        port: u16,
+    ) -> Self {
         Self {
-            local: view.local.clone(),
-            node: view.node.clone(),
-            port: view.port,
+            listener: None,
+            local: listener.local.to_string(),
+            node: name.clone(),
+            port,
             via: None,
             target: None,
             unix: false,
@@ -207,11 +244,12 @@ impl Forwarded {
             _tcp: None,
             _unix: None,
             udp: Some(tokio::spawn(run_udp_forward(
-                listener,
+                socket,
                 node,
                 peer,
-                view.port,
-                view.node.clone().into(),
+                port,
+                name.into(),
+                listener.sources.clone(),
             ))),
         }
     }
@@ -219,6 +257,7 @@ impl Forwarded {
     /// A Unix socket forward that is not yet in the table.
     pub fn unix(handle: UnixForwardHandle, path: String, node: String, port: u16) -> Self {
         Self {
+            listener: None,
             local: path,
             node,
             port,
@@ -241,6 +280,7 @@ impl Forwarded {
         port: u16,
     ) -> Self {
         Self {
+            listener: None,
             local: local.to_string(),
             node: router.clone(),
             port,
@@ -252,6 +292,12 @@ impl Forwarded {
             _unix: None,
             udp: None,
         }
+    }
+
+    /// Records the address and ranges the forward was asked with.
+    pub fn with_listener(mut self, listener: Listener) -> Self {
+        self.listener = Some(listener);
+        self
     }
 
     /// Tags this forward as owned by declarative reconciliation.
@@ -270,6 +316,20 @@ impl Forwarded {
             target: self.target.clone(),
             unix: self.unix,
             udp: self.udp.is_some(),
+            address: self.listener.as_ref().and_then(|l| l.address),
+            from: self
+                .listener
+                .iter()
+                .flat_map(|l| l.from.iter().map(IpNet::to_string))
+                .collect(),
+            sources: self
+                .listener
+                .iter()
+                .filter_map(|l| l.sources.as_ref())
+                .flat_map(|sources| sources.allowed())
+                .map(|net| net.to_string())
+                .collect(),
+            not_running: None,
         }
     }
 }
@@ -281,13 +341,24 @@ pub struct Publications {
     udp: Vec<UdpExposed>,
     all_tcp: Option<ExposeAllHandle>,
     forwarded: Vec<Forwarded>,
+    down: Vec<Down>,
     /// An egress pod must listen on every configured port before it gets traffic.
     pub(super) required_forwards: usize,
     proxy: Option<ProxyUrl>,
     saved: SavedPublications,
+    /// Set on a node without saved state, which lists nothing as saved.
+    pub(super) unsaved: bool,
 }
 
 impl Publications {
+    /// What the next start of this node restores.
+    pub(super) fn saved_listed(&self) -> SavedPublications {
+        match self.unsaved {
+            true => SavedPublications::default(),
+            false => self.saved.clone(),
+        }
+    }
+
     pub(super) fn forwards_ready(&self) -> bool {
         let declared = self.forwarded.iter().filter(|f| f.declarative.is_some());
         self.required_forwards == 0 || declared.count() == self.required_forwards
@@ -348,11 +419,18 @@ impl Publications {
         }
     }
 
-    /// Whether a command added exactly this forward before.
-    pub fn has_same_forward(&self, view: &ForwardView) -> bool {
+    /// The running forward a command added exactly like this before.
+    pub fn same_forward(&self, view: &ForwardView) -> Option<ForwardView> {
         self.forwarded
             .iter()
-            .any(|entry| entry.declarative.is_none() && entry.view() == *view)
+            .filter(|entry| entry.declarative.is_none())
+            .map(Forwarded::view)
+            .find(|running| {
+                ForwardView {
+                    sources: Vec::new(),
+                    ..running.clone()
+                } == *view
+            })
     }
 
     /// Returns a human description of the existing target and whether it is
@@ -436,7 +514,14 @@ impl Publications {
             .forwarded
             .iter()
             .find(|entry| entry.local == local && entry.udp.is_some() == udp && entry.unix == unix)
-            .map(|entry| entry.declarative.is_some());
+            .map(|entry| entry.declarative.is_some())
+            .or_else(|| {
+                let down = self
+                    .down
+                    .iter()
+                    .find(|down| down.view.local == local && down.view.udp == udp && !unix);
+                down.filter(|down| down.declarative.is_some()).map(|_| true)
+            });
         match declared {
             None => Err(ErrorObject::new(
                 ErrorCode::NotFound,
@@ -463,7 +548,90 @@ impl Publications {
         self.forwarded.retain(|entry| {
             !(entry.local == local && entry.udp.is_some() == udp && entry.unix == unix)
         });
+        if !unix {
+            self.clear_down(local, udp);
+        }
         Ok(())
+    }
+
+    /// Records why a forward with an address does not run. True when that is
+    /// news, so that a retry every second logs it once.
+    pub fn note_down(
+        &mut self,
+        mut view: ForwardView,
+        declarative: Option<DeclarativeForward>,
+        why: &str,
+    ) -> bool {
+        view.sources.clear();
+        view.not_running = Some(why.to_owned());
+        let known = self.down.iter().any(|down| down.view == view);
+        if !known {
+            self.clear_down(&view.local, view.udp);
+            if self.down.len() < MAX_FORWARD {
+                self.down.push(Down { view, declarative });
+            }
+        }
+        !known
+    }
+
+    /// Forgets why the forward at `local` does not run.
+    pub fn clear_down(&mut self, local: &str, udp: bool) {
+        self.down
+            .retain(|down| !(down.view.local == local && down.view.udp == udp));
+    }
+
+    /// Whether the forward at `local` is noted as not running.
+    pub fn is_down(&self, local: &str, udp: bool) -> bool {
+        self.down
+            .iter()
+            .any(|down| down.view.local == local && down.view.udp == udp)
+    }
+
+    /// Whether other machines reach any running forward.
+    pub fn has_lan_forwards(&self) -> bool {
+        self.forwarded
+            .iter()
+            .any(|entry| entry.listener.as_ref().is_some_and(|l| l.sources.is_some()))
+    }
+
+    /// Follows the addresses of the machine: stops the forwards whose address
+    /// `subnets_of` no longer finds, and moves the default range of the others.
+    /// None means the addresses could not be read, which changes nothing.
+    pub fn follow_addresses(
+        &mut self,
+        subnets_of: Option<impl Fn(IpAddr) -> Result<Vec<IpNet>, ErrorObject>>,
+    ) {
+        let Some(subnets_of) = subnets_of else {
+            return;
+        };
+        let mut gone = Vec::new();
+        self.forwarded.retain(|entry| {
+            let Some(Listener {
+                local,
+                from,
+                sources: Some(sources),
+                ..
+            }) = &entry.listener
+            else {
+                return true;
+            };
+            match subnets_of(local.ip()) {
+                Ok(subnets) => {
+                    if from.is_empty() {
+                        sources.set(subnets);
+                    }
+                    true
+                }
+                Err(error) => {
+                    gone.push((entry.view(), entry.declarative.clone(), error.message));
+                    false
+                }
+            }
+        });
+        for (view, declarative, why) in gone {
+            tracing::warn!(local = view.local, error = %why, "a forward stopped");
+            self.note_down(view, declarative, &why);
+        }
     }
 
     /// Adds an expose helper. The handle is kept alive by this table.
@@ -535,18 +703,15 @@ impl Publications {
             )
             .with_hint("Stop some of the forwards first, or forward fewer ports at once."));
         }
+        for forward in &forwards {
+            self.clear_down(&forward.local, forward.udp.is_some());
+        }
         self.forwarded.extend(forwards);
         Ok(())
     }
 
-    /// Adds a forward helper. The handle is kept alive by this table.
-    pub fn add_forward(
-        &mut self,
-        handle: ForwardHandle,
-        local: SocketAddr,
-        node: String,
-        port: u16,
-    ) -> Result<(), ErrorObject> {
+    /// Adds a forward helper. The table keeps it alive until it is removed.
+    pub fn add_forward(&mut self, forward: Forwarded) -> Result<(), ErrorObject> {
         if self.forwarded.len() >= MAX_FORWARD {
             return Err(ErrorObject::new(
                 ErrorCode::ResourceLimit,
@@ -554,69 +719,8 @@ impl Publications {
             )
             .with_hint("Stop one of the forwards first, then add this one."));
         }
-        self.forwarded
-            .push(Forwarded::tcp(handle, local, node, port));
-        Ok(())
-    }
-
-    /// Adds a UDP forward and keeps the loopback socket alive until daemon shutdown.
-    pub fn add_udp_forward(
-        &mut self,
-        listener: UdpForwardSocket,
-        node: Node,
-        peer: NodeId,
-        view: &ForwardView,
-    ) -> Result<(), ErrorObject> {
-        if self.forwarded.len() >= MAX_FORWARD {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("This daemon already forwards {MAX_FORWARD} local ports."),
-            )
-            .with_hint("Stop one of the forwards first, then add this one."));
-        }
-        self.forwarded
-            .push(Forwarded::udp(listener, node, peer, view));
-        Ok(())
-    }
-
-    /// Adds a forward helper that listens on a local Unix stream socket.
-    pub fn add_unix_forward(
-        &mut self,
-        handle: UnixForwardHandle,
-        path: String,
-        node: String,
-        port: u16,
-    ) -> Result<(), ErrorObject> {
-        if self.forwarded.len() >= MAX_FORWARD {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("This daemon already forwards {MAX_FORWARD} local sockets."),
-            )
-            .with_hint("Stop one of the forwards first, then add this one."));
-        }
-        self.forwarded
-            .push(Forwarded::unix(handle, path, node, port));
-        Ok(())
-    }
-
-    /// Adds a forward helper that reaches an external target through a router.
-    pub fn add_forward_via(
-        &mut self,
-        handle: ForwardHandle,
-        local: SocketAddr,
-        router: String,
-        target: String,
-        port: u16,
-    ) -> Result<(), ErrorObject> {
-        if self.forwarded.len() >= MAX_FORWARD {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("This daemon already forwards {MAX_FORWARD} local ports."),
-            )
-            .with_hint("Stop one of the forwards first, then add this one."));
-        }
-        self.forwarded
-            .push(Forwarded::via(handle, local, router, target, port));
+        self.clear_down(&forward.local, forward.udp.is_some());
+        self.forwarded.push(forward);
         Ok(())
     }
 
@@ -707,20 +811,13 @@ impl Publications {
             None => true,
             Some(spec) => desired.contains(spec),
         });
-        before - self.forwarded.len()
-    }
-
-    /// Adds one declarative forward helper.
-    pub fn add_declarative_forward(&mut self, forward: Forwarded) -> Result<(), ErrorObject> {
-        if self.forwarded.len() >= MAX_FORWARD {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("This daemon already forwards {MAX_FORWARD} local ports."),
-            )
-            .with_hint("Reduce the number of forwarded ports."));
-        }
-        self.forwarded.push(forward);
-        Ok(())
+        let stopped = before - self.forwarded.len();
+        self.down.retain(|down| {
+            down.declarative
+                .as_ref()
+                .is_none_or(|spec| desired.contains(spec))
+        });
+        stopped
     }
 
     /// Keeps the loopback proxy. Calling it twice returns the running one.
@@ -780,6 +877,13 @@ impl Publications {
     pub fn forward_views(&self) -> Vec<ForwardView> {
         self.forwarded.iter().map(Forwarded::view).collect()
     }
+
+    /// The running forwards, then the ones with an address that wait.
+    pub fn forward_views_with_down(&self) -> Vec<ForwardView> {
+        let mut views = self.forward_views();
+        views.extend(self.down.iter().map(|down| down.view.clone()));
+        views
+    }
 }
 
 fn proto_of_view(view: &ExposeView) -> Proto {
@@ -827,6 +931,7 @@ async fn run_udp_forward(
     peer: NodeId,
     port: u16,
     target: latchet_core::node::Target,
+    sources: Option<Arc<Sources>>,
 ) {
     use latchet_core::node::UdpDropReason;
 
@@ -846,6 +951,10 @@ async fn run_udp_forward(
                     debug!("the UDP forward stopped: its socket failed");
                     return;
                 };
+                // Refused before anything is sent into the network.
+                if sources.as_ref().is_some_and(|sources| !sources.allows(source.ip())) {
+                    continue;
+                }
                 if len > latchet_core::udp::MAX_PAYLOAD {
                     node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));
                     continue;
@@ -853,7 +962,10 @@ async fn run_udp_forward(
                 let sender = if let Some(sender) = associations.get(&source) {
                     sender
                 } else {
-                    if associations.len() >= MAX_UDP_ASSOCIATIONS {
+                    let over_share = sources.is_some()
+                        && associations.keys().filter(|held| held.ip() == source.ip()).count()
+                            >= UDP_PER_SOURCE;
+                    if over_share || associations.len() >= MAX_UDP_ASSOCIATIONS {
                         node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));
                         continue;
                     }
@@ -861,10 +973,22 @@ async fn run_udp_forward(
                     let socket = socket.clone();
                     let node = node.clone();
                     let target = target.clone();
+                    let sources = sources.clone();
                     tasks.spawn(async move {
-                        if let Err(error) = run_udp_forward_association(
+                        let carry = run_udp_forward_association(
                             socket, node, target, port, source, receiver,
-                        ).await {
+                        );
+                        let ended = match &sources {
+                            // No datagram passes either way once the source
+                            // loses the right.
+                            Some(sources) => tokio::select! {
+                                biased;
+                                () = sources.revoked(source.ip()) => Ok(()),
+                                ended = carry => ended,
+                            },
+                            None => carry.await,
+                        };
+                        if let Err(error) = ended {
                             debug!(%error, "a UDP forward association closed");
                         }
                         source
@@ -1010,5 +1134,103 @@ async fn run_udp_expose_association(
             },
             _ = tokio::time::sleep(UDP_IDLE) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+
+    fn net(text: &str) -> IpNet {
+        text.parse().unwrap()
+    }
+
+    fn lan_forward(port: u16, from: Vec<IpNet>) -> (Forwarded, Arc<Sources>) {
+        let local: SocketAddr = format!("10.0.1.10:{port}").parse().unwrap();
+        let allowed = if from.is_empty() {
+            vec![net("10.0.1.0/24")]
+        } else {
+            from.clone()
+        };
+        let sources = Sources::new(local, allowed);
+        let forward = Forwarded {
+            listener: Some(Listener {
+                local,
+                address: Some(local.ip()),
+                from,
+                sources: Some(Arc::clone(&sources)),
+            }),
+            local: local.to_string(),
+            node: String::from("db"),
+            port: 5432,
+            via: None,
+            target: None,
+            unix: false,
+            declarative: None,
+            _tcp: None,
+            _unix: None,
+            udp: None,
+        };
+        (forward, sources)
+    }
+
+    #[test]
+    fn a_removed_forward_takes_back_what_it_allowed() {
+        let mut table = Publications::default();
+        let (forward, sources) = lan_forward(1, Vec::new());
+        table.add_forward(forward).unwrap();
+        table.remove_forward("10.0.1.10:1", false, false).unwrap();
+        assert!(sources.allowed().is_empty());
+    }
+
+    #[test]
+    fn a_node_without_saved_state_lists_nothing_as_saved() {
+        let mut table = Publications::default();
+        table
+            .saved_mut()
+            .forward
+            .push(lan_forward(1, Vec::new()).0.view());
+        assert!(!table.saved_listed().is_empty());
+        table.unsaved = true;
+        assert!(table.saved_listed().is_empty());
+        assert_eq!(table.saved().forward.len(), 1);
+    }
+
+    #[test]
+    fn a_forward_follows_its_address_away_and_back() {
+        let mut table = Publications::default();
+        let (by_default, default_sources) = lan_forward(1, Vec::new());
+        let (named, named_sources) = lan_forward(2, vec![net("10.0.0.0/8")]);
+        table.add_forward(by_default).unwrap();
+        table.add_forward(named).unwrap();
+        assert!(table.has_lan_forwards());
+
+        // Another network with the same address: only the default range moves.
+        table.follow_addresses(Some(|_| Ok(vec![net("10.0.0.0/16")])));
+        assert_eq!(default_sources.allowed(), vec![net("10.0.0.0/16")]);
+        assert_eq!(named_sources.allowed(), vec![net("10.0.0.0/8")]);
+        assert_eq!(table.forward_views()[0].sources, ["10.0.0.0/16"]);
+
+        table.follow_addresses(None::<fn(IpAddr) -> Result<Vec<IpNet>, ErrorObject>>);
+        assert_eq!(table.forward_views().len(), 2);
+        assert_eq!(default_sources.allowed(), vec![net("10.0.0.0/16")]);
+
+        table.follow_addresses(Some(|_| {
+            Err(ErrorObject::new(ErrorCode::InvalidArgument, "gone"))
+        }));
+        assert!(table.forward_views().is_empty());
+        // Stopped forwards leave nothing to use.
+        assert!(default_sources.allowed().is_empty());
+        assert!(named_sources.allowed().is_empty());
+        let waiting = table.forward_views_with_down();
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[0].not_running.as_deref(), Some("gone"));
+        assert!(waiting[0].sources.is_empty());
+
+        let (back, _) = lan_forward(1, Vec::new());
+        table.add_forward(back).unwrap();
+        let views = table.forward_views_with_down();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].not_running, None);
     }
 }

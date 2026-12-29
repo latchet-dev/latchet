@@ -1,4 +1,4 @@
-<!-- source-sha256: 76c6ae6c619a3b23afdc24f4b69aab5df33967c3f6f579344804d3ec30a9ac4a -->
+<!-- source-sha256: faa737694a8861c3a313fb491e80c64d72b712012474d2789322452296f0a706 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- 装不了 Latchet 的机器（比如打印机）可以通过同一局域网里的节点使用网络里的某一个服务：`latchet forward add 10.0.1.10:5432 db:5432`。见 [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network)。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。

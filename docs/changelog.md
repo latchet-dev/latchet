@@ -6,6 +6,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- Machines that cannot run Latchet, such as printers, can use one service of the
+  network through a node on their local network:
+  `latchet forward add 10.0.1.10:5432 db:5432`. See
+  [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
 - `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a

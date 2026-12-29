@@ -2882,6 +2882,23 @@ impl Node {
         self.services()?.forward_tcp(listen, target, port).await
     }
 
+    /// Like [`forward_tcp`](Self::forward_tcp); with `sources`, for a listener
+    /// that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_from(
+        &self,
+        listen: std::net::SocketAddr,
+        target: impl Into<Target>,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        let target = target.into();
+        self.resolve(&target)?;
+        self.services()?
+            .forward_tcp_from(listen, target, port, sources)
+            .await
+    }
+
     /// Listens on a local address and forwards every connection through a router
     /// node to an external target.
     ///
@@ -2895,7 +2912,22 @@ impl Node {
         target: &str,
         port: u16,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
-        self.forward_tcp_via_inner(listen.into(), router.into(), target, port)
+        self.forward_tcp_via_inner(listen.into(), router.into(), target, port, None)
+            .await
+    }
+
+    /// Like [`forward_tcp_via`](Self::forward_tcp_via); with `sources`, for a
+    /// listener that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_via_from(
+        &self,
+        listen: std::net::SocketAddr,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        self.forward_tcp_via_inner(listen.to_string(), router.into(), target, port, sources)
             .await
     }
 
@@ -2907,12 +2939,13 @@ impl Node {
         router: Target,
         target: &str,
         port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
         let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
         let router = self.resolve(&router)?;
         let target = routed_target(target)?;
         self.services()?
-            .forward_tcp_via(listen, router, target, port)
+            .forward_tcp_via(listen, router, target, port, sources)
             .await
     }
 

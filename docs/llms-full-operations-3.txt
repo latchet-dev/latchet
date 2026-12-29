@@ -407,8 +407,10 @@ Full CLI options: [Command line reference](reference/cli.md).
   Incoming connections arrive from `127.0.0.1`, which affects `pg_hba.conf`,
   address allowlists, and logs; pass `--proxy-protocol` where supported
   ([PROXY protocol example](reference/recipe-proxy-protocol.md)).
-- **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
-  open connections back into Latchet.
+- **TCP, UDP, and ping only.** Full site-to-site is not supported. To let
+  machines behind a router reach one service, open a forward on the router:
+  `latchet forward add 10.0.1.10:5432 db:5432`, where `10.0.1.10` is the
+  router's address on that network.
 - **Exit nodes carry IPv4 only, on Linux, macOS and Windows.**
 - **Self-hosted servers need their own ports open.** Nodes are outbound-only,
   but `latchet-server` needs TCP 7300 and UDP/TCP 7301 open
@@ -540,8 +542,10 @@ Full CLI options: [Command line reference](reference/cli.md).
   `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
   `--proxy-protocol` where supported
   ([PROXY protocol example](reference/recipe-proxy-protocol.md)).
-- **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
-  open connections back into Latchet.
+- **TCP, UDP, and ping only.** Full site-to-site is not supported. To let
+  machines behind a router reach one service, open a forward on the router:
+  `latchet forward add 10.0.1.10:5432 db:5432`, where `10.0.1.10` is the
+  router's address on that network.
 - **Exit nodes carry IPv4 only, on Linux, macOS and Windows.**
 - **Self-hosted servers need TCP 7300 and UDP/TCP 7301 open.**
 

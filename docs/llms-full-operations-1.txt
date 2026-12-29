@@ -1182,6 +1182,19 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
   or a TUN device, the node does not exit: it opens the local proxy on a loopback
   address and stays online. Policy applies the same way, the proxy accepts only
   loopback connections (section 12), and the node does not widen access by itself.
+- **Forwards opened to the local network.** `latchet forward add` with an
+  address of the machine lets other machines on that network use one target with
+  this node's identity and grants. They share it: the policy, the target's logs
+  and audit records see the node, not the machine. Nothing on the way
+  authenticates them beyond their source address, and the traffic between them
+  and the node is not encrypted by Latchet. Only the subnet of the address is
+  accepted unless other ranges are named, so on a network you do not control
+  (the same address on another Wi-Fi) name the machines with `--from`, or do not
+  open the forward. `--forward-bind` sets no source limit.
+  A member of the network that has a route to that address through another router
+  counts as a machine of that local network: its connections arrive from the
+  router, so it can use the forward although the policy gives it no access to the
+  target. Name the machines with `--from`, or keep the address out of the route.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
   only on the control plane's administration interface (the authenticated panel
@@ -1498,6 +1511,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- Machines that cannot run Latchet, such as printers, can use one service of the
+  network through a node on their local network:
+  `latchet forward add 10.0.1.10:5432 db:5432`. See
+  [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
 - `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a
