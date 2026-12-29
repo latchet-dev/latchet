@@ -476,6 +476,9 @@ pub struct PeerStatus {
     /// `X25519MLKEM768`, when there is a session.
     pub kx: Option<String>,
     /// Ports the peer published to the network, in netmap order.
+    ///
+    /// The list can include ports the policy does not let this node reach, and
+    /// leaves out the ports opened with `latchet expose add all`.
     pub services: Vec<PeerService>,
 }
 

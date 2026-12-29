@@ -77,7 +77,12 @@ data class PeerStatus(
     val rttMs: Long?,
     /** Whether the peer intentionally paused its connections in silent power mode. */
     val paused: Boolean = false,
-    /** Ports the peer published to the network, in netmap order. */
+    /**
+     * Ports the peer published to the network, in netmap order.
+     *
+     * The list can include ports the policy does not let this node reach, and
+     * leaves out the ports opened with `latchet expose add all`.
+     */
     val services: List<PeerService> = emptyList(),
 )
 
