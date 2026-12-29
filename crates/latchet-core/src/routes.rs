@@ -127,9 +127,8 @@ fn enters_device6(ip: std::net::Ipv6Addr, source: fn(SocketAddr) -> Option<IpAdd
         .read()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    if own.is_empty() {
-        return false;
-    }
+    // Also without an address of a network: the device has its own address
+    // before the first map arrives, when the exit routing is already back.
     own.iter()
         .any(|address| address.octets()[..6] == ip.octets()[..6])
         || source(SocketAddr::from((ip, 9))).is_some_and(|src| {
@@ -831,11 +830,18 @@ mod tests {
         let no_route = enters_tunnel(public_server, |_| None);
         let loopback_result = enters_tunnel(loopback, |_| Some(IpAddr::V6(OWN_V6)));
         set_own_ipv6(Vec::new());
+        // The address the device has in every network.
+        let before_first_map = enters_tunnel(public_server, |_| {
+            Some("fd81:a0f3:8d5a:4::1".parse().unwrap())
+        });
+        let outside_before_first_map = enters_tunnel(public_server, |_| Some(IpAddr::V6(OTHER_V6)));
 
         assert!(routed_via_tun);
         assert!(!routed_via_phys);
         assert!(!no_route);
         assert!(!loopback_result);
+        assert!(before_first_map);
+        assert!(!outside_before_first_map);
         assert!(!enters_tunnel(public_server, |_| Some(IpAddr::V6(OWN_V6))));
     }
 

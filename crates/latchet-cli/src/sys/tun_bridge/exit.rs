@@ -883,9 +883,7 @@ impl ExitRules {
         self.ipv6_enabled = false;
         match self.tool {
             RouteTool::Netsh if self.ipv6_installed => self.remove_netsh_ipv6(runner),
-            RouteTool::Bsd if self.ipv6_installed || self.split.next_hop6.is_some() => {
-                self.remove_split_ipv6(runner, true);
-            }
+            RouteTool::Bsd => self.remove_split_ipv6(runner, true),
             _ => {}
         }
     }
@@ -1107,6 +1105,12 @@ impl ExitRules {
                 None if self.split.next_hop6.is_some() => Some(None),
                 None => None,
             }
+        } else if !v4_present {
+            // The transport follows to a network with IPv6 alone also while
+            // another program holds the IPv6 halves.
+            self.original_route6(runner)
+                .filter(|(_, interface6)| *interface6 != self.split.bound_interface)
+                .map(Some)
         } else {
             None
         };
@@ -1117,14 +1121,19 @@ impl ExitRules {
     /// halves into the device stay, so nothing else leaves outside meanwhile.
     fn follow_route(&mut self, change: BsdChange, runner: &dyn CommandRunner) {
         let v4_changed = change.v4.is_some();
-        let v6_changed = change.v6.is_some();
+        let new_interface6 = change
+            .v6
+            .iter()
+            .flatten()
+            .map(|(_, interface6)| interface6.clone())
+            .next();
         if let Some((next_hop, interface)) = change.v4 {
             self.change_scoped(false, runner);
             self.split.interface = interface;
             self.split.next_hop = Some(next_hop);
             self.change_scoped(true, runner);
         }
-        if let Some(next_v6) = change.v6 {
+        if let Some(next_v6) = change.v6.filter(|_| self.ipv6_installed) {
             self.change_scoped6(false, runner);
             match next_v6 {
                 Some((next_hop6, interface6)) => {
@@ -1141,8 +1150,8 @@ impl ExitRules {
         self.write_record();
         let rebind = if v4_changed {
             Some(self.split.interface.clone())
-        } else if v6_changed && !change.v4_present && !self.split.interface6.is_empty() {
-            Some(self.split.interface6.clone())
+        } else if !change.v4_present {
+            new_interface6
         } else {
             None
         };
@@ -1688,9 +1697,9 @@ impl ExitRules {
     }
 
     fn remove_split(&mut self, runner: &dyn CommandRunner) {
-        if self.ipv6_installed || self.split.next_hop6.is_some() {
-            self.remove_split_ipv6(runner, false);
-        }
+        // Also when IPv6 does not count as installed: one half can still be
+        // ours after another program took the other.
+        self.remove_split_ipv6(runner, false);
         for half in HALVES {
             // The system removes a route by its destination alone, so one that
             // another program put in its place must be left out here.
@@ -3993,6 +4002,26 @@ mod tests {
         );
 
         rules.set(false, &recorder);
+
+        // The same move while another VPN holds an IPv6 half.
+        recorder.route_half6("::/1", "utun7");
+        rules.set(true, &recorder);
+        assert!(rules.installed() && !rules.ipv6_installed);
+        recorder.lookups.clear();
+        recorder.v6_lookups[0].1 =
+            "destination: default\n    gateway: fe80::2%en5\n  interface: en5\n";
+        BOUND.lock().expect("lock").clear();
+        take(&recorder);
+        rules.set(true, &recorder);
+        rules.set(true, &recorder);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("en5"))]
+        );
+        assert!(!take(&recorder).iter().any(|call| call.contains("-inet6")));
+
+        recorder.lookups = vec![("default", DEFAULT_ROUTE)];
+        rules.set(false, &recorder);
         let _ = std::fs::remove_file(&record);
     }
 
@@ -4041,6 +4070,23 @@ mod tests {
         rules.follow_addresses(&recorder);
         assert!(rules.ipv6_installed);
         assert_eq!(calls(), ["route -n add -inet6 -net ::/1 -interface utun5"]);
+
+        // Another program takes ::/1 over. The other half stays while the exit
+        // node is on, and goes with it.
+        recorder.route_half6("::/1", "utun7");
+        rules.follow_addresses(&recorder);
+        assert!(!rules.ipv6_installed);
+        assert!(calls().is_empty());
+        rules.set(false, &recorder);
+        let off = calls();
+        assert!(off.contains(&"route -n delete -inet6 -net 8000::/1 -interface utun5".to_owned()));
+        assert!(!off
+            .iter()
+            .any(|call| call.contains("delete -inet6 -net ::/1 -interface")));
+        recorder.halves6.lock().expect("lock").remove("::/1");
+        rules.set(true, &recorder);
+        assert!(rules.ipv6_installed);
+        calls();
 
         // Case 3: After withdraw_ipv6 (ipv6_enabled = false), follow_addresses does not reinstall.
         rules.withdraw_ipv6(&recorder);
