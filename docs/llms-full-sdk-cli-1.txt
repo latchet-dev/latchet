@@ -1317,10 +1317,14 @@ connected, it prints the network it joined. If the daemon is waiting for
 `--join-file`, write the join key to that file. To sign in with a browser,
 stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
-When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
-installation already exists on the machine, `latchet up` exits non-zero and
-points to that service instead of starting a second daemon; pass `--state-dir`
-explicitly if you want another daemon.
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
+or per-user service is installed and stopped, bare `latchet up` starts that
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a
@@ -1691,6 +1695,30 @@ replicas in total. UDP keeps the same replica while it remains eligible.
 Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
 can bind a name on a self-hosted server.
+
+### Direct TCP stream (`nc`)
+
+`latchet nc <host> <port>` pipes `stdin` and `stdout` directly to a peer's
+published TCP port over the running daemon without opening a local listening
+port, saving a forward, or enabling TUN mode. Errors always go to `stderr` so
+`stdout` carries only remote peer bytes. A `--user` service needs no root; with
+a system service, the control socket belongs to root (`0600`), so use
+`sudo latchet nc`.
+
+```sh
+# With a --user service
+ssh -o ProxyCommand='latchet nc %h %p' api
+
+# With a system service
+ssh -o ProxyCommand='sudo latchet nc %h %p' api
+```
+
+Or in `~/.ssh/config` (use `sudo latchet nc %h %p` with a system service):
+
+```text
+Host api
+    ProxyCommand latchet nc %h %p
+```
 
 ### Saved ports and forwards
 

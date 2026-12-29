@@ -162,7 +162,7 @@ from the declaration at every start instead; see
 A node gives the programs on its machine access to the network in one of three ways:
 
 - **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Browsers open private DNS names directly, and other traffic goes out as before. `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
-- **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
+- **Port forwarding and `nc`**: no change to system settings, and no root with a `--user` service. `latchet forward add 18000 api:8000` makes one service available on a local port. For on-demand TCP piping such as SSH without opening a local port, use `latchet nc`: `ssh -o ProxyCommand='latchet nc %h %p' api` (with a system service, use `sudo latchet nc` because the control socket belongs to root).
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
 
 Programs that use the SDK need none of these.

@@ -1,4 +1,4 @@
-<!-- source-sha256: 3ce925992ead42a5682c29bee678a2c98216f97a884b9cd02974879db3374b5b -->
+<!-- source-sha256: 521f26c70563bf2624f22cc75ec3e5a55f9a6e7653086fe36f288b4d5607c93b -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
@@ -14,7 +14,7 @@
 | `AllowedIPs = 10.0.0.2/32` | `latchet-policy.json` + `sudo latchet expose add` | 访问同时需要目标发布端口和策略允许。 |
 | `AllowedIPs = 10.20.0.0/24` + 网关 `ip_forward`/NAT | `sudo latchet set router on` + 策略 `routes` | 路由节点在用户态转发，网关无需配置 `ip_forward` 或 NAT（WireGuard 客户端本来就不需要这些，只有网关需要）。 |
 | `Endpoint`、`ListenPort`、`PersistentKeepalive` | 直连 QUIC + 中继回退 | 节点只发起出站连接。自建 `latchet-server` 仍需开放 TCP 7300 和 UDP/TCP 7301（见[服务端指南](server.md)）。 |
-| `wg-quick up wg0` / `down wg0` | 已安装服务 / `sudo latchet down` | `latchet up` 在前台运行，机器上已有已安装服务时会拒绝启动，除非显式指定 `--state-dir`。重启服务见[回退](#回退)。 |
+| `wg-quick up wg0` / `down wg0` | `sudo latchet up` / `sudo latchet down` | 不带参数运行 `sudo latchet up` 会启动已停止的已安装服务（`--user` 安装运行 `latchet up`）；如需运行独立的前台守护进程，请显式指定 `--state-dir`。 |
 | `wg show` | `sudo latchet status`、`sudo latchet peers` | `peers` 显示 `NAME`、`ONLINE`、`PATH`、`RTT`、`PORTS`；`ip6`、`tun_addr`、`kx` 等字段仅在 `--json` 中输出。 |
 | 静态 IP（`Address = 10.x.x.x/24`） | 私有域名（`<node>.<suffix>`、**Names**） | TUN 会把域名映射到本机专用 IPv4 地址段（[节点网络配置](node-networking.md)）。 |
 | 内核 `wg0` 或用户态 WireGuard | TUN、`--user --local-proxy`、`latchet forward` 或 [SDK](../reference/install-sdk.md) | WireGuard 同样可以在用户态无 root 运行；Latchet 在 TUN 之外内置了无 root 代理、端口转发和 SDK 模式。 |
@@ -93,5 +93,5 @@
 
 - **切换期间保留 `wg0.conf`，** Latchet 不会改动 WireGuard 接口或配置文件。
 - **单个服务：** 把客户端改回原来的 WireGuard IP。
-- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动系统安装的服务：Linux 运行 `sudo systemctl start latchet`，macOS 运行 `sudo launchctl kickstart system/com.latchet.daemon`，Windows 在管理员 PowerShell 中运行 `Start-ScheduledTask -TaskName Latchet`。使用 `--user` 安装时：Linux 运行 `systemctl --user start latchet`，macOS 运行 `launchctl kickstart gui/$(id -u)/com.latchet.agent`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
+- **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动已停止的系统安装服务：Linux 和 macOS 运行 `sudo latchet up`，Windows 在管理员 PowerShell 中运行 `latchet up`。使用 `--user` 安装时：Linux 和 macOS 运行 `latchet up`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
 - **如果已停掉 `wg0`：** 运行 `sudo systemctl enable --now wg-quick@wg0`，如果关闭过原 UDP `ListenPort` 防火墙规则则重新放行，并用 `sudo wg show` 确认恢复，再执行 `sudo latchet down`。
