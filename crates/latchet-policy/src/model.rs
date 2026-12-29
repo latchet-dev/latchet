@@ -1033,7 +1033,8 @@ pub struct RouteSummary {
     /// The other router node names, in order of preference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standby: Vec<NodeName>,
-    /// Source node names, sorted.
+    /// Source node names, sorted. Empty while no node matches the src of the
+    /// route; the first one that does gets the route.
     pub sources: Vec<NodeName>,
     /// Targets the route covers, sorted.
     pub targets: Vec<RouteTarget>,
@@ -1055,6 +1056,11 @@ impl fmt::Display for RouteSummary {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let sources = if sources.is_empty() {
+            "no node yet"
+        } else {
+            sources.as_str()
+        };
         let ports = self
             .ports
             .as_slice()

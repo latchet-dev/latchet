@@ -3083,7 +3083,10 @@ fn route_line(entry: &Value) -> String {
         entry["via"].as_str().unwrap_or("-"),
         text_list(&entry["targets"]),
         text_list(&entry["ports"]),
-        text_list(&entry["sources"]),
+        match text_list(&entry["sources"]) {
+            sources if sources.is_empty() => "no node yet".to_owned(),
+            sources => sources,
+        },
     )
 }
 

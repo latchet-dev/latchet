@@ -94,6 +94,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - When a name or a route is served by several nodes and the signed membership of
   one of them has expired, a connection now goes to one of the others.
 - `latchet peers | head -1` and similar pipes no longer end with a panic message.
+- The review of a policy change also lists a new route that no node matches yet, and
+  marks it as widening.
 
 ### Before you upgrade
 
