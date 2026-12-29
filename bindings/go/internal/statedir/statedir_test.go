@@ -154,10 +154,12 @@ func TestLockStateRoundTripAndValidation(t *testing.T) {
 		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
 		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[],"revoked_nodes":[],"network_key":"` + nk + `","grant":"a","member":"b"}`,
 		`{"required":true,"policy_version":1,"revoked_grants":[],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
-		// Invalid grant ID length (short, long, out-of-range byte).
+		// Invalid grant ID length (short, long, out-of-range byte, null entries).
 		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[[1,2,3]],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
 		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
 		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[[256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
+		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[[null,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
+		`{"required":true,"policy_version":1,"policy_sha256":"","revoked_grants":[null],"revoked_nodes":[],"revoked_before":0,"network_key":"` + nk + `","grant":"a","member":"b"}`,
 	} {
 		badDir := open(t, t.TempDir())
 		if err := os.WriteFile(filepath.Join(badDir.path, lockStateFile), []byte(bad), 0o600); err != nil {

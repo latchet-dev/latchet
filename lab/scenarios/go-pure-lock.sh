@@ -31,6 +31,8 @@ MEMBER="$PROGRAMS/go-member"
 SECRETS=/lab-secrets/go-pure-lock
 KEY="$SECRETS/network.key"
 STATE_SVC=/tmp/go-pure-lock-gosvc
+STATE_APP1=/tmp/go-pure-lock-app1
+STATE_APP2=/tmp/go-pure-lock-app2
 TCP=9310
 
 detail=""
@@ -134,18 +136,25 @@ if ! lab_wait_for_text node_a /tmp/gosvc.out '"event":"listening"' 60; then
     exit 1
 fi
 
+lab_compose exec -T node_d rm -rf "$STATE_APP1" /tmp/app1-hold.out >/dev/null 2>&1 || true
 out="$(lab_compose_timeout 90 exec -T node_d sh -c \
-    "LATCHET_JOIN=\$(cat $SECRETS/app1.token) exec $MEMBER dial --name app1 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
+    "LATCHET_JOIN=\$(cat $SECRETS/app1.token) exec $MEMBER dial --name app1 --state-dir $STATE_APP1 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
 if [ "$(printf '%s' "$out" | last_event dial match)" = True ]; then
     pass_step join-transfer
 else
     fail_step join-transfer "$out"
 fi
 
+# Keep app1 running with its saved identity through the revocation and gosvc restart.
+lab_exec_detached node_d sh -c \
+    "unset LATCHET_JOIN; exec $MEMBER hold --state-dir $STATE_APP1 --target gosvc --port $TCP --timeout 10s --redial-every 1s >/tmp/app1-hold.out 2>&1"
+if ! lab_wait_for_text node_d /tmp/app1-hold.out '"event":"holding"' 30; then
+    fail_step hold-app1 "$(lab_compose exec -T node_d tail -5 /tmp/app1-hold.out 2>/dev/null)"
+fi
+
 # --- 2. revoke a peer (app1) --------------------------------------------------
 
 admin key revoke "$app1_key_id" >/dev/null 2>&1 || true
-admin node remove app1 >/dev/null 2>&1 || true
 if ! apply_signed_policy "$policy_json"; then
     fail_step policy-v2-revoke "signed policy v2 with revocation was not applied"
 else
@@ -156,7 +165,7 @@ else
         if lab_compose exec -T node_a python3 - "$STATE_SVC/lock.json" <<'PY' 2>/dev/null
 import json, sys
 s = json.load(open(sys.argv[1]))
-sys.exit(0 if s["policy_version"] >= 2 and (len(s["revoked_grants"]) > 0 or len(s["revoked_nodes"]) > 0) else 1)
+sys.exit(0 if s["policy_version"] >= 2 and len(s["revoked_grants"]) > 0 else 1)
 PY
         then
             persisted=true
@@ -170,19 +179,23 @@ PY
         fail_step revoke-persisted "gosvc lock.json did not persist revocation"
     fi
 
-    # Revoked app1 must fail to reach gosvc.
-    revoked_out="$(lab_compose_timeout 30 exec -T node_d sh -c \
-        "LATCHET_JOIN=\$(cat $SECRETS/app1.token) exec $MEMBER dial --name app1 --target gosvc --port $TCP --bytes 4096 --timeout 10s" 2>&1)"
-    if [ "$(printf '%s' "$revoked_out" | last_event dial match)" != True ]; then
-        pass_step revoke-peer-blocked
+    # Running app1 must lose its connection to gosvc and fail redial with a
+    # lock/policy error code (not join_secret_invalid from re-joining).
+    if lab_wait_for_text node_d /tmp/app1-hold.out '"event":"redial"' 30; then
+        redial_code="$(lab_compose exec -T node_d cat /tmp/app1-hold.out | last_event redial code)"
+        if [ "$redial_code" = "netmap_invalid" ] || [ "$redial_code" = "policy_denied" ]; then
+            pass_step "revoke-peer-blocked-$redial_code"
+        else
+            fail_step revoke-peer-blocked "unexpected redial code '$redial_code': $(lab_compose exec -T node_d tail -5 /tmp/app1-hold.out 2>/dev/null)"
+        fi
     else
-        fail_step revoke-peer-blocked "revoked app1 still completed transfer"
+        fail_step revoke-peer-blocked "app1 did not lose connection or redial: $(lab_compose exec -T node_d tail -5 /tmp/app1-hold.out 2>/dev/null)"
     fi
 
     # Unrevoked app2 must still reach gosvc.
-    lab_compose exec -T node_d rm -rf /tmp/go-pure-lock-app2 >/dev/null 2>&1 || true
+    lab_compose exec -T node_d rm -rf "$STATE_APP2" >/dev/null 2>&1 || true
     app2_out="$(lab_compose_timeout 60 exec -T node_d sh -c \
-        "LATCHET_JOIN=\$(cat $SECRETS/app2.token) exec $MEMBER dial --name app2 --state-dir /tmp/go-pure-lock-app2 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
+        "LATCHET_JOIN=\$(cat $SECRETS/app2.token) exec $MEMBER dial --name app2 --state-dir $STATE_APP2 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
     if [ "$(printf '%s' "$app2_out" | last_event dial match)" = True ]; then
         pass_step revoke-other-peer-ok
     else
@@ -221,11 +234,33 @@ if ! lab_wait_for_text node_a /tmp/gosvc-restart.out '"event":"listening"' 60; t
     fail_step restart-gosvc "$(lab_compose exec -T node_a tail -5 /tmp/gosvc-restart.out 2>/dev/null)"
 else
     restart_out="$(lab_compose_timeout 60 exec -T node_d sh -c \
-        "unset LATCHET_JOIN; exec $MEMBER dial --state-dir /tmp/go-pure-lock-app2 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
+        "unset LATCHET_JOIN; exec $MEMBER dial --state-dir $STATE_APP2 --target gosvc --port $TCP --bytes 65536 --timeout 30s" 2>&1)"
     if [ "$(printf '%s' "$restart_out" | last_event dial match)" = True ]; then
         pass_step restart-transfer
     else
         fail_step restart-transfer "$restart_out"
+    fi
+
+    # Repeat the revoked-peer check after gosvc restarts: app1 is still running
+    # with its identity and its subsequent redial must still fail with the
+    # expected error code while gosvc accepts zero connections from app1.
+    after_lines="$(lab_compose exec -T node_d sh -c 'wc -l < /tmp/app1-hold.out' 2>/dev/null | tr -d '[:space:]')"
+    after_lines="${after_lines:-0}"
+    deadline=$((SECONDS + 20))
+    restart_redial_code=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        restart_redial_code="$(lab_compose exec -T node_d sh -c "tail -n +$((after_lines + 1)) /tmp/app1-hold.out" 2>/dev/null | last_event redial code)"
+        if [ -n "$restart_redial_code" ]; then
+            break
+        fi
+        sleep 0.5
+    done
+    accepted_app1="$(lab_compose exec -T node_a grep -c '"peer":"app1"' /tmp/gosvc-restart.out 2>/dev/null || true)"
+    if { [ "$restart_redial_code" = "netmap_invalid" ] || [ "$restart_redial_code" = "policy_denied" ]; } &&
+        [ "${accepted_app1:-0}" = 0 ]; then
+        pass_step "restart-revoked-peer-blocked-$restart_redial_code"
+    else
+        fail_step restart-revoked-peer-blocked "code='$restart_redial_code' accepted_app1=${accepted_app1:-0}"
     fi
 fi
 

@@ -2,7 +2,7 @@ package engine
 
 import (
 	"crypto/ed25519"
-	"crypto/x509"
+	"encoding/asn1"
 	"net/netip"
 	"os"
 	"testing"
@@ -11,6 +11,39 @@ import (
 	"latchet.dev/latchet/internal/statedir"
 	"latchet.dev/latchet/internal/wire"
 )
+
+func marshalAdmissionPKCS8v2(priv ed25519.PrivateKey) []byte {
+	seedDER, err := asn1.Marshal(priv.Seed())
+	if err != nil {
+		panic(err)
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	pubBits := append([]byte{0x00}, pub...)
+	type algID struct {
+		Algorithm asn1.ObjectIdentifier
+	}
+	type oneAsymmetricKey struct {
+		Version    int
+		Algorithm  algID
+		PrivateKey []byte
+		PublicKey  asn1.RawValue `asn1:"optional,tag:1"`
+	}
+	der, err := asn1.Marshal(oneAsymmetricKey{
+		Version:    1,
+		Algorithm:  algID{Algorithm: asn1.ObjectIdentifier{1, 3, 101, 112}},
+		PrivateKey: seedDER,
+		PublicKey: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        1,
+			IsCompound: false,
+			Bytes:      pubBits,
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return der
+}
 
 func TestLockedNameFromHostname(t *testing.T) {
 	cases := map[string]string{
@@ -80,10 +113,7 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 	}
 	var grantSig [ed25519.SignatureSize]byte
 	copy(grantSig[:], ed25519.Sign(netPriv, grant.SignBytes()))
-	admitDER, err := x509.MarshalPKCS8PrivateKey(admitPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
+	admitDER := marshalAdmissionPKCS8v2(admitPriv)
 
 	ep, _ := wire.ParseEndpoint("127.0.0.1:443")
 	tok := &wire.JoinToken{
@@ -212,5 +242,92 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 		}
 		_ = os.Chmod(dirPath, 0o700)
 	}
+
+	// After a failed registration, handle must ignore any subsequent map arriving before Stop
+	// so it cannot apply the map or resume admission.
+	refused := make(chan refusal, 1)
+	n2.handle(wrongReg, refused)
+	select {
+	case r := <-refused:
+		if r.err == nil || r.err.Code != wire.CodeNetmapInvalid || !r.ended {
+			t.Fatalf("expected ended netmap_invalid refusal, got %+v", r)
+		}
+	default:
+		t.Fatal("expected refusal from failed registration")
+	}
+	n2.handle(validMap, refused)
+	if n2.Netmap() != nil {
+		t.Fatalf("expected map after failed registration to be ignored, got v%d", n2.Netmap().Version)
+	}
+	if err := n2.admission.Check(validMap, wire.NodeID{0x55}); err == nil || err.Code != wire.CodeNetmapInvalid {
+		t.Fatalf("expected admission to remain paused after failed registration, got %v", err)
+	}
 	dir.Close()
+}
+
+func TestJoinAnotherNetworkFromExistingStateDir(t *testing.T) {
+	dirPath := t.TempDir()
+	dir, err := statedir.Open(dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	ep, _ := wire.ParseEndpoint("127.0.0.1:443")
+	tok1 := &wire.JoinToken{
+		Endpoints: []wire.Endpoint{ep},
+		ServerKey: wire.NodeID{0xaa},
+		Secret:    "1234567890abcdef",
+	}
+	n1, werr := newNode(Config{Name: "app", StateDir: dirPath}, dir, tok1, nil)
+	if werr != nil {
+		t.Fatalf("newNode first network failed: %v", werr)
+	}
+	reg1 := control.Registered{
+		Registration: &wire.Registration{
+			Network: wire.NetworkID{1},
+			Suffix:  "latchet.internal",
+			Name:    "app",
+		},
+		Endpoints: []wire.Endpoint{ep},
+		Active:    ep,
+	}
+	if err := n1.registered(reg1); err != nil {
+		t.Fatalf("first registration failed: %v", err)
+	}
+
+	// Rejoining without a join key pins saved network ID 1 and rejects network ID 2.
+	nNoKey, werr := newNode(Config{StateDir: dirPath}, dir, nil, nil)
+	if werr != nil {
+		t.Fatalf("newNode without token failed: %v", werr)
+	}
+	reg2 := control.Registered{
+		Registration: &wire.Registration{
+			Network: wire.NetworkID{2},
+			Suffix:  "latchet.internal",
+			Name:    "app",
+		},
+		Endpoints: []wire.Endpoint{ep},
+		Active:    ep,
+	}
+	if err := nNoKey.registered(reg2); err == nil || err.Code != wire.CodeNetmapInvalid {
+		t.Fatalf("expected netmap_invalid without join key for network 2, got %v", err)
+	}
+
+	// Joining another network with a new join key from the same state directory must NOT pin network ID 1.
+	tok2 := &wire.JoinToken{
+		Endpoints: []wire.Endpoint{ep},
+		ServerKey: wire.NodeID{0xbb},
+		Secret:    "fedcba0987654321",
+	}
+	nNewKey, werr := newNode(Config{Name: "app", StateDir: dirPath}, dir, tok2, nil)
+	if werr != nil {
+		t.Fatalf("newNode with new join key failed: %v", werr)
+	}
+	if nNewKey.joined != nil {
+		t.Fatalf("expected joined network ID to remain unpinned when join key is given, got %v", *nNewKey.joined)
+	}
+	if err := nNewKey.registered(reg2); err != nil {
+		t.Fatalf("expected registration in network 2 with new join key to succeed, got %v", err)
+	}
 }

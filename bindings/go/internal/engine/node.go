@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"latchet.dev/latchet/internal/control"
@@ -81,11 +82,11 @@ type Node struct {
 	lock      *lock.NetworkLock
 	admission *session.Admission
 	session   *session.Session
-	path     *path.Layer
-	gateway  *gateway
-	services services
-	events   chan session.Event
-	kick     chan struct{}
+	path      *path.Layer
+	gateway   *gateway
+	services  services
+	events    chan session.Event
+	kick      chan struct{}
 
 	ctx   context.Context
 	stop  context.CancelFunc
@@ -117,6 +118,7 @@ type Node struct {
 
 	stopping sync.Once
 	stopped  chan struct{}
+	aborted  atomic.Bool
 
 	eventSubsMu  sync.Mutex
 	eventSubs    map[*EventStream]struct{}
@@ -275,8 +277,10 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		if saved.NodeID != n.identity.ID.String() {
 			return nil, wire.Errorf(wire.CodeStateCorrupt, "The saved node identity belongs to a different node key.")
 		}
-		if netID, err := wire.ParseNetworkID(saved.Network.ID); err == nil {
-			n.joined = &netID
+		if token == nil {
+			if netID, err := wire.ParseNetworkID(saved.Network.ID); err == nil {
+				n.joined = &netID
+			}
 		}
 	}
 	hasLock, err := dir.HasLock()
@@ -594,6 +598,9 @@ func flipSecret(code string, send bool) (wanted, flip bool) {
 
 // handle receives the events of the control client, one at a time.
 func (n *Node) handle(event control.Event, refused chan refusal) {
+	if n.aborted.Load() {
+		return
+	}
 	switch e := event.(type) {
 	case control.Connecting:
 		n.setState(State{Name: Connecting})
@@ -606,6 +613,7 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 		n.refuse(refused, refusal{err: e.Err, ended: e.Ended})
 	case control.Registered:
 		if err := n.registered(e); err != nil {
+			n.aborted.Store(true)
 			if n.admission != nil {
 				n.admission.Pause()
 			}

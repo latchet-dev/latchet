@@ -865,16 +865,16 @@ type oneAsymmetricKey struct {
 	PublicKey  asn1.RawValue `asn1:"optional,tag:1"`
 }
 
-// parseAdmissionKey parses an Ed25519 PKCS#8 v1 (RFC 5208 / RFC 8410) or
-// PKCS#8 v2 (RFC 5958 OneAsymmetricKey, as produced by ring's
-// Ed25519KeyPair::generate_pkcs8) DER-encoded private key.
+// parseAdmissionKey parses an Ed25519 PKCS#8 v2 (RFC 5958 OneAsymmetricKey,
+// with the public key present, matching ring's Ed25519KeyPair::from_pkcs8)
+// DER-encoded private key.
 func parseAdmissionKey(der []byte) (ed25519.PrivateKey, error) {
 	var key oneAsymmetricKey
 	rest, err := asn1.Unmarshal(der, &key)
 	if err != nil || len(rest) != 0 {
 		return nil, errors.New("invalid pkcs8")
 	}
-	if key.Version != 0 && key.Version != 1 {
+	if key.Version != 1 {
 		return nil, errors.New("unsupported pkcs8 version")
 	}
 	if !key.Algorithm.Algorithm.Equal(oidEd25519) {
@@ -886,22 +886,20 @@ func parseAdmissionKey(der []byte) (ed25519.PrivateKey, error) {
 		return nil, errors.New("invalid ed25519 seed")
 	}
 	priv := ed25519.NewKeyFromSeed(seed)
-	if len(key.PublicKey.FullBytes) > 0 {
-		if key.Version == 0 {
-			return nil, errors.New("pkcs8 v1 must not carry public key")
-		}
-		if key.PublicKey.Class != asn1.ClassContextSpecific || key.PublicKey.Tag != 1 || key.PublicKey.IsCompound {
-			return nil, errors.New("invalid pkcs8 public key tag")
-		}
-		// Implicit BIT STRING: first byte is number of unused bits (must be 0),
-		// followed by the 32-byte Ed25519 public key.
-		if len(key.PublicKey.Bytes) != 1+ed25519.PublicKeySize || key.PublicKey.Bytes[0] != 0 {
-			return nil, errors.New("invalid pkcs8 public key length")
-		}
-		expectedPub := priv.Public().(ed25519.PublicKey)
-		if subtle.ConstantTimeCompare(key.PublicKey.Bytes[1:], expectedPub) != 1 {
-			return nil, errors.New("pkcs8 public key mismatch")
-		}
+	if len(key.PublicKey.FullBytes) == 0 {
+		return nil, errors.New("pkcs8 v2 missing public key")
+	}
+	if key.PublicKey.Class != asn1.ClassContextSpecific || key.PublicKey.Tag != 1 || key.PublicKey.IsCompound {
+		return nil, errors.New("invalid pkcs8 public key tag")
+	}
+	// Implicit BIT STRING: first byte is number of unused bits (must be 0),
+	// followed by the 32-byte Ed25519 public key.
+	if len(key.PublicKey.Bytes) != 1+ed25519.PublicKeySize || key.PublicKey.Bytes[0] != 0 {
+		return nil, errors.New("invalid pkcs8 public key length")
+	}
+	expectedPub := priv.Public().(ed25519.PublicKey)
+	if subtle.ConstantTimeCompare(key.PublicKey.Bytes[1:], expectedPub) != 1 {
+		return nil, errors.New("pkcs8 public key mismatch")
 	}
 	return priv, nil
 }

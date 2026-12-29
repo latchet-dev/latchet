@@ -127,15 +127,33 @@ func baseNetmap(selfKey wire.NodeID, selfName string, policy *string, peers []wi
 func TestParseAdmissionKeyV1AndV2(t *testing.T) {
 	priv, _ := testKeyPair(0x31)
 
+	// PKCS#8 v1 is rejected (matching ring's Ed25519KeyPair::from_pkcs8).
 	v1, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got1, err := parseAdmissionKey(v1)
-	if err != nil || !bytes.Equal(got1, priv) {
-		t.Fatalf("v1 parse failed: err=%v", err)
+	if _, err := parseAdmissionKey(v1); err == nil {
+		t.Fatal("accepted PKCS#8 v1 key; Rust only accepts PKCS#8 v2 with public key")
 	}
 
+	// PKCS#8 v2 without public key is rejected.
+	seedDER, err := asn1.Marshal(priv.Seed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2NoPub, err := asn1.Marshal(oneAsymmetricKey{
+		Version:    1,
+		Algorithm:  pkcs8AlgorithmIdentifier{Algorithm: oidEd25519},
+		PrivateKey: seedDER,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseAdmissionKey(v2NoPub); err == nil {
+		t.Fatal("accepted PKCS#8 v2 without public key")
+	}
+
+	// PKCS#8 v2 with matching public key is accepted.
 	v2 := marshalPKCS8v2(priv)
 	if len(v2) != 83 {
 		t.Fatalf("expected 83-byte ring PKCS#8 v2, got %d", len(v2))

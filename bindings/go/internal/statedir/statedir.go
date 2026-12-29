@@ -77,7 +77,7 @@ type LockState struct {
 type strictGrantID wire.GrantID
 
 func (g *strictGrantID) UnmarshalJSON(data []byte) error {
-	var raw []int
+	var raw []*int
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
@@ -85,10 +85,13 @@ func (g *strictGrantID) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("grant id length %d != %d", len(raw), wire.GrantIDLen)
 	}
 	for i, v := range raw {
-		if v < 0 || v > 255 {
-			return fmt.Errorf("grant id byte out of range: %d", v)
+		if v == nil {
+			return fmt.Errorf("grant id byte %d is null", i)
 		}
-		g[i] = byte(v)
+		if *v < 0 || *v > 255 {
+			return fmt.Errorf("grant id byte out of range: %d", *v)
+		}
+		g[i] = byte(*v)
 	}
 	return nil
 }
