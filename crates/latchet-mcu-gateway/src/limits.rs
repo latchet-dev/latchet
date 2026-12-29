@@ -17,7 +17,7 @@ pub const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 /// Sessions one device holds at a time.
 pub const SESSIONS_PER_DEVICE: usize = 2;
 /// TLS handshakes in progress on the whole gateway.
-pub const MAX_HANDSHAKES: usize = 32;
+pub const MAX_HANDSHAKES: usize = 128;
 /// TLS handshakes in progress from one source address.
 pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// Time a TLS handshake may take.

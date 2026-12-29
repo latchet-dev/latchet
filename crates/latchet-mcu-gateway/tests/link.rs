@@ -1,7 +1,7 @@
 //! The device link against a real rustls client, without a control plane:
 //! everything up to the point where a child node takes over.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
 use latchet_mcu_gateway::code::claim_code;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
-use latchet_mcu_gateway::limits::{MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
+use latchet_mcu_gateway::limits::{
+    MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
+};
 use latchet_mcu_gateway::local::{self, Answer, Command, Devices};
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
@@ -20,7 +22,7 @@ use rustls::crypto::ring as provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -486,23 +488,66 @@ async fn a_slow_request_is_cut_off() {
     );
 }
 
+/// True once the gateway has ended a connection that never said anything.
+async fn is_ended(connection: &mut TcpStream) -> bool {
+    let mut byte = [0; 1];
+    let read = connection.read(&mut byte);
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .is_ok_and(|read| read.unwrap_or(0) == 0)
+}
+
 #[tokio::test]
-async fn one_address_holds_a_limited_number_of_handshakes() {
-    let fixture = gateway("flood", 1).await;
+async fn an_address_at_its_handshake_cap_replaces_its_own_oldest() {
+    let fixture = gateway("cap", 1).await;
     let mut stalled = Vec::new();
     for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
         stalled.push(TcpStream::connect(fixture.address).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(fixture.session(&fixture.devices[0]).await.is_err());
-    // The stalled ones are dropped at the handshake timeout.
-    let started = Instant::now();
-    let mut byte = [0; 1];
-    assert_eq!(stalled[0].read(&mut byte).await.unwrap_or(0), 0);
-    assert!(started.elapsed() < Duration::from_secs(13));
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let got = answer(fixture.session(&fixture.devices[0]).await, ACCEPT_81).await;
     assert_eq!(got.unwrap(), [0x02]);
+    assert!(is_ended(&mut stalled[0]).await);
+    assert!(!is_ended(&mut stalled[1]).await);
+    // The others are dropped at the handshake timeout.
+    let started = Instant::now();
+    let mut byte = [0; 1];
+    assert_eq!(stalled[2].read(&mut byte).await.unwrap_or(0), 0);
+    assert!(started.elapsed() < Duration::from_secs(13));
+}
+
+#[tokio::test]
+async fn an_approved_device_connects_while_many_addresses_stall() {
+    let fixture = gateway("many", 1).await;
+    let device = &fixture.devices[0];
+    // The gateway learns where the device connects from.
+    let first = answer(fixture.session(device).await, ACCEPT_81).await;
+    assert_eq!(first.unwrap(), [0x02]);
+
+    let addresses = MAX_HANDSHAKES / MAX_HANDSHAKES_PER_ADDRESS + 16;
+    let mut silent = tokio::task::JoinSet::new();
+    for index in 0..addresses * MAX_HANDSHAKES_PER_ADDRESS {
+        let last = 1 + (index / MAX_HANDSHAKES_PER_ADDRESS) as u8;
+        let from = SocketAddr::new(IpAddr::from([127, 0, 1, last]), 0);
+        let to = fixture.address;
+        silent.spawn(async move {
+            loop {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind(from).unwrap();
+                if let Ok(mut stream) = socket.connect(to).await {
+                    let mut byte = [0; 1];
+                    let _ = stream.read(&mut byte).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for round in 0..20 {
+        let got = answer(fixture.session(device).await, ACCEPT_81).await;
+        assert_eq!(got.ok().as_deref(), Some(&[0x02][..]), "round {round}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 struct Everyone;

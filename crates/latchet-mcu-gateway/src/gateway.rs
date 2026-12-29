@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::cert::{self, subject_public_key, LinkIdentity};
 use crate::claims::{Claimed, Claims};
 use crate::code;
-use crate::guard::{HandshakeSlot, Handshakes, Sessions};
+use crate::guard::{HandshakeSlot, Handshakes, SessionSlot, Sessions};
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
 use crate::relay::{relay, PeerStream};
@@ -89,6 +89,8 @@ struct Device {
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
     cancel: watch::Sender<bool>,
     claimed_at: Mutex<Option<Instant>>,
+    /// Where the device last connected from.
+    address: Mutex<Option<IpAddr>>,
     runner: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -107,6 +109,7 @@ impl Device {
             waiters: Mutex::default(),
             cancel: watch::Sender::new(false),
             claimed_at: Mutex::new(None),
+            address: Mutex::new(None),
             runner: Mutex::new(None),
         })
     }
@@ -806,52 +809,33 @@ impl Gateway {
                     continue;
                 }
             };
-            let Some(slot) = self.handshakes.enter(address.ip()) else {
-                debug!(address = %address, "too many handshakes");
-                continue;
-            };
+            let slot = self
+                .handshakes
+                .enter(address.ip(), || self.approved_addresses());
             tokio::spawn(self.clone().session(stream, address, slot));
         }
     }
 
-    async fn session(self: Arc<Self>, stream: TcpStream, address: SocketAddr, slot: HandshakeSlot) {
-        if sys::keepalive(&stream).is_err() {
+    fn approved_addresses(&self) -> HashSet<IpAddr> {
+        let registry = self.registry();
+        let devices = registry.devices.values();
+        devices
+            .filter_map(|device| *lock(&device.address))
+            .collect()
+    }
+
+    async fn session(
+        self: Arc<Self>,
+        stream: TcpStream,
+        address: SocketAddr,
+        mut slot: HandshakeSlot,
+    ) {
+        let admitted = tokio::select! {
+            _ = &mut slot.ended => return,
+            admitted = self.authenticate(stream, address) => admitted,
+        };
+        let Some((device, _session, tls, socket)) = admitted else {
             return;
-        }
-        let Ok(socket) = sys::watch_socket(&stream) else {
-            return;
-        };
-        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await;
-        let Ok(Ok(mut tls)) = accepted else {
-            debug!(address = %address, code = "handshake_failed", "a handshake failed");
-            return;
-        };
-        if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
-            return close(tls).await;
-        }
-        let spki = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .and_then(|certificate| subject_public_key(certificate).ok())
-            .map(<[u8]>::to_vec);
-        let Some(spki) = spki else {
-            return close(tls).await;
-        };
-        let device = self.registry().devices.get(&spki).cloned();
-        let Some(device) = device else {
-            // The slot stays held: a key nobody approved gets one claim, and
-            // counts as a handshake until it has sent it.
-            if let Some(Request::Claim) = read_request(&mut tls).await {
-                self.claim(&mut tls, &spki, address.ip()).await;
-            }
-            return close(tls).await;
-        };
-        let Some(_session) = device.sessions.enter() else {
-            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
-            // Refused sessions close under the handshake slot, which bounds them.
-            return close(tls).await;
         };
         drop(slot);
         tokio::select! {
@@ -859,6 +843,55 @@ impl Gateway {
             () = device.cancelled() => {}
             () = self.serve(&device, tls, socket, address) => {}
         }
+    }
+
+    /// Everything of a session that runs under its handshake slot. Returns a
+    /// session of an approved device; any other one is over when this returns.
+    async fn authenticate(
+        &self,
+        stream: TcpStream,
+        address: SocketAddr,
+    ) -> Option<(
+        Arc<Device>,
+        SessionSlot,
+        TlsStream<TcpStream>,
+        socket2::Socket,
+    )> {
+        sys::keepalive(&stream).ok()?;
+        let socket = sys::watch_socket(&stream).ok()?;
+        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await;
+        let Ok(Ok(mut tls)) = accepted else {
+            debug!(address = %address, code = "handshake_failed", "a handshake failed");
+            return None;
+        };
+        let spki = (tls.get_ref().1.alpn_protocol() == Some(ALPN))
+            .then(|| tls.get_ref().1.peer_certificates())
+            .flatten()
+            .and_then(|chain| chain.first())
+            .and_then(|certificate| subject_public_key(certificate).ok())
+            .map(<[u8]>::to_vec);
+        let Some(spki) = spki else {
+            close(tls).await;
+            return None;
+        };
+        let device = self.registry().devices.get(&spki).cloned();
+        let Some(device) = device else {
+            // A key nobody approved gets one claim, and counts as a handshake
+            // until it has sent it.
+            if let Some(Request::Claim) = read_request(&mut tls).await {
+                self.claim(&mut tls, &spki, address.ip()).await;
+            }
+            close(tls).await;
+            return None;
+        };
+        *lock(&device.address) = Some(address.ip().to_canonical());
+        let Some(session) = device.sessions.enter() else {
+            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
+            // Refused sessions close under the handshake slot, which bounds them.
+            close(tls).await;
+            return None;
+        };
+        Some((device, session, tls, socket))
     }
 
     async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {

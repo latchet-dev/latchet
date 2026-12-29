@@ -256,7 +256,7 @@ The admission and the removal of every persistent child are entries in the
 | claim mode | at most 10 minutes per opening |
 | claim requests per device | 1 per 5 seconds |
 | sessions per device | 2 |
-| TLS handshakes in progress | 32 per gateway, 4 per source address |
+| TLS handshakes in progress | 128 per gateway, 4 per source address; see below |
 | TLS handshake timeout | 10 s |
 | request size / deadline | 258 bytes / 10 s after the handshake |
 | certificate size | 1024 bytes |
@@ -264,6 +264,13 @@ The admission and the removal of every persistent child are entries in the
 | published ports per device | 4 |
 | TCP keepalive | after 60 s idle, every 10 s, 3 probes |
 | sent bytes without an acknowledgement (Linux) | 90 s, then the connection is dropped |
+
+A new connection is never refused for the number of handshakes in progress. It
+ends an older unfinished one instead: the oldest of its own source address when
+that address is at its limit, otherwise, when the gateway is at its limit, the
+oldest one. The gateway then picks first among addresses that are not the last
+address an approved device connected from. It keeps one such address per
+approved device, in memory only.
 
 The time limit for unacknowledged bytes also applies to a device that stops
 reading for that long while the gateway has bytes for it.

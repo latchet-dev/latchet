@@ -1,52 +1,91 @@
-//! Counters whose slots are returned when the guard is dropped, so no exit
-//! path, a cancelled task included, can leak one.
+//! What one gateway holds only so many of. A slot is returned when its guard is
+//! dropped, so no exit path, a cancelled task included, can leak one.
 
-use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::oneshot;
 
 use crate::limits::{MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, SESSIONS_PER_DEVICE};
 
+/// TLS handshakes in progress. When there is no room for a new one, an older one
+/// ends and the new one takes its place.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Handshakes(Arc<Mutex<(usize, HashMap<IpAddr, usize>)>>);
+pub(crate) struct Handshakes(Arc<Mutex<Unfinished>>);
+
+#[derive(Debug, Default)]
+struct Unfinished {
+    next: u64,
+    /// Oldest first.
+    held: VecDeque<Held>,
+}
+
+#[derive(Debug)]
+struct Held {
+    id: u64,
+    address: IpAddr,
+    /// Dropped with the entry, which tells the session to end.
+    _end: oneshot::Sender<()>,
+}
 
 #[derive(Debug)]
 pub(crate) struct HandshakeSlot {
     owner: Handshakes,
-    address: IpAddr,
+    id: u64,
+    /// Resolves when a newer handshake has taken this slot.
+    pub ended: oneshot::Receiver<()>,
 }
 
 impl Handshakes {
-    pub fn enter(&self, address: IpAddr) -> Option<HandshakeSlot> {
+    fn lock(&self) -> MutexGuard<'_, Unfinished> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `approved` lists the addresses of approved devices. Their handshakes are
+    /// the last to make room when the gateway as a whole is full.
+    pub fn enter(
+        &self,
+        address: IpAddr,
+        approved: impl FnOnce() -> HashSet<IpAddr>,
+    ) -> HandshakeSlot {
         let address = address.to_canonical();
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if counts.0 >= MAX_HANDSHAKES {
-            return None;
+        let mut unfinished = self.lock();
+        let held = &unfinished.held;
+        let same = held.iter().filter(|h| h.address == address).count();
+        let ends = if same >= MAX_HANDSHAKES_PER_ADDRESS {
+            held.iter().position(|h| h.address == address)
+        } else if held.len() >= MAX_HANDSHAKES {
+            let approved = approved();
+            let other = held.iter().position(|h| !approved.contains(&h.address));
+            Some(other.unwrap_or(0))
+        } else {
+            None
+        };
+        if let Some(index) = ends {
+            unfinished.held.remove(index);
         }
-        let per_address = counts.1.get(&address).copied().unwrap_or(0);
-        if per_address >= MAX_HANDSHAKES_PER_ADDRESS {
-            return None;
-        }
-        counts.0 += 1;
-        counts.1.insert(address, per_address + 1);
-        Some(HandshakeSlot {
-            owner: self.clone(),
+        let id = unfinished.next;
+        unfinished.next += 1;
+        let (end, ended) = oneshot::channel();
+        unfinished.held.push_back(Held {
+            id,
             address,
-        })
+            _end: end,
+        });
+        HandshakeSlot {
+            owner: self.clone(),
+            id,
+            ended,
+        }
     }
 }
 
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
-        let mut counts = self.owner.0.lock().unwrap_or_else(PoisonError::into_inner);
-        counts.0 -= 1;
-        if let Some(count) = counts.1.get_mut(&self.address) {
-            *count -= 1;
-            if *count == 0 {
-                counts.1.remove(&self.address);
-            }
-        }
+        // Nothing to remove if a newer handshake has taken the slot already.
+        self.owner.lock().held.retain(|h| h.id != self.id);
     }
 }
 
@@ -81,24 +120,49 @@ mod tests {
         IpAddr::from([192, 0, 2, last])
     }
 
+    fn ended(slot: &mut HandshakeSlot) -> bool {
+        !matches!(
+            slot.ended.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        )
+    }
+
     #[test]
-    fn handshakes_are_capped_per_address_and_in_total() {
+    fn an_address_at_its_cap_replaces_its_own_oldest_handshake() {
         let handshakes = Handshakes::default();
         let mut held: Vec<_> = (0..MAX_HANDSHAKES_PER_ADDRESS)
-            .map(|_| handshakes.enter(address(1)).expect("slot"))
+            .map(|_| handshakes.enter(address(1), HashSet::new))
             .collect();
-        assert!(handshakes.enter(address(1)).is_none());
+        let mut other = handshakes.enter(address(2), HashSet::new);
         // The IPv4-mapped form is the same source.
-        assert!(handshakes
-            .enter("::ffff:192.0.2.1".parse().unwrap())
-            .is_none());
-        for index in MAX_HANDSHAKES_PER_ADDRESS..MAX_HANDSHAKES {
-            held.push(handshakes.enter(address(2 + index as u8)).expect("slot"));
-        }
-        assert!(handshakes.enter(address(200)).is_none());
-        held.clear();
-        assert!(handshakes.enter(address(1)).is_some());
-        assert!(handshakes.0.lock().unwrap().1.is_empty());
+        let mapped = "::ffff:192.0.2.1".parse().unwrap();
+        held.push(handshakes.enter(mapped, HashSet::new));
+        let gone: Vec<_> = held.iter_mut().map(ended).collect();
+        assert_eq!(gone, [true, false, false, false, false]);
+        assert!(!ended(&mut other));
+        // The replaced one holds nothing, so dropping it frees nothing twice.
+        drop(held.remove(0));
+        assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES_PER_ADDRESS + 1);
+        drop((held, other));
+        assert!(handshakes.lock().held.is_empty());
+    }
+
+    #[test]
+    fn a_full_gateway_ends_the_oldest_handshake_of_an_unapproved_address_first() {
+        let handshakes = Handshakes::default();
+        let approved = || HashSet::from([address(1)]);
+        let mut held: Vec<_> = (0..MAX_HANDSHAKES)
+            .map(|index| handshakes.enter(address(1 + index as u8), approved))
+            .collect();
+        held.push(handshakes.enter(address(200), approved));
+        assert!(!ended(&mut held[0]), "the approved address stays");
+        assert!(ended(&mut held[1]));
+        assert!(!ended(&mut held[2]));
+        assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
+        // With nothing but approved addresses the oldest one goes.
+        held.push(handshakes.enter(address(201), || (0..=255).map(address).collect()));
+        assert!(ended(&mut held[0]));
+        assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
     }
 
     #[tokio::test]
