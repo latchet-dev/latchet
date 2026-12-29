@@ -155,7 +155,7 @@ fi
 # 4. Large upload (with early peer write-half close) and large download (4 MiB each).
 if [ "$ok" = true ]; then
     lab_compose exec -T node_b sh -c "cat > /tmp/nc-servers.py <<'PY'
-import hashlib, os, select, socket, threading, time
+import hashlib, os, socket, threading, time
 
 # Generate 4 MiB download payload.
 dl_path = '/tmp/nc-download.bin'
@@ -172,20 +172,25 @@ def upload_server():
     s.listen(4)
     while True:
         conn, _ = s.accept()
-        # Close our write half immediately so the client must finish uploading
-        # even after seeing peer write-half EOF.
-        conn.shutdown(socket.SHUT_WR)
-        h = hashlib.sha256()
-        total = 0
-        while True:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-            total += len(chunk)
-        conn.close()
-        with open('/tmp/nc-upload.result', 'w') as f:
-            f.write(f'{total} {h.hexdigest()}\n')
+        try:
+            # Close our write half immediately so the client must finish uploading
+            # even after seeing peer write-half EOF.
+            conn.shutdown(socket.SHUT_WR)
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                total += len(chunk)
+            if total > 0:
+                with open('/tmp/nc-upload.result', 'w') as f:
+                    f.write(f'{total} {h.hexdigest()}\n')
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
 def download_server():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -194,9 +199,13 @@ def download_server():
     s.listen(4)
     while True:
         conn, _ = s.accept()
-        conn.sendall(dl_data)
-        conn.shutdown(socket.SHUT_WR)
-        conn.close()
+        try:
+            conn.sendall(dl_data)
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
 def stall_server():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -206,18 +215,40 @@ def stall_server():
     s.listen(4)
     while True:
         conn, _ = s.accept()
-        conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        # Read one small chunk so the stream is established, then stop reading
-        # to stall the client's upload and wait for peer teardown.
-        _ = conn.recv(1024)
-        with open('/tmp/nc-stall.state', 'w') as f:
-            f.write('accepted\n')
-        p = select.poll()
-        p.register(conn, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
-        events = p.poll(30000)
-        conn.close()
-        with open('/tmp/nc-stall.state', 'w') as f:
-            f.write('closed\n' if events else 'timeout\n')
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            # Read one small chunk so the stream is established, then stop reading
+            # to stall the client's upload until the client has been killed.
+            first = conn.recv(1024)
+            if not first:
+                continue
+            with open('/tmp/nc-stall.state', 'w') as f:
+                f.write('accepted\n')
+            deadline = time.monotonic() + 30.0
+            while not os.path.exists('/tmp/nc-stall.drain') and time.monotonic() < deadline:
+                time.sleep(0.05)
+            # Drain any bytes already buffered in node_b's TCP send queue so
+            # node_b's proxy observes the QUIC reset from node_a and closes TCP.
+            conn.settimeout(10.0)
+            total = len(first)
+            closed = False
+            try:
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        closed = True
+                        break
+                    total += len(chunk)
+            except ConnectionResetError:
+                closed = True
+            except socket.timeout:
+                closed = False
+            with open('/tmp/nc-stall.state', 'w') as f:
+                f.write(f'closed {total}\n' if closed else f'timeout {total}\n')
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
 for fn in (upload_server, download_server, stall_server):
     threading.Thread(target=fn, daemon=True).start()
@@ -276,7 +307,7 @@ fi
 
 # 5. Kill client during a stalled transfer and verify the peer connection closes promptly.
 if [ "$ok" = true ]; then
-    lab_compose exec -T node_b rm -f /tmp/nc-stall.state >/dev/null 2>&1 || true
+    lab_compose exec -T node_b rm -f /tmp/nc-stall.state /tmp/nc-stall.drain >/dev/null 2>&1 || true
     lab_exec_detached node_a sh -c "
         dd if=/dev/zero bs=65536 count=512 2>/dev/null | $LATCHET nc --state-dir /tmp/state-a b 9003 >/dev/null 2>&1 &
         echo \$! > /tmp/nc-stall.pid
@@ -297,13 +328,19 @@ if [ "$ok" = true ]; then
         # Allow the upload pipe to fill and stall on the peer write.
         sleep 0.8
         lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet nc' >/dev/null 2>&1 || true"
+        lab_compose exec -T node_b touch /tmp/nc-stall.drain >/dev/null 2>&1 || true
         closed=0
         for _ in $(seq 1 50); do
             state="$(lab_compose exec -T node_b cat /tmp/nc-stall.state 2>/dev/null | tr -d '\r\n' || true)"
-            if [ "$state" = "closed" ]; then
-                closed=1
-                break
-            fi
+            case "$state" in
+                closed\ *)
+                    closed=1
+                    break
+                    ;;
+                timeout\ *)
+                    break
+                    ;;
+            esac
             sleep 0.2
         done
         if [ "$closed" -eq 1 ] && lab_compose exec -T node_a "$LATCHET" status --json --state-dir /tmp/state-a >/dev/null 2>&1; then
