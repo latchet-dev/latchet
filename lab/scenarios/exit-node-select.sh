@@ -22,6 +22,9 @@
 #                        the public host fails instead of leaking or failing
 #                        over
 #   switch-auto          latchet set exit-node auto switches to exit-a
+#   pinned-off-resets    pin exit-a, open idle and half-closed TCP connections,
+#                        run latchet set exit-node off, and check that both are
+#                        reset before the exit route goes (nothing sent in clear)
 #   off-clean            latchet down removes the exit rules and routing table
 #
 # Usage: lab/scenarios/exit-node-select.sh
@@ -167,11 +170,11 @@ lab_exec_detached node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/es-exit-b.token
 wait_registered node_d "$EXIT_A_STATE" || fail_step "exit-a-registered" "exit-a did not register"
 wait_registered node_b "$EXIT_B_STATE" || fail_step "exit-b-registered" "exit-b did not register"
 
-cat > "$SECRETS/es-policy.json" <<JSON
+lab_compose exec -T node_wan sh -c 'cat > /lab-secrets/es-policy.json' <<JSON
 {"rules": [], "tests": [], "endpoints": [],
  "routes": [
-   {"name": "exit-a", "via": "node:exit-a", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080"], "src": ["tag:client"]},
-   {"name": "exit-b", "via": "node:exit-b", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080"], "src": ["tag:client"]}
+   {"name": "exit-a", "via": "node:exit-a", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080", "tcp:8081"], "src": ["tag:client"]},
+   {"name": "exit-b", "via": "node:exit-b", "targets": ["0.0.0.0/0"], "ports": ["tcp:8080", "tcp:8081"], "src": ["tag:client"]}
  ]}
 JSON
 proposal_id="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy propose /lab-secrets/es-policy.json 2>&1 | json_field id)"
@@ -230,7 +233,7 @@ for _ in $(seq 1 20); do
     [ "$source_after" = "$EXIT_B_WAN" ] && break
     sleep 1
 done
-selected_after="$(client_status_expr 'f"{d.get(\"exit_node\", {}).get(\"mode\", \"\")}:{d.get(\"exit_node\", {}).get(\"router\", \"\")}"')"
+selected_after="$(client_status_expr 'd.get("exit_node", {}).get("mode", "") + ":" + d.get("exit_node", {}).get("router", "")')"
 
 if [ "$source_after" = "$EXIT_B_WAN" ] && [ "$selected_after" = "pinned:exit-b" ]; then
     pass_step "restart-keeps-choice"
@@ -270,7 +273,52 @@ else
     fail_step "switch-auto" "source=[$source_auto] want=$EXIT_A_WAN"
 fi
 
-# --- 5. Clean shutdown -------------------------------------------------------
+# --- 5. Switch from a chosen exit node to off; open TCP flows must reset -----
+# Restart without --exit-node so exit-node is not locked as a start option;
+# saved preferences keep exit-node enabled until set exit-node off turns it off.
+stop_node node_a "$CLIENT_STATE" '[l]atchet up --name esclient'
+lab_exec_detached node_a sh -c "$LATCHET up --name esclient --tun --state-dir $CLIENT_STATE >/tmp/es-client-off.out 2>/tmp/es-client-off.log"
+wait_registered node_a "$CLIENT_STATE" || fail_step "off-test-registered" "client did not re-register"
+client "$LATCHET" set exit-node exit-a --state-dir "$CLIENT_STATE" >/dev/null 2>&1 || true
+source_pinned_a=""
+for _ in $(seq 1 20); do
+    source_pinned_a="$(http_source)"
+    [ "$source_pinned_a" = "$EXIT_A_WAN" ] && break
+    sleep 1
+done
+docker exec "$PUBLIC_HOST" sh -c 'pkill -f "[w]hoami.py" >/dev/null 2>&1; true'
+docker exec -i "$PUBLIC_HOST" sh -c 'cat > /tmp/open_connections.py' < "$(dirname "$0")/../helpers/open_connections.py"
+docker exec -d "$PUBLIC_HOST" python3 /tmp/open_connections.py serve "$PUBLIC_IP"
+sleep 0.5
+
+client sh -c "rm -f /tmp/es-go /tmp/es-late-*
+    for i in \$(seq 300); do ip route get $PUBLIC_IP | grep -q 'dev latchet' && break; sleep 0.1; done"
+for port in 8080 8081; do
+    lab_exec_detached node_a sh -c "python3 -u /lab/open_connections.py late $PUBLIC_IP /tmp/es-go $port >/tmp/es-late-$port 2>&1"
+done
+late_open=true
+for port in 8080 8081; do
+    lab_wait_for_text node_a "/tmp/es-late-$port" "is open" 20 || late_open=false
+done
+if [ "$source_pinned_a" = "$EXIT_A_WAN" ] && [ "$late_open" = true ]; then
+    lab_exec_detached node_a sh -c "while ip route get $PUBLIC_IP | grep -q 'dev latchet'; do sleep 0.02; done; touch /tmp/es-go"
+    got_off=""
+    client "$LATCHET" set exit-node off --state-dir "$CLIENT_STATE" >/dev/null || got_off="not-run "
+    for port in 8080 8081; do
+        lab_wait_for_text node_a "/tmp/es-late-$port" "clear=" 25 || true
+        got_off="${got_off}${port}:$(client tail -1 "/tmp/es-late-$port" 2>/dev/null | tr -d '\r') "
+    done
+    rules_after_off="$(exit_rules | grep -c . || true)"
+    if [ "$got_off" = "8080:clear=0 8081:clear=0 " ] && [ "$rules_after_off" = 0 ]; then
+        pass_step "pinned-off-resets"
+    else
+        fail_step "pinned-off-resets" "got=[$got_off] rules=[$rules_after_off]"
+    fi
+else
+    fail_step "pinned-off-resets" "source=[$source_pinned_a] want=$EXIT_A_WAN late_open=[$late_open]"
+fi
+
+# --- 6. Clean shutdown -------------------------------------------------------
 stop_node node_a "$CLIENT_STATE" '[l]atchet up --name esclient'
 left_rules="$(client ip -4 rule show 2>/dev/null | grep -E '^327(00|05|10):' || true)"
 left_table="$(client ip -4 route show table "$TABLE" 2>/dev/null | tr -d '\r' || true)"
