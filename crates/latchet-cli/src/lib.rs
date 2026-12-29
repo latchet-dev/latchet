@@ -4,6 +4,7 @@
 //! `cfg(unix)` / `cfg(windows)`.
 #![deny(unsafe_code)]
 
+#[cfg(feature = "audit")]
 pub mod audit;
 pub mod cli;
 pub mod config;
@@ -16,7 +17,9 @@ pub mod local_proxy;
 mod log_limit;
 pub mod login;
 mod network_report;
+#[cfg(feature = "peer-relay")]
 pub mod peer_relay;
+#[cfg(feature = "policy")]
 pub mod policy;
 pub mod release;
 pub(crate) mod style;

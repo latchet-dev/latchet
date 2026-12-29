@@ -224,17 +224,30 @@ impl Server {
     }
 }
 
-fn tls_connector() -> Result<TlsConnector, HttpError> {
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| HttpError::Tls(error.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+fn tls_connector_with_roots(roots: RootCertStore) -> Result<TlsConnector, HttpError> {
+    let config = ClientConfig::builder_with_provider(crate::tls_probe::web_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| HttpError::Tls(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+fn tls_connector() -> Result<TlsConnector, HttpError> {
+    let native = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(native.certs);
+    if added == 0 {
+        let detail = native
+            .errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| String::from("no system CA certificates found"));
+        return Err(HttpError::Tls(format!(
+            "could not load host OS root certificates: {detail}"
+        )));
+    }
+    tls_connector_with_roots(roots)
 }
 
 async fn send_and_read<S>(stream: &mut S, request: &[u8]) -> Result<Vec<u8>, HttpError>
@@ -491,5 +504,72 @@ mod tests {
 
         assert!(!server.looks_like_control_plane().await);
         task.await.expect("listener finished");
+    }
+
+    #[tokio::test]
+    async fn web_tls_accepts_trusted_ca_and_rejects_untrusted_self_signed() {
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+        let leaf_params =
+            rcgen::CertificateParams::new(vec![String::from("localhost")]).expect("leaf params");
+        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .expect("signed leaf");
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                leaf_key.serialize_der(),
+            )),
+        )
+        .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let _ = acceptor.accept(stream).await;
+                }
+            }
+        });
+
+        // Trusted root succeeds.
+        let mut trusted = RootCertStore::empty();
+        trusted.add(ca_cert.der().clone()).expect("add ca");
+        let ok_connector = tls_connector_with_roots(trusted).expect("connector");
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let name = ServerName::try_from("localhost").expect("server name");
+        ok_connector
+            .connect(name.clone(), tcp)
+            .await
+            .expect("trusted CA certificate must verify");
+
+        // Untrusted self-signed / unknown CA fails closed against OS roots.
+        let native_connector = tls_connector().expect("native connector");
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let err = native_connector
+            .connect(name, tcp)
+            .await
+            .expect_err("untrusted certificate must be rejected");
+        assert!(
+            err.kind() == std::io::ErrorKind::InvalidData || !err.to_string().is_empty(),
+            "unexpected TLS error: {err}"
+        );
+
+        server_task.await.expect("server task");
     }
 }
