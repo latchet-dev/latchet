@@ -1,0 +1,37 @@
+name: Scope
+
+# Which checks the change of the calling workflow needs. See scripts/ci-scope.sh.
+on:
+  workflow_call:
+    outputs:
+      full:
+        value: ${{ jobs.scope.outputs.full }}
+      go:
+        value: ${{ jobs.scope.outputs.go }}
+      mac:
+        value: ${{ jobs.scope.outputs.mac }}
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      go: ${{ steps.scope.outputs.go }}
+      mac: ${{ steps.scope.outputs.mac }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BOT: ${{ github.event.pull_request.user.type == 'Bot' }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        # A pull request is checked out as its merge commit: the first parent is
+        # the branch it goes into.
+        run: |
+          if [ "$EVENT" = pull_request ]; then git diff --name-only --no-renames HEAD^1 HEAD; fi > "$RUNNER_TEMP/files"
+          scripts/ci-scope.sh < "$RUNNER_TEMP/files" | tee -a "$GITHUB_OUTPUT"

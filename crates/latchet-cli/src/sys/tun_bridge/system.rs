@@ -31,10 +31,11 @@ use latchet_tun::mapping::{
     DEFAULT_MAPPING_CAPACITY, DEFAULT_MAPPING_TTL_MS, FLOW_IDENTITY_IPV6_NET,
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
+use latchet_tun::resets::Reset;
 use latchet_tun::rewrite::PeerStream;
 use latchet_tun::{
-    lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
-    UdpAssociation,
+    lock_responder, PeerFuture, Resets, RewriteConfig, RewriteHost, RewriteTarget,
+    RewriteTerminator, UdpAssociation,
 };
 use latchet_tun::{LocalBlock, LOCAL_DEVICE_IPV6};
 
@@ -141,6 +142,7 @@ struct RouteState {
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
     networks: Arc<Networks>,
+    resets: Resets,
 }
 
 impl RouteState {
@@ -148,7 +150,7 @@ impl RouteState {
         if self.names.has_ipv6() {
             let own = view.own_ipv6();
             self.overlay_v6
-                .sync(self.runner.as_ref(), &self.device, &own);
+                .sync(self.runner.as_ref(), &self.device, &own, &self.resets);
             latchet_core::routes::set_own_ipv6(own);
         }
         let allowed = self.guard.allow_routes(view);
@@ -162,7 +164,12 @@ impl RouteState {
         if self.names.has_ipv6() {
             desired.extend(tun::away_ipv6_routes(view, &self.device));
         }
-        tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
+        tun::sync_routes(
+            &mut self.map_routes,
+            desired,
+            self.runner.as_ref(),
+            &self.resets,
+        );
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
@@ -183,6 +190,7 @@ impl RouteState {
     }
 
     fn withdraw_ipv6(&mut self, view: &View) {
+        self.resets.reset(|address| address.is_ipv6());
         self.routes.retain(|plan| {
             if plan.is_v6() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -194,7 +202,7 @@ impl RouteState {
             }
         });
         self.overlay_v6
-            .sync(self.runner.as_ref(), &self.device, &[]);
+            .sync(self.runner.as_ref(), &self.device, &[], &self.resets);
         tun::remove_ipv6_address(
             self.runner.as_ref(),
             &self.device,
@@ -533,7 +541,15 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(Arc::clone(&networks));
-    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
+    let (resets, reset_requests) = latchet_tun::resets::channel();
+    let exit = ExitNode::new(
+        exit,
+        &device_name,
+        runner.as_ref(),
+        &networks,
+        block,
+        resets.clone(),
+    );
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
@@ -547,6 +563,7 @@ pub async fn start_system(
         guard: Arc::clone(&guard),
         names: Arc::clone(&names),
         networks: Arc::clone(&networks),
+        resets,
     };
     // The route targets are routed before the bridge counts as started.
     let now = networks.refresh();
@@ -586,6 +603,7 @@ pub async fn start_system(
             responder,
             resources,
             route_state,
+            reset_requests,
             exit_clock,
             pinned_watch,
             shutdown_rx,
@@ -619,6 +637,7 @@ async fn run(
     responder: Arc<Mutex<Responder>>,
     mut resources: Resources,
     route_state: RouteState,
+    mut reset_requests: mpsc::Receiver<Reset>,
     mut exit_clock: ExitClock,
     mut pinned_watch: watch::Receiver<Option<latchet_proto::identity::NodeId>>,
     mut shutdown: watch::Receiver<bool>,
@@ -655,6 +674,12 @@ async fn run(
             },
             _ = tokio::time::sleep(Duration::from_millis(tick)) => {
                 pump(&mut engine, &mut writer).await;
+            }
+            Some(request) = reset_requests.recv() => {
+                engine.reset(|address| request.covers(address));
+                pump(&mut engine, &mut writer).await;
+                // Now the route goes.
+                drop(request);
             }
             done = route_work.finish() => match done {
                 Ok(start) => {
@@ -719,6 +744,10 @@ async fn run(
         }
     }
     resources.stop_tasks();
+    // Before the routes go. A pass that still runs waits for no more resets.
+    engine.reset(|_| true);
+    pump(&mut engine, &mut writer).await;
+    drop(reset_requests);
     if let Some(mut state) = route_work.into_state().await {
         let _ = tokio::task::spawn_blocking(move || state.cleanup()).await;
     }
@@ -1477,6 +1506,7 @@ mod tests {
                 guard,
                 names,
                 networks: Networks::new(Vec::new(), None),
+                resets: latchet_tun::resets::channel().0,
             },
             record,
         )

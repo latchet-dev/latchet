@@ -107,11 +107,12 @@ pub mod limits {
     /// Sustained spacing of `set_endpoints` and of `set_services` requests on
     /// one connection, once the burst is used.
     pub const SET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
-    /// `mint_child_key` requests one connection may send at once: as many
-    /// children as a delegation scope may ever hold live, so an orchestrator
-    /// can fill its whole allowance without waiting.
+    /// `mint_child_key` requests one node may send at once: as many children
+    /// as a delegation scope may ever hold live, so an orchestrator can fill
+    /// its whole allowance without waiting.
     pub const MINT_CHILD_KEY_BURST: u32 = latchet_proto::limits::MAX_DELEGATED_CHILDREN;
-    /// Sustained spacing of `mint_child_key` requests once the burst is used.
+    /// Sustained spacing of `mint_child_key` and `revoke_child_key` requests
+    /// per node once the burst is used.
     pub const MINT_CHILD_KEY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
@@ -627,6 +628,8 @@ pub struct ControlServer<H: Handler> {
     next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
+    /// Per-node `mint_child_key` and `revoke_child_key` rate limiters.
+    delegation_limits: Arc<std::sync::Mutex<session::DelegationLimitMap>>,
     /// Registers per source address the handler answered "not current" for.
     current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
@@ -649,6 +652,9 @@ impl<H: Handler> ControlServer<H> {
             next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            delegation_limits: Arc::new(std::sync::Mutex::new(session::DelegationLimitMap::new(
+                Instant::now(),
+            ))),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }

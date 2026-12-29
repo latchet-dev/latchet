@@ -37,6 +37,7 @@ pub mod ownership;
 mod packet;
 pub mod pinned;
 mod probe;
+pub mod resets;
 pub mod rewrite;
 pub mod stack;
 
@@ -57,6 +58,7 @@ pub use probe::{
     classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
     EXIT_PING_TIMEOUT, PROBE_PER_SLOT_LIMIT, PROBE_TOTAL_LIMIT, ROUTED_PROBE_TIMEOUT,
 };
+pub use resets::Resets;
 pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,

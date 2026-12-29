@@ -62,6 +62,7 @@ script-self-tests:
 	python3 scripts/gen-pkg-manifests.py --self-test
 	bash scripts/xwin.sh --self-test
 	python3 lab/lib/summarize.py --self-test
+	bash scripts/test-ci-scope.sh
 
 # The documentation site: sync the sources, build with Astro Starlight (Node 22,
 # npm ci --ignore-scripts when site/node_modules is missing), then check the
