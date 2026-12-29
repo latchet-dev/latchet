@@ -6,6 +6,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- Interactive terminal output for `latchet status`, `peers`, `services`,
+  `doctor`, `cross-org inspect`, and error messages now uses semantic color and
+  weight, and honors `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM=dumb`.
 - `latchet policy draft-check --offline` validates policy drafts without a
   running daemon, with optional `--nodes <file>` fixtures for self tests.
 - One device can be in several networks at once: run `latchet login` again to
