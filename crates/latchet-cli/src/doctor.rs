@@ -12,9 +12,11 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use latchet_core::proxy::{ProxyError, ProxySettings, TargetAddr};
@@ -31,6 +33,9 @@ pub const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const RELAY_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 /// Most peer services one doctor run dials.
 pub const MAX_SERVICE_PROBES: usize = 8;
+/// Maximum concurrent dial probes across `services` and `--connect` checks,
+/// kept below the daemon IPC server's `MAX_CONNECTIONS` (16).
+const MAX_CONCURRENT_DIALS: usize = 8;
 /// Schema identifier carried by files written by `latchet doctor --report`.
 pub const DIAGNOSTIC_REPORT_FORMAT: &str = "latchet-doctor-report/1";
 /// Default output filename when `--report` is passed without a path.
@@ -946,10 +951,30 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     // server is away, so what depends on the map can still be checked.
     let mapped = registered || (inputs.mode == "daemon" && inputs.snapshot.self_node.is_some());
     checks.push(control_check(&inputs.snapshot));
-    if let Some(proxy) = proxy.as_ref() {
-        checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
+    let dial_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS));
+    let proxy_fut = async {
+        match proxy.as_ref() {
+            Some(proxy) => {
+                Some(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await)
+            }
+            None => None,
+        }
+    };
+    let (proxy_result, (relay, relays), services, connects) = tokio::join!(
+        proxy_fut,
+        relay_check(&inputs.snapshot, mapped, proxy.as_ref()),
+        services_check(&inputs.snapshot, mapped, prober, Arc::clone(&dial_slots)),
+        connect_checks(
+            &inputs.snapshot,
+            &inputs.mode,
+            &inputs.targets,
+            prober,
+            dial_slots,
+        ),
+    );
+    if let Some(proxy_result) = proxy_result {
+        checks.push(proxy_result);
     }
-    let (relay, relays) = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
     let relay_down = relay.verdict == Verdict::Fail;
     checks.push(relay);
     checks.push(path_check(
@@ -959,10 +984,8 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
         proxy.as_ref(),
     ));
     checks.push(policy_check(&inputs.snapshot, mapped));
-    checks.push(services_check(&inputs.snapshot, mapped, prober).await);
-    for target in &inputs.targets {
-        checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
-    }
+    checks.push(services);
+    checks.extend(connects);
     checks.extend(route_checks(&inputs.snapshot, mapped));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
@@ -1720,7 +1743,92 @@ fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
     )
 }
 
-async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dyn Prober) -> Check {
+fn classify_service_probe(
+    peer_name: &str,
+    port: u16,
+    outcome: Result<DialCheckView, ErrorObject>,
+    denied: &mut usize,
+) -> Option<Check> {
+    let probe = match outcome {
+        Ok(probe) => probe,
+        Err(error) if error.code == ErrorCode::PolicyDenied => {
+            *denied += 1;
+            return None;
+        }
+        Err(error) => {
+            return Some(Check::fail_with(
+                "services",
+                error.code,
+                format!("Probing {peer_name}:{port} failed: {}.", error.message),
+                if error.hint.is_empty() {
+                    error.code.hint().to_owned()
+                } else {
+                    error.hint
+                },
+            ));
+        }
+    };
+    match probe.result.as_str() {
+        "ok" => None,
+        "policy_denied" => {
+            *denied += 1;
+            None
+        }
+        "port_not_published" => {
+            let message = format!(
+                "{peer_name} does not publish the port {port} that its network map entry advertises."
+            );
+            Some(Check::fail(
+                "services",
+                ErrorCode::PortNotPublished,
+                message,
+            ))
+        }
+        "service_unavailable" => Some(Check::fail(
+            "services",
+            ErrorCode::ServiceUnavailable,
+            format!(
+                "{peer_name} publishes the port {port}, but its local service is not reachable."
+            ),
+        )),
+        "peer_paused" => Some(Check::fail(
+            "services",
+            ErrorCode::PeerPaused,
+            format!("{peer_name} is paused in silent power mode."),
+        )),
+        _ => {
+            let code = probe
+                .code
+                .as_deref()
+                .and_then(ErrorCode::parse)
+                .filter(|code| *code != ErrorCode::Unknown)
+                .unwrap_or(ErrorCode::PeerUnreachable);
+            let hint = if code == ErrorCode::PeerUnreachable {
+                String::from(
+                    "Check the path and relay checks; if both pass, the peer may have gone away.",
+                )
+            } else {
+                code.hint().to_owned()
+            };
+            Some(Check::fail_with(
+                "services",
+                code,
+                format!(
+                    "{peer_name}:{port} could not be reached ({}).",
+                    probe.result
+                ),
+                hint,
+            ))
+        }
+    }
+}
+
+async fn services_check(
+    snapshot: &DoctorSnapshot,
+    registered: bool,
+    prober: &dyn Prober,
+    dial_slots: Arc<Semaphore>,
+) -> Check {
     let published = snapshot.expose.len();
     if !registered {
         return Check::warn(
@@ -1729,94 +1837,73 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             String::from("Fix the control plane check above first."),
         );
     }
-    let mut probes = 0usize;
-    // A port the policy keeps this node away from is the default, not a fault:
-    // the map lists every port a peer publishes, whoever may reach it.
-    let mut denied = 0usize;
     // An offline peer cannot answer, and that says nothing about this node.
-    for peer in snapshot
+    let mut targets = Vec::new();
+    'collect: for peer in snapshot
         .peers
         .iter()
         .filter(|peer| peer.online || peer.paused)
     {
         for service in &peer.services {
-            if probes >= MAX_SERVICE_PROBES {
-                break;
+            if targets.len() >= MAX_SERVICE_PROBES {
+                break 'collect;
             }
-            probes += 1;
-            let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
-                Ok(probe) => probe,
-                Err(error) if error.code == ErrorCode::PolicyDenied => {
-                    denied += 1;
-                    continue;
-                }
-                Err(error) => {
-                    return Check::fail_with(
-                        "services",
-                        error.code,
-                        format!(
-                            "Probing {}:{} failed: {}.",
-                            peer.name, service.port, error.message
-                        ),
-                        if error.hint.is_empty() {
-                            error.code.hint().to_owned()
-                        } else {
-                            error.hint
-                        },
+            targets.push((peer.name.as_str(), service.port, service.proto.as_str()));
+        }
+    }
+    let probes = targets.len();
+    // A port the policy keeps this node away from is the default, not a fault:
+    // the map lists every port a peer publishes, whoever may reach it.
+    let mut denied = 0usize;
+    if !targets.is_empty() {
+        let mut outcomes: Vec<Option<Result<DialCheckView, ErrorObject>>> =
+            (0..targets.len()).map(|_| None).collect();
+        let mut join_set = JoinSet::new();
+        for (idx, &(peer_name, port, proto)) in targets.iter().enumerate() {
+            let dial = prober.dial(peer_name, port, proto);
+            let slots = Arc::clone(&dial_slots);
+            join_set.spawn(async move {
+                let Ok(_permit) = slots.acquire_owned().await else {
+                    return (
+                        idx,
+                        Err(ErrorObject::new(
+                            ErrorCode::Internal,
+                            "Dial probe semaphore closed unexpectedly.",
+                        )),
                     );
+                };
+                (idx, dial.await)
+            });
+        }
+        let mut next_idx = 0usize;
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, outcome)) = joined {
+                outcomes[idx] = Some(outcome);
+            }
+            while next_idx < targets.len() {
+                let Some(outcome) = outcomes[next_idx].take() else {
+                    break;
+                };
+                let (peer_name, port, _) = targets[next_idx];
+                next_idx += 1;
+                if let Some(failure) = classify_service_probe(peer_name, port, outcome, &mut denied)
+                {
+                    join_set.abort_all();
+                    return failure;
                 }
-            };
-            match probe.result.as_str() {
-                "ok" => {}
-                "policy_denied" => denied += 1,
-                "port_not_published" => {
-                    let message = format!(
-                        "{} does not publish the port {} that its network map entry advertises.",
-                        peer.name, service.port
-                    );
-                    return Check::fail("services", ErrorCode::PortNotPublished, message);
-                }
-                "service_unavailable" => {
-                    return Check::fail(
-                        "services",
-                        ErrorCode::ServiceUnavailable,
-                        format!(
-                            "{} publishes the port {}, but its local service is not reachable.",
-                            peer.name, service.port
-                        ),
-                    )
-                }
-                "peer_paused" => {
-                    return Check::fail(
-                        "services",
-                        ErrorCode::PeerPaused,
-                        format!("{} is paused in silent power mode.", peer.name),
-                    )
-                }
-                _ => {
-                    let code = probe
-                        .code
-                        .as_deref()
-                        .and_then(ErrorCode::parse)
-                        .filter(|code| *code != ErrorCode::Unknown)
-                        .unwrap_or(ErrorCode::PeerUnreachable);
-                    let hint = if code == ErrorCode::PeerUnreachable {
-                        String::from(
-                            "Check the path and relay checks; if both pass, the peer may have gone away.",
-                        )
-                    } else {
-                        code.hint().to_owned()
-                    };
-                    return Check::fail_with(
-                        "services",
-                        code,
-                        format!(
-                            "{}:{} could not be reached ({}).",
-                            peer.name, service.port, probe.result
-                        ),
-                        hint,
-                    );
-                }
+            }
+        }
+        while next_idx < targets.len() {
+            let (peer_name, port, _) = targets[next_idx];
+            let outcome = outcomes[next_idx].take().unwrap_or_else(|| {
+                Err(ErrorObject::new(
+                    ErrorCode::Internal,
+                    "Service probe task did not complete.",
+                ))
+            });
+            next_idx += 1;
+            if let Some(failure) = classify_service_probe(peer_name, port, outcome, &mut denied) {
+                return failure;
             }
         }
     }
@@ -1901,44 +1988,19 @@ fn resolve_connect_proto(snapshot: &DoctorSnapshot, target: &ConnectTarget) -> S
     String::from("tcp")
 }
 
-async fn connect_check(
-    snapshot: &DoctorSnapshot,
+fn classify_connect_probe(
+    name: &str,
+    node: &str,
+    port: u16,
+    proto: &str,
     mode: &str,
-    target: &ConnectTarget,
-    prober: &dyn Prober,
+    outcome: Result<DialCheckView, ErrorObject>,
 ) -> Check {
-    let node = target.node.as_str();
-    let port = target.port;
-    let name = match &target.proto {
-        Some(proto) => format!("connect:{proto}:{node}:{port}"),
-        None => format!("connect:{node}:{port}"),
-    };
-    if !snapshot.status.control.is_registered() {
-        return Check::fail_with(
-            &name,
-            ErrorCode::ControlUnavailable,
-            format!("Cannot probe {node}:{port} before this node connects to the control plane."),
-            String::from("Check the control and proxy checks first, then retry."),
-        );
-    }
-    if is_self_target(snapshot, node) {
-        return Check::fail_with(
-            &name,
-            ErrorCode::InvalidArgument,
-            format!(
-                "{node} is this node itself; --connect tests reaching another peer across the network."
-            ),
-            format!(
-                "Run `latchet doctor --connect {node}:{port}` from a different node allowed by policy, or run `latchet services` on this node to verify port {port} is published."
-            ),
-        );
-    }
-    let proto = resolve_connect_proto(snapshot, target);
-    let probe = match prober.dial(node, port, &proto).await {
+    let probe = match outcome {
         Ok(probe) => probe,
         Err(error) => {
             return Check::fail_with(
-                &name,
+                name,
                 error.code,
                 format!(
                     "Could not probe {node}:{port}: {}.",
@@ -1949,7 +2011,7 @@ async fn connect_check(
                 } else {
                     error.hint
                 },
-            )
+            );
         }
     };
     match probe.result.as_str() {
@@ -1960,12 +2022,12 @@ async fn connect_check(
                 format!("{node}:{port}")
             };
             Check::ok(
-                &name,
+                name,
                 format!("{label} accepted a connection in {} ms.", probe.elapsed_ms),
             )
         }
         "policy_denied" => Check::fail_with(
-            &name,
+            name,
             ErrorCode::PolicyDenied,
             format!("The policy does not allow this node to reach {node}:{port}."),
             if mode == "standalone" {
@@ -1976,17 +2038,17 @@ async fn connect_check(
             },
         ),
         "port_not_published" => Check::fail(
-            &name,
+            name,
             ErrorCode::PortNotPublished,
             format!("{node} does not publish the port {port}."),
         ),
         "service_unavailable" => Check::fail(
-            &name,
+            name,
             ErrorCode::ServiceUnavailable,
             format!("{node} publishes the port {port}, but its local service is not reachable."),
         ),
         "peer_paused" => Check::fail(
-            &name,
+            name,
             ErrorCode::PeerPaused,
             format!("{node} is paused in silent power mode."),
         ),
@@ -2000,13 +2062,143 @@ async fn connect_check(
                 .filter(|code| *code != ErrorCode::Unknown)
                 .unwrap_or(ErrorCode::PeerUnreachable);
             Check::fail_with(
-                &name,
+                name,
                 code,
                 format!("{node}:{port} could not be reached ({}).", probe.result),
                 String::from("Check the path and relay checks above."),
             )
         }
     }
+}
+
+async fn connect_checks(
+    snapshot: &DoctorSnapshot,
+    mode: &str,
+    targets: &[ConnectTarget],
+    prober: &dyn Prober,
+    dial_slots: Arc<Semaphore>,
+) -> Vec<Check> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<Check>> = vec![None; targets.len()];
+    let mut pending: Vec<Option<(String, String)>> = vec![None; targets.len()];
+    let mut join_set = JoinSet::new();
+
+    for (idx, target) in targets.iter().enumerate() {
+        let node = target.node.as_str();
+        let port = target.port;
+        let name = match &target.proto {
+            Some(proto) => format!("connect:{proto}:{node}:{port}"),
+            None => format!("connect:{node}:{port}"),
+        };
+        if !snapshot.status.control.is_registered() {
+            results[idx] = Some(Check::fail_with(
+                &name,
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "Cannot probe {node}:{port} before this node connects to the control plane."
+                ),
+                String::from("Check the control and proxy checks first, then retry."),
+            ));
+            continue;
+        }
+        if is_self_target(snapshot, node) {
+            results[idx] = Some(Check::fail_with(
+                &name,
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{node} is this node itself; --connect tests reaching another peer across the network."
+                ),
+                format!(
+                    "Run `latchet doctor --connect {node}:{port}` from a different node allowed by policy, or run `latchet services` on this node to verify port {port} is published."
+                ),
+            ));
+            continue;
+        }
+        let proto = resolve_connect_proto(snapshot, target);
+        let dial = prober.dial(node, port, &proto);
+        pending[idx] = Some((name, proto));
+        let slots = Arc::clone(&dial_slots);
+        join_set.spawn(async move {
+            let Ok(_permit) = slots.acquire_owned().await else {
+                return (
+                    idx,
+                    Err(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "Dial probe semaphore closed unexpectedly.",
+                    )),
+                );
+            };
+            (idx, dial.await)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, outcome)) = joined {
+            if let Some((name, proto)) = pending[idx].take() {
+                let target = &targets[idx];
+                results[idx] = Some(classify_connect_probe(
+                    &name,
+                    target.node.as_str(),
+                    target.port,
+                    &proto,
+                    mode,
+                    outcome,
+                ));
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, check)| {
+            check.unwrap_or_else(|| {
+                let target = &targets[idx];
+                let (name, proto) = pending[idx].take().unwrap_or_else(|| {
+                    let fallback_name = match &target.proto {
+                        Some(proto) => {
+                            format!("connect:{proto}:{}:{}", target.node, target.port)
+                        }
+                        None => format!("connect:{}:{}", target.node, target.port),
+                    };
+                    (fallback_name, String::from("tcp"))
+                });
+                classify_connect_probe(
+                    &name,
+                    target.node.as_str(),
+                    target.port,
+                    &proto,
+                    mode,
+                    Err(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "Connect probe task did not complete.",
+                    )),
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+async fn connect_check(
+    snapshot: &DoctorSnapshot,
+    mode: &str,
+    target: &ConnectTarget,
+    prober: &dyn Prober,
+) -> Check {
+    connect_checks(
+        snapshot,
+        mode,
+        std::slice::from_ref(target),
+        prober,
+        Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
+    )
+    .await
+    .into_iter()
+    .next()
+    .expect("single target produces one check")
 }
 
 // --- outbound proxy -----------------------------------------------------
@@ -4752,5 +4944,352 @@ mod tests {
         );
         let rendered = diag.render_json().expect("render json");
         assert!(rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES);
+    }
+
+    type ScriptedOutcome = Result<(&'static str, Option<&'static str>), ErrorCode>;
+
+    struct ScriptedDial {
+        delay: Duration,
+        outcome: ScriptedOutcome,
+    }
+
+    struct ScriptedProber {
+        outcomes: std::sync::Arc<std::collections::HashMap<(String, u16), ScriptedDial>>,
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ScriptedProber {
+        fn new(entries: Vec<(&str, u16, Duration, ScriptedOutcome)>) -> Self {
+            let mut map = std::collections::HashMap::new();
+            for (node, port, delay, outcome) in entries {
+                map.insert((node.to_owned(), port), ScriptedDial { delay, outcome });
+            }
+            Self {
+                outcomes: std::sync::Arc::new(map),
+                active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                total: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl Prober for ScriptedProber {
+        fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture {
+            let outcomes = std::sync::Arc::clone(&self.outcomes);
+            let active = std::sync::Arc::clone(&self.active);
+            let max_active = std::sync::Arc::clone(&self.max_active);
+            let total = std::sync::Arc::clone(&self.total);
+            let node = node.to_owned();
+            let proto = proto.to_owned();
+            Box::pin(async move {
+                use std::sync::atomic::Ordering;
+                struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                total.fetch_add(1, Ordering::SeqCst);
+                let _guard = Guard(active);
+
+                let (delay, outcome) = match outcomes.get(&(node.clone(), port)) {
+                    Some(entry) => (entry.delay, entry.outcome),
+                    None => (Duration::ZERO, Ok(("ok", None))),
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                match outcome {
+                    Ok((result, code)) => Ok(DialCheckView {
+                        node,
+                        port,
+                        proto,
+                        result: result.to_owned(),
+                        code: code.map(str::to_owned),
+                        elapsed_ms: delay.as_millis() as u64,
+                    }),
+                    Err(code) => Err(ErrorObject::new(code, format!("simulated {code:?}"))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_report_runs_relay_services_and_connect_probes_concurrently() {
+        let delay = Duration::from_millis(200);
+        let relay = fake_delayed_relay(delay).await;
+        let peers = vec![
+            peer(
+                "p1",
+                Some("direct"),
+                &[(Proto::Tcp, 8001), (Proto::Tcp, 8002)],
+            ),
+            peer(
+                "p2",
+                Some("direct"),
+                &[(Proto::Tcp, 8003), (Proto::Tcp, 8004)],
+            ),
+        ];
+        let snap = snapshot(registered(), peers, vec![relay_view(&relay)]);
+        let targets = vec![
+            ConnectTarget {
+                node: String::from("p1"),
+                port: 9001,
+                proto: None,
+            },
+            ConnectTarget {
+                node: String::from("p1"),
+                port: 9002,
+                proto: None,
+            },
+            ConnectTarget {
+                node: String::from("p2"),
+                port: 9003,
+                proto: None,
+            },
+            ConnectTarget {
+                node: String::from("p2"),
+                port: 9004,
+                proto: None,
+            },
+        ];
+        let prober = ScriptedProber::new(vec![
+            ("p1", 8001, delay, Ok(("ok", None))),
+            ("p1", 8002, delay, Ok(("ok", None))),
+            ("p2", 8003, delay, Ok(("ok", None))),
+            ("p2", 8004, delay, Ok(("ok", None))),
+            ("p1", 9001, delay, Ok(("ok", None))),
+            ("p1", 9002, delay, Ok(("ok", None))),
+            ("p2", 9003, delay, Ok(("ok", None))),
+            ("p2", 9004, delay, Ok(("ok", None))),
+        ]);
+
+        let started = Instant::now();
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets,
+            },
+            &prober,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(result.ok, "{result:?}");
+        // 9 x 200ms sequential probes would take >= 1800ms; concurrently they fit well under 1000ms.
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "expected concurrent speedup across relay, services, and --connect, took {elapsed:?}"
+        );
+        let names: Vec<&str> = result.checks.iter().map(|c| c.name.as_str()).collect();
+        let services_pos = names
+            .iter()
+            .position(|n| *n == "services")
+            .expect("services check");
+        assert_eq!(
+            &names[services_pos + 1..services_pos + 5],
+            &[
+                "connect:p1:9001",
+                "connect:p1:9002",
+                "connect:p2:9003",
+                "connect:p2:9004",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn services_check_picks_first_failure_in_index_order_and_aborts_slower_trailing_probes() {
+        // Case 1: probe 2 fails fastest, probe 1 fails later, probe 0 is policy_denied.
+        // Deterministic index-order evaluation must report probe 1's ServiceUnavailable.
+        let peers = vec![peer(
+            "p1",
+            Some("direct"),
+            &[(Proto::Tcp, 8001), (Proto::Tcp, 8002), (Proto::Tcp, 8003)],
+        )];
+        let snap = snapshot(registered(), peers, Vec::new());
+        let prober = ScriptedProber::new(vec![
+            (
+                "p1",
+                8001,
+                Duration::from_millis(100),
+                Ok(("policy_denied", None)),
+            ),
+            (
+                "p1",
+                8002,
+                Duration::from_millis(60),
+                Ok(("service_unavailable", None)),
+            ),
+            (
+                "p1",
+                8003,
+                Duration::from_millis(10),
+                Ok(("port_not_published", None)),
+            ),
+        ]);
+        let check = services_check(
+            &snap,
+            true,
+            &prober,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
+        )
+        .await;
+        assert_eq!(check.verdict, Verdict::Fail, "{check:?}");
+        assert_eq!(
+            check.code.as_deref(),
+            Some("service_unavailable"),
+            "{check:?}"
+        );
+        assert!(check.message.contains("8002"), "{check:?}");
+
+        // Case 2: probe 0 fails fast while probe 1 hangs for 5s; probe 1 must be aborted.
+        let peers_abort = vec![peer(
+            "p1",
+            Some("direct"),
+            &[(Proto::Tcp, 8001), (Proto::Tcp, 8002)],
+        )];
+        let snap_abort = snapshot(registered(), peers_abort, Vec::new());
+        let abort_prober = ScriptedProber::new(vec![
+            (
+                "p1",
+                8001,
+                Duration::from_millis(10),
+                Ok(("port_not_published", None)),
+            ),
+            ("p1", 8002, Duration::from_secs(5), Ok(("ok", None))),
+        ]);
+        let started = Instant::now();
+        let abort_check = services_check(
+            &snap_abort,
+            true,
+            &abort_prober,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(abort_check.verdict, Verdict::Fail, "{abort_check:?}");
+        assert_eq!(
+            abort_check.code.as_deref(),
+            Some("port_not_published"),
+            "{abort_check:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "failing earlier probe must abort hanging trailing probe, took {elapsed:?}"
+        );
+
+        // Case 3: out-of-order ok and policy_denied preserve exact answered/denied counts.
+        let peers_counts = vec![peer(
+            "p1",
+            Some("direct"),
+            &[(Proto::Tcp, 8001), (Proto::Tcp, 8002), (Proto::Tcp, 8003)],
+        )];
+        let snap_counts = snapshot(registered(), peers_counts, Vec::new());
+        let counts_prober = ScriptedProber::new(vec![
+            ("p1", 8001, Duration::from_millis(80), Ok(("ok", None))),
+            (
+                "p1",
+                8002,
+                Duration::from_millis(10),
+                Err(ErrorCode::PolicyDenied),
+            ),
+            (
+                "p1",
+                8003,
+                Duration::from_millis(40),
+                Ok(("policy_denied", None)),
+            ),
+        ]);
+        let counts_check = services_check(
+            &snap_counts,
+            true,
+            &counts_prober,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
+        )
+        .await;
+        assert_eq!(counts_check.verdict, Verdict::Ok, "{counts_check:?}");
+        assert!(
+            counts_check
+                .message
+                .contains("1 published peer ports answered, 2 not allowed by the policy"),
+            "{counts_check:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_checks_preserve_target_order_and_bound_shared_dial_concurrency() {
+        let relay = fake_relay().await;
+        // 8 peer services + 6 --connect targets = 14 concurrent dial requests.
+        let services: Vec<(Proto, u16)> = (8001..=8008).map(|p| (Proto::Tcp, p)).collect();
+        let snap = snapshot(
+            registered(),
+            vec![peer("p1", Some("direct"), &services)],
+            vec![relay_view(&relay)],
+        );
+        let targets: Vec<ConnectTarget> = (9001..=9006)
+            .map(|port| ConnectTarget {
+                node: String::from("p1"),
+                port,
+                proto: None,
+            })
+            .collect();
+
+        let mut entries = Vec::new();
+        for port in 8001..=8008 {
+            entries.push(("p1", port, Duration::from_millis(80), Ok(("ok", None))));
+        }
+        // Reverse delays on --connect targets so later targets complete first.
+        for (i, port) in (9001..=9006).enumerate() {
+            let delay = Duration::from_millis(120 - (i as u64) * 15);
+            entries.push(("p1", port, delay, Ok(("ok", None))));
+        }
+        let prober = ScriptedProber::new(entries);
+
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets,
+            },
+            &prober,
+        )
+        .await;
+
+        assert!(result.ok, "{result:?}");
+        let connect_names: Vec<&str> = result
+            .checks
+            .iter()
+            .filter(|c| c.name.starts_with("connect:"))
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            connect_names,
+            vec![
+                "connect:p1:9001",
+                "connect:p1:9002",
+                "connect:p1:9003",
+                "connect:p1:9004",
+                "connect:p1:9005",
+                "connect:p1:9006",
+            ]
+        );
+        let total = prober.total.load(std::sync::atomic::Ordering::SeqCst);
+        let max_active = prober.max_active.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(total, 14, "expected 8 service + 6 connect dials");
+        assert!(
+            max_active <= MAX_CONCURRENT_DIALS,
+            "peak concurrency {max_active} exceeded cap {MAX_CONCURRENT_DIALS}"
+        );
+        assert!(
+            max_active > 1,
+            "expected dials to overlap concurrently, peak was {max_active}"
+        );
     }
 }
