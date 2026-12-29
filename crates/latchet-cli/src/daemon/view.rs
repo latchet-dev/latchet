@@ -5,6 +5,7 @@
 //! only added when both sides of the tool ship together. The human output is
 //! rendered from the same values, so the two cannot drift apart.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use latchet_core::node::{ConnectionState, Node};
@@ -934,6 +935,18 @@ pub struct ForwardView {
     /// Whether the loopback endpoint forwards UDP datagrams.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp: bool,
+    /// The address the command named, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
+    /// The ranges given with `--from`; empty means the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<String>,
+    /// Who can connect now, for a forward that other machines reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// Why a forward with an address is not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_running: Option<String>,
 }
 
 /// One route this node may use, for the routes command.
@@ -1391,7 +1404,7 @@ pub fn status_view(
             .collect(),
         tun: tun.cloned(),
         access: AccessView::default(),
-        saved: publications.saved().clone(),
+        saved: publications.saved_listed(),
         settings: None,
         peer_relay: None,
         exit_node: None,
@@ -1479,7 +1492,7 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
         published: publications.published_ports(),
         expose: publications.expose_views(),
         all_tcp: publications.all_tcp().is_some(),
-        forward: publications.forward_views(),
+        forward: publications.forward_views_with_down(),
         proxy: publications.proxy_view().map(without_credentials),
         peers,
     }

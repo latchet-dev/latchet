@@ -737,6 +737,49 @@ async fn forward_carries_a_local_connection_into_the_network() {
     echo.abort();
 }
 
+#[cfg(feature = "daemon")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_loses_a_forward_has_its_connections_closed() {
+    use latchet_core::lan::{IpNet, Sources};
+
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8002)])
+            .peer_services(vec![service(Proto::Tcp, 8002)]),
+        NodePlan::new("api").allow_in(vec![tcp(8002)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.b.layer.clone(), 8002);
+    let host = FakeHost::new(&pair.a);
+    let services = host.services();
+    let loopback: IpNet = "127.0.0.0/8".parse().expect("range");
+    let listen = "127.0.0.1:0".parse().expect("address");
+    let sources = Sources::new(listen, vec![loopback]);
+    let handle = services
+        .forward_tcp_from(listen, pair.b.id(), 8002, Some(sources.clone()))
+        .await
+        .expect("forward");
+
+    // A removed forward sets no range; a changed one may not hold the source.
+    let elsewhere: IpNet = "192.0.2.0/24".parse().expect("range");
+    for now in [Vec::new(), vec![elsewhere]] {
+        sources.set(vec![loopback]);
+        let mut client = timeout(STEP, tokio::net::TcpStream::connect(handle.local_addr()))
+            .await
+            .expect("connect timed out")
+            .expect("connect");
+        client.write_all(b"open").await.expect("write");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.expect("read the echo");
+        sources.set(now);
+        let read = timeout(STEP, client.read(&mut echoed))
+            .await
+            .expect("the connection stayed open");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+    echo.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_forward_handle_stops_new_connections() {
     let pair = start_pair(

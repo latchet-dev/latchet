@@ -3877,7 +3877,7 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
 }
 
 /// True for the address of a TUN adapter of ours, with its prefix length.
-fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
+pub(crate) fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
     match ip {
         IpAddr::V4(v4) => is_overlay_v4_interface(v4, prefix_len),
         IpAddr::V6(v6) => is_overlay_v6_interface(v6, prefix_len),

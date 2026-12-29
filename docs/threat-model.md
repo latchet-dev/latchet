@@ -389,6 +389,19 @@ number of devices, and remove the gateway as soon as you suspect it.
   or a TUN device, the node does not exit: it opens the local proxy on a loopback
   address and stays online. Policy applies the same way, the proxy accepts only
   loopback connections (section 12), and the node does not widen access by itself.
+- **Forwards opened to the local network.** `latchet forward add` with an
+  address of the machine lets other machines on that network use one target with
+  this node's identity and grants. They share it: the policy, the target's logs
+  and audit records see the node, not the machine. Nothing on the way
+  authenticates them beyond their source address, and the traffic between them
+  and the node is not encrypted by Latchet. Only the subnet of the address is
+  accepted unless other ranges are named, so on a network you do not control
+  (the same address on another Wi-Fi) name the machines with `--from`, or do not
+  open the forward. `--forward-bind` sets no source limit.
+  A member of the network that has a route to that address through another router
+  counts as a machine of that local network: its connections arrive from the
+  router, so it can use the forward although the policy gives it no access to the
+  target. Name the machines with `--from`, or keep the address out of the route.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
   only on the control plane's administration interface (the authenticated panel

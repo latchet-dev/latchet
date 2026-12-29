@@ -1175,11 +1175,7 @@ impl Host {
         let bind = self.inner.machine.forward_bind;
         let locals: Vec<String> = match &params.unix {
             Some(path) => vec![path.clone()],
-            None => params
-                .ports
-                .iter()
-                .map(|port| std::net::SocketAddr::new(bind, *port).to_string())
-                .collect(),
+            None => params.locals(bind),
         };
         self.units()
             .into_iter()
