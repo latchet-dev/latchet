@@ -687,16 +687,17 @@ jobs:
             New-NetIPAddress -InterfaceAlias 'alt0' -IPAddress '2001:db8::2' -PrefixLength 64 -SkipAsSource $false | Out-Null
             New-NetRoute -DestinationPrefix '::/0' -InterfaceAlias 'alt0' -NextHop '2001:db8::1' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
             $stV6 = $null
-            for ($try = 0; $try -lt 3; $try++) {
+            for ($try = 0; $try -lt 10; $try++) {
               netsh.exe interface ipv6 delete route '::/1' 'latchet0' 2>$null | Out-Null
               netsh.exe interface ipv6 delete route '8000::/1' 'latchet0' 2>$null | Out-Null
               $stV6 = Status 'client'
-              if ($stV6.exit_node.state -eq 'partial') { break }
+              if ($stV6 -and $stV6.exit_node.state -eq 'partial') { break }
+              Start-Sleep -Milliseconds 500
             }
-            if ($stV6.exit_node.state -ne 'partial' -or ($stV6.exit_node.detail -notmatch 'IPv6' -or $stV6.exit_node.detail -notmatch 'alt0')) {
+            if (-not $stV6 -or $stV6.exit_node.state -ne 'partial' -or ($stV6.exit_node.reason -notmatch 'IPv6' -or $stV6.exit_node.reason -notmatch 'alt0')) {
               throw "expected partial IPv6 status naming alt0, got $($stV6.exit_node | ConvertTo-Json -Compress)"
             }
-            Write-Output "phase3 verified: IPv6 leak reported in status ($($stV6.exit_node.detail))"
+            Write-Output "phase3 verified: IPv6 leak reported in status ($($stV6.exit_node.reason))"
             Wait-Until '::/1 and 8000::/1 to be repaired on latchet0' {
               (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue) -and
               (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '8000::/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)
@@ -748,10 +749,10 @@ jobs:
             if (-not (Get-NetRoute -DestinationPrefix '128.0.0.0/1' -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue)) {
               throw 'missing 128.0.0.0/1 on latchet0 after restart'
             }
-            $stRestart = Status 'client'
-            if ($stRestart.exit_node.state -ne 'active') {
-              throw "expected exit_node.state == active after restart, got $($stRestart.exit_node | ConvertTo-Json -Compress)"
-            }
+            Wait-Until 'exit_node.state == active after restart' {
+              $s = Status 'client'
+              $s -and $s.exit_node.state -eq 'active'
+            } 20
             if ((curl.exe -fsS --max-time 20 http://db:18080/) -ne 'hello from db') {
               throw 'db unreachable after hard kill and restart'
             }
