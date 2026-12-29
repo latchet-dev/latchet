@@ -36,6 +36,9 @@ pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Unanswered probes before the connection is dropped.
 pub const KEEPALIVE_PROBES: u32 = 3;
+/// Time sent bytes may stay unacknowledged before the connection is dropped,
+/// which keepalive alone does not notice while there is data to send.
+pub const USER_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often a relaying session looks for a failed socket it is not reading.
 pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Time the child node's dial may take. A device waits at least

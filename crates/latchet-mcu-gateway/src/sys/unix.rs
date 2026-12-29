@@ -9,6 +9,8 @@ pub use latchet_core::sys::{create_private_dir, sync_parent};
 use socket2::{SockRef, TcpKeepalive};
 pub use tokio::net::{UnixListener as LocalListener, UnixStream as LocalStream};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::limits::USER_TIMEOUT;
 use crate::limits::{KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES};
 
 /// Replaces an owner-only file atomically and durably.
@@ -100,7 +102,10 @@ pub fn keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
         .with_time(KEEPALIVE_IDLE)
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(KEEPALIVE_PROBES);
-    SockRef::from(stream).set_tcp_keepalive(&settings)
+    let socket = SockRef::from(stream);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_tcp_user_timeout(Some(USER_TIMEOUT))?;
+    socket.set_tcp_keepalive(&settings)
 }
 
 /// A second handle on a socket, to ask for its error while TLS owns it.
@@ -134,6 +139,8 @@ mod tests {
         assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
         assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
         assert_eq!(socket.tcp_keepalive_retries().unwrap(), KEEPALIVE_PROBES);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(USER_TIMEOUT));
     }
 
     #[test]

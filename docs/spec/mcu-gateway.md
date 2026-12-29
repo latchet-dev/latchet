@@ -228,8 +228,8 @@ nothing reachable over the network can approve a device.
   on the administrator's side.
 * A device that generates a new key enrolls again as a new device.
 
-Every persistent child token and every administrator removal of a persistent
-child is an entry in the [Approval log](approvals.md).
+The admission and the removal of every persistent child are entries in the
+[Approval log](approvals.md).
 
 ## 5. Default deny at the gateway
 
@@ -261,6 +261,10 @@ child is an entry in the [Approval log](approvals.md).
 | plaintext per record the gateway sends | 4096 bytes |
 | published ports per device | 4 |
 | TCP keepalive | after 60 s idle, every 10 s, 3 probes |
+| sent bytes without an acknowledgement (Linux) | 90 s, then the connection is dropped |
+
+The time limit for unacknowledged bytes also applies to a device that stops
+reading for that long while the gateway has bytes for it.
 
 ## 7. Security considerations
 
