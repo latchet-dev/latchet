@@ -1490,7 +1490,7 @@ mod tests {
         let v4 = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind v4");
         let raw_v4 = v4.as_raw_socket() as SOCKET;
         bind_to_interface(&v4, index).expect("bind v4 to interface");
-        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), index.to_be());
+        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), index);
         bind_to_interface(&v4, 0).expect("unbind v4");
         assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), 0);
 
@@ -1512,7 +1512,7 @@ mod tests {
         let raw_dual = dual.as_raw_socket() as SOCKET;
         bind_to_interface(&dual, index).expect("bind dual");
         assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
-        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index.to_be());
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
         bind_to_interface(&dual, 0).expect("unbind dual");
         assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
         assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
@@ -1522,7 +1522,7 @@ mod tests {
         bind_to_interface(&tcp_v4, index).expect("bind unbound tcp v4");
         assert_eq!(
             read_u32(tcp_v4.as_raw_socket() as SOCKET, IPPROTO_IP, IP_UNICAST_IF),
-            index.to_be()
+            index
         );
         let tcp_v6 = tokio::net::TcpSocket::new_v6().expect("tcp v6");
         bind_to_interface(&tcp_v6, index).expect("bind unbound tcp v6");

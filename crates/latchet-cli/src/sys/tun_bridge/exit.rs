@@ -62,7 +62,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::sys::host_net::{
-    parse_netsh_interface_metrics, parse_netsh_routes, parse_netstat_routes, BsdRoute, NetshRoute,
+    parse_netsh_interface_metrics, parse_netsh_routes, parse_netsh_routes6, parse_netstat_routes,
+    BsdRoute, NetshRoute, NetshRoute6,
 };
 use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
 use latchet_tun::networks::{Networks, View};
@@ -410,6 +411,8 @@ struct NetshChange {
     interface: Option<u32>,
     /// IPv4 half routes missing from the TUN device (e.g. removed externally).
     missing_halves: Vec<&'static str>,
+    /// IPv6 half routes missing from the TUN device (e.g. removed externally).
+    missing_halves6: Vec<&'static str>,
 }
 
 type Bind = fn(Option<&str>) -> std::io::Result<()>;
@@ -618,7 +621,7 @@ impl ExitRules {
 
     /// Windows: returns what changed while exit routing is active: a new
     /// physical default interface (ranked by route metric + interface metric),
-    /// or IPv4 half routes removed externally.
+    /// or IPv4/IPv6 half routes removed externally.
     fn netsh_changed(&self, runner: &dyn CommandRunner) -> Option<NetshChange> {
         if self.tool != RouteTool::Netsh || !self.installed {
             return None;
@@ -636,14 +639,34 @@ impl ExitRules {
                     && self.netsh_half_conflict(half, &routes, own_idx).is_none()
             })
             .collect();
-        (interface.is_some() || !missing_halves.is_empty()).then_some(NetshChange {
-            interface,
-            missing_halves,
-        })
+        let missing_halves6: Vec<&'static str> = if self.ipv6_installed {
+            netsh_routes6(runner)
+                .map(|routes6| {
+                    let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(&routes6));
+                    HALVES6
+                        .into_iter()
+                        .filter(|half| {
+                            !self.has_own_netsh_half6(half, &routes6, own_idx6)
+                                && self
+                                    .netsh_half6_conflict(half, &routes6, own_idx6)
+                                    .is_none()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (interface.is_some() || !missing_halves.is_empty() || !missing_halves6.is_empty())
+            .then_some(NetshChange {
+                interface,
+                missing_halves,
+                missing_halves6,
+            })
     }
 
     /// Windows: updates the bound physical interface and repairs any missing
-    /// half route without removing the active `/1` routes.
+    /// IPv4 or IPv6 half route without removing the active `/1` routes.
     fn follow_netsh(&mut self, change: NetshChange, runner: &dyn CommandRunner) {
         if let Some(interface) = change.interface {
             self.split.interface = interface.to_string();
@@ -660,6 +683,20 @@ impl ExitRules {
                     &netsh_half_command(&self.device, half, false, true),
                 ) {
                     warn!(%half, %error, "a missing exit half route could not be restored");
+                } else {
+                    latchet_core::routes::own_routes_changed();
+                }
+            }
+        }
+        if !change.missing_halves6.is_empty() {
+            let netsh = crate::sys::tun::netsh();
+            for half in change.missing_halves6 {
+                if let Err(error) = run(
+                    runner,
+                    &netsh,
+                    &netsh_half_command(&self.device, half, true, true),
+                ) {
+                    warn!(%half, %error, "a missing IPv6 exit half route could not be restored");
                 } else {
                     latchet_core::routes::own_routes_changed();
                 }
@@ -1236,6 +1273,13 @@ impl ExitRules {
             .map(|route| route.interface)
     }
 
+    fn own_netsh_interface6(&self, routes: &[NetshRoute6]) -> Option<u32> {
+        routes
+            .iter()
+            .find(|route| route.interface_name.as_deref() == Some(self.device.as_str()))
+            .map(|route| route.interface)
+    }
+
     /// The interface index (`Idx`) of Windows' active default route, excluding
     /// this TUN device. Windows ranks routes by `route metric + interface metric`.
     fn original_netsh_interface(
@@ -1267,6 +1311,19 @@ impl ExitRules {
         })
     }
 
+    fn has_own_netsh_half6(
+        &self,
+        half: &str,
+        routes: &[NetshRoute6],
+        own_idx: Option<u32>,
+    ) -> bool {
+        routes.iter().any(|route| {
+            route.prefix == half
+                && (Some(route.interface) == own_idx
+                    || route.interface_name.as_deref() == Some(self.device.as_str()))
+        })
+    }
+
     fn netsh_half_conflict(
         &self,
         half: &str,
@@ -1285,6 +1342,27 @@ impl ExitRules {
                     .interface_name
                     .clone()
                     .or_else(|| route.gateway.map(|gateway| gateway.to_string()))
+                    .unwrap_or_else(|| format!("interface {}", route.interface))
+            })
+    }
+
+    fn netsh_half6_conflict(
+        &self,
+        half: &str,
+        routes: &[NetshRoute6],
+        own_idx: Option<u32>,
+    ) -> Option<String> {
+        routes
+            .iter()
+            .find(|route| {
+                route.prefix == half
+                    && Some(route.interface) != own_idx
+                    && route.interface_name.as_deref() != Some(self.device.as_str())
+            })
+            .map(|route| {
+                route
+                    .interface_name
+                    .clone()
                     .unwrap_or_else(|| format!("interface {}", route.interface))
             })
     }
@@ -1355,6 +1433,17 @@ fn netsh_routes(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute>> {
         .ok()
         .filter(|output| output.success)?;
     Some(parse_netsh_routes(&output.stdout))
+}
+
+fn netsh_routes6(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute6>> {
+    let output = runner
+        .run(
+            &crate::sys::tun::netsh(),
+            &strings(&["interface", "ipv6", "show", "route"]),
+        )
+        .ok()
+        .filter(|output| output.success)?;
+    Some(parse_netsh_routes6(&output.stdout))
 }
 
 fn netsh_interface_metrics(runner: &dyn CommandRunner) -> HashMap<u32, u32> {
@@ -1626,6 +1715,8 @@ mod tests {
         halves: Mutex<BTreeMap<String, String>>,
         /// Windows `netsh interface ipv4 show route` table.
         netsh_routes: Mutex<String>,
+        /// Windows `netsh interface ipv6 show route` table.
+        netsh_routes6: Mutex<String>,
         /// Windows `netsh interface ipv4 show interfaces` table.
         netsh_interfaces: Mutex<String>,
         /// The halves for one interface alone, and that interface.
@@ -1700,12 +1791,14 @@ mod tests {
             }
             if args.len() >= 4
                 && args[0] == "interface"
-                && args[1] == "ipv4"
+                && (args[1] == "ipv4" || args[1] == "ipv6")
                 && args[2] == "show"
                 && (args[3] == "route" || args[3] == "interfaces")
             {
                 let failed = self.fail_on.is_some_and(|needle| line.contains(needle));
-                let table = if args[3] == "route" {
+                let table = if args[1] == "ipv6" {
+                    &self.netsh_routes6
+                } else if args[3] == "route" {
                     &self.netsh_routes
                 } else {
                     &self.netsh_interfaces
@@ -3109,6 +3202,14 @@ Idx     Met         MTU          State                Name
              No       Manual    5    128.0.0.0/1                19  latchet0\n",
         );
         *recorder.netsh_routes.lock().expect("lock") = active_table;
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    5    ::/1                       19  latchet0
+No       Manual    5    8000::/1                   19  latchet0
+",
+        );
         take(&recorder);
 
         // Unchanged network does not touch routes.
@@ -3139,7 +3240,7 @@ No       Manual    5    128.0.0.0/1                19  latchet0
             [Some(String::from("15"))]
         );
 
-        // If another program removes one half route, only that half is restored.
+        // If another program removes one IPv4 half route, only that half is restored.
         *recorder.netsh_routes.lock().expect("lock") = String::from(
             "\
 Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
@@ -3156,6 +3257,38 @@ No       Manual    5    0.0.0.0/1                  19  latchet0
                 "interface ipv4 add route prefix=128.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active"
             ))]
         );
+
+        // Restore IPv4 table, then remove one IPv6 half route: only that IPv6 half is restored.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  15  198.51.100.1
+No       System    256  100.127.0.0/16             19  latchet0
+No       Manual    5    0.0.0.0/1                  19  latchet0
+No       Manual    5    128.0.0.0/1                19  latchet0
+",
+        );
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    5    ::/1                       19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert_eq!(
+            take(&recorder),
+            [netsh_cmd(&format!(
+                "interface ipv6 add route prefix=8000::/1 interface=latchet0 metric={ROUTE_METRIC} store=active"
+            ))]
+        );
+
+        // After IPv6 is withdrawn from the device, missing IPv6 halves are not restored.
+        exit.withdraw_ipv6(&recorder);
+        take(&recorder);
+        exit.check(&view, |_| true, &recorder);
+        assert!(take(&recorder).is_empty());
     }
 
     #[test]
