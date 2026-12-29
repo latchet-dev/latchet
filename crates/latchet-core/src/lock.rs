@@ -92,10 +92,9 @@ pub struct NetworkLock {
 
 /// How many verified signature pairs one node keeps.
 ///
-/// The cache exists to make the maps of a stable restricted network cheap; a
-/// network large enough to fill this is better served by clearing it than by
-/// growing it.
-const VERIFIED_CACHE_LIMIT: usize = 4096;
+/// Sized above `MAX_NETMAP_PEERS` (10,000) so a full-size locked network stays
+/// cached across map updates; if churn fills it, clearing it keeps memory bounded.
+const VERIFIED_CACHE_LIMIT: usize = 16_384;
 
 /// Digest of one peer's proof chain, the cache key for a repeated map.
 ///
@@ -2644,5 +2643,78 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(map.self_node.name, test_name());
+    }
+
+    #[test]
+    fn verified_cache_holds_5000_peers() {
+        const PEER_COUNT: usize = 5_000;
+        let now = 1_760_000_000;
+        let (self_admission, self_admission_key) = key_pair();
+        let (network_document, _) = key_pair();
+        let (peer_admission, peer_admission_key) = key_pair();
+        let token = locked_token(&self_admission, &network_document, self_admission_key);
+        let mut lock =
+            NetworkLock::from_token(&token, NodeId::from_bytes([0x11; 32]), test_name(), now)
+                .expect("token")
+                .expect("locked");
+
+        let grant = Grant {
+            id: [0x20; lock::GRANT_ID_LEN],
+            tags: vec![Tag::parse("worker").expect("tag")],
+            ephemeral: false,
+            admit_until: None,
+            max_members: PEER_COUNT as u16,
+            grant_pub: peer_admission_key,
+            policy_version: 1,
+            name: None,
+        };
+        let grant_encoded = grant.encode_signed(&sign_with(&network_document, &grant.sign_bytes()));
+        let admit_pair = Ed25519KeyPair::from_pkcs8(&peer_admission).expect("admission key");
+        let net_id =
+            latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net");
+
+        let mut peers = Vec::with_capacity(PEER_COUNT);
+        for i in 0..PEER_COUNT {
+            let mut raw = [0u8; 32];
+            raw[0] = (i >> 8) as u8;
+            raw[1] = i as u8;
+            raw[2] = 0x55;
+            let key = NodeId::from_bytes(raw);
+            let name = NodeName::parse(&format!("p-{i:05}")).expect("name");
+            let member = MemberDeclaration {
+                node_key: key,
+                grant_id: grant.id,
+                name: name.clone(),
+                issued_at: now,
+                member_until: None,
+            };
+            let mut member_sig = [0u8; lock::SIGNATURE_LEN];
+            member_sig.copy_from_slice(admit_pair.sign(&member.sign_bytes()).as_ref());
+            let proof = latchet_proto::netmap::PeerLock::new(
+                &grant_encoded,
+                &member.encode_signed(&member_sig),
+            );
+            peers.push(latchet_proto::netmap::Peer {
+                ip6: latchet_proto::names::node_ip6(&net_id, &key),
+                key,
+                name,
+                tags: vec![],
+                online: true,
+                paused: false,
+                endpoints: vec![],
+                home_relay: None,
+                services: vec![],
+                allow_in: Default::default(),
+                allow_out: Default::default(),
+                lock: Some(proof),
+                offers: Default::default(),
+                shared: false,
+            });
+        }
+
+        let policy = signed_policy(&network_document, 1, policy_json("agent", "worker", 443));
+        let mut map = test_map(policy, peers);
+        lock.apply_to_map(&mut map, now + 1).expect("apply");
+        assert_eq!(lock.verified_cache.len(), PEER_COUNT);
     }
 }

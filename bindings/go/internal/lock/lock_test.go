@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/asn1"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -392,5 +393,49 @@ func TestPoisonedNamesAndOvercommittedGrant(t *testing.T) {
 	}
 	if len(m2.Peers) != 0 {
 		t.Fatalf("expected overcommitted peers to be dropped, got %d", len(m2.Peers))
+	}
+}
+
+func TestVerifiedCacheHolds5000Peers(t *testing.T) {
+	const peerCount = 5000
+	const now = uint64(1_760_000_000)
+	netPriv, netPub := testKeyPair(0x61)
+	admitPriv, admitPub := testKeyPair(0x62)
+	_, selfKey := testKeyPair(0x63)
+
+	selfGrant, selfGrantSig := makeGrant(netPriv, admitPub, 0x01, []string{"api"}, 1, 1, "", nil)
+	nl, err := FromToken(&wire.JoinToken{
+		Locked: true,
+		Lock: &wire.JoinLock{
+			NetworkKey:     netPub,
+			Grant:          selfGrant,
+			GrantSignature: selfGrantSig,
+			AdmissionKey:   marshalPKCS8v2(admitPriv),
+		},
+	}, selfKey, "api", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerGrant, peerGrantSig := makeGrant(netPriv, admitPub, 0x02, []string{"worker"}, 1, peerCount, "", nil)
+	peers := make([]wire.Peer, 0, peerCount)
+	for i := range peerCount {
+		var key wire.NodeID
+		key[0] = byte(i >> 8)
+		key[1] = byte(i)
+		key[2] = 0x55
+		name := fmt.Sprintf("p-%05d", i)
+		proof := makePeerProof(netPriv, admitPriv, peerGrant, peerGrantSig, key, name, now, nil)
+		peers = append(peers, wire.Peer{Key: key, Name: name, Lock: proof})
+	}
+
+	doc := `{"rules":[{"src":["tag:api"],"dst":["tag:worker"],"ports":["tcp:443"]}],"tests":[],"endpoints":[]}`
+	pol := makeSignedPolicy(netPriv, 1, doc, nil, nil, 0, nil)
+	m := baseNetmap(selfKey, "api", pol, peers)
+	if err := nl.ApplyToMap(m, now+1); err != nil {
+		t.Fatalf("ApplyToMap failed: %v", err)
+	}
+	if len(nl.verifiedCache) != peerCount {
+		t.Fatalf("expected %d cached proofs, got %d", peerCount, len(nl.verifiedCache))
 	}
 }
