@@ -1253,7 +1253,7 @@ without a byte.
 
 `claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
 `0x00` approved, `0x01` pending, `0x03` refused because the pending list is
-full. These claim answers are not the stream status bytes. Section 3 defines
+full, as a whole or for this source address. These claim answers are not the stream status bytes. Section 3 defines
 when each is sent. A claim that follows the device's previous one in less than
 5 seconds is closed without an answer, as is one that arrives after claim mode
 closed.
@@ -1263,7 +1263,9 @@ the peer half-closes the stream, the gateway sends `close_notify`. The stream is
 over when both directions are closed. A device connection that ends without
 `close_notify` resets the stream, and a stream the peer resets ends the device
 connection without one. The device opens a new session for the next stream; a device that serves inbound streams keeps
-one accept session open.
+one accept session open. A peer can leave a stream it opened idle, and that stream
+holds one of the device's 2 sessions, so a device SHOULD end an inbound stream that
+has carried nothing for a while.
 
 TLS records the gateway sends carry at most 4096 bytes of plaintext, so the
 device's receive buffer can stay small. Devices SHOULD send records of the
@@ -1298,15 +1300,16 @@ platform; there, NVS with flash encryption is one form of protected storage.
 
 1. The device boots without an approval and repeatedly opens a session and
    sends `claim`, at most once every 5 seconds.
-2. A person opens claim mode on the gateway host, for at most 10 minutes. Outside
-   claim mode an unknown device key fails the handshake. An unknown key may send
+2. A person opens claim mode on the gateway host, for at most 10 minutes. Opening
+   it empties the pending list. Outside claim mode an unknown device key fails the handshake. An unknown key may send
    only a claim, and its session counts as a handshake in progress until the
    request has arrived.
 3. In claim mode the gateway records the claim as pending: the device's public
    key, its source address and when it was first and last seen. It answers
    `0x01` (pending) and closes. A repeated claim from the same key refreshes
    the entry instead of adding one. A pending entry expires 10 minutes after
-   the last claim.
+   the last claim. A claim on a session that was opened before its key was
+   approved is answered `0x00` and is not listed.
 4. Both sides compute the claim code: the first 80 bits of
    `SHA-256(device SPKI DER || gateway SPKI DER)` in RFC 4648 base32, upper case,
    shown as four groups of four characters (`ABCD-EFGH-JKLM-NPQR`). A person may
@@ -1371,18 +1374,29 @@ child is an entry in the [Approval log](spec/approvals.md).
 | Limit | Value |
 |---|---|
 | devices per gateway | 256 (the delegation's `max_children`, at most 256) |
-| pending claims | 16; a claim beyond them is answered `0x03` and closed |
+| pending claims | 16, 4 per source address; a claim beyond them is answered `0x03` and closed |
 | pending claim lifetime | 10 minutes after the last claim |
 | claim mode | at most 10 minutes per opening |
 | claim requests per device | 1 per 5 seconds |
 | sessions per device | 2 |
-| TLS handshakes in progress | 32 per gateway, 4 per source address |
+| TLS handshakes in progress | 128 per gateway, 4 per source address; see below |
 | TLS handshake timeout | 10 s |
 | request size / deadline | 258 bytes / 10 s after the handshake |
 | certificate size | 1024 bytes |
 | plaintext per record the gateway sends | 4096 bytes |
 | published ports per device | 4 |
 | TCP keepalive | after 60 s idle, every 10 s, 3 probes |
+| sent bytes without an acknowledgement (Linux) | 90 s, then the connection is dropped |
+
+A new connection is never refused for the number of handshakes in progress. It
+ends an older unfinished one instead: the oldest of its own source address when
+that address is at its limit, otherwise, when the gateway is at its limit, the
+oldest one. The gateway then picks first among addresses that are not the last
+address an approved device connected from. It keeps one such address per
+approved device, in memory only.
+
+The time limit for unacknowledged bytes also applies to a device that stops
+reading for that long while the gateway has bytes for it.
 
 ## 7. Security considerations
 
