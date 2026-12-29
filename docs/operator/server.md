@@ -211,6 +211,29 @@ The server refuses to start if `policy.json` does not match its recorded digest
 in `server.json`. Change policy only through the proposal and approval commands
 (see [Policy guide](../reference/policy-guide.md)).
 
+## When the approval log is full
+
+The approval log holds at most 64 MiB, more than 400,000 entries. When it is full,
+the server keeps running and you can still remove nodes. Policy applies, tag
+changes, cross-organization records and new devices of an
+[MCU gateway](mcu-gateway.md) fail with `resource_limit` until you start a new
+log:
+
+1. Export the log and print its key. Keep both, because they prove the old
+   entries.
+
+   ```sh
+   latchet-server --data /var/lib/latchet admin audit export --out old-log
+   latchet-server --data /var/lib/latchet admin audit key
+   ```
+
+2. Stop the server.
+3. Move `audit.key`, `audit-leaves.bin` and `audit-checkpoint.txt` out of the data
+   directory. Move all three, and keep them.
+4. Start the server. It creates an empty log with a new key.
+5. Give the new key from `admin audit key` to everyone who
+   [verifies the log](../audit.md).
+
 ## Backup and restore
 
 Create a consistent snapshot over the local administration socket:

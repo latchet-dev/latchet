@@ -6,9 +6,9 @@ self-hosted `latchet-server`.
 
 `latchet audit verify` checks a self-hosted approval log export offline. It does
 not contact the server. The log records policy applies, node tag changes,
-cross-organization approvals and revocations, and the keys and removals of
-persistent child nodes. It holds each document's digest,
-not the document or any traffic.
+cross-organization approvals and revocations, and the admissions and removals of
+persistent child nodes. It holds each document's digest, not the document or any
+traffic.
 
 ## Check one export
 
@@ -51,6 +51,7 @@ To find one, compare the recorded policy versions and digests with the approved
 policies you kept separately.
 
 A new log key starts a new log. A checkpoint from the old log cannot prove
-continuity for the new one.
+continuity for the new one. An operator starts one when
+[the log is full](operator/server.md#when-the-approval-log-is-full).
 
 See the [approval log specification](spec/approvals.md) for the format and limits.

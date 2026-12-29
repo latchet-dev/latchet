@@ -18,6 +18,7 @@
 //! signed by another key refuses the start. That keeps the append-only property
 //! checkable after a restart without inventing a second source of truth.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,7 +26,8 @@ use std::path::{Path, PathBuf};
 
 use latchet_audit::{
     encode_leaves_file, leaf_entry, leaf_hash, parse_leaves_file, root_hash, sign_checkpoint,
-    verify_checkpoint, Leaf, MerkleAccumulator, LEAVES_FILE_PREFIX, MAX_LEAVES,
+    verify_checkpoint, Leaf, MerkleAccumulator, LEAVES_FILE_PREFIX, MAX_EXPORT_BYTES,
+    MAX_LEAF_BYTES, MAX_LEAVES,
 };
 use latchet_core::sys::{sync_parent, write_atomic_private};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -40,6 +42,9 @@ pub struct AuditLog {
     origin: String,
     /// Encoded entries, in log order.
     leaves: Vec<Vec<u8>>,
+    /// Size of the leaves file. A file above [`MAX_EXPORT_BYTES`] could neither
+    /// be read at the next start nor be verified.
+    bytes: usize,
     /// The tree over `leaves`. An approval waits for the append, so it adds
     /// one leaf to this instead of hashing the whole history again.
     tree: MerkleAccumulator,
@@ -82,6 +87,7 @@ impl AuditLog {
             key,
             origin: origin_of(network_id),
             leaves: Vec::new(),
+            bytes: LEAVES_FILE_PREFIX.len(),
             tree: MerkleAccumulator::new(),
             checkpoint: Vec::new(),
         };
@@ -157,6 +163,8 @@ impl AuditLog {
             data_dir: data_dir.to_path_buf(),
             key,
             origin: origin_of(network_id),
+            bytes: LEAVES_FILE_PREFIX.len()
+                + leaves.iter().map(|leaf| 4 + leaf.len()).sum::<usize>(),
             leaves,
             tree,
             checkpoint: Vec::new(),
@@ -217,12 +225,26 @@ impl AuditLog {
         Ok(log)
     }
 
-    /// Checks capacity before a policy commit creates an approval to publish.
-    pub(crate) fn reserve_policy_entry(&self) -> Result<(), ErrorObject> {
-        if self.leaves.len() >= MAX_LEAVES {
-            return Err(ErrorObject::from_code(ErrorCode::ResourceLimit));
+    /// Refuses a change unless the log can take `entries` more of any kind.
+    pub(crate) fn check_room(&self, entries: usize) -> Result<(), ErrorObject> {
+        self.check_fits(entries, entries * (4 + MAX_LEAF_BYTES))
+    }
+
+    fn check_fits(&self, entries: usize, bytes: usize) -> Result<(), ErrorObject> {
+        if self.leaves.len() + entries > MAX_LEAVES || self.bytes + bytes > MAX_EXPORT_BYTES {
+            return Err(
+                ErrorObject::new(ErrorCode::ResourceLimit, "The approval log is full.").with_hint(
+                    "Nodes can still be removed. On the server host, start a new approval log as the server documentation describes.",
+                ),
+            );
         }
         Ok(())
+    }
+
+    /// Makes the log behave as if only `room` bytes were left in its file.
+    #[cfg(test)]
+    pub(crate) fn leave_room(&mut self, room: usize) {
+        self.bytes = MAX_EXPORT_BYTES - room;
     }
 
     pub(crate) fn reconcile_policy(
@@ -265,13 +287,8 @@ impl AuditLog {
                     "The approval log does not match the active policy.",
                 ));
             }
-            // The state file may have been replaced without its directory being
-            // flushed. An entry ahead of the state that a crash brings back
-            // would keep the server from starting.
-            let leaves = self.data_dir.join(naming::AUDIT_LEAVES_FILE);
-            sync_parent(&leaves).map_err(|error| {
-                io_error(format!("The data directory could not be flushed: {error}."))
-            })?;
+            // An entry ahead of the state would keep the server from starting.
+            self.flush_directory()?;
             return self.append(leaf);
         }
         if latest.is_some_and(|last| {
@@ -291,32 +308,68 @@ impl AuditLog {
 
     /// Appends a policy approval and publishes the new tree head.
     pub fn append(&mut self, leaf: &Leaf) -> Result<(), ErrorObject> {
-        self.reserve_policy_entry()?;
-        let encoded = leaf.encode();
-        let hash = leaf_hash(&encoded);
-        self.leaves.push(encoded);
-        if let Err(error) = self.write_policy_leaves() {
-            self.leaves.pop();
+        self.append_batch(vec![leaf.encode()])
+    }
+
+    /// Appends the entries of `leaves` that the log does not hold yet, as one
+    /// batch.
+    ///
+    /// The state file names them first, so after a crash or a failed write the
+    /// next call finds out here which of them were written.
+    pub(crate) fn append_missing(&mut self, leaves: &[Vec<u8>]) -> Result<(), ErrorObject> {
+        let mut missing: BTreeSet<&Vec<u8>> = leaves.iter().collect();
+        for entry in self.leaves.iter().rev() {
+            if missing.is_empty() {
+                break;
+            }
+            missing.remove(entry);
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let batch = leaves
+            .iter()
+            .filter(|leaf| missing.contains(leaf))
+            .cloned()
+            .collect();
+        self.flush_directory()?;
+        self.append_batch(batch)
+    }
+
+    /// Flushes the state file's replacement before an entry that depends on it.
+    ///
+    /// The state file may have been replaced without its directory being
+    /// flushed, and a crash could then bring the old one back.
+    fn flush_directory(&self) -> Result<(), ErrorObject> {
+        sync_parent(&self.data_dir.join(naming::AUDIT_LEAVES_FILE))
+            .map_err(|error| io_error(format!("The data directory could not be flushed: {error}.")))
+    }
+
+    fn append_batch(&mut self, batch: Vec<Vec<u8>>) -> Result<(), ErrorObject> {
+        let added = batch.iter().map(|leaf| 4 + leaf.len()).sum::<usize>();
+        self.check_fits(batch.len(), added)?;
+        let before = self.leaves.len();
+        self.leaves.extend(batch);
+        if let Err(error) = self.write_leaves() {
+            self.leaves.truncate(before);
             return Err(error);
         }
-        self.tree.push(hash);
+        self.bytes += added;
+        for leaf in &self.leaves[before..] {
+            self.tree.push(leaf_hash(leaf));
+        }
         self.checkpoint.clear();
         self.write_checkpoint()
     }
 
-    // Atomic replacement lets restart see either a complete leaf or no leaf,
-    // so the policy's recorded approval can be replayed after either outcome.
-    fn write_policy_leaves(&self) -> Result<(), ErrorObject> {
+    // Atomic replacement lets restart see either the whole batch or none of
+    // it, so what the state file recorded can be replayed after either outcome.
+    fn write_leaves(&self) -> Result<(), ErrorObject> {
         let leaves = encode_leaves_file(&self.leaves).map_err(|error| {
             internal(&format!("The approval log could not be encoded: {error}."))
         })?;
-        write_atomic_private(&self.data_dir.join(naming::AUDIT_LEAVES_FILE), &leaves).map_err(
-            |error| {
-                io_error(format!(
-                    "The policy approval could not be written: {error}."
-                ))
-            },
-        )
+        write_atomic_private(&self.data_dir.join(naming::AUDIT_LEAVES_FILE), &leaves)
+            .map_err(|error| io_error(format!("The approval log could not be written: {error}.")))
     }
 
     /// Appends one cross-organization approval entry.
@@ -343,30 +396,14 @@ impl AuditLog {
         self.append_raw(leaf.encode())
     }
 
-    /// Appends one persistent child entry.
-    pub fn append_persistent_child(
-        &mut self,
-        leaf: &latchet_audit::PersistentChildLeaf,
-    ) -> Result<(), ErrorObject> {
-        self.append_raw(leaf.encode())
-    }
-
     /// The encoded entries in log order, for read-only listing.
     pub fn encoded_leaves(&self) -> &[Vec<u8>] {
         &self.leaves
     }
 
-    /// The shared append path of every entry kind.
+    /// Appends one entry that the state file does not record.
     fn append_raw(&mut self, payload: Vec<u8>) -> Result<(), ErrorObject> {
-        if self.leaves.len() >= MAX_LEAVES {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "The approval log has reached its maximum number of entries.",
-            )
-            .with_hint(
-                "An export this large cannot be verified. Start a new log with a fresh data directory, or ask the maintainers before growing it further.",
-            ));
-        }
+        self.check_fits(1, 4 + payload.len())?;
         let entry = leaf_entry(&payload).map_err(|error| {
             internal(&format!("The approval log entry is not usable: {error}."))
         })?;
@@ -399,6 +436,7 @@ impl AuditLog {
                 "The approval log entry could not be flushed: {error}."
             )));
         }
+        self.bytes += entry.len();
         self.tree.push(leaf_hash(&payload));
         self.leaves.push(payload);
         self.checkpoint.clear();

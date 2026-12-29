@@ -270,8 +270,8 @@ may mint child join keys through the control channel:
   every request against it, and the node cannot mint outside it.
 - A child token cannot delegate further and never admits a node that expires
   after the node that minted it. It is ephemeral unless the scope allows
-  persistent children; a persistent child token admits one node, and its mint
-  and the child's removal are entries in the approval log. Removing the parent
+  persistent children; a persistent child token admits one node, and the
+  child's admission and removal are entries in the approval log. Removing the parent
   removes its children and revokes unused child tokens, so removing a whole
   subtree is one administrator action; one persistent child can also be removed
   on its own.
@@ -283,7 +283,7 @@ scope and leak their tokens.** Inside that scope the attacker gets the tags, the
 lifetime and the child count the human allowed, without further approval, and
 those children look like legitimate ones until the parent is removed. With a
 persistent scope the children also stay after the attacker is gone, until they
-are removed; the approval log lists every such child key. The attacker
+are removed; the approval log lists every such child. The attacker
 cannot widen its own tags, mint a longer lived identity than the scope allows,
 re-delegate, or mint on a node without a delegable key. The mitigations are the
 scope itself, the child limit, the short lifetimes delegation is meant for, and
@@ -346,8 +346,9 @@ It cannot:
 - **Widen the scope.** Tags, the child limit and the persistent right were set
   by a human on the gateway's key, and the server checks every mint against them.
 - **Survive removal.** Removing the gateway node removes all of its children and
-  revokes their unused tokens; removing one child takes only that device out,
-  and the gateway deletes that child's key when the control plane reports it.
+  revokes their unused tokens. Removing one child is final only while the gateway
+  itself can be trusted, because its scope lets it admit another child. If the
+  gateway is compromised, remove the gateway node.
 - **Act as another gateway's devices.** A device pins its own gateway's public key,
   and a gateway accepts only the device keys a person approved on it.
 
