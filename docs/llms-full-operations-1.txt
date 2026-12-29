@@ -1163,7 +1163,9 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
 - **TUN mode.** The TUN device delivers decrypted IP packets to the host
   network stack. Any local process that can read the interface, and anyone with
   root on that host, sees the traffic. TUN mode is a convenience for tools that
-  cannot import a library; it is not a way to protect a host from itself.
+  cannot import a library; it is not a way to protect a host from itself. The
+  device only carries traffic of the machine it runs on: what the host forwards
+  for another machine is dropped, unless the host masquerades it as its own.
 - **Local addresses.** The IPv4 addresses TUN mode gives to peer names exist only
   on this machine. No other node, the server or a relay sees them, and they carry
   no authority: a program that copies one to another machine reaches nothing or a
@@ -1514,6 +1516,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, run again through `sudo`
   when a system install needs it.
+- SDKs: Node.js adds `node.socks5Proxy()`, sharing one cached loopback proxy
+  listener with `node.proxy()` until `shutdown()`.
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).
@@ -1597,6 +1601,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   commands other than `latchet down` report that its version differs.
 - On macOS, while an exit node is on, nodes behind another interface or another
   VPN are reached through a relay instead of directly.
+- With the TUN device, a node only carries traffic of the machine it runs on. If
+  another machine sent its traffic through it, install Latchet there too.
+  Containers that the host masquerades, the default of Docker, keep working.
 - `latchet doctor --report` no longer prints the report as well as writing the
   file. Use `latchet doctor --report -` to print it.
 - The `packet-extension` build takes a network map of up to 1 MiB, about 2,000

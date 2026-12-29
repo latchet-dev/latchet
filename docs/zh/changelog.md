@@ -1,4 +1,4 @@
-<!-- source-sha256: d226435324aabcd93fc1a0708f6081ecb07278f8bcb444d19a72f05074577cf6 -->
+<!-- source-sha256: 152ed659a312cbd22dd407192a24cbbb176a32abc7a4e80073cd586b8fc5f366 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -17,6 +17,7 @@
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
+- SDK：Node.js 新增 `node.socks5Proxy()`，与 `node.proxy()` 共用同一个缓存回环代理，直到 `shutdown()`。
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：Python 和 Node.js 程序现在可以作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
@@ -57,6 +58,7 @@
 - 用 `--exit-node` 启动的节点，现在也可以运行 `latchet set exit-node on`。它会保存设置，以后去掉启动参数，出口节点仍然开着。
 - 只替换程序文件时，要重启后台服务。重启之前，除 `latchet down` 外的命令会提示版本不一致。
 - macOS 上开着出口节点时，另一块网卡或另一个 VPN 后面的节点改走中继，不再直连。
+- 使用虚拟网卡时，节点只承载本机的流量。以前让别的机器经它转发的，请在那台机器上也安装 Latchet。由宿主机做地址伪装（masquerade）的容器不受影响，Docker 默认就是这样。
 - `latchet doctor --report` 只写文件，不再同时把报告打印出来。要打印请用 `latchet doctor --report -`。
 - `packet-extension` 构建最多接受 1 MiB 的网络地图，约 2,000 台设备；加入多个网络时由它们平分。超过时节点会停止，并报错 `netmap_too_large`。
 

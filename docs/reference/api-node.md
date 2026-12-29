@@ -89,7 +89,8 @@ logged.
 const forwarded = await node.forward(15432, 'db', 5432)  // 127.0.0.1:15432
 forwarded.local
 
-const proxyUrl = await node.proxy()     // HTTP CONNECT URL with a token
+const proxyUrl = await node.proxy()        // HTTP CONNECT URL with a token
+const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback port
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 node.peers()                            // PeerInfo[]
@@ -99,6 +100,9 @@ for await (const event of node.events()) { /* 'connection', 'path_changed', ... 
 // and gets { type: 'lagged', missed } in their place: read node.status() then.
 await node.shutdown()
 ```
+
+`proxy()` and `socks5Proxy()` share one loopback proxy listener per node until
+`shutdown()`.
 
 The event stream is a discriminated union; `event.type` is one of
 `netmap_applied`, `netmap_rejected`, `control`, `path_changed`, `connection`,

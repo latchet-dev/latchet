@@ -61,7 +61,9 @@ async function useApi(): Promise<void> {
   forwarded.close()
 
   const proxyUrl: string = await node.proxy()
+  const socks5Url: string = await node.socks5Proxy()
   void proxyUrl
+  void socks5Url
 
   const udpListener: UdpListener = await node.bindUdp(5353)
   const udpPort: number = udpListener.port

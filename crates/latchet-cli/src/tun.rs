@@ -38,8 +38,8 @@ use latchet_tun::mapping::{
     HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
 };
 use latchet_tun::{
-    Config as StackConfig, Event, IpPacketIo, LocalBlock, Resets, Stack, StackUpdate, TcpFlow,
-    UdpFlow,
+    Config as StackConfig, Event, HostSources, IpPacketIo, LocalBlock, Resets, Stack, StackUpdate,
+    TcpFlow, UdpFlow,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -2519,6 +2519,18 @@ pub fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, owner: Option<
     true
 }
 
+/// The addresses the device takes traffic from: its own and those of the
+/// host's other interfaces.
+pub fn host_sources(block: LocalBlock) -> HostSources {
+    let is_device = move |source| match source {
+        IpAddr::V4(source) => source == block.self_addr(),
+        IpAddr::V6(source) => {
+            source == LOCAL_DEVICE_IPV6 || latchet_core::routes::is_own_ipv6(source)
+        }
+    };
+    HostSources::new(is_device, latchet_core::egress::interface_addresses)
+}
+
 async fn start_with_io<IO: IpPacketIo + 'static>(
     io: IO,
     device_name: String,
@@ -2608,6 +2620,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let resets = stack.resets();
     stack.set_defer_icmp(true);
     stack.set_defer_tcp(true);
+    stack.set_sources(host_sources(block));
     let packet_loop = tokio::spawn(async move {
         let result = latchet_tun::run_controlled(stack, io, events, dns_queue).await;
         if let Err(error) = result {

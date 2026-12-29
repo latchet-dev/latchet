@@ -478,12 +478,18 @@ export declare class Node {
     targetPort: number,
   ): Promise<ServiceHandle>
   /**
-   * Starts a loopback proxy for network services and returns its URL.
+   * Starts a loopback proxy for network services and returns its HTTP CONNECT URL.
    *
    * The proxy speaks HTTP CONNECT and SOCKS5, requires the random token carried
-   * by the URL, and runs until shutdown().
+   * by the URL, and is reused across calls until shutdown().
    */
   proxy(): Promise<string>
+  /**
+   * Starts a loopback proxy for network services and returns its SOCKS5 URL.
+   *
+   * Shares the same loopback listener and token as proxy() until shutdown().
+   */
+  socks5Proxy(): Promise<string>
   /**
    * Mints a narrower, shorter lived join key for a child node and returns its
    * token, optional keyId, and optional expiresAt.

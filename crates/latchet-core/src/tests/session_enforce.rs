@@ -417,6 +417,488 @@ async fn enforce_handles_large_peer_connection_and_stream_tables() {
     }
 }
 
+fn make_peer_key(index: u32) -> NodeKey {
+    let mut key = [0u8; 32];
+    key[..4].copy_from_slice(&(index + 1).to_be_bytes());
+    key
+}
+
+fn make_conn_entry_for_peer(conn: &PeerConn, peer: NodeKey) -> (ConnEntry, Arc<ConnectionState>) {
+    let (udp_flush, _flushes) = mpsc::channel(1);
+    let state = Arc::new(ConnectionState::with_udp_reporter(
+        Some(NodeId::from_bytes(peer)),
+        Arc::default(),
+        udp_flush,
+    ));
+    let entry = ConnEntry {
+        conn: conn.clone(),
+        receive_window: None,
+        send_window: None,
+        held: 0,
+        direction: Direction::Dialed,
+        state: state.clone(),
+        task: tokio::spawn(std::future::pending()),
+        keepalive: tokio::spawn(std::future::pending()),
+    };
+    (entry, state)
+}
+
+fn assert_receiver_index_consistent(connections: &Connections) {
+    assert_eq!(
+        connections.receiver_index.len(),
+        connections.receivers.len(),
+        "receiver_index length must match receivers length"
+    );
+    for (idx, receiver) in connections.receivers.iter().enumerate() {
+        assert_eq!(
+            connections.receiver_index.get(&receiver.peer),
+            Some(&idx),
+            "receiver_index must point to exact slot in receivers"
+        );
+    }
+}
+
+#[tokio::test]
+async fn window_sharing_matches_reference_across_opens_idle_reconnect_and_mass_departure() {
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let mut connections = Connections::default();
+    let mut states = Vec::new();
+    let keys: Vec<NodeKey> = (0..9).map(make_peer_key).collect();
+
+    // Stream opens across power-of-two boundaries (1, 2, 3, 5, 9).
+    for (i, &key) in keys.iter().enumerate() {
+        let (entry, state) = make_conn_entry_for_peer(&base_conn, key);
+        state.active_streams.store(1, Ordering::SeqCst);
+        state.wide.store(true, Ordering::SeqCst);
+        connections.insert(key, entry);
+        connections.widen_peer(key, &state);
+        // Duplicate widen attempt must be a no-op.
+        connections.widen_peer(key, &state);
+        states.push(state);
+
+        assert_receiver_index_consistent(&connections);
+        let count = i + 1;
+        assert_eq!(connections.live_senders, count);
+        let expected_send = Some(crate::transport::shared_window(count, 0));
+        for (j, &k) in keys[..count].iter().enumerate() {
+            let entry = connections.get(&k).expect("live entry");
+            assert_eq!(
+                entry.receive_window,
+                Some(crate::transport::shared_window(j + 1, 0)),
+                "receive_window mismatch for peer {j} at count {count}"
+            );
+            assert_eq!(
+                entry.send_window, expected_send,
+                "send_window mismatch for peer {j} at count {count}"
+            );
+        }
+    }
+
+    // Idle transitions: 5 peers lose their streams; periodic share_windows withdraws them
+    // while keeping their receive windows and widening the remaining 4 active senders.
+    for state in &states[4..9] {
+        state.active_streams.store(0, Ordering::SeqCst);
+    }
+    connections.share_windows();
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.live_senders, 4);
+    for (j, &k) in keys.iter().enumerate() {
+        let entry = connections.get(&k).expect("live entry");
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(j + 1, 0))
+        );
+        if j < 4 {
+            assert!(entry.state.wide.load(Ordering::SeqCst));
+            assert_eq!(
+                entry.send_window,
+                Some(crate::transport::shared_window(4, 0))
+            );
+        } else {
+            assert!(!entry.state.wide.load(Ordering::SeqCst));
+            assert_eq!(entry.send_window, None);
+        }
+    }
+
+    // Re-widening an idled peer on its existing connection crosses 4 -> 5 boundary.
+    states[4].active_streams.store(1, Ordering::SeqCst);
+    states[4].wide.store(true, Ordering::SeqCst);
+    connections.widen_peer(keys[4], &states[4]);
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.live_senders, 5);
+    for (j, &k) in keys[..5].iter().enumerate() {
+        let entry = connections.get(&k).expect("live entry");
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(j + 1, 0))
+        );
+        assert_eq!(
+            entry.send_window,
+            Some(crate::transport::shared_window(5, 0))
+        );
+    }
+
+    // Reconnection with held ended state: peer 0 ends while holding an active stream,
+    // then reconnects and widens. Its windows must be halved by entry.held == 1.
+    let old_peer0_entry = connections.end(&keys[0]).expect("removed peer 0");
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.live_senders, 4);
+    assert_eq!(connections.ended_only_senders, 1);
+    assert_eq!(connections.receivers[0].peer, keys[0]);
+    assert_eq!(connections.receivers[0].ended.len(), 1);
+
+    let (new_p0_entry, new_p0_state) = make_conn_entry_for_peer(&base_conn, keys[0]);
+    new_p0_state.active_streams.store(1, Ordering::SeqCst);
+    new_p0_state.wide.store(true, Ordering::SeqCst);
+    connections.insert(keys[0], new_p0_entry);
+    connections.widen_peer(keys[0], &new_p0_state);
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.live_senders, 5);
+    assert_eq!(connections.ended_only_senders, 0);
+    {
+        let entry = connections.get(&keys[0]).expect("reconnected peer 0");
+        assert_eq!(entry.held, 1);
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(1, 1))
+        );
+        assert_eq!(
+            entry.send_window,
+            Some(crate::transport::shared_window(5, 1))
+        );
+    }
+
+    // Dropping the old stream releases the held penalty on the next share_windows pass.
+    old_peer0_entry
+        .state
+        .active_streams
+        .store(0, Ordering::SeqCst);
+    drop(old_peer0_entry);
+    connections.share_windows();
+    assert_receiver_index_consistent(&connections);
+    {
+        let entry = connections.get(&keys[0]).expect("reconnected peer 0");
+        assert_eq!(entry.held, 0);
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(1, 0))
+        );
+        assert_eq!(
+            entry.send_window,
+            Some(crate::transport::shared_window(5, 0))
+        );
+    }
+
+    // Mass departure via end_deferred + single settle shifts surviving peers up
+    // and widens their receive windows identically to individual end() calls.
+    new_p0_state.active_streams.store(0, Ordering::SeqCst);
+    for state in &states[1..5] {
+        state.active_streams.store(0, Ordering::SeqCst);
+    }
+    let mut needs_settle = false;
+    for &key in &keys[..5] {
+        let (entry, had_rx) = connections.end_deferred(&key).expect("departed");
+        needs_settle |= had_rx;
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    assert!(needs_settle);
+    connections.settle();
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), 4);
+    for (new_slot, &key) in keys[5..9].iter().enumerate() {
+        assert_eq!(connections.receivers[new_slot].peer, key);
+        let entry = connections.get(&key).expect("surviving peer");
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(new_slot + 1, 0))
+        );
+    }
+
+    for entry in connections.drain_live() {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    assert_receiver_index_consistent(&connections);
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn receiver_index_stays_in_sync_across_insertions_duplicates_and_compactions() {
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let mut connections = Connections::default();
+    let keys: Vec<NodeKey> = (0..64).map(make_peer_key).collect();
+    let mut states = Vec::with_capacity(keys.len());
+
+    for &key in &keys {
+        let (entry, state) = make_conn_entry_for_peer(&base_conn, key);
+        state.active_streams.store(1, Ordering::SeqCst);
+        state.wide.store(true, Ordering::SeqCst);
+        connections.insert(key, entry);
+        connections.widen_peer(key, &state);
+        // Duplicate widen attempt should leave index and receivers untouched.
+        connections.widen_peer(key, &state);
+        states.push(state);
+    }
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), 64);
+
+    // Compact out all even-indexed peers in one batch.
+    for (i, &key) in keys.iter().enumerate() {
+        if i % 2 == 0 {
+            states[i].active_streams.store(0, Ordering::SeqCst);
+            let (entry, _) = connections.end_deferred(&key).expect("even peer");
+            entry.task.abort();
+            entry.keepalive.abort();
+        }
+    }
+    connections.settle();
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), 32);
+    for (slot, &key) in keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, k)| k)
+        .enumerate()
+    {
+        assert_eq!(connections.receivers[slot].peer, key);
+        assert_eq!(connections.receiver_index.get(&key), Some(&slot));
+    }
+
+    // Re-insert a previously removed peer; it must append at the tail.
+    let (entry, state) = make_conn_entry_for_peer(&base_conn, keys[0]);
+    state.active_streams.store(1, Ordering::SeqCst);
+    state.wide.store(true, Ordering::SeqCst);
+    connections.insert(keys[0], entry);
+    connections.widen_peer(keys[0], &state);
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), 33);
+    assert_eq!(connections.receiver_index.get(&keys[0]), Some(&32));
+
+    // Drain all remaining live connections.
+    for entry in connections.drain_live() {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    assert_receiver_index_consistent(&connections);
+    assert!(connections.receivers.is_empty());
+    assert_eq!(connections.live_senders, 0);
+    assert_eq!(connections.ended_only_senders, 0);
+
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn share_windows_if_due_throttles_to_half_keepalive_interval_without_background_task() {
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let (_tx, rx) = watch::channel(valid_map(1));
+    let layer = SessionLayer::with_transport([1; 32], Arc::new(IdleTransport), rx).expect("layer");
+
+    // Only watcher, acceptor, and forwarder are spawned; no permanent
+    // background rebalancer timer task runs when idle or in Silent mode.
+    assert_eq!(lock(&layer.inner.tasks).len(), 3);
+
+    let peer = make_peer_key(1);
+    let (entry, state) = make_conn_entry_for_peer(&base_conn, peer);
+    state.active_streams.store(1, Ordering::SeqCst);
+    state.wide.store(true, Ordering::SeqCst);
+    {
+        let mut connections = lock(&layer.inner.connections);
+        connections.insert(peer, entry);
+        connections.widen_peer(peer, &state);
+        assert!(connections.get(&peer).expect("peer").send_window.is_some());
+    }
+
+    // Stream finishes; first share_windows_if_due runs immediately and withdraws wide.
+    state.active_streams.store(0, Ordering::SeqCst);
+    let t0 = Instant::now();
+    {
+        let mut connections = lock(&layer.inner.connections);
+        assert!(connections.share_windows_if_due_at(t0));
+        let entry = connections.get(&peer).expect("peer still live");
+        assert!(!entry.state.wide.load(Ordering::SeqCst));
+        assert_eq!(entry.send_window, None);
+        assert!(entry.receive_window.is_some());
+        // Subsequent calls within half a keepalive interval return at once.
+        assert!(!connections.share_windows_if_due_at(t0));
+        assert!(!connections
+            .share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2 - Duration::from_millis(1)));
+        // Once half a keepalive interval has elapsed, a new pass runs.
+        assert!(connections.share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2));
+        assert!(!connections.share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2));
+    }
+
+    layer.close();
+    assert!(lock(&layer.inner.tasks).is_empty());
+
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn share_windows_and_widen_peer_keep_sender_count_exact_under_concurrent_race() {
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let peer = make_peer_key(1);
+    let (entry, state) = make_conn_entry_for_peer(&base_conn, peer);
+
+    let connections = Arc::new(Mutex::new(Connections::default()));
+    {
+        let mut guard = lock(&connections);
+        guard.insert(peer, entry);
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_conns = Arc::clone(&connections);
+    let worker_state = Arc::clone(&state);
+    let worker_stop = Arc::clone(&stop);
+
+    // Concurrently open/close streams and widen while the main thread runs
+    // share_windows, exercising the withdraw-vs-re-widen race.
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(Ordering::Relaxed) {
+            worker_state.active_streams.store(1, Ordering::SeqCst);
+            if !worker_state.wide.swap(true, Ordering::SeqCst) {
+                let mut guard = lock(&worker_conns);
+                guard.widen_peer(peer, &worker_state);
+                let actual_live = guard
+                    .live
+                    .values()
+                    .filter(|e| e.send_window.is_some())
+                    .count();
+                assert_eq!(guard.live_senders, actual_live);
+            }
+            worker_state.active_streams.store(0, Ordering::SeqCst);
+        }
+    });
+
+    for _ in 0..50_000 {
+        let mut guard = lock(&connections);
+        guard.share_windows();
+        let actual_live = guard
+            .live
+            .values()
+            .filter(|e| e.send_window.is_some())
+            .count();
+        assert_eq!(guard.live_senders, actual_live);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    worker.join().expect("worker thread");
+
+    for entry in lock(&connections).drain_live() {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn window_rebalancing_handles_4096_peers_across_burst_keepalive_and_enforce() {
+    const PEER_COUNT: usize = 4_096;
+    const DEPART_COUNT: usize = 2_048;
+
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let keys: Vec<NodeKey> = (0..PEER_COUNT as u32).map(make_peer_key).collect();
+
+    let mut connections = Connections::default();
+    let mut states = Vec::with_capacity(PEER_COUNT);
+
+    // 1. Burst of 4,096 connections widening via the O(1) fast path.
+    let burst_start = Instant::now();
+    for &key in &keys {
+        let (entry, state) = make_conn_entry_for_peer(&base_conn, key);
+        state.active_streams.store(1, Ordering::SeqCst);
+        state.wide.store(true, Ordering::SeqCst);
+        connections.insert(key, entry);
+        connections.widen_peer(key, &state);
+        states.push(state);
+    }
+    let burst_elapsed = burst_start.elapsed();
+
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), PEER_COUNT);
+    assert_eq!(connections.live_senders, PEER_COUNT);
+    let expected_send = Some(crate::transport::shared_window(PEER_COUNT, 0));
+    for (idx, &key) in keys.iter().enumerate() {
+        let entry = connections.get(&key).expect("live peer");
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(idx + 1, 0))
+        );
+        assert_eq!(entry.send_window, expected_send);
+    }
+
+    // 2. All 4,096 keepalives firing within one interval run only a single
+    //    share_windows pass (O(C + R)).
+    let keepalive_start = Instant::now();
+    let mut passes = 0usize;
+    for _ in 0..PEER_COUNT {
+        if connections.share_windows_if_due() {
+            passes += 1;
+        }
+    }
+    let keepalive_elapsed = keepalive_start.elapsed();
+
+    assert_eq!(
+        passes, 1,
+        "4,096 keepalives within one interval must run only one share_windows pass"
+    );
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.live_senders, PEER_COUNT);
+
+    // 3. Batch enforce teardown removes half the peers and settles once.
+    for state in &states[..DEPART_COUNT] {
+        state.active_streams.store(0, Ordering::SeqCst);
+    }
+    let teardown_start = Instant::now();
+    let mut needs_settle = false;
+    let mut removed = Vec::with_capacity(DEPART_COUNT);
+    for &key in &keys[..DEPART_COUNT] {
+        let (entry, had_rx) = connections.end_deferred(&key).expect("departed");
+        needs_settle |= had_rx;
+        removed.push(entry);
+    }
+    if needs_settle {
+        connections.settle();
+    }
+    let teardown_elapsed = teardown_start.elapsed();
+
+    assert_receiver_index_consistent(&connections);
+    assert_eq!(connections.receivers.len(), PEER_COUNT - DEPART_COUNT);
+    assert_eq!(connections.live_senders, PEER_COUNT - DEPART_COUNT);
+    for (new_slot, &key) in keys[DEPART_COUNT..].iter().enumerate() {
+        let entry = connections.get(&key).expect("surviving peer");
+        assert_eq!(
+            entry.receive_window,
+            Some(crate::transport::shared_window(new_slot + 1, 0))
+        );
+    }
+
+    eprintln!(
+        "4096-peer timings: burst={burst_elapsed:?} keepalive={keepalive_elapsed:?} teardown={teardown_elapsed:?}"
+    );
+
+    for entry in removed {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    for entry in connections.drain_live() {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
 /// Two real `SessionLayer` instances wired over an in-memory UDP fabric with
 /// optional Network Lock `SessionAdmission` gates.
 async fn locked_session_pair(
