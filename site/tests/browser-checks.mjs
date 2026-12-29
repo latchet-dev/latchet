@@ -1,8 +1,9 @@
 // Browser checks for the built site. Usage:
 //   PLAYWRIGHT_CORE=/path/to/playwright-core/index.mjs [AXE_CORE=/path/to/axe.min.js] [BROWSER_CHANNEL=msedge] \
-//     node site/tests/browser-checks.mjs [BASE_URL]
-// Serve a build first: scripts/check-site-urls.py --serve 4412
-// Not part of `make check` (it needs a browser); run it after changing the site shell.
+//     make site-browser
+// Or serve a build directly with `scripts/check-site-urls.py --serve 4412` and run
+// `node site/tests/browser-checks.mjs [BASE_URL]`. Not part of `make check` (it needs a browser);
+// CI runs it in the `site-browser` job.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -216,7 +217,7 @@ await check('copy and view actions are present', async () => {
   assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/spec/relay.md');
   assert.equal(await page.locator('.doc-actions button[data-copy-md]').getAttribute('data-copy-md'), '/spec/relay.md');
   await page.goto(base + '/');
-  assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/llms.txt');
+  assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/index.md');
   await c.close();
 });
 
