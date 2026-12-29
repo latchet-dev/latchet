@@ -523,6 +523,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_choose_exit`
 - `latchet_packet_input`
 - `latchet_packet_detach`
+- `latchet_packet_reset_routes`
+- `latchet_packet_reset_all`
 - `latchet_packet_wait`
 - `latchet_packet_can_forward`
 - `latchet_packet_set_exit`
