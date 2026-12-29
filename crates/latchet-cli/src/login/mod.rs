@@ -1056,7 +1056,7 @@ async fn register_for_installed_service(
     crate::daemon::settle_former_network(&state_dir)?;
 
     let service_started = tokio::task::spawn_blocking(move || {
-        sys::state_dir::try_start_installed_service(scope).is_ok()
+        sys::service::try_start_installed_service(scope).is_ok()
     })
     .await
     .unwrap_or(false);
