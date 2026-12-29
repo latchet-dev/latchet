@@ -1,18 +1,21 @@
-//! The device link against a real rustls client, without a control plane:
-//! everything up to the point where a child node takes over.
+//! The device link against a real rustls client, without a control plane: a
+//! stand-in for its control channel is used where a test needs running nodes.
+
+mod fake_control;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fake_control::FakeControl;
 use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
 use latchet_mcu_gateway::code::claim_code;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
 use latchet_mcu_gateway::limits::{
     MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
 };
-use latchet_mcu_gateway::local::{self, Answer, Command, Devices};
+use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
 use latchet_mcu_gateway::tls::{server_config, Admission, ALPN};
@@ -135,19 +138,25 @@ async fn gateway(name: &str, approved: usize) -> Fixture {
     for (index, device) in devices.iter().enumerate() {
         approve_on_disk(&dir, &device.spki, &format!("sensor-{index}"), &[80]);
     }
+    serve(dir, devices).await.1
+}
+
+/// Serves a state directory that is already prepared.
+async fn serve(dir: PathBuf, devices: Vec<LinkIdentity>) -> (Arc<Gateway>, Fixture) {
     let gateway = Gateway::open(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let socket = sys::bind_local(&local::socket_path(&dir)).unwrap();
     tokio::spawn(local::serve(gateway.clone(), socket));
-    tokio::spawn(gateway.serve_devices(listener));
+    tokio::spawn(gateway.clone().serve_devices(listener));
     let spki = link_identity(&dir, false).unwrap().unwrap().spki;
-    Fixture {
+    let fixture = Fixture {
         dir,
         address,
         spki,
         devices,
-    }
+    };
+    (gateway, fixture)
 }
 
 async fn connect(
@@ -641,4 +650,85 @@ async fn forgetting_a_device_ends_its_sessions_and_deletes_its_files() {
         .join(device_id(&device.spki))
         .exists());
     assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+}
+
+async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let approved = fixture.devices().await.approved;
+        if approved.first().is_some_and(&wanted) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {what}: {approved:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn forgotten(answer: Result<Answer, local::Failure>) -> String {
+    match answer {
+        Ok(Answer::Forgotten {
+            remove_node_command,
+            ..
+        }) => remove_node_command,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn forget(fixture: &Fixture, name: &str) -> String {
+    let command = Command::Forget {
+        name: name.to_owned(),
+    };
+    forgotten(local::call(&fixture.dir, &command).await)
+}
+
+#[tokio::test]
+async fn a_key_approved_while_its_session_was_open_is_not_listed_again() {
+    let control = FakeControl::start().await;
+    let dir = temporary("again");
+    sys::create_private_dir(&dir).unwrap();
+    control.member(&dir.join("parent"), "gateway");
+    let device = identity();
+    let store = Store::open(&dir).unwrap();
+    // A child that has joined already, so the approval needs no join key.
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "late");
+    let (running, fixture) = serve(dir, Vec::new()).await;
+    running.start_parent(None).await.unwrap();
+    fixture.open_claims().await;
+
+    let early = fixture.session(&device).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let claimed = answer(fixture.session(&device).await, CLAIM).await;
+    assert_eq!(claimed.unwrap(), [0x01]);
+    let approve = Command::Approve {
+        code: claim_code(&device.spki, &fixture.spki),
+        name: "late".to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: vec![80],
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match local::call(&fixture.dir, &approve).await {
+            Ok(_) => break,
+            Err(failure) => assert_eq!(failure.code, "gateway_not_ready"),
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_for(&fixture, "ready device", |d| d.state == "ready").await;
+
+    // The session that was open before the approval learns of it.
+    assert_eq!(answer(Ok(early), CLAIM).await.unwrap(), [0x00]);
+    assert!(fixture.devices().await.pending.is_empty());
+    assert!(local::call(&fixture.dir, &approve).await.is_err());
+
+    let mut waiting = fixture.session(&device).await.unwrap();
+    waiting.write_all(ACCEPT_80).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    forget(&fixture, "late").await;
+    let mut reply = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting.read_to_end(&mut reply));
+    let _ = ended.await.expect("the session ends");
+    assert!(reply.is_empty());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(control.live(child), 0, "the child node is gone");
 }

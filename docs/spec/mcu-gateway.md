@@ -186,7 +186,8 @@ platform; there, NVS with flash encryption is one form of protected storage.
    key, its source address and when it was first and last seen. It answers
    `0x01` (pending) and closes. A repeated claim from the same key refreshes
    the entry instead of adding one. A pending entry expires 10 minutes after
-   the last claim.
+   the last claim. A claim on a session that was opened before its key was
+   approved is answered `0x00` and is not listed.
 4. Both sides compute the claim code: the first 80 bits of
    `SHA-256(device SPKI DER || gateway SPKI DER)` in RFC 4648 base32, upper case,
    shown as four groups of four characters (`ABCD-EFGH-JKLM-NPQR`). A person may

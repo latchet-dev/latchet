@@ -122,6 +122,21 @@ impl Device {
         code::fingerprint(&self.spki)
     }
 
+    /// The answer to a claim of this approved device, or `None` when it came
+    /// too soon after the last one.
+    fn claim_answer(&self) -> Option<u8> {
+        let mut claimed_at = lock(&self.claimed_at);
+        let now = Instant::now();
+        if claimed_at.is_some_and(|at| now.duration_since(at) < CLAIM_INTERVAL) {
+            return None;
+        }
+        *claimed_at = Some(now);
+        Some(match lock(&self.record).status {
+            Status::Active => CLAIM_APPROVED,
+            Status::Joining => CLAIM_PENDING,
+        })
+    }
+
     async fn cancelled(&self) {
         let mut cancel = self.cancel.subscribe();
         let _ = cancel.wait_for(|cancelled| *cancelled).await;
@@ -581,6 +596,13 @@ impl Gateway {
                 "Run `devices`; a claim expires 10 minutes after the last request.",
             )
         })?;
+        if registry.devices.contains_key(&spki) {
+            return Err(Failure::new(
+                "already_approved",
+                "That device is approved already.",
+                "Run `devices` to see it.",
+            ));
+        }
         if registry
             .devices
             .values()
@@ -895,11 +917,20 @@ impl Gateway {
     }
 
     async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {
-        let claimed = self.registry().claims.claim(Instant::now(), spki, address);
-        let answer = match claimed {
-            Claimed::Pending => CLAIM_PENDING,
-            Claimed::Full => CLAIM_FULL,
-            Claimed::Silent => return,
+        let answer = {
+            let mut registry = self.registry();
+            match registry.devices.get(spki) {
+                // Approved while this session was open.
+                Some(device) => device.claim_answer(),
+                None => match registry.claims.claim(Instant::now(), spki, address) {
+                    Claimed::Pending => Some(CLAIM_PENDING),
+                    Claimed::Full => Some(CLAIM_FULL),
+                    Claimed::Silent => None,
+                },
+            }
+        };
+        let Some(answer) = answer else {
+            return;
         };
         debug!(fingerprint = %code::fingerprint(spki), address = %address, answer, "claim");
         let _ = tls.write_all(&[answer]).await;
@@ -917,20 +948,7 @@ impl Gateway {
         };
         match request {
             Request::Claim => {
-                let answer = {
-                    let mut claimed_at = lock(&device.claimed_at);
-                    let now = Instant::now();
-                    if claimed_at.is_some_and(|at| now.duration_since(at) < CLAIM_INTERVAL) {
-                        None
-                    } else {
-                        *claimed_at = Some(now);
-                        Some(match lock(&device.record).status {
-                            Status::Active => CLAIM_APPROVED,
-                            Status::Joining => CLAIM_PENDING,
-                        })
-                    }
-                };
-                if let Some(answer) = answer {
+                if let Some(answer) = device.claim_answer() {
                     let _ = tls.write_all(&[answer]).await;
                 }
                 close(tls).await;
