@@ -31,6 +31,7 @@ use crate::dns::{self, Records, Responder};
 use crate::flow::{bridge, DirtyWake, TcpFlow, UdpFlow};
 use crate::mapping::MappingTable;
 use crate::resets::{self, Reset, Resets};
+use crate::source::HostSources;
 use crate::{Config, ConfigError};
 
 const IPV4_HEADER_LEN: usize = 20;
@@ -173,6 +174,7 @@ pub struct Stack {
     defer_routed_icmp: bool,
     defer_tcp: bool,
     dns: Option<DnsState>,
+    sources: Option<HostSources>,
     wake: Arc<DirtyWake>,
     resets: Resets,
     reset_requests: mpsc::Receiver<Reset>,
@@ -273,6 +275,7 @@ impl Stack {
             defer_routed_icmp: false,
             defer_tcp: false,
             dns,
+            sources: None,
             wake: Arc::new(DirtyWake::new()),
             resets,
             reset_requests,
@@ -304,6 +307,18 @@ impl Stack {
     /// socket. Lock it with [lock_responder].
     pub fn responder(&self) -> Option<Arc<Mutex<Responder>>> {
         self.dns.as_ref().map(|state| Arc::clone(&state.responder))
+    }
+
+    /// Takes new flows, queries and echo requests only from these addresses.
+    /// Without it the caller answers for where its packets come from.
+    pub fn set_sources(&mut self, sources: HostSources) {
+        self.sources = Some(sources);
+    }
+
+    fn is_from_host(&self, source: IpAddr) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|sources| sources.has(source))
     }
 
     /// Ends connections before their route goes, while [run] drives this stack.
@@ -378,13 +393,15 @@ impl Stack {
             return;
         }
         // A query to the reserved address is answered here instead of becoming a
-        // flow: the address names this process, not a peer. Only a local
-        // application can send one, because the host is the only thing that
-        // routes the address into this stack.
+        // flow: the address names this process, not a peer.
         if let Some(state) = self.dns.as_mut() {
             if dst == state.address && ip.next_header() == IpProtocol::Udp {
                 if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                     if udp.dst_port() == dns::PORT {
+                        let sources = self.sources.as_ref();
+                        if sources.is_some_and(|sources| !sources.has(src.into())) {
+                            return;
+                        }
                         let reply = state.responder().packet_answer(udp.payload(), now_ms);
                         if let Some(reply) = reply {
                             if state.out.len() < self.config.max_queued_packets {
@@ -413,6 +430,9 @@ impl Stack {
                 _ => false,
             };
             if intercept {
+                if !self.is_from_host(src.into()) {
+                    return;
+                }
                 if self.probe_events.len() < self.config.max_queued_packets {
                     self.probe_events.push_back((
                         IpAddr::V4(dst),
@@ -425,6 +445,9 @@ impl Stack {
             }
         }
         if protocol == IpProtocol::Icmp {
+            if !self.is_from_host(src.into()) {
+                return;
+            }
             if self.defer_icmp
                 || (self.defer_routed_icmp
                     && !self.in_overlay_v4(dst)
@@ -513,6 +536,9 @@ impl Stack {
             && hop_limit <= 2
             && matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp)
         {
+            if !self.is_from_host(src.into()) {
+                return;
+            }
             if self.probe_events.len() < self.config.max_queued_packets {
                 self.probe_events.push_back((
                     IpAddr::V6(dst),
@@ -527,6 +553,9 @@ impl Stack {
             let payload = ip.payload();
             // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
             if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
+                return;
+            }
+            if !self.is_from_host(src.into()) {
                 return;
             }
             if self.defer_icmp {
@@ -568,6 +597,11 @@ impl Stack {
                 let local = SocketAddr::new(src, tcp.src_port());
                 let remote = SocketAddr::new(dst, tcp.dst_port());
                 let key = (local, remote);
+                let connection = self.connections_by_tuple.get(&key).copied();
+                // Also in the middle of a connection, which would get a reset.
+                if connection.is_none() && !self.is_from_host(src) {
+                    return;
+                }
                 if tcp.syn() && !tcp.ack() {
                     if self.defer_tcp && !self.admitted_syn.contains(&key) {
                         if !self.deferred_syn.contains_key(&key)
@@ -581,7 +615,7 @@ impl Stack {
                     }
                     self.ensure_tcp_listener(local, remote, now_ms);
                 }
-                if let Some(&handle) = self.connections_by_tuple.get(&key) {
+                if let Some(handle) = connection {
                     self.dirty.insert(handle);
                 }
             }
@@ -591,7 +625,9 @@ impl Stack {
                 };
                 let local = SocketAddr::new(src, udp.src_port());
                 let remote = SocketAddr::new(dst, udp.dst_port());
-                self.ensure_udp_flow(local, remote, now_ms);
+                if !self.ensure_udp_flow(local, remote, now_ms) {
+                    return;
+                }
             }
             _ => return,
         }
@@ -757,20 +793,24 @@ impl Stack {
         );
     }
 
-    fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
+    /// False for a datagram that must not go any further.
+    fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) -> bool {
         if let Some(association) = self.udp.get_mut(&remote) {
             self.dirty_udp.insert(remote);
             if let Some(flow) = association.flows.get_mut(&local) {
                 flow.last_active_ms = now_ms;
-                return;
+                return true;
             }
         }
+        if !self.is_from_host(local.ip()) {
+            return false;
+        }
         if self.udp_flow_count >= self.config.max_udp_associations {
-            return;
+            return true;
         }
         if !self.udp.contains_key(&remote) {
             let Some(listen) = listen_endpoint(remote) else {
-                return;
+                return true;
             };
             let mut socket = udp::Socket::new(
                 udp::PacketBuffer::new(
@@ -783,7 +823,7 @@ impl Stack {
                 ),
             );
             if socket.bind(listen).is_err() {
-                return;
+                return true;
             }
             let handle = self.sockets.add(socket);
             self.udp.insert(
@@ -797,7 +837,7 @@ impl Stack {
         let (to_network, from_app) = mpsc::channel(self.config.flow_channel_len);
         let (to_app, from_network) = mpsc::channel(self.config.flow_channel_len);
         let Some(association) = self.udp.get_mut(&remote) else {
-            return;
+            return true;
         };
         association.flows.insert(
             local,
@@ -816,6 +856,7 @@ impl Stack {
             to_app,
             Arc::clone(&self.wake),
         ));
+        true
     }
 
     fn service_dirty_batch(&mut self, now_ms: u64) {
@@ -2809,6 +2850,167 @@ mod tests {
         );
         assert!(!stack.connections_by_tuple.contains_key(&(local, remote)));
         drop(flow);
+    }
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 5);
+    const PEER6: Ipv6Addr = Ipv6Addr::new(0xfd88, 0x833a, 0x6602, 0, 0, 0, 0, 5);
+    const LAN: [IpAddr; 2] = [
+        IpAddr::V4(LOCAL_APP),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)),
+    ];
+    const NEIGHBOUR: [IpAddr; 2] = [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11)),
+    ];
+
+    fn stack_with_sources(own: &[IpAddr]) -> (Stack, crate::source::tests::Interfaces) {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)
+            .with_overlay_v6("fd88:833a:6602::".parse().unwrap(), 48);
+        config.dns = Some(RESOLVER);
+        let mut stack = Stack::new(config).expect("a stack");
+        let (sources, interfaces) = crate::source::tests::host(&[], own);
+        stack.set_sources(sources);
+        (stack, interfaces)
+    }
+
+    fn udp6_packet(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let repr = Ipv6Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Udp,
+            payload_len: 9,
+            hop_limit: 64,
+        };
+        let mut buffer = vec![0u8; repr.buffer_len() + 9];
+        let mut packet = Ipv6Packet::new_unchecked(&mut buffer[..]);
+        repr.emit(&mut packet);
+        let ports = UdpRepr { src_port, dst_port };
+        ports.emit(
+            &mut UdpPacket::new_unchecked(packet.payload_mut()),
+            &src.into(),
+            &dst.into(),
+            1,
+            |payload| payload.fill(b'x'),
+            &ChecksumCapabilities::default(),
+        );
+        buffer
+    }
+
+    /// A SYN, a datagram and an echo request from `source`.
+    fn first_packets(source: IpAddr) -> [Vec<u8>; 3] {
+        match source {
+            IpAddr::V4(source) => {
+                let mut echo = echo_packet(7, 9, b"ping");
+                let mut ip = Ipv4Packet::new_unchecked(&mut echo[..]);
+                ip.set_src_addr(source);
+                ip.fill_checksum();
+                [
+                    syn_packet(source, PEER, 40_000, 8000),
+                    udp_datagram(source, 40_000, PEER, 9000, b"x"),
+                    echo,
+                ]
+            }
+            IpAddr::V6(source) => [
+                ipv6_syn_packet(source, PEER6, 40_000, 8000),
+                udp6_packet(source, PEER6, 40_000, 9000),
+                ipv6_echo_packet(source, PEER6, 7, 9, b"ping"),
+            ],
+        }
+    }
+
+    fn written(stack: &mut Stack) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        stack.poll(0, &mut |packet| out.push(packet.to_vec()));
+        out
+    }
+
+    #[tokio::test]
+    async fn only_the_addresses_of_the_host_start_anything() {
+        for deferred in [false, true] {
+            let (mut stack, _) = stack_with_sources(&LAN);
+            stack.set_defer_tcp(deferred);
+            stack.set_defer_icmp(deferred);
+            crate::source::tests::listed().await;
+            // A socket for the same peer must not take the datagram either.
+            for source in LAN {
+                stack.ingest(&first_packets(source)[1], 0);
+                assert!(stack.take_udp_flow().is_some(), "{source}");
+            }
+            assert!(written(&mut stack).is_empty());
+            for source in NEIGHBOUR {
+                for packet in first_packets(source) {
+                    stack.ingest(&packet, 0);
+                    let mut probe = packet;
+                    match source {
+                        IpAddr::V4(_) => {
+                            let mut ip = Ipv4Packet::new_unchecked(&mut probe[..]);
+                            ip.set_hop_limit(1);
+                            ip.fill_checksum();
+                        }
+                        IpAddr::V6(_) => probe[7] = 1,
+                    }
+                    stack.ingest(&probe, 0);
+                }
+                let mut ack = first_packets(source)[0].clone();
+                let header = ack.len() - 20;
+                TcpPacket::new_unchecked(&mut ack[header..]).clear_flags();
+                stack.ingest(&ack, 0);
+            }
+            assert!(stack.rx_queue.is_empty());
+            assert!(stack.pending.is_empty());
+            assert!(stack.take_udp_flow().is_none());
+            assert!(stack.take_tcp_connect_event().is_none());
+            assert!(stack.take_icmp_event().is_none());
+            assert!(stack.take_probe_event().is_none());
+            assert!(written(&mut stack).is_empty());
+
+            for source in LAN {
+                let [syn, _, echo] = first_packets(source);
+                stack.ingest(&syn, 0);
+                stack.ingest(&echo, 0);
+                if deferred {
+                    assert!(stack.take_tcp_connect_event().is_some(), "{source}");
+                    assert!(stack.take_icmp_event().is_some(), "{source}");
+                } else {
+                    assert_eq!(written(&mut stack).len(), 2, "{source}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_from_another_machine_is_not_answered() {
+        let (mut stack, _) = stack_with_sources(&LAN);
+        crate::source::tests::listed().await;
+        let query = dns_query("db.latchet.internal");
+        for (source, answers) in [(Ipv4Addr::new(192, 0, 2, 11), 0), (LOCAL_APP, 1)] {
+            stack.ingest(&udp_packet(source, RESOLVER, 50_000, &query), 0);
+            assert_eq!(written(&mut stack).len(), answers, "{source}");
+        }
+    }
+
+    /// A roaming host: the flows from the address it gave up go on, and those
+    /// from its new one are taken after the packet that showed it.
+    #[tokio::test]
+    async fn the_addresses_of_the_host_may_change() {
+        for (old, new) in LAN.into_iter().zip(NEIGHBOUR) {
+            let (mut stack, interfaces) = stack_with_sources(&[old]);
+            crate::source::tests::listed().await;
+            let datagram = |source| first_packets(source)[1].clone();
+            stack.ingest(&datagram(old), 0);
+            let mut flow = stack.take_udp_flow().expect("a flow");
+            *interfaces.lock().expect("interfaces") = vec![new];
+            stack.ingest(&datagram(new), 0);
+            assert!(stack.take_udp_flow().is_none());
+            crate::source::tests::listed().await;
+            stack.ingest(&datagram(new), 0);
+            assert!(stack.take_udp_flow().is_some());
+            stack.ingest(&datagram(old), 0);
+            assert!(written(&mut stack).is_empty());
+            for _ in 0..2 {
+                assert_eq!(flow.recv().await.as_deref(), Some(&b"x"[..]));
+            }
+        }
     }
 
     #[tokio::test]

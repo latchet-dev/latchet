@@ -503,7 +503,7 @@ pub async fn start_system(
         names: Arc::clone(&names),
         pinned: pinned_watch.clone(),
     });
-    let engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
+    let mut engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
         Ok(engine) => engine,
         Err(error) => {
             for listener in listeners {
@@ -519,6 +519,7 @@ pub async fn start_system(
             .into());
         }
     };
+    engine.set_sources(tun::host_sources(block));
 
     let view = TunView {
         device: device_name.clone(),
