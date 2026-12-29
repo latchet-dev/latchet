@@ -142,7 +142,8 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
 * A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
   non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
-  `max_children`, and `persistent`, which also allows persistent children).
+  `max_children`, and `persistent`, which also allows persistent children and
+  cannot be combined with `ephemeral`).
 * `ttl` is the key's lifetime from creation. A node the key admits expires at
   `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is

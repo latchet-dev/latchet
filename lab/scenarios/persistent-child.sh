@@ -13,7 +13,8 @@
 #     carry traffic;
 #   - removing sensor-a on the admin socket takes it out of a watching peer's map
 #     within 5 seconds, the gateway drops the child's key, and a dial to it fails;
-#   - each persistent child key and the removal are entries in the approval log.
+#   - each child's admission and the removal are entries in the approval log that
+#     name the child, and the restart adds none.
 #
 # Usage: lab/scenarios/persistent-child.sh
 set -uo pipefail
@@ -97,6 +98,25 @@ child_dial() { # CHILD TARGET PORT
 
 audit_leaves() {
     admin audit key | json_field leaves
+}
+
+# Prints "admitted NODE_ID" or "removed NODE_ID" for each persistent child entry
+# of the exported approval log, in order.
+child_entries() {
+    lab_compose exec -T node_wan sh -c "rm -rf /tmp/persistent-export"
+    admin audit export --out /tmp/persistent-export >/dev/null || return 1
+    lab_compose exec -T node_wan base64 /tmp/persistent-export/leaves.bin | python3 -c '
+import base64, sys
+data = base64.b64decode(sys.stdin.read())
+at = len(b"latchet-approval-log-leaves-1")
+prefix = b"latchet-persistent-child-leaf-1"
+while at < len(data):
+    size = int.from_bytes(data[at:at + 4], "big")
+    leaf = data[at + 4:at + 4 + size]
+    at += 4 + size
+    if leaf.startswith(prefix):
+        event = {1: "admitted", 2: "removed"}[leaf[len(prefix)]]
+        print(event, leaf[len(prefix) + 33:len(prefix) + 65].hex())'
 }
 
 lab/down.sh >/dev/null 2>&1 || true
@@ -220,12 +240,19 @@ if probe_dial sensor-b "$CHILD_PORT"; then fail_step sibling "sensor-b reachable
 result="$(child_dial sensor-b api "$API_PORT")"
 [ "$result" = False ] || fail_step sibling "sensor-b: $result"
 
-# Two minted keys, the policy apply and the removal.
+# Two admissions, the policy apply and the removal; the restart adds nothing.
 leaves_after="$(audit_leaves)"
-if [ -n "$leaves_before" ] && [ "$leaves_after" = $((leaves_before + 4)) ]; then
+node_a_id="$(printf '%s' "$first_a" | json_field node_id)"
+node_b_id="$(printf '%s' "$first_b" | json_field node_id)"
+entries="$(child_entries)"
+if [ -n "$leaves_before" ] && [ "$leaves_after" = $((leaves_before + 4)) ] \
+    && [ "$(printf '%s\n' "$entries" | grep -c '^admitted ')" = 2 ] \
+    && printf '%s\n' "$entries" | grep -qx "admitted $node_a_id" \
+    && printf '%s\n' "$entries" | grep -qx "admitted $node_b_id" \
+    && [ "$(printf '%s\n' "$entries" | tail -1)" = "removed $node_a_id" ]; then
     pass_step audit
 else
-    fail_step audit "before=$leaves_before after=$leaves_after"
+    fail_step audit "before=$leaves_before after=$leaves_after entries=$(printf '%s' "$entries" | tr '\n' ' ')"
 fi
 
 [ "$ok" = true ] || lab_collect_fail_logs "$SCENARIO" node_wan node_a node_b

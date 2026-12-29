@@ -893,6 +893,15 @@ pub fn create_join_key_with_secret(
     })?;
     if let Some(delegable) = &request.delegable {
         delegable.validate()?;
+        // An ephemeral node is deleted soon after it disconnects, and its
+        // children with it.
+        if delegable.persistent && request.ephemeral {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "An ephemeral node cannot have persistent children, because it takes them along when it disconnects.",
+            )
+            .with_hint("Create the key without --ephemeral or without --delegable-persistent."));
+        }
     }
     let record = JoinKeyRecord {
         id,

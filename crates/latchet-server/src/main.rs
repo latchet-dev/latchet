@@ -388,7 +388,8 @@ enum KeyCommand {
         ///
         /// A persistent child stays in the network until you remove it or its
         /// parent, the way a gateway stands in for devices. Without this every
-        /// child is ephemeral. Needs the three delegable limits.
+        /// child is ephemeral. Needs the three delegable limits and cannot be
+        /// combined with --ephemeral.
         #[arg(long)]
         delegable_persistent: bool,
         /// Confirm a delegable scope without an interactive terminal.

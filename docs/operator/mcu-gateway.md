@@ -32,6 +32,9 @@ latchet-server --data /var/lib/latchet admin key create --tags gateway \
     --delegable-max-children 32 --delegable-persistent --yes-delegable
 ```
 
+After the first key with `--delegable-persistent`, the server cannot go back to
+0.2.7, except from a [backup](server.md#backup-and-restore) made before.
+
 On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
@@ -96,6 +99,7 @@ command above. It does not remove the node.
 latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
 ```
 
-Removing the gateway node removes all of its device nodes.
+Removing the gateway node removes all of its device nodes. If you no longer trust
+the gateway host, remove the gateway node, not single devices.
 
 Every command takes `--json`.

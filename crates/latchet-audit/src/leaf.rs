@@ -25,8 +25,8 @@ pub const CROSS_ORG_REVOCATION_TYPE_PREFIX: &[u8] = b"latchet-cross-org-revocati
 pub const NODE_TAGS_TYPE_PREFIX: &[u8] = b"latchet-node-tags-leaf-1";
 /// Type prefix of a persistent child entry.
 pub const PERSISTENT_CHILD_TYPE_PREFIX: &[u8] = b"latchet-persistent-child-leaf-1";
-/// The operator uid of an entry that a node caused over its control channel,
-/// where no local administrator ran a command.
+/// The operator uid of an entry that no local administrator command caused: a
+/// child that joined, or one that left when its parent expired.
 pub const NODE_OPERATOR_UID: u32 = u32::MAX;
 /// Largest accepted entry.
 pub const MAX_LEAF_BYTES: usize = 256;
@@ -146,9 +146,9 @@ pub struct NodeTagsLeaf {
 /// What happened to a persistent child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEvent {
-    /// The parent minted a join key that admits one persistent child.
-    KeyMinted,
-    /// An administrator removed a persistent child, directly or with its parent.
+    /// A persistent child joined with a key its parent minted.
+    Admitted,
+    /// A persistent child left, removed on its own or with its parent.
     Removed,
 }
 
@@ -156,7 +156,7 @@ impl ChildEvent {
     /// The wire byte of the event.
     pub fn byte(self) -> u8 {
         match self {
-            Self::KeyMinted => 1,
+            Self::Admitted => 1,
             Self::Removed => 2,
         }
     }
@@ -164,7 +164,7 @@ impl ChildEvent {
     /// The event for a wire byte, if it is one.
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
-            1 => Some(Self::KeyMinted),
+            1 => Some(Self::Admitted),
             2 => Some(Self::Removed),
             _ => None,
         }
@@ -183,11 +183,11 @@ pub struct PersistentChildLeaf {
     pub event: ChildEvent,
     /// The node that minted the child's join key.
     pub parent: [u8; 32],
-    /// The child node; all zero for a minted key that admitted nobody yet.
+    /// The child node.
     pub child: [u8; 32],
     /// Numeric id of the child's join key.
     pub key_id: u64,
-    /// SHA-256 of the sorted tags the key grants, joined by newlines.
+    /// SHA-256 of the sorted tags the child carries, joined by newlines.
     pub tags_sha256: [u8; POLICY_DIGEST_LEN],
     /// UID of the local admin socket peer, or [`NODE_OPERATOR_UID`].
     pub operator_uid: u32,

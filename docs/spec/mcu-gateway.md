@@ -228,8 +228,8 @@ nothing reachable over the network can approve a device.
   on the administrator's side.
 * A device that generates a new key enrolls again as a new device.
 
-Every persistent child token and every administrator removal of a persistent
-child is an entry in the [Approval log](approvals.md).
+The admission and the removal of every persistent child are entries in the
+[Approval log](approvals.md).
 
 ## 5. Default deny at the gateway
 
