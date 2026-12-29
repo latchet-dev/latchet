@@ -965,8 +965,9 @@ parent, or the parent expires. `ttl` then bounds only how long the token admits
 a node. A persistent request without a persistent scope fails with
 `delegation_denied`. The server records the admission of every persistent
 child, and its removal alone or with its parent, in the approval log
-([Approval log](spec/approvals.md) section 2). When that log is full, `register`
-refuses a new persistent child with `resource_limit`.
+([Approval log](spec/approvals.md) section 2). When that log is half full, `register`
+refuses a new persistent child with `resource_limit`
+([Approval log](spec/approvals.md) section 7).
 Persistent and ephemeral children count toward the same `max_children` limit,
 at most 256.
 

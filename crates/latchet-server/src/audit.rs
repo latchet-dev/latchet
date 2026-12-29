@@ -21,7 +21,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use latchet_audit::{
@@ -136,19 +135,10 @@ impl AuditLog {
             }
             entries
         } else {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&leaves_path)
-                .map_err(|error| {
-                    io_error(format!(
-                        "The approval log file could not be created: {error}."
-                    ))
-                })?;
-            file.write_all(LEAVES_FILE_PREFIX).map_err(|error| {
+            // An empty file would stop the next start.
+            write_atomic_private(&leaves_path, LEAVES_FILE_PREFIX).map_err(|error| {
                 io_error(format!(
-                    "The approval log file could not be written: {error}."
+                    "The approval log file could not be created: {error}."
                 ))
             })?;
             Vec::new()
@@ -228,6 +218,24 @@ impl AuditLog {
     /// Refuses a change unless the log can take `entries` more of any kind.
     pub(crate) fn check_room(&self, entries: usize) -> Result<(), ErrorObject> {
         self.check_fits(entries, entries * (4 + MAX_LEAF_BYTES))
+    }
+
+    /// Refuses a persistent child unless the log, with `entries` more, stays
+    /// within half of its limits. Children join without an administrator, so
+    /// the other half is kept for administrators.
+    pub(crate) fn check_child_room(&self, entries: usize) -> Result<(), ErrorObject> {
+        if self.leaves.len() + entries > MAX_LEAVES / 2
+            || self.bytes + entries * (4 + MAX_LEAF_BYTES) > MAX_EXPORT_BYTES / 2
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                "The approval log has no room for another persistent child.",
+            )
+            .with_hint(
+                "An administrator has to start a new approval log on the server host, as the server documentation describes.",
+            ));
+        }
+        Ok(())
     }
 
     fn check_fits(&self, entries: usize, bytes: usize) -> Result<(), ErrorObject> {

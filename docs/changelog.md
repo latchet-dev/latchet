@@ -10,7 +10,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   network their own nodes, names and access rules. See
   [the MCU gateway](operator/mcu-gateway.md). After the first key with
   `--delegable-persistent`, the server cannot go back to 0.2.7, except from a
-  backup made before.
+  backup made before. To check an approval log export that records one of these
+  nodes, use `latchet audit verify` from this version.
 - `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a

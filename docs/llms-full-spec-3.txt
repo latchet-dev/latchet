@@ -556,8 +556,10 @@ Failures map to `audit_log_invalid` (invalid export, entry, or checkpoint) or
 
 The server refuses a change whose leaf would take the log past the leaf count or
 the stream size. It keeps room for one removal leaf per persistent child: the
-other changes, and the admission of another persistent child, are refused before
-they use that room. A log that is full or cannot be written never stops an
+other changes are refused before they use that room. A persistent child is
+admitted only while the log, with that room and the leaves of the new child
+counted, stays within half of the leaf count and of the stream size. The other
+half is left to the other changes. A log that is full or cannot be written never stops an
 administrator from removing or expiring a node. The node leaves the network, the
 command reports the log problem, and the leaf is written when the log can take
 it.

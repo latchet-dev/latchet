@@ -1209,6 +1209,14 @@ pub struct Server {
     persisted_generation: std::sync::atomic::AtomicU64,
     /// Number of failed background writes since the last success.
     write_failures: std::sync::atomic::AtomicU64,
+    /// When the reaper may try again to write approval log entries that a
+    /// failed write left waiting.
+    child_log_retry_ms: AtomicU64,
+    /// When the next refusal of a persistent child may be logged.
+    child_refusal_warn_ms: AtomicU64,
+    /// Attempts to write waiting entries about child nodes.
+    #[cfg(test)]
+    child_log_attempts: AtomicU64,
     /// Copies of the state made for a persisted change.
     #[cfg(test)]
     candidate_clones: AtomicU64,
@@ -1429,6 +1437,10 @@ impl Server {
             persisted_generation: std::sync::atomic::AtomicU64::new(0),
             event_index: Mutex::default(),
             write_failures: std::sync::atomic::AtomicU64::new(0),
+            child_log_retry_ms: AtomicU64::new(0),
+            child_refusal_warn_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            child_log_attempts: AtomicU64::new(0),
             #[cfg(test)]
             candidate_clones: AtomicU64::new(0),
             #[cfg(test)]
@@ -2600,6 +2612,10 @@ pub(crate) fn control_endpoints(config: &ServerConfig) -> Result<Vec<ControlEndp
     Ok(endpoints)
 }
 
+/// How often a failed write of waiting log entries is retried, and how often a
+/// refused persistent child is logged.
+const CHILD_LOG_INTERVAL_MS: u64 = 60_000;
+
 impl Server {
     // --- registration and node lifecycle ---------------------------------
 
@@ -2700,6 +2716,7 @@ impl Server {
             return Ok(());
         }
         let mut candidate = state.clone();
+        let waiting = state.child_leaves.len();
         let now = unix_now();
         let results: Vec<_> = pending
             .iter()
@@ -2713,7 +2730,10 @@ impl Server {
                 return Err(error);
             }
             self.write_failures.store(0, Ordering::Relaxed);
-            let _ = self.log_child_leaves_of(&mut state);
+            // Entries that already waited are the reaper's to retry.
+            if state.child_leaves.len() > waiting {
+                let _ = self.log_child_leaves_of(&mut state);
+            }
         }
         for ((request, _), result) in pending.iter().zip(&results) {
             if result.is_ok() {
@@ -3032,7 +3052,8 @@ impl Server {
                 self.audit
                     .lock()
                     .expect("audit log")
-                    .check_room(reserved_entries(state) + 2)?;
+                    .check_child_room(reserved_entries(state) + 2)
+                    .inspect_err(|_| self.warn_children_refused())?;
             }
         }
         // In a locked network the proof chain is the admission decision:
@@ -3643,15 +3664,35 @@ impl Server {
     /// Writes the entries that saved changes left for the approval log.
     ///
     /// The changes are in effect, so a failure only delays the entries: they
-    /// stay in the state and every reaper pass tries again.
+    /// stay in the state and the reaper tries again.
     fn log_child_leaves_of(&self, state: &mut ServerState) -> Result<(), ErrorObject> {
         if state.child_leaves.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        self.child_log_attempts.fetch_add(1, Ordering::Relaxed);
         let mut audit = self.audit.lock().expect("audit log");
-        Self::reconcile_approval(state, &mut audit).inspect_err(
+        let written = Self::reconcile_approval(state, &mut audit).inspect_err(
             |error| tracing::error!(%error, "the approval log misses entries about child nodes"),
-        )
+        );
+        let retry = written
+            .as_ref()
+            .map_or_else(|_| unix_millis() + CHILD_LOG_INTERVAL_MS, |()| 0);
+        self.child_log_retry_ms.store(retry, Ordering::Relaxed);
+        written
+    }
+
+    /// Tells the operator, now and then, why persistent children are refused.
+    fn warn_children_refused(&self) {
+        let now = unix_millis();
+        if now < self.child_refusal_warn_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        self.child_refusal_warn_ms
+            .store(now + CHILD_LOG_INTERVAL_MS, Ordering::Relaxed);
+        tracing::warn!(
+            "persistent children are refused because the approval log is half full; start a new approval log as the server documentation describes"
+        );
     }
 
     /// Removes expired nodes and ephemeral nodes that stayed offline too long.
@@ -3661,12 +3702,17 @@ impl Server {
     pub fn reap(&self) -> Result<usize, ErrorObject> {
         let now = unix_now();
         let commit = self.lock_commit_gate();
+        let mut added = false;
         let changes = self.commit_durable_if(&commit, true, false, |state| {
+            let waiting = state.child_leaves.len();
             let changes = self.reap_locked(state, now)?;
+            added = state.child_leaves.len() > waiting;
             Ok((changes, changes > 0))
         })?;
         drop(commit);
-        let _ = self.log_child_leaves();
+        if added || unix_millis() >= self.child_log_retry_ms.load(Ordering::Relaxed) {
+            let _ = self.log_child_leaves();
+        }
         self.retry_lagging_builds();
         self.retry_peer_relays();
         Ok(changes)
@@ -9158,6 +9204,7 @@ mod tests {
 
         // The reaper finishes it once the log can be written again.
         repair_log(&directory, &leaves);
+        server.child_log_retry_ms.store(0, Ordering::Relaxed);
         server.reap().expect("reap");
         let events = verified_child_events(&server, &directory);
         assert_eq!(events.len(), 6);
@@ -9204,17 +9251,12 @@ mod tests {
     #[test]
     fn a_log_that_fills_up_keeps_room_for_removals() {
         let (directory, server) = gateway_with("persistent-room", &[]);
-        // An admission needs room for its entry and one removal, on top of the
-        // removals of the children that exist: two entries, then three.
-        let entry = 4 + latchet_audit::MAX_LEAF_BYTES;
-        server.audit.lock().unwrap().leave_room(3 * entry);
         register_node(&server, 2, "sensor-a", child_secret(&server).as_str());
-        let secret = child_secret(&server);
-        let error = try_register(&server, 3, secret.as_str()).expect_err("no room");
-        assert_eq!(error.code, ErrorCode::ResourceLimit);
-        assert_eq!(server.snapshot().nodes.len(), 2);
+        // Room for the child's removal and one entry more.
+        let entry = 4 + latchet_audit::MAX_LEAF_BYTES;
+        server.audit.lock().unwrap().leave_room(2 * entry);
 
-        // Administrator changes stop before the reserved room as well.
+        // Administrator changes stop before the reserved room.
         let tags = |add: &str| server.set_node_tags(&node_name("edge"), &[tag(add)], &[], 1000);
         tags("one").expect("room for one more");
         assert_eq!(tags("two").unwrap_err().code, ErrorCode::ResourceLimit);
@@ -9230,6 +9272,78 @@ mod tests {
         server
             .remove_node(&node_name("edge"), 1000)
             .expect("the removal has its room");
+        assert_eq!(verified_child_events(&server, &directory).len(), 2);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn persistent_children_leave_half_of_the_log_to_administrators() {
+        use latchet_audit::MAX_EXPORT_BYTES;
+        let (directory, server) = gateway_with("persistent-half", &[]);
+        // Exactly one admission and its removal fit below half.
+        let entry = 4 + latchet_audit::MAX_LEAF_BYTES;
+        let room = MAX_EXPORT_BYTES - MAX_EXPORT_BYTES / 2 + 2 * entry;
+        server.audit.lock().unwrap().leave_room(room);
+        register_node(&server, 2, "sensor-a", child_secret(&server).as_str());
+        let secret = child_secret(&server);
+        let error = try_register(&server, 3, secret.as_str()).expect_err("half is used");
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        assert!(
+            error.message.contains("persistent child"),
+            "{}",
+            error.message
+        );
+        assert_eq!(server.snapshot().nodes.len(), 2);
+
+        server
+            .set_node_tags(&node_name("edge"), &[tag("one")], &[], 1000)
+            .expect("tag change");
+        let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#;
+        let proposal = server.propose(body).expect("propose");
+        server
+            .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 1000)
+            .expect("policy apply");
+        server
+            .remove_node(&node_name("edge"), 1000)
+            .expect("removal");
+        assert_eq!(verified_child_events(&server, &directory).len(), 2);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn waiting_entries_do_not_rewrite_the_log_on_every_batch_and_pass() {
+        let (directory, server) = gateway_with("persistent-retry", &[]);
+        let attempts = || server.child_log_attempts.load(Ordering::Relaxed);
+        let leaves = break_log(&directory);
+        register_node(&server, 2, "sensor-a", child_secret(&server).as_str());
+        assert_eq!(attempts(), 1);
+
+        // A batch that adds no entry, and passes within the minute.
+        server
+            .register(
+                key(1),
+                registration(None, None, "host"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("reconnect");
+        server.reap().expect("reap");
+        server.reap().expect("reap");
+        assert_eq!(attempts(), 1);
+
+        register_node(&server, 3, "sensor-b", child_secret(&server).as_str());
+        assert_eq!(attempts(), 2);
+
+        // The minute is over: one try, which fails and waits again.
+        server.child_log_retry_ms.store(1, Ordering::Relaxed);
+        server.reap().expect("reap");
+        server.reap().expect("reap");
+        assert_eq!(attempts(), 3);
+
+        repair_log(&directory, &leaves);
+        server.child_log_retry_ms.store(1, Ordering::Relaxed);
+        server.reap().expect("reap");
+        server.reap().expect("reap");
+        assert_eq!(attempts(), 4);
         assert_eq!(verified_child_events(&server, &directory).len(), 2);
         let _ = fs::remove_dir_all(&directory);
     }
