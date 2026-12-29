@@ -904,11 +904,23 @@ async fn forget_names_the_node_as_its_own_state_does() {
     let device = identity();
     approve_on_disk(&dir, &device.spki, "sensor", &[80]);
     let store = Store::open(&dir).unwrap();
-    control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
     // No child node is started, as after a crash and before the next start.
     let (_, fixture) = serve(dir, vec![device]).await;
+    let command = Command::Forget {
+        name: "sensor".to_owned(),
+    };
+    let Ok(Answer::Forgotten {
+        remove_node_command,
+        node_key,
+        ..
+    }) = local::call(&fixture.dir, &command).await
+    else {
+        panic!("not forgotten");
+    };
     assert_eq!(
-        forget(&fixture, "sensor").await,
+        remove_node_command,
         "latchet-server admin node remove sensor-2"
     );
+    assert_eq!(node_key, Some(child.short()));
 }

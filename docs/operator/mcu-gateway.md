@@ -120,7 +120,13 @@ latchet-server --data /var/lib/latchet admin node remove sensor-1
 ```
 
 `forget` does it from the gateway side. It drops the device here and prints the
-command above. It does not remove the node.
+command above. It does not remove the node. It also prints the start of the
+device's node key, when it knows it. Before you remove the node, compare it with
+the key that `admin node list` shows next to that name:
+
+```sh
+latchet-server --data /var/lib/latchet admin node list
+```
 
 ```sh
 latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu

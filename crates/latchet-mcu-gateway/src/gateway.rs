@@ -917,7 +917,7 @@ impl Gateway {
         }
         // A node that has not come up in this run may be recorded under the
         // name that was asked for.
-        let assigned = self.store.assigned_name(&device.id);
+        let (assigned, node_key) = self.store.registered(&device.id).unzip();
         self.delete(&device).map_err(Failure::io)?;
         info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
         Ok(Answer::Forgotten {
@@ -926,6 +926,7 @@ impl Gateway {
                 "latchet-server admin node remove {}",
                 assigned.as_deref().unwrap_or(name)
             ),
+            node_key,
         })
     }
 

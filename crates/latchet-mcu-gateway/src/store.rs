@@ -88,11 +88,12 @@ impl Store {
         self.node_dir(id).join(JOINED_FILE).is_file()
     }
 
-    /// The name the server gave the child of this device, from the child's own
-    /// state.
-    pub fn assigned_name(&self, id: &str) -> Option<String> {
+    /// The name the server gave the child of this device and the short form of
+    /// its node key, from the child's own state.
+    pub fn registered(&self, id: &str) -> Option<(String, String)> {
         let state = latchet_core::state::load(&StateLocation::directory(self.node_dir(id)));
-        Some(state.ok()??.name.as_str().to_owned())
+        let state = state.ok()??;
+        Some((state.name.as_str().to_owned(), state.node_id.short()))
     }
 
     pub fn save(&self, id: &str, record: &Record) -> io::Result<()> {

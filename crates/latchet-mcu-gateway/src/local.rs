@@ -92,6 +92,9 @@ pub enum Answer {
     Forgotten {
         forgotten: String,
         remove_node_command: String,
+        /// The short node key of the node to remove, when it is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_key: Option<String>,
     },
     ClaimMode(ClaimMode),
 }
