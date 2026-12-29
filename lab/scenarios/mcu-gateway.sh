@@ -280,7 +280,7 @@ c_client() {
     lab_compose cp "$MCU_C_DEVICE" node_a2:/tmp/c-device >/dev/null 2>&1 || { echo copy; return 1; }
     lab_compose exec -T node_a2 mkdir -p -m 700 /tmp/dev-d
     mcu claim open --for 5m >/dev/null || { echo "claim open"; return 1; }
-    shown="$(c_device claim --once 2>&1 | tr -d '\r' | sed -n 's/.*code=\([A-Z2-7-]*\).*/\1/p' | head -1)"
+    shown="$(c_device claim --once 2>&1 | tr -d '\r' | sed -n 's/.*code=\([^ ]*\).*/\1/p' | head -1)"
     listed="$(mcu devices | json_field pending.0.code)"
     [ -n "$shown" ] && [ "$shown" = "$listed" ] || { echo "codes: $shown $listed"; return 1; }
     mcu approve "$shown" --name sensor-d --tag device --publish tcp:9500 >/dev/null || { echo approve; return 1; }
