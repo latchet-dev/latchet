@@ -1639,9 +1639,9 @@ Pass `--node` multiple times (up to 8) or `--tag web` to target a tag.
 <!-- source: https://docs.latchet.dev/reference/recipe-full-tunnel-linux.md -->
 
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
-# Recipe: send all of a machine's traffic through an exit node (Linux and macOS)
+# Recipe: send all of a machine's traffic through an exit node (Linux, macOS and Windows)
 
-This sends the IPv4 traffic of a Linux or macOS machine through a router node,
+This sends the IPv4 traffic of a Linux, macOS or Windows machine through a router node,
 so remote hosts see the router's address instead of yours. Your local network
 and other VPNs keep working; only traffic that would use the default route goes
 to the exit node.
@@ -1662,12 +1662,24 @@ instead (see [The proxy address](reference/cli.md#the-proxy-address)).
 
 ## Steps
 
-An approved exit route alone changes nothing. Turn the exit node on, on the
-machine whose traffic should use it:
+An approved exit route alone changes nothing. To see which exit nodes are
+available, run:
 
 ```sh
-sudo latchet set exit-node on
+sudo latchet exit-node list
 ```
+
+Turn the exit node on, on the machine whose traffic should use it:
+
+```sh
+sudo latchet set exit-node on         # automatic: pick an available exit in policy order
+sudo latchet set exit-node gateway1   # pin to a specific exit node by name or node ID
+sudo latchet set exit-node auto       # return to automatic selection
+```
+
+When the device is in several networks, pass `--network <suffix>` (or network
+ID) to `latchet exit-node list` or `latchet set exit-node` to inspect or select
+an exit node from that network; the machine uses at most one exit at a time.
 
 It takes effect at once, without closing the daemon's connections, and is saved
 for the next start. Turn it off with `sudo latchet set exit-node off`; the
@@ -1680,9 +1692,26 @@ The exit node needs TUN mode. If the command says that TUN mode is off, run
 `sudo latchet set tun on` first.
 
 To turn it on while signing in, run
-`sudo latchet login --tun --exit-node --name laptop`. Without a service,
-`sudo latchet up --tun --exit-node --name laptop` does the same as the setting
-and saves it.
+`sudo latchet login --tun --exit-node --name laptop` (or `--exit-node=gateway1`
+to choose a specific router). Without a service,
+`sudo latchet up --tun --exit-node --name laptop` (or `--exit-node=gateway1`)
+does the same as the setting and saves it.
+
+**Automatic mode vs. choosing a specific exit node.**
+
+- In automatic mode (`on` or `auto`), more specific routes still win over
+  `0.0.0.0/0`, multiple approved `0.0.0.0/0` routes fail over in policy order,
+  and overlapping narrower routes remain ambiguous. If no exit route is
+  approved, the daemon removes the exit rules and traffic uses the machine's
+  normal default route.
+- When you choose a specific exit node (`<peer>`), only that router is used for
+  `0.0.0.0/0` traffic (more specific routes to other routers still work, and
+  `latchet proxy` honors the chosen exit too). If the chosen router goes
+  offline, stops forwarding, or loses its approved exit route, the daemon keeps
+  the exit rules installed so public traffic is blocked instead of failing over
+  to another exit or leaving directly. On macOS, IPv6 is not covered. If TUN
+  mode or socket marking fails at start, the exit rules cannot be installed,
+  traffic goes out directly, and `latchet status` says so.
 
 Check it with `latchet status`:
 
@@ -1697,10 +1726,11 @@ shows it as `exit-node`.
 
 ## On Linux
 
-While the exit node is on and the exit route is approved, the daemon adds these
+While the exit node is on and the exit route is approved (or while a specific
+exit node is chosen), the daemon adds these
 policy routing rules for IPv4, plus matching `ip -6` rules when IPv6 is enabled.
-It removes them when you turn the exit node off, the route goes away or the
-daemon stops:
+It removes them when you turn the exit node off, when the daemon stops, or (in
+automatic mode) when no exit route is approved:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -1839,7 +1869,8 @@ route -n get 203.0.113.9          # interface: utunN
 curl https://example.com/         # the router's address, not yours
 ```
 
-When you turn the exit node off, the route goes away or the daemon stops, it
+When you turn the exit node off, when the daemon stops, or (in automatic mode)
+when the route goes away, it
 removes these routes. If the daemon is killed, the ones into the device go with it, and the
 next start removes the others, which it recorded in `/var/run/latchet-exit-routes`.
 When you move to another network, the daemon follows to the new
@@ -1848,9 +1879,36 @@ interface and gateway within a few seconds.
 IPv6 is not covered on macOS either; turn it off for the network service while
 the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.
 
-On Windows `latchet set exit-node on` and `--exit-node` are refused; use `latchet proxy` through the router
-there. The proxy address stays the same across restarts, so you can store it in the
-proxy app; see [The proxy address](reference/cli.md#the-proxy-address).
+## Windows
+
+The command is the same (run from an Administrator PowerShell with TUN mode on).
+Windows uses `netsh` active routes (`store=active`) so nothing persists across a
+reboot:
+
+- Before installing the split default routes, the daemon binds its own transport
+  sockets (`IP_UNICAST_IF` and `IPV6_UNICAST_IF`) to the physical interface of
+  the lowest-metric default route (route metric plus interface metric), so the
+  tunnel never carries itself. Other programs' traffic to the addresses of the
+  control server, relays and peers still goes through the exit node, and local
+  LAN routes and other VPN routes keep their path.
+- It installs `0.0.0.0/1` and `128.0.0.0/1` onto `latchet0`. If another VPN or
+  proxy app already holds either half, Latchet leaves it alone, reports the
+  conflict in `latchet status`, and retries every few seconds until it clears.
+- When IPv6 is active on `latchet0`, it also installs `::/1` and `8000::/1` onto
+  `latchet0` so the userspace TUN stack rejects public IPv6 packets immediately
+  and prevents dual-stack leaks. If IPv6 cannot be taken into the tunnel and
+  public IPv6 traffic still leaves through another interface, `latchet status`
+  reports `partial` and names it.
+
+When you turn the exit node off, the route goes away or the daemon stops,
+Latchet removes the `/1` routes first and then unbinds its sockets. If the
+daemon is killed, Wintun removes the adapter and its active `/1` routes
+automatically. When you switch networks, the daemon detects the new default
+interface within a few seconds and rebinds its sockets while keeping `0.0.0.0/1`
+and `128.0.0.0/1` in place.
+
+You can also use `latchet proxy` through the router for individual apps; see
+[The proxy address](reference/cli.md#the-proxy-address).
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-cross-org.md -->
@@ -2285,193 +2343,3 @@ latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
 latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
 latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
-
-
-<!-- source: https://docs.latchet.dev/reference/recipe-delegation.md -->
-
-<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
-# Recipe: mint an identity for a sub-agent
-
-Give each short-lived worker (a sandbox per task, a sub-agent per session) its
-own identity. A worker's identity is a join key. The orchestrator joins the
-network with a delegable join key and mints short-lived worker keys in-process
-through the SDK, without holding a REST API token. Treat every join key as a
-credential (see the handling rules below).
-
-```text
-admin (human, once)
-   |  creates a delegable join key scoped to tag:agent
-   v
-orchestrator (tags: orchestrator, holds a delegable key)
-   |  mint_join_token(["agent"], 300s, 1)      <- in-process, no API token
-   v
-sandbox-1 (tags: agent, ephemeral, cannot delegate)
-```
-
-The administrator provisions the orchestrator once. Only the orchestrator mints
-worker keys. An agent receives its own key through `LATCHET_JOIN`.
-
-## 1. Create a delegable join key
-
-Both Latchet Cloud and self-hosted servers enforce the same delegation scope
-bounds on the orchestrator's join key:
-
-- `delegable_tags`: non-empty list of tags a child key may carry;
-- `delegable_max_ttl_seconds` (`--delegable-max-ttl`): maximum child lifetime;
-- `delegable_max_children` (`--delegable-max-children`): maximum combined live
-  children and unused child join keys.
-
-### Latchet Cloud
-
-Open **Join keys** in the panel and create a new join key for the orchestrator.
-Under **Advanced: node lifetime and options**, enable **Allow sub-credentials**
-and set **Sub-credential tags** (for example `agent`), **Maximum sub-credential
-lifetime**, and **Maximum sub-nodes**. The panel asks the administrator to
-confirm their identity before issuing the key.
-
-### Self-hosted
-
-The administrator creates the delegable key on the administration machine (see
-[Operate a Latchet server](operator/server.md)):
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
-    --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 4 \
-    --yes-delegable
-```
-
-The administrator reviews the scope before passing `--yes-delegable`. Without
-that flag the command prompts on a terminal and rejects non-interactive runs.
-
-## 2. Mint worker keys in-process
-
-Supply the delegable join key to the orchestrator as `LATCHET_JOIN`. Once
-connected, the orchestrator mints child join tokens directly through the SDK:
-
-```rust
-use std::time::Duration;
-
-let node = latchet::Node::builder()
-    .join_from_env()
-    .state_dir("/var/lib/latchet/orchestrator")
-    .build()
-    .await?;
-
-// A child that may carry the agent tag, live five minutes, and join once.
-let token = node.mint_join_token(&["agent"], Duration::from_secs(300), 1).await?;
-```
-
-```python
-token = await node.mint_join_token(["agent"], 300, max_uses=1)
-```
-
-```js
-const token = await node.mintJoinToken(['agent'], 300, 1)
-```
-
-```go
-token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
-```
-
-Arguments: non-empty tags within the key's scope, lifetime (whole seconds in
-Python and Node.js, a `Duration` in Rust and Go), and maximum joins (default 1
-in Python and Node.js).
-
-Every minted child key is ephemeral-only and single-hop: a child node cannot
-mint further tokens, never outlives the orchestrator, and is automatically
-revoked along with any unused child join keys when the orchestrator is removed,
-logs out, or expires. To stop an orchestrator from minting further keys and
-drop its children, remove the orchestrator itself: a single-use join key that
-has already been used cannot be revoked, and revoking the orchestrator's key
-stops further minting and ends its unused child keys, but does not remove an
-already-joined orchestrator or its live children. See
-[Guardrails](reference/guardrails.md).
-## Hand the key to the child without leaking it
-
-The join key is a full credential. Treat it as a secret:
-
-1. **Never put it on a command line.** Arguments are visible in `ps` and in
-   shell history. Pass it in the child's environment, a pipe, a file descriptor
-   or the child's own secret store.
-2. **Never log it.** Keep it out of debug logs, error messages, and the task
-   record the orchestrator shows in its UI.
-3. **Never commit it.** Keep keys out of fixtures, test data, and documentation
-   examples; the values in this page are placeholders.
-4. **Make it short.** Ask for the lifetime the task really needs; the delegation
-   scope caps it anyway.
-5. **One child, one key.** `max_uses` above one is for a supervisor that really
-   reconnects; it otherwise widens the blast radius of a leak.
-
-With a subprocess:
-
-```rust
-// Environment, not arguments: the child reads LATCHET_JOIN itself.
-let mut command = std::process::Command::new("./sandbox");
-command.env("LATCHET_JOIN", &worker_key);
-let status = command.status()?;
-```
-
-If the child is another node inside the same process (a sub-agent runtime, for
-example), pass the key directly to its `join_token(...)` builder so it stays in
-memory.
-
-## Alternative: minting keys from an external REST caller
-
-If the orchestrator does not run a Latchet node itself, the administrator can
-create a scoped `keys:create` API token (`key_allowed_tags`,
-`key_max_ttl_seconds`, `key_max_uses`, `key_ephemeral_only`) and supply it as
-`LATCHET_API_TOKEN`. A request outside the token limits fails with
-`token_limit`. Pass `ttl_seconds` to bound how long the key can admit a node,
-and pass `node_ttl_seconds` (60 to 31536000) to bound how long the worker node
-itself stays alive after registering. Set `ORG` and `NETWORK` to the
-organization and network IDs:
-
-```sh
-response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
-  curl -fsS -X POST -H @- \
-  -H 'content-type: application/json' \
-  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
-  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
-```
-
-The `response` variable contains the worker's key, shown only once:
-
-```json
-{
-  "key": "<join-key>"
-}
-```
-
-Set `LATCHET_JOIN` to the `key` value for the worker, as described in
-[Hand the key to the child without leaking
-it](reference/recipe-delegation.md#hand-the-key-to-the-child-without-leaking-it). REST-issued keys are not
-parent-linked to a node, so they do not participate in automatic parent-child
-cascade revocation; ask the administrator to revoke unused keys under **Join
-keys** in the panel.
-
-To give a worker more access than its tags have, submit a policy proposal with a
-token that has the `propose` scope (`POST /api/v1/orgs/<org>/networks/<network>/proposals`).
-A person approves it under **Access** in the panel; no token can.
-
-## Verify
-
-Check **Join keys** and **Nodes** in the panel (or `latchet-server --data
-/var/lib/latchet admin node list` on self-hosted). In orchestrator tests, verify
-that a tag outside `delegable_tags` fails with `delegation_tag_denied`, a
-lifetime above `delegable_max_ttl_seconds` fails with `delegation_ttl_denied`,
-exceeding `delegable_max_children` fails with `delegation_limit`, and a child
-attempting second-hop delegation fails with `delegation_denied`.
-
-## What goes wrong
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `invalid_delegation_scope` | `allow_delegation: true` without valid bounds | pass non-empty `delegable_tags` and positive `delegable_max_ttl_seconds` and `delegable_max_children` |
-| `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
-| `delegation_denied` | the orchestrator's key has no delegation scope, a reusable admitting key was revoked, or the caller is a child node | ask the administrator for a delegable key; do not work around it |
-| `delegation_tag_denied` | a tag outside the scope | have the orchestrator request a subset of the scope tags |
-| `invalid_argument`, `invalid_params` | an empty tag list fails validation before delegation checks (`invalid_argument` in SDK clients; `invalid_params` on direct control requests) | pass at least one tag within the delegation scope |
-| `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
-| `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
-| the child disappears while the task is still running | the child TTL expired, or the orchestrator was removed or logged out | set the child TTL long enough for the task and avoid removing or logging out the orchestrator while children are running |
-| the key appeared in a log or a commit | it was passed as an argument or printed | remove the orchestrator to cascade-revoke its children and unused child keys, then issue a replacement key |

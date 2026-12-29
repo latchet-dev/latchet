@@ -128,7 +128,7 @@ pub struct UpOptions {
     pub bypass_mark: Option<u32>,
     /// Send the traffic no more specific route claims through the exit node a
     /// route offers, and keep doing so at the next start. Needs the TUN device.
-    pub exit_node: bool,
+    pub exit_node: Option<settings::ExitNodeStart>,
     /// Optional declarative config file watched for live reloads.
     pub config_file: Option<PathBuf>,
     /// Static declarative entries from CLI flags and environment variables.
@@ -504,29 +504,33 @@ async fn run_session(
                 }
             })?
     };
-    let flagged_exit = options.exit_node;
-    let mut merged = settings::with_saved(options, &saved);
-    let further_exit = found.as_ref().is_some_and(|found| found.exit_on);
-    merged.exit_node |= further_exit;
+    let flagged_exit = options.exit_node.clone();
+    let (merged, next_saved_pref) = resolve_startup_exit(options, &saved, found.as_ref());
     let options = &merged;
-    if flagged_exit {
-        if !options.tun {
-            return Err(settings::exit_node_needs_tun());
+    if let Some(ref flagged) = flagged_exit {
+        if flagged.is_enabled() {
+            if !options.tun {
+                return Err(settings::exit_node_needs_tun());
+            }
+            mark_for_exit()?;
         }
-        mark_for_exit()?;
-        // The option does not say whose exit node. Once the chosen one is gone,
-        // no other network takes its place by itself.
-        let none = found
-            .as_ref()
-            .is_some_and(|found| found.exit == Some(NO_EXIT));
-        if !options.ephemeral && !saved.exit_node && !further_exit && !none {
-            saved.exit_node = true;
-            latchet_core::state::save_preferences(
-                &StateLocation::directory(options.state_dir.clone()),
-                &saved,
-            )?;
+        if !options.ephemeral {
+            if let Some(pref) = next_saved_pref {
+                if saved.exit_node_preference() != pref {
+                    saved.set_exit_node_preference(pref);
+                    latchet_core::state::save_preferences(
+                        &StateLocation::directory(options.state_dir.clone()),
+                        &saved,
+                    )?;
+                }
+            }
         }
-    } else if options.exit_node && options.tun {
+    } else if options
+        .exit_node
+        .as_ref()
+        .is_some_and(settings::ExitNodeStart::is_enabled)
+        && options.tun
+    {
         // A saved setting does not keep the node offline: it runs without the
         // exit node, and status says why.
         if let Err(error) = mark_for_exit() {
@@ -767,7 +771,26 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
-    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(options.exit_node));
+    let initial_exit_mode = match options.exit_node.as_ref() {
+        None | Some(settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Off)) => {
+            tun_bridge::exit::ExitMode::Off
+        }
+        Some(
+            settings::ExitNodeStart::Keep
+            | settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Auto),
+        ) => tun_bridge::exit::ExitMode::Auto,
+        Some(settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Peer(raw))) => {
+            match latchet_proto::identity::NodeId::from_hex(raw) {
+                Ok(key) => tun_bridge::exit::ExitMode::Pinned(key),
+                Err(_) => tun_bridge::exit::ExitMode::PinnedName(raw.clone()),
+            }
+        }
+    };
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new_for_daemon(
+        initial_exit_mode,
+        (!options.ephemeral).then(|| state_dir.clone()),
+        node.clone(),
+    ));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -792,7 +815,13 @@ async fn run_session(
             Networks::new(vec![member], None)
         }
     };
-    networks.set_exit_on(options.exit_node && options.tun);
+    networks.set_exit_on(
+        options
+            .exit_node
+            .as_ref()
+            .is_some_and(settings::ExitNodeStart::is_enabled)
+            && options.tun,
+    );
     let carrying = Arc::downgrade(&networks);
     latchet_core::egress::set_carrier(Box::new(move |address| {
         carrying.upgrade()?.view().carrier(address)
@@ -2584,6 +2613,7 @@ impl DaemonState {
             Method::Status
             | Method::Doctor
             | Method::Events
+            | Method::ExitNodes
             | Method::Set
             | Method::Settings
             | Method::LocalProxy
@@ -4093,6 +4123,59 @@ where
     }
 }
 
+/// Merges CLI `--exit-node` with saved preferences (root and further networks)
+/// and returns the effective `UpOptions` plus any preference update to save to
+/// root `node-config.json`.
+fn resolve_startup_exit(
+    options: &UpOptions,
+    saved: &latchet_core::state::NodePreferences,
+    found: Option<&host::Found>,
+) -> (UpOptions, Option<latchet_core::state::ExitNodePreference>) {
+    let mut merged = settings::with_saved(options, saved);
+    let further_exit = found.is_some_and(|found| found.exit_on);
+    if further_exit && matches!(merged.exit_node, None | Some(settings::ExitNodeStart::Keep)) {
+        merged.exit_node = Some(settings::ExitNodeStart::Explicit(
+            match found.and_then(|found| found.exit_peer) {
+                Some(key) => settings::ExitNodeArg::Peer(key.to_hex()),
+                None => settings::ExitNodeArg::Auto,
+            },
+        ));
+    }
+    if merged.exit_node == Some(settings::ExitNodeStart::Keep) {
+        merged.exit_node = Some(settings::ExitNodeStart::Explicit(
+            settings::ExitNodeArg::Auto,
+        ));
+    }
+    // The option does not say whose exit node. Once the chosen one is gone,
+    // no other network takes its place by itself.
+    let none = found.is_some_and(|found| found.exit == Some(NO_EXIT));
+    let next_pref = if !further_exit && !none {
+        options
+            .exit_node
+            .as_ref()
+            .and_then(|flagged| match flagged {
+                settings::ExitNodeStart::Keep => saved
+                    .exit_node_preference()
+                    .is_off()
+                    .then_some(latchet_core::state::ExitNodePreference::Auto),
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Off) => {
+                    Some(latchet_core::state::ExitNodePreference::Off)
+                }
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Auto) => {
+                    Some(latchet_core::state::ExitNodePreference::Auto)
+                }
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Peer(raw)) => {
+                    latchet_proto::identity::NodeId::from_hex(raw)
+                        .ok()
+                        .map(latchet_core::state::ExitNodePreference::Pinned)
+                }
+            })
+    } else {
+        None
+    };
+    (merged, next_pref)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4604,6 +4687,102 @@ mod tests {
         assert_eq!(
             ping_error("db", false, timeout.clone()).message,
             timeout.message
+        );
+    }
+
+    #[test]
+    fn bare_exit_node_flag_keeps_saved_choice_for_root_and_further_networks() {
+        let key_root = latchet_proto::identity::NodeId::from_bytes([0x11; 32]);
+        let key_further = latchet_proto::identity::NodeId::from_bytes([0x22; 32]);
+        let base = UpOptions {
+            join: None,
+            join_file: None,
+            name: None,
+            hostname: None,
+            tun: true,
+            dns: false,
+            dns_resolv_conf: false,
+            dns_listen: None,
+            local_proxy: None,
+            tun_userspace: false,
+            ephemeral: false,
+            state_dir: PathBuf::from("/tmp/latchet-test"),
+            json: false,
+            gateway: false,
+            router: false,
+            router_cidrs: None,
+            cross_org_dir: None,
+            bypass_mark: None,
+            exit_node: Some(settings::ExitNodeStart::Keep),
+            config_file: None,
+            static_config: DeclarativeConfig::default(),
+            state_secret: None,
+            state_secret_namespace: None,
+            forward_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            status_configmap: None,
+            status_configmap_namespace: None,
+        };
+
+        // 1. Root network has a saved pinned exit: bare --exit-node keeps it
+        //    and does not overwrite node-config.json with Auto.
+        let mut saved_pinned = latchet_core::state::NodePreferences::default();
+        saved_pinned
+            .set_exit_node_preference(latchet_core::state::ExitNodePreference::Pinned(key_root));
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_pinned, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Peer(key_root.to_hex())
+            ))
+        );
+        assert_eq!(next_pref, None);
+
+        // 2. Further network has a saved pinned exit (root is off): bare
+        //    --exit-node keeps the further network's pinned choice and does
+        //    not touch root node-config.json.
+        let saved_off = latchet_core::state::NodePreferences::default();
+        let found_further = host::Found::for_exit_test(
+            Some(NetworkId::from_bytes([0xaa; 16])),
+            true,
+            Some(key_further),
+        );
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_off, Some(&found_further));
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Peer(key_further.to_hex())
+            ))
+        );
+        assert_eq!(next_pref, None);
+
+        // 3. No saved exit anywhere: bare --exit-node enables Auto and saves Auto.
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_off, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Auto
+            ))
+        );
+        assert_eq!(
+            next_pref,
+            Some(latchet_core::state::ExitNodePreference::Auto)
+        );
+
+        // 4. Explicit --exit-node=auto overrides a saved pinned choice.
+        let mut explicit_auto = base.clone();
+        explicit_auto.exit_node = Some(settings::ExitNodeStart::Explicit(
+            settings::ExitNodeArg::Auto,
+        ));
+        let (merged, next_pref) = resolve_startup_exit(&explicit_auto, &saved_pinned, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Auto
+            ))
+        );
+        assert_eq!(
+            next_pref,
+            Some(latchet_core::state::ExitNodePreference::Auto)
         );
     }
 }

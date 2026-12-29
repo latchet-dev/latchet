@@ -613,7 +613,16 @@ pub async fn login_command(
         args.tun = true;
     }
     crate::cli::check_up_args(&args)?;
-    if args.exit_node && !args.tun {
+    let exit_node_arg = args
+        .exit_node
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
+        .transpose()?;
+    if exit_node_arg
+        .as_ref()
+        .is_some_and(crate::daemon::settings::ExitNodeStart::is_enabled)
+        && !args.tun
+    {
         let saved = if args.ephemeral {
             state::NodePreferences::default()
         } else {
@@ -851,7 +860,7 @@ fn only_name_given(args: &UpArgs) -> Result<(), ErrorObject> {
         || relay.is_some()
         || cross_org_dir.is_some()
         || bypass_mark.is_some()
-        || *exit_node
+        || exit_node.is_some()
         || join_file.is_some()
         || config.is_some()
         || !expose.is_empty()
@@ -992,9 +1001,10 @@ async fn register_for_installed_service(
         }
     })?;
     let location = StateLocation::directory(state_dir.clone());
+    let mut unresolved_exit_name: Option<String> = None;
     if args.router
         || args.tun
-        || args.exit_node
+        || args.exit_node.is_some()
         || args.gateway
         || args.local_proxy.is_some()
         || args.relay.is_some()
@@ -1006,8 +1016,34 @@ async fn register_for_installed_service(
         if args.tun {
             preferences.tun = true;
         }
-        if args.exit_node {
-            preferences.exit_node = true;
+        if let Some(opt) = args.exit_node.as_ref() {
+            match crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())? {
+                crate::daemon::settings::ExitNodeStart::Keep => {
+                    if preferences.exit_node_preference().is_off() {
+                        preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
+                    }
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Off,
+                ) => {
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Off);
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Auto,
+                ) => {
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Peer(peer),
+                ) => {
+                    if let Ok(key) = latchet_proto::identity::NodeId::from_hex(&peer) {
+                        preferences
+                            .set_exit_node_preference(state::ExitNodePreference::Pinned(key));
+                    } else {
+                        unresolved_exit_name = Some(peer);
+                    }
+                }
+            }
         }
         if args.gateway {
             preferences.gateway = true;
@@ -1021,7 +1057,7 @@ async fn register_for_installed_service(
         state::save_preferences(&location, &preferences)?;
         let given = [
             ("router", args.router),
-            ("exit-node", args.exit_node),
+            ("exit-node", args.exit_node.is_some()),
             ("gateway", args.gateway),
             ("relay", args.relay.is_some()),
         ];
@@ -1041,7 +1077,41 @@ async fn register_for_installed_service(
         .name()
         .map(|value| value.as_str().to_owned())
         .unwrap_or(name);
+    let resolve_exit_result = if let Some(peer_name) = unresolved_exit_name.as_deref() {
+        let mut events = node.events();
+        let map = if let Some(map) = node.netmap() {
+            Some(map)
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, latchet_core::node::NodeEvent::NetmapApplied { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            node.netmap()
+        };
+        match map {
+            Some(map) => crate::sys::tun_bridge::exit::resolve_exit_router(&map, peer_name)
+                .and_then(|(key, _)| {
+                    let mut preferences = state::load_preferences(&location)?;
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Pinned(key));
+                    state::save_preferences(&location, &preferences)
+                }),
+            None => Err(ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "Joined the network, but no network map arrived in time to resolve exit node {peer_name:?}."
+                ),
+            )
+            .with_hint("Run latchet set exit-node <peer> once the service is running.")),
+        }
+    } else {
+        Ok(())
+    };
     let _ = node.shutdown().await;
+    resolve_exit_result?;
 
     if !sys::state_dir::has_registration(&state_dir) {
         return Err(ErrorObject::new(
@@ -1551,7 +1621,7 @@ mod tests {
             router_cidrs: None,
             cross_org_dir: None,
             bypass_mark: None,
-            exit_node: false,
+            exit_node: None,
             join_file: None,
             config: None,
             expose: Vec::new(),

@@ -45,7 +45,7 @@ Full CLI options: [Command line reference](../reference/cli.md).
   ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
 - **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
   open connections back into Latchet.
-- **Exit nodes carry IPv4 only, on Linux and macOS.**
+- **Exit nodes carry IPv4 only, on Linux, macOS and Windows.**
 - **Self-hosted servers need TCP 7300 and UDP/TCP 7301 open.**
 
 ## Policy

@@ -119,14 +119,25 @@ impl Attachment {
 pub const EXIT_MARK: u32 = 0x4c54;
 
 /// True when this build can send all traffic through an exit node: Linux with
-/// socket marks and policy routing, macOS with two half routes and host routes
-/// for the daemon's own transport.
+/// socket marks and policy routing, macOS and Windows with two half routes and
+/// daemon sockets bound to the physical interface.
 pub fn exit_available() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+}
+
+/// True when exit routing on this platform also covers IPv6 (Linux policy
+/// routing); macOS only installs IPv4 half-space routes.
+pub fn exit_covers_ipv6() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// True when the exit node keeps the daemon's traffic out of the tunnel with a
-/// socket mark (Linux); macOS has no marks and uses host routes instead.
+/// socket mark (Linux); macOS and Windows have no marks and bind the daemon's
+/// own sockets to the physical interface instead.
 pub fn exit_uses_mark() -> bool {
     cfg!(target_os = "linux")
 }
