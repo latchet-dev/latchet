@@ -80,13 +80,16 @@ mod tests {
     use super::*;
 
     fn temporary_directory() -> std::path::PathBuf {
+        // The clock alone can give two tests the same name.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!(
-            "latchet-relay-key-test-{}-{:?}",
+            "latchet-relay-key-test-{}-{:?}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&directory).expect("temporary directory");
