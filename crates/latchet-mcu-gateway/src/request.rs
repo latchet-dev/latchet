@@ -61,14 +61,13 @@ pub fn parse(input: &[u8]) -> Result<Parsed, RequestError> {
             };
             let port = port(&header[..2])?;
             let length = usize::from(header[2]);
-            if length == 0 || length > 253 {
+            if length == 0 || length > MAX_NAME_LEN {
                 return Err(RequestError::Target);
             }
             let Some(target) = input.get(5..5 + length) else {
                 return Ok(Parsed::Need(5 + length));
             };
-            // Names are printable ASCII; anything else never resolves.
-            if !target.iter().all(u8::is_ascii_graphic) {
+            if !is_name(target) {
                 return Err(RequestError::Target);
             }
             Ok(Parsed::Done(Request::Dial {
@@ -78,6 +77,15 @@ pub fn parse(input: &[u8]) -> Result<Parsed, RequestError> {
         }
         _ => Err(RequestError::Kind),
     }
+}
+
+/// Longest name in a request or an answer.
+pub const MAX_NAME_LEN: usize = 253;
+
+/// True for a name as the link carries it: 1 to 253 bytes of printable ASCII
+/// without spaces.
+pub fn is_name(name: &[u8]) -> bool {
+    (1..=MAX_NAME_LEN).contains(&name.len()) && name.iter().all(u8::is_ascii_graphic)
 }
 
 fn port(bytes: &[u8]) -> Result<u16, RequestError> {
@@ -144,6 +152,20 @@ mod tests {
         assert_eq!(parse(&[1, 1, 0, 80, 255]), Err(RequestError::Target));
         assert_eq!(parse(&[1, 1, 0, 0, 1]), Err(RequestError::Port));
         assert_eq!(parse(&[1, 2, 0, 0]), Err(RequestError::Port));
+    }
+
+    #[test]
+    fn a_name_is_printable_and_within_its_length() {
+        assert!(is_name(b"a") && is_name(&[b'a'; MAX_NAME_LEN]));
+        for name in [
+            &b""[..],
+            &[b'a'; MAX_NAME_LEN + 1],
+            b"a b",
+            b"a\n",
+            b"\xc3\xa9",
+        ] {
+            assert!(!is_name(name), "{name:?}");
+        }
     }
 
     #[test]

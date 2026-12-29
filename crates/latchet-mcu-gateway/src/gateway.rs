@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use latchet::{ConnectionState, ErrorCode, Node, NodeEvent, PeerInfo, Target};
+use latchet::{ConnectionState, ErrorCode, Node, NodeEvent};
+use latchet_core::node::Target;
+use latchet_core::session;
 use latchet_proto::identity::NodeName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -24,7 +26,8 @@ use crate::code;
 use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
-use crate::request::{parse, Parsed, Request};
+use crate::relay::{relay, PeerStream};
+use crate::request::{is_name, parse, Parsed, Request};
 use crate::store::{device_id, Record, Status, Store};
 use crate::sys;
 use crate::tls::{server_config, Admission, ALPN};
@@ -37,6 +40,8 @@ const MAX_KEY_FILE: usize = 512;
 const MAX_TAGS: usize = 16;
 /// Time to hand a closing TLS session its last bytes.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bytes of a device still read while a session closes.
+const MAX_DRAIN: usize = 64 * 1024;
 /// How often a published port that could not be published is tried again.
 const PUBLISH_RETRY: Duration = Duration::from_secs(5);
 
@@ -72,7 +77,7 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 }
 
 /// A stream from a peer and its name, for the accept session that takes it.
-type Inbound = (latchet::TcpStream, String);
+type Inbound = (PeerStream<session::TcpStream>, String);
 
 /// One approved device.
 struct Device {
@@ -119,7 +124,7 @@ impl Device {
         let _ = cancel.wait_for(|cancelled| *cancelled).await;
     }
 
-    /// Hands a peer's stream to a waiting accept session, or closes it: the
+    /// Hands a peer's stream to a waiting accept session, or resets it: the
     /// gateway buffers nothing.
     fn deliver(&self, port: u16, mut inbound: Inbound) {
         let mut waiters = lock(&self.waiters);
@@ -347,13 +352,13 @@ impl Gateway {
         while !left && !*device.cancel.borrow() {
             let mut failed = Vec::new();
             for port in unpublished.drain(..) {
-                match node.listen(port).await {
+                match node.runtime_unstable().listen_tcp(port).await {
                     Ok(mut listener) => {
                         let device = device.clone();
                         tokio::spawn(async move {
                             while let Ok((stream, peer)) = listener.accept().await {
-                                let PeerInfo { name, .. } = peer;
-                                device.deliver(port, (stream, name));
+                                let name = peer.name.as_str().to_owned();
+                                device.deliver(port, (PeerStream::new(stream), name));
                             }
                         });
                     }
@@ -841,14 +846,14 @@ impl Gateway {
             if let Some(Request::Claim) = read_request(&mut tls).await {
                 self.claim(&mut tls, &spki, address.ip()).await;
             }
-            drop(slot);
+            return close(tls).await;
+        };
+        let Some(_session) = device.sessions.enter() else {
+            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
+            // Refused sessions close under the handshake slot, which bounds them.
             return close(tls).await;
         };
         drop(slot);
-        let Some(_session) = device.sessions.enter() else {
-            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
-            return close(tls).await;
-        };
         tokio::select! {
             biased;
             () = device.cancelled() => {}
@@ -904,7 +909,8 @@ impl Gateway {
                     // before anything is sent.
                     Some(node) => match tokio::time::timeout(
                         DIAL_TIMEOUT,
-                        node.dial(Target::from(target), port),
+                        node.runtime_unstable()
+                            .dial_tcp_target(&Target::from(target.as_str()), port),
                     )
                     .await
                     {
@@ -919,6 +925,7 @@ impl Gateway {
                 };
                 match dialled {
                     Ok(stream) => {
+                        let stream = PeerStream::new(stream);
                         if tls.write_all(&[STATUS_OK]).await.is_ok() {
                             relay(tls, stream, &socket).await;
                         }
@@ -945,7 +952,10 @@ impl Gateway {
                 let Some((stream, peer)) = inbound else {
                     return close(tls).await;
                 };
-                let Ok(length) = u8::try_from(peer.len()) else {
+                let Some(length) = u8::try_from(peer.len())
+                    .ok()
+                    .filter(|_| is_name(peer.as_bytes()))
+                else {
                     return close(tls).await;
                 };
                 let mut header = vec![STATUS_OK, length];
@@ -997,28 +1007,24 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Request> 
     tokio::time::timeout(REQUEST_TIMEOUT, read).await.ok()?
 }
 
-async fn close(mut stream: impl AsyncWrite + Unpin) {
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await;
+/// Ends a session so that the device receives everything sent to it:
+/// `close_notify`, then FIN, and whatever the device still sends is read so
+/// that closing the socket does not reset the connection.
+async fn close(mut tls: TlsStream<TcpStream>) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = tls.shutdown().await;
+        drain(tls.get_mut().0).await;
+    })
+    .await;
 }
 
-/// Carries bytes both ways until both directions end or the device socket
-/// fails. A socket whose sending side the device closed is no longer read, so
-/// its failure, a keepalive probe included, is asked for.
-async fn relay(
-    mut device: TlsStream<TcpStream>,
-    mut peer: latchet::TcpStream,
-    socket: &socket2::Socket,
-) {
-    let copy = tokio::io::copy_bidirectional(&mut device, &mut peer);
-    tokio::pin!(copy);
-    loop {
-        tokio::select! {
-            _ = &mut copy => break,
-            () = tokio::time::sleep(SOCKET_CHECK_INTERVAL) => {
-                if !matches!(socket.take_error(), Ok(None)) {
-                    break;
-                }
-            }
+async fn drain(stream: &mut TcpStream) {
+    let mut sink = [0u8; 1024];
+    let mut left = MAX_DRAIN;
+    while left > 0 {
+        match stream.read(&mut sink).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => left = left.saturating_sub(read),
         }
     }
 }
@@ -1050,7 +1056,10 @@ mod tests {
         for ports in [&too_many[..], &[80, 80], &[0]] {
             assert_eq!(refused(&gateway, &code, "new", ports), "invalid_argument");
         }
-        assert_eq!(refused(&gateway, "AAAA-AAAA", "new", &[80]), "not_found");
+        assert_eq!(
+            refused(&gateway, "AAAA-AAAA-AAAA-AAAA", "new", &[80]),
+            "not_found"
+        );
         for index in 0..MAX_DEVICES {
             let spki = format!("device {index}").into_bytes();
             let record = Record {

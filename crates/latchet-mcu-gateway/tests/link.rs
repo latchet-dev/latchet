@@ -207,6 +207,12 @@ async fn answer(
     Ok(answer)
 }
 
+/// The refusal arrives as a TLS alert; a reset would have lost it.
+fn assert_alert(answer: std::io::Result<Vec<u8>>) {
+    let error = answer.expect_err("refused");
+    assert!(error.to_string().contains("alert"), "{error:?}");
+}
+
 const CLAIM: &[u8] = &[1, 3];
 const ACCEPT_80: &[u8] = &[1, 2, 0, 80];
 const ACCEPT_81: &[u8] = &[1, 2, 0, 81];
@@ -258,7 +264,7 @@ async fn wrong_alpn_missing_certificate_and_wrong_key_type_are_refused() {
         assert_eq!(got, [0u8; 0], "{alpn:?}");
     }
     let anonymous = connect(fixture.address, config(&fixture.spki, None, Some(ALPN))).await;
-    assert!(answer(anonymous, CLAIM).await.is_err());
+    assert_alert(answer(anonymous, CLAIM).await);
 
     // A valid certificate of the wrong kind of key, claim mode open.
     let rng = ring::rand::SystemRandom::new();
@@ -269,9 +275,7 @@ async fn wrong_alpn_missing_certificate_and_wrong_key_type_are_refused() {
         Some((certificate, pkcs8.as_ref().to_vec())),
         Some(ALPN),
     );
-    assert!(answer(connect(fixture.address, wrong).await, CLAIM)
-        .await
-        .is_err());
+    assert_alert(answer(connect(fixture.address, wrong).await, CLAIM).await);
     assert!(fixture.devices().await.pending.is_empty());
 }
 
@@ -347,6 +351,43 @@ async fn tls_1_2_is_refused() {
     assert_eq!(reply, [21, 3, 3, 0, 2, 2, 70]);
 }
 
+/// Common device stacks list the renegotiation marker 0x00ff among their
+/// cipher suites even when they offer only TLS 1.3.
+#[tokio::test]
+async fn the_renegotiation_marker_is_ignored() {
+    let fixture = gateway("scsv", 0).await;
+    let mut key_share = [0u8; 32];
+    key_share[0] = 9;
+    let mut extensions = vec![
+        0, 43, 0, 3, 2, 3, 4, // supported_versions: TLS 1.3
+        0, 10, 0, 4, 0, 2, 0, 29, // x25519
+        0, 13, 0, 4, 0, 2, 4, 3, // ecdsa_secp256r1_sha256
+        0, 51, 0, 38, 0, 36, 0, 29, 0, 32, // key_share
+    ];
+    extensions.extend(key_share);
+    extensions.extend([0, 16, 0, 16, 0, 14, 13]);
+    extensions.extend(ALPN);
+    let mut hello = vec![3, 3];
+    hello.extend([7; 32]);
+    hello.push(0);
+    hello.extend([0, 4, 0x13, 0x01, 0x00, 0xff]);
+    hello.extend([1, 0]);
+    hello.extend((extensions.len() as u16).to_be_bytes());
+    hello.extend(extensions);
+    let mut record = vec![22, 3, 1];
+    record.extend((hello.len() as u16 + 4).to_be_bytes());
+    record.extend([1, 0]);
+    record.extend((hello.len() as u16).to_be_bytes());
+    record.extend(hello);
+
+    let mut tcp = TcpStream::connect(fixture.address).await.unwrap();
+    tcp.write_all(&record).await.unwrap();
+    let mut reply = [0u8; 6];
+    tcp.read_exact(&mut reply).await.unwrap();
+    // A handshake record that starts with ServerHello, not an alert.
+    assert_eq!((reply[0], reply[5]), (22, 2), "{reply:?}");
+}
+
 #[tokio::test]
 async fn a_session_is_never_resumed() {
     let fixture = gateway("resume", 1).await;
@@ -376,9 +417,7 @@ async fn a_session_is_never_resumed() {
 async fn an_unknown_key_needs_claim_mode_and_gets_only_a_claim() {
     let fixture = gateway("unknown", 0).await;
     let stranger = identity();
-    assert!(answer(fixture.session(&stranger).await, CLAIM)
-        .await
-        .is_err());
+    assert_alert(answer(fixture.session(&stranger).await, CLAIM).await);
     assert!(fixture.devices().await.pending.is_empty());
 
     fixture.open_claims().await;
@@ -420,8 +459,9 @@ async fn a_third_session_is_closed_and_a_slot_comes_back() {
         held.push(session);
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // Closed properly although its request was never read: no reset.
     let third = answer(fixture.session(device).await, ACCEPT_81).await;
-    assert_eq!(third.unwrap_or_default(), [0u8; 0]);
+    assert_eq!(third.unwrap(), [0u8; 0]);
     held.pop().unwrap().shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let next = answer(fixture.session(device).await, ACCEPT_81)

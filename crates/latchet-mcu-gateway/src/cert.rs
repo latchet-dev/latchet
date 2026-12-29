@@ -191,6 +191,15 @@ mod tests {
     }
 
     #[test]
+    fn the_certificate_carries_no_extensions() {
+        let identity = identity();
+        let (body, _) = take(&identity.certificate, SEQUENCE).unwrap();
+        let (tbs, _) = take(body, SEQUENCE).unwrap();
+        // Extensions would follow the key; nothing does.
+        assert!(tbs.ends_with(&identity.spki));
+    }
+
+    #[test]
     fn every_truncation_and_any_trailing_byte_is_refused() {
         let certificate = identity().certificate;
         for length in 0..certificate.len() {

@@ -7,7 +7,8 @@
 #   - a claim while claim mode is closed fails;
 #   - a claim is listed with the code the device shows, and approval makes a
 #     persistent child of the gateway;
-#   - a device dials what policy allows, byte for byte, and nothing else;
+#   - a device dials what policy allows, byte for byte, and nothing else, and
+#     the peer sees a cut-off stream as an error, not as its end;
 #   - a peer reaches a published port and the device learns its name, while an
 #     unpublished port and a port with no waiting session get nothing;
 #   - one device cannot reach another without a rule, and can with one;
@@ -240,6 +241,12 @@ rules='{"src":["node:sensor-a"],"dst":["node:api"],"ports":["tcp:8000"]},{"src":
 if apply_policy "$rules"; then pass_step policy; else fail_step policy apply; fi
 
 check dial-allowed "0 true" "$(device_dial dev-a api 8000 0)"
+# The peer learns whether the device's stream was finished or cut off.
+device dev-a --do dial --target api --port 8000 --message "cut off" --end cut >/dev/null
+lab_wait_for_text node_b /tmp/node-listen-node_b.out '"bytes":7,"event":"echoed","failed":true' 20 \
+    && pass_step cut-off-is-an-error || fail_step cut-off-is-an-error "$(lab_compose exec -T node_b tail -3 /tmp/node-listen-node_b.out)"
+lab_wait_for_text node_b /tmp/node-listen-node_b.out '"bytes":15,"event":"echoed","failed":false' 20 \
+    && pass_step close-notify-is-an-end || fail_step close-notify-is-an-end "$(lab_compose exec -T node_b tail -3 /tmp/node-listen-node_b.out)"
 check dial-denied-port "1 " "$(device_dial dev-a api 8001 1)"
 check dial-no-rule "3 " "$(device_dial dev-b api 8000 3)"
 check device-to-device-denied "3 " "$(device_dial dev-a sensor-b 9500 3)"

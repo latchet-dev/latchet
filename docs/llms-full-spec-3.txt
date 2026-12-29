@@ -1160,14 +1160,21 @@ peer.
 * TCP to one address and port the operator configures on the gateway. There is no
   default address and no discovery protocol.
 * TLS 1.3 only. TLS 1.2 and below, 0-RTT, session resumption, pre-shared keys
-  and certificate compression MUST be refused.
+  and certificate compression MUST be refused. The gateway sends no
+  `NewSessionTicket`.
 * Cipher suite `TLS_AES_128_GCM_SHA256`. Key exchange group `x25519`.
   Signature scheme `ecdsa_secp256r1_sha256` (`0x0403`). Nothing else is offered
-  or accepted.
+  or accepted. A receiver ignores the renegotiation marker `0x00ff` in a
+  client's cipher suite list.
 * ALPN `latchet-dev/1`. A client that offers only other names fails the
   handshake; one that offers none is closed after it.
 * Mutual authentication: the gateway requests a client certificate and a session
   without one is closed.
+* `close_notify` is the half-close of each direction. A TCP connection that ends
+  without it is a truncated stream and MUST be treated as an error.
+* The gateway sends `close_notify` whenever it ends a stream normally. When it
+  refuses a certificate, a third session or a request, it also closes
+  gracefully: the alert, then FIN, without a TCP reset.
 
 This link is the only place Latchet uses ECDSA P-256, because the hardware and
 TLS stacks of small devices support it and not Ed25519. Node identities,
@@ -1180,18 +1187,26 @@ bytes carrying an ECDSA P-256 SubjectPublicKeyInfo (`1.2.840.10045.2.1` with
 `1.2.840.10045.3.1.7`, uncompressed point). As in [Identity and
 credentials](spec/identity.md) section 7, only the public key is used: subject,
 issuer, serial number, validity and extensions MUST NOT influence identity or
-authorization. A receiver requires byte-for-byte equality of the
+authorization. The gateway's certificate MUST NOT carry critical extensions,
+`keyUsage` or extended key usage, which common device stacks check. A receiver
+requires byte-for-byte equality of the
 SubjectPublicKeyInfo with the pinned key and verifies `CertificateVerify`.
 
 * The device generates its P-256 key on first boot from its hardware random
   number generator and keeps it in protected storage (section 2.4). A device
   without protected storage SHOULD refuse to enroll.
 * The gateway generates its P-256 device-link key once and keeps it in its state
-  directory with owner-only permissions.
+  directory with owner-only permissions. For provisioning, its public key is the
+  91-byte SubjectPublicKeyInfo DER, which the gateway prints in hex with its
+  fingerprint (section 3).
 * The device pins the gateway key. It SHOULD be provisioned with it when the
-  firmware is flashed; otherwise the device pins the key it sees during
-  enrollment (section 3), and the claim code lets the person detect a different
-  gateway.
+  firmware is flashed. A device that was not provisioned MUST store the key of
+  the gateway after it has verified the gateway's `CertificateVerify` and before
+  it sends its own certificate. The claim code (section 3) then covers a gateway
+  key that was fixed before the device key was known. Such a device therefore
+  remembers the first gateway it completes a handshake with; if the codes
+  differ, the person resets the device. Clearing the stored gateway key MUST
+  also delete the device key.
 * The gateway pins the keys of approved devices. An unknown key is accepted only
   while claim mode is open (section 3) and only for a claim request.
 
@@ -1200,7 +1215,8 @@ any, MUST NOT affect authentication.
 
 ### 2.3 Sessions and requests
 
-One TLS session carries one stream. There are no multiplexing frames: a device
+One TLS session carries one stream. Every name in a request or an answer is
+1 to 253 bytes of printable ASCII without spaces. There are no multiplexing frames: a device
 that needs two streams opens two sessions. A device has at most 2 sessions at a
 time; the gateway closes a third right after the handshake.
 
@@ -1213,15 +1229,16 @@ seconds. All integers are big-endian.
 | 1 | `kind` | `1` dial, `2` accept, `3` claim; any other value closes the session |
 
 `dial` (`kind` 1) is followed by `port` u16, `len` u8 (`1..253`) and `len`
-bytes of target in printable ASCII: a node name, a name under the network
-suffix, or a service name, as a peer would dial it. `port` is not zero. The
+bytes of target: a node name, a name under the network suffix, or a service
+name, as a peer would dial it. `port` is not zero. The
 gateway opens a stream from the device's child node to that target and port and
 answers with the status byte of [Peer sessions](spec/session.md) section 3. After
 `0x00` the session carries the stream's bytes both ways; any other status closes
 the session. The status is `0x01` when the child's allow list does not admit the
 port of a peer it sees. A peer that no rule relates to the child is not in its
 network map, so it answers like an unknown name, `0x03`, as does a child node
-that is still starting.
+that is still starting. A device SHOULD wait at least 30 seconds for the status
+byte; the gateway answers or closes within that.
 
 `accept` (`kind` 2) is followed by `port` u16, which MUST be one of the
 device's published ports. The session then waits for one inbound stream to
@@ -1230,8 +1247,8 @@ that port. When a peer's stream arrives, the gateway sends `0x00`, `len` u8 and
 port the device does not publish the gateway answers `0x02` and closes. A
 waiting device sends nothing: data, or the end of its sending side, ends the
 session. A peer stream that arrives while no accept session waits for its port
-is closed at once. The gateway does not buffer it. The child node has answered
-the peer's open with success by then, so the peer sees a stream that ends
+is reset at once. The gateway does not buffer it. The child node has answered
+the peer's open with success by then, so the peer sees a stream that fails
 without a byte.
 
 `claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
@@ -1241,9 +1258,11 @@ when each is sent. A claim that follows the device's previous one in less than
 5 seconds is closed without an answer, as is one that arrives after claim mode
 closed.
 
-When the device closes its sending side, the gateway half-closes the stream, and
-the other way round. Closing the TLS session ends the stream. The device opens
-a new session for the next stream; a device that serves inbound streams keeps
+When the device sends `close_notify`, the gateway half-closes the stream; when
+the peer half-closes the stream, the gateway sends `close_notify`. The stream is
+over when both directions are closed. A device connection that ends without
+`close_notify` resets the stream, and a stream the peer resets ends the device
+connection without one. The device opens a new session for the next stream; a device that serves inbound streams keeps
 one accept session open.
 
 TLS records the gateway sends carry at most 4096 bytes of plaintext, so the
@@ -1288,11 +1307,12 @@ platform; there, NVS with flash encryption is one form of protected storage.
    `0x01` (pending) and closes. A repeated claim from the same key refreshes
    the entry instead of adding one. A pending entry expires 10 minutes after
    the last claim.
-4. Both sides compute the claim code: the first 40 bits of
-   `SHA-256(device SPKI DER || gateway SPKI DER)` in RFC 4648 base32 without
-   padding, shown as two groups of four characters. The device shows it on its
+4. Both sides compute the claim code: the first 80 bits of
+   `SHA-256(device SPKI DER || gateway SPKI DER)` in RFC 4648 base32, upper case,
+   shown as four groups of four characters (`ABCD-EFGH-JKLM-NPQR`). A person may
+   type it with or without the dashes and in lower case. The device shows it on its
    console or display, the gateway lists it with the pending entry.
-   The gateway also lists the device fingerprint, the first 40 bits of
+   The gateway also lists the device fingerprint, the first 80 bits of
    `SHA-256(device SPKI DER)` in the same form. A person may compare it, for
    example with a label, instead of the claim code only for a device that was
    provisioned with the gateway key and so cannot have pinned another gateway.

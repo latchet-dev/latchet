@@ -38,8 +38,11 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const KEEPALIVE_PROBES: u32 = 3;
 /// How often a relaying session looks for a failed socket it is not reading.
 pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// Time the child node's dial may take.
+/// Time the child node's dial may take. A device waits at least
+/// [MIN_DEVICE_DIAL_WAIT] for the status byte, so the answer comes first.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// The shortest time a device waits for the status byte of a dial.
+pub const MIN_DEVICE_DIAL_WAIT: Duration = Duration::from_secs(30);
 /// Child nodes that start at the same time.
 pub const CONCURRENT_STARTS: usize = 8;
 /// Longest wait between two attempts to start a node.
@@ -56,3 +59,6 @@ pub const MAX_LOCAL_CONNECTIONS: usize = 8;
 pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest device record file.
 pub const MAX_RECORD_FILE: usize = 4096;
+
+// The gateway answers a dial well before the device stops waiting.
+const _: () = assert!(DIAL_TIMEOUT.as_secs() * 2 <= MIN_DEVICE_DIAL_WAIT.as_secs());

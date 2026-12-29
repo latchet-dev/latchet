@@ -5,12 +5,13 @@
 //! --pin: written there at flashing time, or taken from the first handshake.
 //!
 //! --do claim sends one claim; --do dial sends --message to --target:--port and
-//! expects it echoed; --do accept waits for one stream to --port and echoes it.
+//! expects it echoed, then sends close_notify, or with --end cut drops the TCP
+//! connection without it; --do accept waits for one stream to --port and echoes it.
 //! Every result is one JSON line. A session the gateway ends without an answer
 //! prints {"event":"refused"}.
 //!
 //! Options: --gateway, --key, --pin, --do (required), --target, --port,
-//! --message.
+//! --message, --end.
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -30,12 +31,16 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-const OPTIONS: &[&str] = &["gateway", "key", "pin", "do", "target", "port", "message"];
+const OPTIONS: &[&str] = &[
+    "gateway", "key", "pin", "do", "target", "port", "message", "end",
+];
 
-/// Accepts the pinned gateway key, or records the one it saw first.
+/// Accepts the pinned gateway key, or stores the first one whose signature
+/// verified, before the device sends its own certificate.
 #[derive(Debug)]
 struct Pin {
     pinned: Option<Vec<u8>>,
+    file: String,
     seen: Mutex<Vec<u8>>,
 }
 
@@ -72,12 +77,18 @@ impl ServerCertVerifier for Pin {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
+        let valid = rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
             &provider::default_provider().signature_verification_algorithms,
-        )
+        )?;
+        if self.pinned.is_none() {
+            let spki = self.seen.lock().expect("seen");
+            std::fs::write(&self.file, hex(&spki))
+                .map_err(|_| rustls::Error::General("the gateway key was not stored".into()))?;
+        }
+        Ok(valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -116,7 +127,8 @@ async fn connect(address: &str, key: &str, pin_file: &str) -> Result<Device, Str
         .ok()
         .and_then(|text| unhex(text.trim()));
     let pin = Arc::new(Pin {
-        pinned: pinned.clone(),
+        pinned,
+        file: pin_file.to_owned(),
         seen: Mutex::default(),
     });
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
@@ -138,9 +150,6 @@ async fn connect(address: &str, key: &str, pin_file: &str) -> Result<Device, Str
         .await
         .map_err(|e| e.to_string())?;
     let gateway_spki = pin.seen.lock().expect("seen").clone();
-    if pinned.is_none() {
-        std::fs::write(pin_file, hex(&gateway_spki)).map_err(|e| e.to_string())?;
-    }
     Ok(Device {
         spki: identity.spki,
         gateway_spki,
@@ -195,7 +204,9 @@ async fn run(args: &Args) -> Result<(), String> {
                     let mut echo = vec![0; message.len()];
                     let matched = device.session.read_exact(&mut echo).await.is_ok()
                         && echo == message.as_bytes();
-                    let _ = device.session.shutdown().await;
+                    if args.value("end", "close") != "cut" {
+                        let _ = device.session.shutdown().await;
+                    }
                     emit(json!({"event": "dial", "status": 0, "echo": matched}));
                 }
                 Some(status) => emit(json!({"event": "dial", "status": status})),

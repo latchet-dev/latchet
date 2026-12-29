@@ -51,8 +51,10 @@ Run the commands below on the same host, as the same user.
 latchet-mcu-gateway key --state-dir /var/lib/latchet-mcu
 ```
 
-Put the printed key into the firmware. A device without it trusts the first
-gateway it reaches, and you must compare the claim code to catch a wrong one.
+This prints the gateway's public key (SubjectPublicKeyInfo DER, 91 bytes, in
+hex) and its fingerprint. Put the key into the firmware. A device without it
+remembers the first gateway it reaches. If the claim codes differ, reset the
+device.
 
 ## Approve a device
 
@@ -68,7 +70,7 @@ not approve it. If they match, approve it with a name, a tag and the ports it
 serves, at most 4:
 
 ```sh
-latchet-mcu-gateway approve ABCD-2345 --name sensor-1 --tag device --publish tcp:80 --state-dir /var/lib/latchet-mcu
+latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80 --state-dir /var/lib/latchet-mcu
 latchet-mcu-gateway claim close --state-dir /var/lib/latchet-mcu
 ```
 
